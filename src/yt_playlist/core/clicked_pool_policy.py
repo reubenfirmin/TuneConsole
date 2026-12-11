@@ -2,8 +2,7 @@
 import time
 import uuid
 
-from . import recommendation_outputs
-from .recommendation_work import finite
+from yt_playlist.core.recommendation_content import decode_json, finite
 
 LANES = ('wheelhouse', 'explore', 'comfort', 'temporal')
 SURFACES = tuple('home_pool:' + lane for lane in LANES)
@@ -29,20 +28,16 @@ def validate(surface, value):
 def decode(surface, raw):
     if not isinstance(raw, str) or len(raw.encode()) > 128 * 1024 * 1024:
         raise ValueError('Clicked library pool exceeds its publication budget')
-    return validate(surface, recommendation_outputs.decode_json(raw))
+    return validate(surface, decode_json(raw))
 
 
-def publication_inputs(surface, value, at, *, policy=None, input_revision=None, pending_policies=(), capture_only=False):
+def publication_inputs(surface, value, at, *, input_revision=None, capture_only=False):
     validate(surface, value)
-    policies = {track.get('pool_policy') for track in value['tracks']}
-    if len(policies) > 1 or (policies and None in policies):
-        raise ValueError('Clicked library pool has no coherent recorded policy')
-    policy = policy or next(iter(policies), None)
-    if policy is None:
+    if not value['tracks']:
         return None
     created = finite(at) if at is not None else None if capture_only else time.time()
     lane = value['parameters']['lane']
     return {'all': {lane: value['tracks']}}, dict(
-        external_key='clicked-pool:' + uuid.uuid4().hex, policy_version=policy,
-        input_revision=input_revision, created_at=created, pending_policies=pending_policies,
+        external_key='clicked-pool:' + uuid.uuid4().hex,
+        input_revision=input_revision, created_at=created,
         home_surface=surface, allow_unobserved=capture_only)

@@ -16,7 +16,9 @@ if ! command -v sips >/dev/null || ! command -v iconutil >/dev/null; then
   exit 1
 fi
 
-SET=$(mktemp -d)/icon.iconset
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
+SET="$WORKDIR/icon.iconset"
 mkdir -p "$SET"
 for s in 16 32 128 256 512; do
   sips -z "$s" "$s"          "$SRC" --out "$SET/icon_${s}x${s}.png"    >/dev/null

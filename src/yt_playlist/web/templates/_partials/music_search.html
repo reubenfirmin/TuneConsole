@@ -1,6 +1,7 @@
 {% from '_partials/song_affordances.html' import song_art, playlist_add %}
-{% from '_partials/playback_art.html' import playback_art %}
+{% from '_partials/thumbnails.html' import album_thumbnail, artist_thumbnail, playlist_thumbnail %}
 {% from '_partials/music_library_control.html' import library_control %}
+{% from '_partials/music_search_controls.html' import query_field %}
 <dialog id="music-search" class="music-search" x-data="musicSearch()" aria-labelledby="music-search-title"
         data-section-order='{{ music_search_sections|tojson }}'
         @music-search-open.window="openSearch($event.detail)" @cancel.prevent="close()"
@@ -12,12 +13,7 @@
         <p x-text="onboarding ? 'Add songs or choose artists to shape your first set.' : 'Explore your library and save music from YouTube Music.'"></p></div>
       <button type="button" class="music-search-close" @click="close()" aria-label="Close music search">×</button>
     </header>
-    <form class="music-search-query" role="search" @submit.prevent="search()">
-      <label class="sr-only" for="music-search-query">Search music</label>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
-      <input id="music-search-query" x-ref="query" type="search" x-model="query" maxlength="80"
-             placeholder="Song, album, artist or playlist" autocomplete="off" @input="scheduleSearch()">
-    </form>
+    {{ query_field() }}
     <div class="music-search-empty" x-show="query.trim().length < 2">Start with a song or artist you love.</div>
     <div class="music-search-tabs music-search-sources" role="tablist" aria-label="Search source"
          @keydown.right.prevent.stop="sourceTab = sourceTab === 'library' ? 'catalog' : 'library'; $nextTick(() => $el.querySelector('[aria-selected=true]').focus())"
@@ -46,7 +42,9 @@
               <div :class="section.kind === 'song' ? 'music-search-song' : 'music-search-entity'"
                    :data-video-id="item.video_id || null" :data-catalog-kind="section.kind !== 'song' ? section.kind : null">
                 <template x-if="section.kind === 'song'">{{ song_art(dynamic='item') }}</template>
-                <template x-if="section.kind !== 'song'">{{ playback_art('item.thumbnail', 'item.title', 'item.play_url', dynamic=True, dynamic_kind='section.kind', album_browse='item.browse_id') }}</template>
+                <template x-if="section.kind === 'artist'">{{ artist_thumbnail('item.thumbnail', 'item.title', dynamic=true) }}</template>
+                <template x-if="section.kind === 'album'">{{ album_thumbnail('item.thumbnail', 'item.title', browse_id='item.browse_id', dynamic=true) }}</template>
+                <template x-if="section.kind === 'playlist'">{{ playlist_thumbnail('item.thumbnail', 'item.title', url='item.play_url', dynamic=true) }}</template>
                 <template x-if="section.kind === 'song'">
                   <div class="music-search-song-copy"><strong x-text="item.title"></strong><span x-text="item.artist"></span>
                     <small x-text="[item.album, item.duration].filter(Boolean).join(' · ')"></small></div>

@@ -1,4 +1,4 @@
-"""SQLite contention must release ServingLock and retain transaction ownership."""
+"""SQLite contention releases the connection lock and retains transaction ownership."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import sqlite3
@@ -11,7 +11,7 @@ import pytest
 from yt_playlist.core.activity import cancellable_work, WorkClosing
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.priority import RequestPriority, ServingLock
+from yt_playlist.core.connection_lock import ConnectionLock
 
 
 @pytest.fixture
@@ -22,7 +22,7 @@ def store(tmp_path):
         conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
         conn.execute("INSERT INTO settings VALUES ('input','old')")
         conn.commit()
-        yield SimpleNamespace(conn=conn, _lock=ServingLock(RequestPriority()), _db_path=path)
+        yield SimpleNamespace(conn=conn, _lock=ConnectionLock(), _db_path=path)
 
 
 def test_waiting_writer_leaves_serving_reads_available(store):

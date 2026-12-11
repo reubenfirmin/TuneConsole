@@ -20,7 +20,6 @@ def playlists():
     repo = create_autospec(PlaylistRepo, instance=True, spec_set=True)
     tracks = create_autospec(Tracks, instance=True, spec_set=True)
     radio = create_autospec(RadioCheckpoints, instance=True, spec_set=True)
-    repo.confirmed_facts.return_value = {'id': 4, 'videos': [], 'unresolved': False}
     return Playlists(repo, tracks, radio, nullcontext)
 
 
@@ -66,13 +65,14 @@ def test_cleanup_classifies_provider_types_and_retains_unique_recording_keys(pla
     assert result.excluded == {4}
 
 
-def test_snapshot_hashes_canonical_distinct_entries_before_sql_publication(playlists):
+def test_snapshot_preserves_occurrences_while_hashing_distinct_recordings(playlists):
     playlists.repository.playlist_revision.return_value = 7
     playlists.repository.snapshot_track_facts.return_value = [
         {'id': 8, 'identity_key': 'same'}, {'id': 8, 'identity_key': 'same'}, {'id': 9, 'identity_key': 'same'}]
-    playlists.publish_playlist_snapshot(3, 'remote', 'Title', [1, 8, 9], 10, expected_revision=7)
-    playlists.repository.publish_playlist_snapshot.assert_called_once_with(3, 'remote', 'Title', [8, 9], 10,
-        expected_revision=7, digest=content_hash(['same', 'same']), thumbnail=None, created_at=None)
+    playlists.publish_playlist_snapshot(3, 'remote', 'Title', [8, 8, 9], 10, expected_revision=7)
+    playlists.repository.publish_playlist_snapshot.assert_called_once_with(3, 'remote', 'Title', [8, 8, 9], 10,
+        expected_revision=7, digest=content_hash(['same', 'same']), thumbnail=None, created_at=None,
+        remote_items=None)
 
 
 def test_stale_snapshot_does_not_resolve_or_publish_membership(playlists):
@@ -82,57 +82,11 @@ def test_stale_snapshot_does_not_resolve_or_publish_membership(playlists):
     playlists.repository.publish_playlist_snapshot.assert_not_called()
 
 
-def test_confirmed_tracks_commit_catalog_observations_then_hash_final_identities_then_publish(playlists):
-    playlists.tracks.upsert_track.side_effect = [8, 9]
-    playlists.tracks.identity_keys_for_videos.return_value = {'one': 'reconciled', 'two': 'reconciled'}
-    order = Mock()
-    order.attach_mock(playlists.tracks.upsert_track, 'observe')
-    order.attach_mock(playlists.tracks.identity_keys_for_videos, 'identities')
-    order.attach_mock(playlists.repository.publish_confirmed, 'publish')
-    playlists.publish_confirmed_tracks(4, 'Title', [{'video_id': 'one'}, {'video_id': 'two'}], 10)
-    assert [call[0] for call in order.mock_calls] == ['observe', 'observe', 'identities', 'publish']
-    assert all(call.kwargs['library'] is False for call in playlists.tracks.upsert_track.call_args_list)
-    args = playlists.repository.publish_confirmed.call_args.args
-    assert args == (4, 'Title', ['one', 'two'], content_hash({'reconciled'}), [8, 9], 10)
-
-
-@pytest.mark.parametrize('saved,unresolved,observed', [(['one'], False, ['two']),
-    (['different'], False, ['one', 'two']), (['one'], True, ['one', 'two'])])
-def test_incremental_ingestion_requires_exact_prefix_and_no_unresolved_members(playlists, saved, unresolved, observed):
-    playlists.repository.confirmed_facts.return_value = {'id': 4, 'videos': saved, 'unresolved': unresolved}
-    playlists.tracks.identity_keys_for_videos.return_value = {'one': 'a', 'two': 'b'}
-    playlists.publish_confirmed_tracks(4, 'Title', [{'video_id': 'one'}, {'video_id': 'two'}], 10, expected_prefix=['one'])
-    assert [call.args[0] for call in playlists.tracks.upsert_track.call_args_list] == observed
-
-
-@pytest.mark.parametrize('tracks', [[{'video_id': ''}], [{'video_id': 'one'}, {'video_id': 'one'}]])
-def test_invalid_remote_sequence_does_not_partially_ingest_catalog(playlists, tracks):
-    with pytest.raises(ValueError, match='distinct playable uploads'):
-        playlists.publish_confirmed_tracks(4, 'Title', tracks, 10)
-    playlists.tracks.upsert_track.assert_not_called()
-    playlists.repository.publish_confirmed.assert_not_called()
-
-
-def test_failed_catalog_observation_does_not_publish_partial_playlist(playlists):
-    playlists.tracks.upsert_track.side_effect = [8, OSError('file failed')]
-    with pytest.raises(OSError):
-        playlists.publish_confirmed_tracks(4, 'Title', [{'video_id': 'one'}, {'video_id': 'two'}], 10)
-    assert playlists.tracks.upsert_track.call_count == 2
-    playlists.repository.publish_confirmed.assert_not_called()
-
-
-def test_unknown_playlist_is_rejected_before_catalog_ingestion(playlists):
-    playlists.repository.confirmed_facts.return_value = None
-    with pytest.raises(ValueError, match='Unknown playlist'):
-        playlists.publish_confirmed_tracks(4, 'Title', [{'video_id': 'one'}], 10)
-    playlists.tracks.upsert_track.assert_not_called()
-
-
 def test_song_like_projects_only_into_existing_liked_music_membership(playlists):
-    playlists.repository.liked_membership_target.return_value = None
+    playlists.repository.liked_membership_playlist.return_value = None
     playlists.set_song_liked(3, 'video', True)
-    playlists.repository.set_liked_membership.assert_not_called()
-    playlists.repository.liked_membership_target.return_value = 4
+    playlists.repository.set_liked_memberships.assert_not_called()
+    playlists.repository.liked_membership_playlist.return_value = 4
     playlists.set_song_liked(3, 'video', True)
-    playlists.repository.liked_membership_target.assert_called_with(3, 'LM', 'video')
-    playlists.repository.set_liked_membership.assert_called_once_with(4, 'video', True)
+    playlists.repository.liked_membership_playlist.assert_called_with(3, 'LM')
+    playlists.repository.set_liked_memberships.assert_called_once_with(4, {'video': True}, require_library=True)

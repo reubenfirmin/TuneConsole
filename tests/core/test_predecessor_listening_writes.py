@@ -7,10 +7,10 @@ from tests.core.test_predecessor_writes import installed
 def test_sync_disambiguation_keeps_captured_evidence_on_its_recording(installed):
     store, _ = installed
     account = store.accounts.upsert_account('Main', None, True)
-    entry = store.tracks.upsert_track('first-upload', 'Song', 'Artist', None, 123)
-    original_key = store.tracks.identity_key_for_video('first-upload')
+    entry = store.tracks.upsert_track('first-video', 'Song', 'Artist', None, 123)
+    original_key = store.tracks.identity_key_for_video('first-video')
     stamp = 1704844800
-    store.history.record_play_event(account, original_key, 'first-upload', stamp,
+    store.history.record_play_event(account, original_key, 'first-video', stamp,
                                     source_timezone='UTC')
     store.history.record_history_plays(account, stamp - 86400, [(original_key, 'today')],
                                        source_timezone='UTC')
@@ -22,13 +22,13 @@ def test_sync_disambiguation_keeps_captured_evidence_on_its_recording(installed)
                 for table in ('play_events', 'listening_observations')}
 
     retained = evidence()
-    # A second upload with the same title disambiguates the former text alias.
+    # A second YouTube video with the same title disambiguates the former text alias.
     # This is the catalog upsert used by normal playlist sync, before cutover.
-    store.tracks.upsert_track('second-upload', 'Song', 'Artist', None, 125)
+    store.tracks.upsert_track('second-video', 'Song', 'Artist', None, 125)
     first_recording = store.tracks.catalog_subject(entry)['recording_id']
-    first_key = store.tracks.identity_key_for_video('first-upload')
+    first_key = store.tracks.identity_key_for_video('first-video')
     assert first_key != original_key
-    assert first_key != store.tracks.identity_key_for_video('second-upload')
+    assert first_key != store.tracks.identity_key_for_video('second-video')
     assert evidence() == retained
     for table in ('play_event_subjects', 'listening_observation_subjects'):
         row, = store.conn.execute('SELECT * FROM ' + table).fetchall()
@@ -36,7 +36,7 @@ def test_sync_disambiguation_keeps_captured_evidence_on_its_recording(installed)
         assert row['identity_key'] == first_key
 
 
-def test_live_coarse_and_late_upload_resolution_preserve_original_evidence(installed):
+def test_live_coarse_and_late_video_resolution_preserve_original_evidence(installed):
     store, _ = installed
     account = store.accounts.upsert_account('Main', None, True)
     store.playlists.upsert_playlist(account, 'LM', 'Liked Music', 0, '', 1)
@@ -49,7 +49,7 @@ def test_live_coarse_and_late_upload_resolution_preserve_original_evidence(insta
     assert store.history.record_history_plays(account, stamp + 30, [(key, 'today')], source_timezone='UTC') == 0
     row, = store.conn.execute('SELECT first_observed_at,last_observed_at FROM listening_observations').fetchall()
     assert tuple(row) == (stamp + 20, stamp + 30)
-    # An unrecognized exact upload must not be attributed to a familiar title.
+    # An unrecognized exact YouTube video must not be attributed to a familiar title.
     assert store.history.record_play_event(account, key, 'unrecognized', stamp + 4000, source_timezone='UTC')
     rows = store.conn.execute('SELECT * FROM play_event_subjects ORDER BY id').fetchall()
     assert rows[0]['raw_identity_key'] == key and rows[0]['like_status'] == 'LIKE'

@@ -5,7 +5,8 @@
 // classifies skips/completions/sessions from the raw stream.
 (function () {
   var SENSOR_VERSION = 4;
-  var SENSOR_REVISION = 17; // Implementation changes can replace a compatible, healthy sensor.
+  var SENSOR_REVISION = 30; // Implementation changes can replace a compatible, healthy sensor.
+  var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
       previous.revision >= SENSOR_REVISION && !previous.stopped &&
@@ -13,11 +14,54 @@
   if (previous && previous.stop) previous.stop();
 
   var TICK_MS = 30000;   // position heartbeat while playing (crash insurance)
-  var last = { videoId: "", playlist: "", position: 0, duration: 0 };
+  var last = { videoId: "", playlist: "", position: 0, duration: 0, furthestPosition: null };
+  var lastEndedKey = "";
   var lastTickAt = 0;
   var bindings = [];
   var boundVideo = null;
   var startedTrack = null;
+  // Keep the counter when updating the sensor in a still-playing document.
+  var listening = previous && previous.listening || {};
+
+  function measureListening(v, info, finish) {
+    var identity = account();
+    var key = identity.brandKnown && info.videoId ? identity.brandId + ':' + info.videoId : '';
+    var clock = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!key) { listening.active = false; return; }
+    if (listening.key !== key || listening.finished && v && !v.paused && !v.ended && !info.ended) {
+      listening.key = key;
+      listening.id = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() :
+        Date.now() + '-' + Math.random().toString(36).slice(2);
+      listening.seconds = 0;
+      listening.active = false;
+      listening.finished = false;
+    }
+    // Count advancing audio, bounded by elapsed real time, never a seek jump or
+    // the song's length. Media events close intervals at pause/mute/buffer/seek.
+    if (v && listening.active && listening.video === v && !v.seeking &&
+        !info.bindingConflict && !adPlaying()) {
+      var progress = (v.currentTime - listening.position) / listening.rate;
+      var elapsed = (clock - listening.clock) / 1000;
+      if (progress > 0 && elapsed > 0) listening.seconds += Math.min(progress, elapsed);
+    }
+    listening.clock = clock;
+    listening.video = v;
+    listening.position = v ? v.currentTime : 0;
+    listening.rate = v && v.playbackRate > 0 ? v.playbackRate : 1;
+    listening.active = !!(v && !v.paused && !v.ended && !info.ended && !v.seeking &&
+      !v.muted && v.volume !== 0 && v.readyState >= 3 && !info.bindingConflict && !adPlaying());
+    if (finish) { listening.finished = true; listening.active = false; }
+  }
+
+  function reportListening() {
+    if (listening.id && (listening.seconds > 0 || listening.active)) post('listening', {
+      listeningId: listening.id, audibleSeconds: listening.seconds
+    });
+  }
+
+  function adPlaying() {
+    return !!document.querySelector("#movie_player.ad-showing, #movie_player.ad-interrupting");
+  }
 
   function nativeVideo() {
     return document.querySelector("#movie_player video") ||
@@ -40,6 +84,13 @@
         info.artist = data.author || "";
       }
       if (info.videoId && player.getPlaylistId) info.playlist = player.getPlaylistId() || "";
+      try {
+        // Music's media timeline can span songs. Its player reports completion
+        // of the song even when the underlying element only becomes paused.
+        var state = player && player.getPlayerState && player.getPlayerState();
+        var stateVideo = player && player.getVideoData && player.getVideoData();
+        info.ended = state === 0 && !!info.videoId && stateVideo?.video_id === info.videoId;
+      } catch (e) {}
       // Music's getDuration() grows with buffering, and the raw media timeline can span
       // songs. Read elapsed time from the player and full length only from song metadata.
       try {
@@ -59,6 +110,8 @@
         var details = response && response.videoDetails;
         if (details?.videoId && details.videoId !== info.videoId) info.bindingConflict = true;
         if (details && details.videoId === info.videoId) {
+          if (['UNPLAYABLE', 'ERROR'].includes(response.playabilityStatus?.status))
+            info.playbackFailure = 'youtube_unplayable';
           var length = details.lengthSeconds;
           var duration = typeof length === "number" ? length :
             (typeof length === "string" && /^\d+(?:\.\d+)?$/.test(length) ? Number(length) : NaN);
@@ -66,6 +119,7 @@
           if (current && current.video_id === info.videoId &&
               Number.isFinite(duration) && duration > 0 && duration <= 86400) {
             info.duration = duration;
+            info.durationVideoId = details.videoId;
           }
         }
         var thumbs = details && details.thumbnail && details.thumbnail.thumbnails;
@@ -79,7 +133,7 @@
         }
       }
     } catch (e) {}
-    // Native queue wrappers retain the planned upload while their counterpart
+    // Native queue wrappers retain the planned video while their counterpart
     // plays. Correlate the selected item with this exact player, never the page
     // URL or a guessed title, and keep playlist positions from its endpoint.
     try {
@@ -96,11 +150,9 @@
       });
       var endpoint = primary?.navigationEndpoint?.watchEndpoint;
       var current = player && player.getVideoData && player.getVideoData();
-      if (info.videoId && primary?.videoId && current?.video_id === info.videoId &&
-          (!correlated || (info.playlist && endpoint?.playlistId &&
-           endpoint.playlistId.replace(/^RDAMPL/, '') !== info.playlist.replace(/^RDAMPL/, '')))) {
-        info.bindingConflict = true;
-      }
+      // Queue selection can lag behind the actual player after Next. It may
+      // identify an occurrence only when correlated; it cannot veto audio whose
+      // identity comes from the player and its matching response.
       if (info.videoId && info.playlist && correlated && endpoint?.playlistId === info.playlist &&
           current?.video_id === info.videoId && player.getPlaylistId() === info.playlist) {
         info.queueItem = {videoId: primary.videoId, playlist: info.playlist};
@@ -200,7 +252,9 @@
         var dislike = rating.querySelector("#button-shape-dislike button");
         bar.likeStatus = rating.getAttribute("like-status") ||
           ((like && like.getAttribute("aria-pressed") === "true") ? "LIKE" :
-           (dislike && dislike.getAttribute("aria-pressed") === "true") ? "DISLIKE" : "INDIFFERENT");
+           (dislike && dislike.getAttribute("aria-pressed") === "true") ? "DISLIKE" :
+           (like && like.getAttribute("aria-pressed") === "false" &&
+            dislike && dislike.getAttribute("aria-pressed") === "false") ? "INDIFFERENT" : "");
       }
       if (!bar.videoId) return bar;
       var album = document.querySelector('ytmusic-player-bar a[href*="/browse/MPRE"], ' +
@@ -264,11 +318,13 @@
       var base = { kind: kind, videoId: last.videoId, position: last.position,
                    duration: last.duration, playlist: last.playlist,
                    shuffle: sr.shuffle, repeat: sr.repeat,
-                   paused: !video || video.paused, muted: !!video && (video.muted || video.volume === 0),
+                   paused: !video || !!(video.paused || video.ended), muted: !!video && (video.muted || video.volume === 0),
+                   ended: (!!video && video.ended === true || last.ended === true) && !adPlaying(),
                    volume: video ? video.volume : null,
+                   listeningId: listening.id,
                    brandId: identity.brandId, brandKnown: identity.brandKnown };
       if (extra) { for (var k in extra) base[k] = extra[k]; }
-      window.postMessage({ __tcSensorVersion: SENSOR_VERSION, __tcPlayer: base }, "*");
+      window.postMessage({ __tcSensorVersion: SENSOR_VERSION, __tcPlayer: base }, targetOrigin);
     } catch (e) {}
   }
   function observe(v) {
@@ -276,33 +332,91 @@
     if (!info.videoId) return info;
     if (last.videoId && info.videoId !== last.videoId) {
       // Preserve the old queue as well as its last position when reporting the exit.
+      reportListening();
       post("track_exit", {});
     }
-    if (info.videoId !== last.videoId) lastTickAt = 0;
+    measureListening(v, info);
+    if (info.videoId !== last.videoId) {
+      lastTickAt = 0;
+      lastEndedKey = "";
+    }
     last = { videoId: info.videoId, playlist: info.playlist,
+             outputObserved: last.videoId === info.videoId && last.outputObserved,
+             ended: info.ended === true && !info.bindingConflict && !adPlaying() &&
+               last.videoId === info.videoId && last.outputObserved === true,
+             furthestPosition: last.videoId === info.videoId && last.furthestPosition != null
+               ? Math.max(last.furthestPosition, info.position ?? 0) : info.position,
              position: (v && v.currentTime) || 0, duration: (v && v.duration) || 0 };
     return info;
   }
   function reportStart(v, info, at, source) {
-    if (!v || v.paused || v.muted || v.volume === 0) {
+    if (!v || v.paused || v.ended || info.ended || v.muted || v.volume === 0) {
       startedTrack = null;
       return;
     }
-    if (!info.videoId || !info.playlist || info.bindingConflict) return;
+    if (!info.videoId || !info.playlist || info.bindingConflict || adPlaying() || v.seeking) return;
     var key = info.videoId + ":" + info.playlist;
     if (key === startedTrack || !account().brandKnown) return;
+    // A queue label can change during an uninterrupted song. A trusted playing
+    // event and a reset of the same song's player clock establish a new start.
+    var newQueueStart = source === "media-event" && startedTrack &&
+      startedTrack !== key && last.videoId === info.videoId &&
+      info.position != null && last.furthestPosition != null &&
+      info.position + 0.1 < last.furthestPosition;
+    if (newQueueStart) {
+      reportListening();
+      listening.key = null;
+      measureListening(v, info);
+      last.furthestPosition = info.position;
+    }
     startedTrack = key;
-    post("native-playing", {videoId: info.videoId, playlist: info.playlist, playingAt: at, playingSource: source});
+    post("native-playing", {videoId: info.videoId, playlist: info.playlist,
+      playingAt: at, playingSource: source, newQueueStart: !!newQueueStart});
   }
   function onPlaying(event) {
     if (!event.isTrusted || poller.stopped || event.target !== nativeVideo()) return;
     var at = Date.now();
-    reportStart(event.target, playerInfo(), at, "media-event");
+    var info = playerInfo();
+    measureListening(event.target, info);
+    reportStart(event.target, info, at, "media-event");
   }
   function unbindVideo() {
     bindings.forEach(function (b) { boundVideo.removeEventListener(b.event, b.handler); });
     bindings = [];
     boundVideo = null;
+  }
+  function emitPlaybackEnded(videoId, playlist, outputEnded, queueItem) {
+    if (!videoId || adPlaying()) return;
+    var key = videoId + ":" + (playlist || "");
+    if (key === lastEndedKey) return;
+    lastEndedKey = key;
+    post("playback_ended", {
+      videoId: videoId,
+      playlist: playlist || "",
+      outputEnded: !!outputEnded,
+      queueItem: queueItem || null,
+    });
+  }
+  function handleVideoEnded(v, nativeEvent) {
+    if (poller.stopped || !v || v !== nativeVideo()) return;
+    var info = playerInfo();
+    var videoId = last.videoId || info.videoId;
+    if (!videoId) return;
+    var playlist = last.videoId ? last.playlist : info.playlist;
+    measureListening(v, {videoId: videoId, ended: true}, true);
+    reportListening();
+    last.position = v.currentTime || last.position;
+    last.duration = v.duration || last.duration;
+    // A poll can see video.ended before this event is delivered. Completion
+    // belongs to the output we observed, not its readiness after it stopped.
+    var outputEnded = nativeEvent?.isTrusted === true && last.outputObserved && !adPlaying();
+    post("ended", {outputEnded: outputEnded});
+    emitPlaybackEnded(videoId, playlist, outputEnded, info.queueItem);
+    if (outputEnded) {
+      last.outputObserved = false;
+      if (startedTrack === videoId + ":" + playlist) startedTrack = null;
+      last.furthestPosition = null;
+    }
   }
   function bindVideo(v) {
     if (v === boundVideo) return;
@@ -310,18 +424,19 @@
     if (!v) return;
     boundVideo = v;
     function listen(event, kind, extra) {
-      var handler = function () {
+      var handler = function (nativeEvent) {
         if (poller.stopped || v !== boundVideo || v !== nativeVideo()) return;
         // YTM's own ended listener can already have advanced its API to the next song. Finish
         // the observed track before a later play event/poll adopts that new identity.
-        if (event === "ended" && last.videoId) {
-          last.position = v.currentTime || last.position;
-          last.duration = v.duration || last.duration;
-          post(kind, extra());
+        if (event === "ended") {
+          handleVideoEnded(v, nativeEvent);
           return;
         }
         // Media events can happen between polls; sample their actual identity and position.
-        if (observe(v).videoId) post(kind, extra());
+        if (observe(v).videoId) {
+          reportListening();
+          post(kind, extra());
+        }
       };
       v.addEventListener(event, handler);
       bindings.push({ event: event, handler: handler });
@@ -330,6 +445,17 @@
     listen("pause", "state", function () { return { state: "paused" }; });
     listen("play", "state", function () { return { state: "playing" }; });
     listen("volumechange", "volume", function () { return { volume: v.muted ? 0 : v.volume }; });
+    // These events update the measurement boundary without adding raw evidence
+    // rows or interpreting listening as a skip/completion.
+    ['seeking', 'seeked', 'waiting', 'playing', 'ratechange'].forEach(function (event) {
+      var handler = function () {
+        if (poller.stopped || v !== boundVideo || v !== nativeVideo()) return;
+        measureListening(v, playerInfo());
+        reportListening();
+      };
+      v.addEventListener(event, handler);
+      bindings.push({event: event, handler: handler});
+    });
   }
 
   function sample(probeId) {
@@ -339,11 +465,26 @@
       bindVideo(v);
       var info = observe(v);
       var now = Date.now();
+      var ended = !adPlaying() && !info.bindingConflict &&
+        (last.ended === true || !!v && v.ended === true);
+      var outputReady = !!(info.videoId && !info.bindingConflict && v && v.readyState >= 2 &&
+                           !v.error && !info.playbackFailure && !ended && !v.seeking && !adPlaying());
+      var playbackFailure = info.playbackFailure;
+      if (v?.error?.code === 3) playbackFailure = 'media_decode';
+      if (v?.error?.code === 4) playbackFailure = 'media_unsupported';
+      if (!info.videoId || info.bindingConflict || adPlaying() || outputReady) playbackFailure = undefined;
+      if (outputReady) {
+        last.outputObserved = true;
+        if (!v.paused) lastEndedKey = "";
+      }
+      if (ended && info.videoId) {
+        emitPlaybackEnded(info.videoId, info.playlist, last.outputObserved, info.queueItem);
+      }
       // A document-idle sensor can miss the event on a fast navigation.
       if (!v || v.paused || v.readyState >= 3 && !v.seeking && v.currentTime > 0) {
         reportStart(v, info, now, "media-sample");
       }
-      if (info.videoId && v && !v.paused && !v.muted && v.volume !== 0 && now - lastTickAt >= TICK_MS) {
+      if (info.videoId && v && !v.paused && !ended && !v.muted && v.volume !== 0 && now - lastTickAt >= TICK_MS) {
         lastTickAt = now;
         post("tick", {});
       }
@@ -351,24 +492,30 @@
       var meta = metadata(info, bar), identity = account();
       // Send account availability even before the player is ready, so DOM fallback can safely
       // attribute a play without borrowing identity from a previous track.
+      reportListening();
       window.postMessage({ __tcSensorVersion: SENSOR_VERSION, __tcSensorRevision: SENSOR_REVISION,
                            __tcSensorProbeId: probeId,
                            __tcNow: { title: meta.title, artist: meta.artist, thumbnail: meta.thumbnail,
                                       metadataVerified: meta.verified,
                                       videoVerified: !!info.videoId,
+                                      outputReady: outputReady,
+                                      playbackFailure: playbackFailure,
                                       videoId: info.videoId, playlist: info.playlist, queueItem: info.queueItem,
+                                      listeningId: listening.id,
                                       bindingConflict: !!info.bindingConflict,
                                       // Each presence heartbeat anchors the app's local progress clock.
                                       position: info.position, duration: info.duration,
+                                      durationVideoId: info.durationVideoId,
                                       playerBar: bar,
                                       brandId: identity.brandId, brandKnown: identity.brandKnown,
-                                      paused: !v || v.paused,
-                                      muted: !!v && (v.muted || v.volume === 0) } }, "*");
+                                      paused: !v || !!(v.paused || ended),
+                                      ended: ended,
+                                      muted: !!v && (v.muted || v.volume === 0) } }, targetOrigin);
       poller.lastSampleAt = Date.now();
     } catch (e) {}
   }
   function onProbe(ev) {
-    var probe = ev.source === window && ev.data && ev.data.__tcSensorProbe;
+    var probe = ev.source === window && ev.origin === targetOrigin && ev.data && ev.data.__tcSensorProbe;
     if (probe && probe.version === SENSOR_VERSION) sample(probe.id);
   }
   function onNext(ev) {
@@ -384,19 +531,52 @@
     var v = nativeVideo();
     if (observe(v).videoId) post("next", {});
   }
-  var timer = setInterval(sample, 2000);
+  function periodicSample() {
+    if (typeof document !== "undefined" && document.hidden) {
+      var v = nativeVideo();
+      var info = playerInfo();
+      if (!v || (v.paused && !v.ended && !info.ended)) return;
+    }
+    sample();
+  }
+  function onPlayerNext(ev) {
+    if (poller.stopped) return;
+    try {
+      var host = document.querySelector("ytmusic-player");
+      var player = document.querySelector("#movie_player");
+      if (!player || typeof player.nextVideo !== "function") player = host && host.playerApi;
+      if (player && typeof player.nextVideo === "function") {
+        player.nextVideo();
+        ev.preventDefault();
+      }
+    } catch (e) {}
+  }
+  function onVisibility() {
+    if (typeof document !== "undefined" && !document.hidden && !poller.stopped) sample();
+  }
+  var timer = setInterval(periodicSample, 2000);
   window.addEventListener("message", onProbe);
   window.addEventListener("click", onNext, true);
   window.addEventListener("playing", onPlaying, true);
+  window.addEventListener("tc-player-next", onPlayerNext);
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
   // Future updates can replace this sensor without reloading a tab or leaving duplicate listeners.
   // A legacy boolean marker cannot stop its old interval; content.js ignores its unversioned frames.
   var poller = window.__tcNowPoller = { version: SENSOR_VERSION, revision: SENSOR_REVISION,
+    listening: listening,
+    onEnded: function (nativeEvent) { handleVideoEnded(nativeVideo(), nativeEvent); },
     lastSampleAt: null, stopped: false, stop: function () {
     poller.stopped = true;
     clearInterval(timer);
     window.removeEventListener("message", onProbe);
     window.removeEventListener("click", onNext, true);
     window.removeEventListener("playing", onPlaying, true);
+    window.removeEventListener("tc-player-next", onPlayerNext);
+    if (typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
     unbindVideo();
   } };
   sample(); // Reinjection can prove MAIN health immediately, before its first periodic tick.

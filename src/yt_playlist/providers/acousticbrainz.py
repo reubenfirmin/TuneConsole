@@ -4,7 +4,7 @@ recording MBID.
 AcousticBrainz is a frozen (2022) but still-served CC0 dataset of Essentia acoustic descriptors. It
 has no name-based lookup (every query is by MusicBrainz *recording* MBID) so for a track without a
 stored MBID we resolve one live via the MusicBrainz provider, then query two endpoints:
-low-level (rhythm.bpm) and high-level (mood/danceability classifiers). A 404 means "no data for
+low-level (rhythm.bpm) and high-level (genre/mood/danceability classifiers). A 404 means "no data for
 this MBID" (common, given frozen coverage): a clean miss, not an outage. Failures degrade to Nones.
 """
 import logging
@@ -12,27 +12,17 @@ import math
 import urllib.error
 
 from yt_playlist.integrations.acousticbrainz import AcousticBrainzIAO, API
-from yt_playlist.integrations.base import AccessState, IntegrationUnavailable
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.util import net
 from yt_playlist.providers import musicbrainz
-from yt_playlist.providers.base import EnrichmentResult, MetadataObservation
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider, MetadataObservation
 
 logger = logging.getLogger(__name__)
 
 name = "acousticbrainz"
 _iao = AcousticBrainzIAO()
-
-
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
-
-
-def available(store=None) -> bool:
-    return True
-
-
-def tripped() -> bool:
-    return not _iao.availability().ready(_iao.now())
+_provider = IAOProvider(lambda: _iao)
+access, available, tripped = _provider.access, _provider.available, _provider.tripped
 
 
 def probe(track, store=None, enrich_fn=None, mbid_fn=None) -> EnrichmentResult:
@@ -68,7 +58,63 @@ def project(track, mbid, low, high, *, features=None):
             field=name, value=feat[name], scope='recording', entity_id=mbid, kind=kind, unit=unit,
             source_path=f'{endpoint}:{path}', provider_version=_object(response.get('metadata')).get('version'),
             model_version=model.get('version'), match_evidence=match))
-    return EnrichmentResult("acousticbrainz", fields, tuple(observations))
+    genre_tags = _genre_predictions(high, mbid, match, observations)
+    return EnrichmentResult("acousticbrainz", fields, tuple(observations), genre_tags=genre_tags)
+
+
+# These labels belong to different trained vocabularies. Combined classes cannot
+# identify one genre; retain them as evidence rather than inventing a precise tag.
+_GENRE_LABELS = {
+    'genre_dortmund': {
+        'alternative': 'Alternative Rock', 'blues': 'Blues', 'electronic': 'Electronic',
+        'jazz': 'Jazz', 'pop': 'Pop', 'raphiphop': 'Hip Hop', 'rock': 'Rock'},
+    'genre_rosamerica': {'cla': 'Classical', 'dan': 'Dance', 'hip': 'Hip Hop',
+                        'jaz': 'Jazz', 'pop': 'Pop', 'rhy': 'R&B', 'roc': 'Rock'},
+    'genre_tzanetakis': {'blu': 'Blues', 'cla': 'Classical', 'cou': 'Country',
+                        'dis': 'Disco', 'hip': 'Hip Hop', 'jaz': 'Jazz',
+                        'met': 'Metal', 'pop': 'Pop', 'reg': 'Reggae', 'roc': 'Rock'},
+    'genre_electronic': {'ambient': 'Ambient', 'dnb': 'Drum & Bass', 'house': 'House',
+                         'techno': 'Techno', 'trance': 'Trance'},
+}
+
+
+def _genre_predictions(high, mbid, match, observations):
+    """Retain distributions; submit winners as one provider's ranked suggestions.
+
+    More broad classifiers agreeing on a genre rank it first, then their summed
+    probabilities break ties. Do not submit every nonzero class as a genre tag.
+    The electronic-only classifier always chooses an electronic style, even for
+    rock or speech: use its winner only when the broad result is electronic/dance.
+    """
+    winners = {}
+    for name, labels in _GENRE_LABELS.items():
+        model = _object(_object(high.get('highlevel')).get(name))
+        probabilities = {label: value for label in _object(model.get('all'))
+                         if (value := _prob(_object(high.get('highlevel')), name, label)) is not None}
+        if not probabilities:
+            continue
+        top = max(probabilities.values())
+        leaders = [label for label, value in probabilities.items() if value == top]
+        winner = leaders[0] if len(leaders) == 1 else None
+        observations.append(MetadataObservation(
+            field=name, value={'all': probabilities, 'value': winner}, scope='recording',
+            entity_id=mbid, kind='prediction', unit='classifier_probability',
+            source_path=f'high-level:highlevel.{name}',
+            provider_version=_object(high.get('metadata')).get('version'),
+            model_version=model.get('version'), match_evidence=match))
+        if winner in labels:
+            winners[name] = (labels[winner], top)
+
+    support = {}
+    for name, (label, probability) in winners.items():
+        if name != 'genre_electronic':
+            count, score = support.get(label, (0, 0.))
+            support[label] = (count + 1, score + probability)
+    ranked = sorted(support, key=lambda label: support[label], reverse=True)
+    if ranked and ranked[0] in {'Electronic', 'Dance'} and 'genre_electronic' in winners:
+        ranked.insert(0, winners['genre_electronic'][0])
+    return tuple(dict.fromkeys(ranked))
+
 
 def _get_json(url):
     return _iao.get_url(url)
@@ -123,7 +169,7 @@ def _num(d, key):
 
 def _read(mbid):
     """Read endpoints independently so partial failures retain the successful half."""
-    from yt_playlist.controllers.provider_acquisition import acousticbrainz_read
+    from yt_playlist.providers.provider_acquisition import acousticbrainz_read
     return acousticbrainz_read(mbid, _read_endpoint, _record_failure, logger)
 
 
@@ -157,10 +203,5 @@ def _features(low, high):
         else:
             feat[name] = _num(value, parts[-1])
     return feat
-
-
-def enrich(mbid):
-    """Compatibility projection; probe() additionally preserves source observations."""
-    return _features(*_read(mbid))
 
 

@@ -4,7 +4,7 @@ from tests.metadata_provenance_support import metadata_provenance
 
 import pytest
 
-from yt_playlist.core import catalog
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.providers.base import MetadataObservation
 
 
@@ -25,8 +25,8 @@ def test_competing_evidence_is_idempotent_per_delivery_and_does_not_change_choic
     repo.record_metadata_observations(tid, 'source-a', [first], run_id='run-2', now=13)
     rows = repo.metadata_observations('song|artist')
     assert [(r['provider'], r['value'], r['observed_at']) for r in rows] == [
-        ('source-a', 0.8, 10), ('source-b', 0.2, 12), ('source-a', 0.8, 13)]
-    assert [r['provenance']['delivery_id'] for r in rows] == ['run-1', 'run-1', 'run-2']
+        ('source-a', 0.8, 10), ('source-b', 0.2, 12)]
+    assert [r['provenance']['delivery_id'] for r in rows] == ['run-1', 'run-1']
     assert store.tracks.get_track_audio(tid)[1] is None
     assert metadata_provenance(store, tid)['fields']['danceability'] == {
         'value': None, 'override': True, 'source': 'user'}
@@ -106,10 +106,12 @@ def test_in_flight_answer_cannot_follow_a_recording_correction(store):
         store.enrichment_state.record_metadata_observations(old, 'provider', [observation(value=0.3)],
             run_id='in-flight', now=30, expected_recording_id=old_recording)
     assert store.enrichment_state.metadata_observations('correct song|artist') == []
-    # The ordinary reader follows redirects. Inspect the immutable delivery's
-    # captured owner to prove the correction did not move its original evidence.
-    from yt_playlist.core import metadata_native
-    rows = store.conn.execute('SELECT o.id,d.input_recording_id FROM native_metadata_observations o '
-                              'JOIN metadata_deliveries d ON d.id=o.delivery_id').fetchall()
-    assert [(row['input_recording_id'], metadata_native.read(store.conn, row['id'])['value'])
-            for row in rows] == [(old_recording, 0.8)]
+    # The compact source document retains its captured owner after reassociation.
+    from yt_playlist.repos import metadata_native
+    from yt_playlist.repos import metadata_runtime_files
+    source = store.conn.execute("SELECT source_key FROM rec_musical_sources WHERE provider='provider'").fetchone()[0]
+    values = metadata_native.source_values(store.conn, source)
+    revision = store.conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (source,)).fetchone()[0]
+    document = metadata_runtime_files.read(store.conn, 'native', (source,), revision)
+    assert document['recording_id'] == old_recording
+    assert values['mood_party']['value'] == 0.8

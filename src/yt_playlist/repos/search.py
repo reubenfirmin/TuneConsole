@@ -1,6 +1,7 @@
 """Bounded library search facts, without sampling or display construction."""
 from yt_playlist.repos.base import Repo, synchronized
-from yt_playlist.core.catalog_query import EXPLICIT_TRACKS_SQL, library_tracks_sql, playable_tracks_sql
+from yt_playlist.repos.catalog_query import EXPLICIT_TRACKS_SQL, library_tracks_sql, playable_tracks_sql
+from yt_playlist.repos.recording_library import library_playback_sources_sql
 from yt_playlist.util.music_matching import match_score
 
 
@@ -38,17 +39,19 @@ class SearchRepo(Repo):
             f'SELECT t.* FROM ({library_tracks_sql()}) t WHERE EXISTS (SELECT 1 FROM {self.entry_artists_table} ta '
             'WHERE ta.entry_id=t.id AND ta.artist_id=?)')
         return [dict(row) for row in self.conn.execute(
-            'SELECT title, artist, identity_key key, video_id vid, thumbnail thumb '
+            'SELECT title, artist, recording_id, identity_key key, video_id vid, thumbnail thumb '
             f'FROM ({eligible}) LIMIT ?', (artist_id, limit))]
 
     @synchronized
     def artist_albums(self, artist_id, *, limit):
         return [dict(row) for row in self.conn.execute(
-            "SELECT a.title album,p.provider_id browse,COALESCE(a.thumbnail,("
+            "SELECT a.id,a.title album,COALESCE(p.provider_id,local.provider_id) browse,COALESCE(a.thumbnail,("
             f" SELECT MIN(t.thumbnail) FROM {self.album_tracks_table} at JOIN ({EXPLICIT_TRACKS_SQL}) t ON t.id=at.entry_id "
             " WHERE at.album_id=a.id)) thumb FROM albums a "
-            "JOIN album_provider_ids p ON p.album_id=a.id AND p.provider='youtube' AND p.is_primary=1 "
-            "WHERE NULLIF(a.title,'') IS NOT NULL AND NULLIF(p.provider_id,'') IS NOT NULL AND ("
+            "LEFT JOIN album_provider_ids p ON p.album_id=a.id AND p.provider='youtube' AND p.is_primary=1 "
+            "LEFT JOIN album_provider_ids local ON local.album_id=a.id AND local.provider='local' "
+            "WHERE a.canonical_album_id IS NULL AND NULLIF(a.title,'') IS NOT NULL "
+            "AND NULLIF(COALESCE(p.provider_id,local.provider_id),'') IS NOT NULL AND ("
             f" EXISTS (SELECT 1 FROM {self.album_tracks_table} at JOIN ({EXPLICIT_TRACKS_SQL}) t ON t.id=at.entry_id "
             f" JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id WHERE at.album_id=a.id AND ta.artist_id=?) "
             " OR (EXISTS (SELECT 1 FROM saved_album_memberships m WHERE m.album_id=a.id) "
@@ -67,14 +70,19 @@ class SearchRepo(Repo):
             'GROUP BY p.id LIMIT ?', (artist_id, excluded_group, limit))]
 
     @synchronized
-    def song_matches(self, query, *, limit):
+    def song_matches(self, query, *, limit, source='all'):
         self.conn.create_function('music_search_score', 2,
                                   lambda title, artist: match_score(query, title, artist), deterministic=True)
         score = 'max(music_search_score(title,artist),music_search_score(orig_title,orig_artist))'
-        eligible = playable_tracks_sql(f'SELECT * FROM ({library_tracks_sql()}) WHERE {score}>0')
         return [dict(row) for row in self.conn.execute(
-            'SELECT title, artist, identity_key key, video_id vid, thumbnail thumb '
-            f'FROM ({eligible}) ORDER BY {score} DESC,title,video_id LIMIT ?', (limit,))]
+            'WITH named AS (SELECT title,artist, '
+            'id,recording_id,identity_key,video_id,thumbnail,local_id,album,duration_s,orig_title,orig_artist,library_origin '
+            f'FROM ({library_playback_sources_sql()})), '
+            f'matched AS (SELECT *,{score} AS score FROM named), '
+            'ranked AS (SELECT *,row_number() OVER (PARTITION BY recording_id '
+            'ORDER BY library_origin IS NULL,id) preferred FROM matched WHERE score>0) '
+            'SELECT title,artist,recording_id,identity_key key,video_id vid,thumbnail thumb,local_id,album,duration_s '
+            'FROM ranked WHERE preferred=1 ORDER BY score DESC,title,id LIMIT ?', (limit,))]
 
     @synchronized
     def playlist_matches(self, query, *, excluded_group, limit):

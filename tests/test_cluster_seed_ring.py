@@ -12,9 +12,9 @@ from tests.home_fixture_support import without_metadata_providers
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, native_sql_calls
 from yt_playlist.rec import cluster_ranking, rec_params
-from yt_playlist.core import embeddings
-from yt_playlist.core import genre_identity
-from yt_playlist.core.store import Store
+from yt_playlist.repos import embeddings
+from yt_playlist.repos import genre_identity
+from yt_playlist.composition.store import Store
 from yt_playlist.util.matching import identity_key
 from yt_playlist.web.app import create_app
 
@@ -72,7 +72,9 @@ def _tracks(store, titles, artist, angle=0, album="", genre=""):
 
 
 @pytest.fixture
-def cluster_client():
+def cluster_client(request):
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     with ExitStack() as clients:
         def open_client(store):
             iid = store.accounts.upsert_account("main", None, True)
@@ -192,3 +194,38 @@ def test_artist_groups_have_equal_influence_on_related_picks(store):
     assert abs(scores[near_a] - scores[near_b]) < 0.06
     emphasized = cluster_ranking.rank_candidates(store, pos_keys=a + b + b + b, seed_groups=[a, b], topn=3)
     assert emphasized[0][0] == near_b  # explicit emphasis still steers a grouped ring
+
+
+def test_local_only_recordings_can_fill_a_cluster_ring(store, cluster_client, tmp_path):
+    from yt_playlist.library.local_music import file_revision
+
+    files = {}
+    for index in range(5):
+        path = tmp_path / f'cluster-{index}.mp3'
+        path.write_bytes(b'local audio fixture')
+        title = f'Local cluster {index}'
+        files[f'cluster-file-{index}'] = {
+            'root': str(tmp_path), 'file': path.name,
+            'revision': file_revision(path.stat()),
+            'title': title, 'artist': 'Local Artist', 'duration': 180,
+            'tagged': True,
+        }
+    store.tracks.publish_local_music({'folders': {str(tmp_path): {'available': True}},
+                                      'files': files}, 1)
+    keys = [store.conn.execute('''SELECT r.identity_key FROM recordings r
+        JOIN track_sources s ON s.recording_id=r.id WHERE s.local_id=?''',
+        (local_id,)).fetchone()[0] for local_id in files]
+    vector = np.array([1, 0], dtype=np.float32).tobytes()
+    with store.conn:
+        store.conn.executemany('UPDATE track_sources SET thumbnail=? WHERE local_id=?',
+                               [('/static/nag/intro.png', local_id) for local_id in files])
+        embeddings.publish(store.conn, 'rec_vectors', [(key, vector) for key in keys],
+                           model_version='test-local-ring')
+
+    body = _body({'kind': 'artist', 'label': 'Local Artist', 'keys': keys}, k=4)
+    ring = cluster_client(store).post('/clusters/expand', json=body).json()['ring']
+
+    assert len(ring) == 4
+    assert len({row['key'] for row in ring}) == 4
+    assert all(row['key'] in keys and row['local_id'] in files
+               and row['video_id'] is None for row in ring)

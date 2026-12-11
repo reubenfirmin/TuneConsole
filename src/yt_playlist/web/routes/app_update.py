@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from yt_playlist.library.update_composition import desktop
+from yt_playlist.composition.update_composition import desktop
 
 
 async def _stop_server():
@@ -28,7 +28,11 @@ def build(ctx, *, commands=None):
         if request.method == "POST":
             origin = request.headers.get("origin") or request.headers.get("referer")
             if origin:
-                source, target = urlsplit(origin), urlsplit(str(request.url))
+                try:
+                    source, target = urlsplit(origin), urlsplit(str(request.url))
+                    _ = source.port
+                except ValueError:
+                    raise HTTPException(403, "cross-origin request blocked")
                 if (source.scheme, source.netloc) != (target.scheme, target.netloc):
                     raise HTTPException(403, "cross-origin request blocked")
         return commands

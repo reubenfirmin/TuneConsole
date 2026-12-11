@@ -3,8 +3,9 @@ import json
 
 import pytest
 
-from yt_playlist.core import content_work, prepared_inputs
-from yt_playlist.core.catalog_query import ENRICHMENT_TRACKS_SQL, PLAYABLE_LIBRARY_SQL
+from yt_playlist.repos import prepared_inputs
+from yt_playlist.repos import content_work
+from yt_playlist.repos.catalog_query import ENRICHMENT_TRACKS_SQL, PLAYABLE_LIBRARY_SQL
 from yt_playlist.rec.progressive import Preparation
 
 
@@ -20,7 +21,7 @@ def test_library_preparation_tracks_the_last_collection_or_listening_reason(stor
     anchor = store.tracks.upsert_track('anchor', 'Anchor', 'Artist', duration_s=200, library=False)
     primary = store.tracks.upsert_track('primary', 'Song', 'Artist', duration_s=200,
                                         available=False, library=False)
-    standby = store.tracks.upsert_track('standby', 'Other upload', 'Artist', duration_s=210, library=False)
+    standby = store.tracks.upsert_track('standby', 'Other video', 'Artist', duration_s=210, library=False)
     subject = store.tracks.catalog_subject(primary)
     key, recording = subject['identity_key'], subject['recording_id']
     store.tracks.associate_item('standby', recording, source='test', evidence={'verified': True}, now=100)
@@ -174,7 +175,7 @@ def test_ordered_snapshot_rejects_changed_captured_inputs_before_any_write(store
     with store.read_snapshot() as snapshot:
         snapshot.store.settings.get_setting('ordered-source')
         store.settings.set_setting('ordered-source', 'changed')
-        assert not snapshot.publish_ordered(lambda: called.append(True))
+        assert not snapshot.publish_ordered(lambda: called.append(True), validate_inputs=True)
     assert not called
 
 

@@ -4,9 +4,12 @@ from functools import partial
 import json
 from typing import Callable
 
-from yt_playlist.core import (album_note_requests, choice_learning_state,
-    home_offers, listener_state, recommendation_requests,
-    recommendation_work, tv_recommendation_state)
+from yt_playlist.repos import home_offers
+from yt_playlist.repos import album_note_requests
+from . import choice_learning_publications as choice_learning_state
+from yt_playlist.repos import recommendation_work
+from yt_playlist.repos import listener_state, recommendation_requests
+from yt_playlist.repos import tv_recommendation_state
 from yt_playlist.core.db_revisions import setting_reads
 
 

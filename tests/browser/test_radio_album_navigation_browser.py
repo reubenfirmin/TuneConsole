@@ -1,4 +1,4 @@
-"""Follow Radio album labels whose upload metadata lacks a browse ID."""
+"""Follow Radio album labels whose video metadata lacks a browse ID."""
 import pytest
 from playwright.sync_api import expect
 
@@ -21,8 +21,12 @@ def home_pages_only(home_pages_only, monkeypatch):
 
 
 def test_radio_album_memberships_open_the_correct_release(radio_ui, store, page, live_app, monkeypatch):
-    seed_radio_albums(store)
+    sources = seed_radio_albums(store)
+    keys = {video: store.tracks.catalog_subject(source)['identity_key']
+            for video, source in zip(('cards', 'missile'), sources)}
     tracks = store.charts.video_tracks_detail(['cards', 'missile'])
+    for track in tracks:
+        track['key'] = keys[track['video_id']]
     albums = {track['album_browse']: track for track in tracks}
     monkeypatch.setattr(FakeClient, 'get_album', lambda self, browse: {
         'title': albums[browse]['album'], 'artists': [{'name': albums[browse]['artist']}],

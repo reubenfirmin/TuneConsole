@@ -21,6 +21,7 @@ def bundle_metadata(store, *, generation=None):
 
 def _item_dict(it):
     return {'key': getattr(it, 'key', ''), 'video_id': it.video_id, 'title': it.title,
+        'local_id': getattr(it, 'local_id', None),
         'artist': it.artist, 'album': getattr(it, 'album', ''), 'thumbnail': it.thumbnail,
         'plays': getattr(it, 'plays', 0), 'reason': getattr(it, 'reason', ''),
         'lane': getattr(it, 'lane', ''), 'genre': getattr(it, 'genre', '') or '',
@@ -29,7 +30,7 @@ def _item_dict(it):
 
 def _temporal_item(key, meta, genres, years):
     m = meta.get(key, {})
-    return {'key': key, 'video_id': m.get('video_id'), 'title': m.get('title') or '',
+    return {'key': key, 'video_id': m.get('video_id'), 'local_id': m.get('local_id'), 'title': m.get('title') or '',
         'artist': m.get('artist') or '', 'album': m.get('album') or '',
         'artist_ids': m.get('artist_ids', []),
         'thumbnail': m.get('thumbnail'), 'plays': 0, 'reason': '', 'lane': 'temporal',

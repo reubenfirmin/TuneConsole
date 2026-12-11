@@ -38,3 +38,21 @@ def test_audio_browser_diagnostics_reject_unbounded_and_cross_origin_input(store
             assert client.post('/audio-vibes/diagnostics', json=value,
                                headers={'Origin': origin}).status_code == 403
     assert not any(record.message.startswith('Audio vibe browser:') for record in caplog.records)
+
+
+def test_audio_vibes_parse_handles_client_disconnect_without_error_traceback(caplog):
+    import asyncio
+    from fastapi import HTTPException
+    from starlette.requests import ClientDisconnect
+    from yt_playlist.web.routes.audio_vibes import BrowserDiagnostic, parse
+
+    class DisconnectingRequest:
+        async def stream(self):
+            yield b'{"page_id":'
+            raise ClientDisconnect()
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(parse(DisconnectingRequest(), BrowserDiagnostic))
+    assert exc_info.value.status_code == 499
+    assert not caplog.records

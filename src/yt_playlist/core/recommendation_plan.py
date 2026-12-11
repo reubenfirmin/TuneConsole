@@ -3,7 +3,7 @@ from dataclasses import dataclass, astuple
 import hashlib
 import math
 
-from . import recommendation_outputs as outputs, recommendation_pools as pools
+from . import recommendation_content as outputs, recommendation_pools as pools
 from .evidence_ledger import canonical
 
 MAX_PLAN_BYTES = 128 * 1024 * 1024
@@ -20,11 +20,6 @@ class Slot:
     mode_key: str
     purpose: str
     pool: pools.Pool
-    revalidated_policy: str | None = None
-
-    @property
-    def revalidated(self):
-        return self.revalidated_policy is not None
 
 
 @dataclass(frozen=True)
@@ -58,8 +53,6 @@ class Framing:
 @dataclass(frozen=True)
 class Plan:
     external_key: str
-    policy_version: str
-    group_generation_id: int | None
     input_revision: int | None
     created_at: float | None
     slots: tuple[Slot, ...] = ()
@@ -70,7 +63,6 @@ class Plan:
 @dataclass(frozen=True)
 class Build:
     generation_id: int
-    owner: str
     plan_digest: str
 
 
@@ -82,11 +74,9 @@ def finite(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def validate(plan, *, allow_unobserved=False):
+def validate(plan, *, allow_unobserved=False, _prepared_sizes=None):
     """Admit all logical output before creating rows or files."""
-    if (not isinstance(plan, Plan) or not _identity(plan.external_key) or not _identity(plan.policy_version)
-            or plan.group_generation_id is not None and
-            (type(plan.group_generation_id) is not int or plan.group_generation_id < 1)
+    if (not isinstance(plan, Plan) or not _identity(plan.external_key)
             or plan.input_revision is not None and (type(plan.input_revision) is not int or plan.input_revision < 0)
             or not (finite(plan.created_at) or allow_unobserved and plan.created_at is None)
             or not isinstance(plan.slots, tuple) or not isinstance(plan.outputs, tuple)
@@ -105,13 +95,12 @@ def validate(plan, *, allow_unobserved=False):
                     framing.radio_generation, framing.radio_space, framing.radio_profile_version,
                     framing.vibe_version, framing.vibe_profile_version))):
             raise ValueError('Invalid recommendation bundle framing')
-    digest = hashlib.sha256(canonical([plan.external_key, plan.policy_version, plan.group_generation_id,
+    digest = hashlib.sha256(canonical([plan.external_key,
                                       plan.input_revision, plan.created_at, astuple(plan.framing) if plan.framing else None]))
     used, slots, files, distinct, surfaces, selections, ranges = 0, set(), set(), {}, set(), set(), {}
     for slot in plan.slots:
         if (not isinstance(slot, Slot) or not _identity(slot.surface) or not _identity(slot.mode_key, empty=True)
-                or not _identity(slot.purpose) or not isinstance(slot.pool, pools.Pool)
-                or slot.revalidated and not _identity(slot.revalidated_policy)):
+                or not _identity(slot.purpose) or not isinstance(slot.pool, pools.Pool)):
             raise ValueError('Invalid recommendation pool slot')
         key = slot.surface, slot.mode_key, slot.purpose
         if key in slots:
@@ -121,11 +110,14 @@ def validate(plan, *, allow_unobserved=False):
         pool = slot.pool
         selections.add((slot.surface, pool.content_digest))
         if pool.content_digest not in distinct:
-            used += pools.validate(pool)
+            # The bundle builder has just validated these exact immutable
+            # objects. Other callers still check every pool's content.
+            size = _prepared_sizes.get(id(pool)) if _prepared_sizes is not None else None
+            used += pools.validate(pool) if size is None else size
             distinct[pool.content_digest] = pool
         elif distinct[pool.content_digest] != pool:
             raise ValueError('Conflicting recommendation pool content identity')
-        digest.update(canonical([*key, pool.content_digest, *([slot.revalidated_policy] if slot.revalidated else [])]))
+        digest.update(canonical([*key, pool.content_digest]))
         if used > MAX_PLAN_BYTES:
             raise ValueError('Recommendation publication exceeds its admitted memory')
     for output in plan.outputs:
@@ -139,7 +131,7 @@ def validate(plan, *, allow_unobserved=False):
             raise ValueError('Duplicate recommendation output chunk')
         files.add(key)
         surfaces.add(output.surface)
-        document = outputs._decode(output.encoded, *key)
+        document = outputs.decode(output.encoded, *key)
         if output.pool_digest is None:
             if output.first_rank is not None or output.last_rank is not None:
                 raise ValueError('Display ranks require a selected pool')

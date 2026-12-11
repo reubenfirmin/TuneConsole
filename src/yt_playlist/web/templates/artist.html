@@ -1,6 +1,5 @@
 {% extends "base.html" %}{% from "_macros.html" import sort_indicator %}{% block title %}{{ artist }} · TuneConsole{% endblock %}{% block page_class %}page-artist{% endblock %}{% block body %}
 {% from "_partials/song_menu_button.html" import song_menu %}
-{% from "_album_actions.html" import album_save_control %}
 <div class="artist-head library-hero artist-hero artist-release-hero">
   <span class="artist-art-strip" aria-hidden="true">
     {% set art = namespace(count=0, seen=[]) %}
@@ -28,14 +27,13 @@
     {% if info and info.browse_id %}
     <div class="pl-actions actions-compact">
       <a class="cta" href="https://music.youtube.com/channel/{{ info.browse_id }}"
-         target="_blank" rel="noopener">▶ Open in YouTube Music {{ arrow_icon('external') }}</a>
+         target="_blank" rel="noopener">▶ Open in YouTube Music</a>
     </div>
     {% endif %}
   </div>
 </div>
 
 <h2 class="section">Tracks in your library <span class="count">{{ songs|length }}</span></h2>
-<p class="section-note">From your synced playlists and saved albums.</p>
 <div class="card library-table-card">
   <table class="artist-tracks-table" x-data="rowSort()">
     <colgroup class="artist-track-columns">
@@ -57,23 +55,20 @@
       <tr class="srow" data-title="{{ s.title|lower }}" data-album="{{ s.album|lower }}"
           data-plays="{{ s.plays }}" data-len="{{ s.duration or 0 }}">
         <td>
-          <span class="pl-cover">
-            {% if s.thumbnail %}<img class="pl-thumb" src="{{ s.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
-            <a class="pl-play" href="https://music.youtube.com/watch?v={{ s.video_id }}"
-               target="_blank" rel="noopener" title="Play on YouTube Music">▶</a>
-          </span>
+          {% from '_partials/thumbnails.html' import track_thumbnail %}
+          {{ track_thumbnail(s.thumbnail, s.title, recording_id=s.recording_id, video_id=s.video_id) }}
         </td>
         <td class="liked-col">{% if s.liked %}<span class="liked-heart" title="In your Liked Music">♥</span>{% endif %}</td>
-        <td>{% if s.video_id %}<a class="ptitle" href="{{ track_url(dict(s, artist=artist)) }}">{{ s.title }}</a>{% else %}<span class="ptitle">{{ s.title }}</span>{% endif %}</td>
+        <td><a class="ptitle" href="{{ track_url(dict(s, artist=artist)) }}">{{ s.title }}</a></td>
         <td>{% if s.album_browse %}<a class="alink" href="{{ album_url(s.album_browse) }}">{{ s.album }}</a>{% else %}<span class="muted">{{ s.album }}</span>{% endif %}</td>
         <td class="small">{% for p in s.playlists %}<a class="alink"
-              href="https://music.youtube.com/playlist?list={{ p.ytm }}" target="_blank" rel="noopener">{{ p.title }}</a>{{ ', ' if not loop.last }}{% endfor %}</td>
+              href="{{ playlist_url(p.id) }}">{{ p.title }}</a>{{ ', ' if not loop.last }}{% endfor %}</td>
         <td class="num mono">{{ s.plays }}</td>
         <td class="num mono">{% if s.duration %}{{ '%d:%02d'|format(s.duration // 60, s.duration % 60) }}{% endif %}</td>
         <td class="rowmenu">{{ song_menu(dict(s, artist=artist)) }}</td>
       </tr>
     {% else %}
-      <tr><td colspan="8" class="empty">No songs by this artist in your playlists.</td></tr>
+      <tr><td colspan="8" class="empty">No songs by this artist in your library.</td></tr>
     {% endfor %}
     </tbody>
   </table>
@@ -81,40 +76,8 @@
 
 {% if albums %}
 <h2 class="section">Albums <span class="count">{{ albums|length }}</span></h2>
-<p class="section-note">Saved albums, albums in your playlists, and other releases by {{ artist }}.</p>
-<div class="card library-table-card">
-  <table class="artist-album-table" aria-label="Albums by {{ artist }}" x-data="{ ...rowSort(), key: 'year', dir: -1 }">
-    <colgroup class="artist-album-columns">
-      <col class="album-art-col"><col class="album-title-col"><col class="album-year-col">
-      <col class="album-songs-col"><col class="album-playlists-col"><col class="album-plays-col">
-      <col class="album-save-col">
-    </colgroup>
-    <thead><tr>
-      <th class="col-avatar"></th>
-      <th class="sorth" tabindex="0" role="button" @click="sortBy('album')" @keydown.enter.space.prevent="sortBy('album')">Album{{ sort_indicator('album') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('year')" @keydown.enter.space.prevent="sortBy('year')">Year{{ sort_indicator('year') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('songs')" @keydown.enter.space.prevent="sortBy('songs')">Songs{{ sort_indicator('songs') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('pls')" @keydown.enter.space.prevent="sortBy('pls')">Playlists{{ sort_indicator('pls') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('plays')" @keydown.enter.space.prevent="sortBy('plays')">Plays{{ sort_indicator('plays') }}</th>
-      <th class="sorth text-end" tabindex="0" role="button" @click="sortBy('saved')" @keydown.enter.space.prevent="sortBy('saved')">Saved{{ sort_indicator('saved') }}</th>
-    </tr></thead>
-    <tbody x-ref="body">
-    {% for al in albums %}
-      <tr class="srow" data-album="{{ al.album|lower }}" data-year="{{ al.year or 0 }}"
-          data-songs="{{ al.songs }}" data-pls="{{ al.n_pls }}" data-plays="{{ al.plays }}"
-          data-saved="{{ '1' if al.saved else '0' }}">
-        <td>{% if al.thumb %}<img class="album-thumb art-album" src="{{ al.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</td>
-        <td>{% if al.browse %}<a class="ptitle" href="{{ album_url(al.browse) }}">{{ al.album }}</a>{% else %}<span class="ptitle">{{ al.album }}</span>{% endif %}</td>
-        <td class="num mono">{{ al.year or '' }}</td>
-        <td class="num mono">{{ al.songs or '' }}</td>
-        <td class="num mono">{{ al.n_pls or '' }}</td>
-        <td class="num mono">{{ al.plays or '' }}</td>
-        <td class="text-end">{% if al.browse %}{{ album_save_control(al.browse, al.saved, saved_owners.get(al.browse, [])) }}{% elif al.saved %}<span class="kind kind-audio" title="Saved in your YouTube library">✓</span>{% endif %}</td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-</div>
+<p class="section-note">Albums in your library and other releases by {{ artist }}.</p>
+{% include '_partials/artist_albums.html' %}
 {% endif %}
 
 {% endblock %}

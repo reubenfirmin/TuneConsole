@@ -172,12 +172,12 @@ def test_explanation_file_failure_cannot_replace_stored_candidate(discovery):
     discovery.repository.store_discovered_artist.assert_not_called()
 
 
-def test_expiry_uses_found_clock_for_unshown_tracks_only(discovery):
+def test_expiry_uses_initial_presentation_for_every_discovery_kind(discovery):
     discovery.repository.discovery_track_rows.return_value = [
         {'first_shown': None, 'found_at': 3}, {'first_shown': 8, 'found_at': 3}]
     discovery.repository.discovery_album_rows.return_value = [{'first_shown': None}, {'first_shown': 8}]
     discovery.repository.discovery_artist_rows.return_value = [{'first_shown': 0}]
-    assert [row['gc_at'] for row in discovery.discovery_track_view(999, 2)] == [172803, 172808]
+    assert [row['gc_at'] for row in discovery.discovery_track_view(999, 2)] == [None, 172808]
     assert [row['gc_at'] for row in discovery.discovery_album_view(999, 2)] == [None, 172808]
     assert discovery.discovery_artist_view(999, 2)[0]['gc_at'] == 172800
 
@@ -205,16 +205,14 @@ def cleanup_snapshot(discovery):
     repository.cleanup_source_tokens.return_value = {'source'}
     eligibility = create_autospec(RecommendationEligibility, instance=True, spec_set=True)
     eligibility.generated_track_keys.return_value = {'generated'}
-    proposals = create_autospec(RecommendationProposals, instance=True, spec_set=True)
-    proposals.cache_rows.return_value = []
     snapshot = SimpleNamespace(store=SimpleNamespace(discovery=SimpleNamespace(repository=repository),
-        rec_eligibility=eligibility, rec_proposals=proposals), release_reader=Mock(),
-        publish_ordered=Mock(side_effect=lambda publish: publish() or True))
+        rec_eligibility=eligibility), release_reader=Mock(),
+        publish_ordered=Mock(side_effect=lambda publish, *, validate_inputs=False: publish() or True))
     discovery.repository.cleanup_snapshot.side_effect = lambda: nullcontext(snapshot)
     return snapshot, repository
 
 
-@pytest.mark.parametrize('failure', ['cache', 'checkpoints', 'delete', None])
+@pytest.mark.parametrize('failure', ['checkpoints', 'delete', None])
 def test_cleanup_commits_in_safe_order_and_stops_at_failed_step(discovery, failure):
     snapshot, repository = cleanup_snapshot(discovery)
     steps = []
@@ -227,7 +225,6 @@ def test_cleanup_commits_in_safe_order_and_stops_at_failed_step(discovery, failu
                 raise RuntimeError(name)
         return run
 
-    discovery.proposals.publish_pruned_cache.side_effect = step('cache')
     discovery.repository.remember_source_tokens.side_effect = step('checkpoints')
     discovery.repository.delete_pool_entries.side_effect = step('delete')
     if failure:
@@ -235,7 +232,7 @@ def test_cleanup_commits_in_safe_order_and_stops_at_failed_step(discovery, failu
             discovery.gc_discovery_pool(100 * 86400, 30, {'held'})
     else:
         assert discovery.gc_discovery_pool(100 * 86400, 30, {'held'}) == {'albums': 1, 'artists': 1, 'tracks': 1}
-    expected = ['cache', 'checkpoints', 'delete']
+    expected = ['checkpoints', 'delete']
     assert steps == (expected[:expected.index(failure) + 1] if failure else expected)
     repository.expired_pool_rows.assert_called_once_with(70 * 86400)
     repository.cleanup_source_tokens.assert_called_once_with({'gone'})
@@ -249,7 +246,6 @@ def test_stale_cleanup_cannot_publish_any_owner(discovery):
     snapshot.publish_ordered.return_value = False
     with pytest.raises(WorkBudgetExceeded, match='inputs changed'):
         discovery.gc_discovery_pool(100 * 86400, 30, ())
-    discovery.proposals.publish_pruned_cache.assert_not_called()
     discovery.repository.remember_source_tokens.assert_not_called()
     discovery.repository.delete_pool_entries.assert_not_called()
 
@@ -262,14 +258,20 @@ def test_discovered_track_uses_catalog_workflow_and_separate_membership_link_and
     key = discovery.upsert_discovered_track('imported|artist', 'video', 'Song', 'Artist', 'Album', 'cover',
         'Jazz', '2000', 'release', 10, {'bpm': 120, 'title': 'Unrelated', 'gain': 4}, duration_s=180)
     assert key == '@recording:12|artist'
-    discovery.tracks.upsert_track.assert_called_once_with('video', 'Song', 'Artist', 'Album', thumbnail='cover',
-        created_at=10, library=False, preferred_key='imported|artist', credits=None, duration_s=180)
+    observed = discovery.tracks.upsert_track.call_args
+    assert observed.args == ('video', 'Song', 'Artist')
+    assert observed.kwargs['album'] == 'Album'
+    assert observed.kwargs['duration_s'] == 180
+    assert observed.kwargs['available'] is observed.kwargs['video_type'] is None
+    assert observed.kwargs['thumbnail'] == 'cover'
+    assert observed.kwargs['library'] is False
+    assert observed.kwargs['preferred_key'] == 'imported|artist'
     discovery.keys.add_alias.assert_called_once_with('imported|artist', 12, 'discovery')
     discovery.repository.add_track_membership.assert_called_once_with(12, 7, 10)
     origin = discovery.repository.retain_track_source.call_args.args[-1]
     assert origin['kind'] == 'album' and origin['album_id'] == 9
     discovery.albums.link.assert_called_once_with(7, 'release', source='discovery')
-    discovery.metadata.fill_import.assert_called_once_with(7, {'genre': 'Jazz', 'mb_year': '2000', 'bpm': 120},
+    discovery.metadata.fill_import.assert_called_once_with(7, {'mb_year': '2000', 'bpm': 120},
         'discovery_import', hint_source='release', now=10)
 
 

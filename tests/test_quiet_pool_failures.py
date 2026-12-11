@@ -7,6 +7,7 @@ from tests.quiet_pool_support import DIAGNOSTIC, quiet_pool, quiet_schema
 from tests.home_fixture_support import home_routes_only, without_metadata_providers
 from tests.test_home_other_genres import genre_routes, template_bytecode
 from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.composition import pool_composition
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.rec import candidate_refresh, fresh_pool
 from yt_playlist.web.jobs import start_fresh_pool
@@ -19,7 +20,7 @@ def test_fresh_failure_preserves_menu_genres_and_requires_explicit_retry(quiet_p
     http, ctx = case.http, case.ctx
     chosen = http.post('/home/mix-genres', data={'genres': ['jazz']})
     assert chosen.status_code == 200
-    titles = re.findall(r'data-title="([^"]*)"', chosen.text)
+    titles = re.findall(r'data-name="([^"]*)"', chosen.text)
     assert titles and 'data-requested-genres=\'["jazz"]\'' in chosen.text
     case.fault, case.boundary = kind, boundary
     started = http.post('/home/fresh-pool', data={'include_genres': ['jazz']})
@@ -36,7 +37,7 @@ def test_fresh_failure_preserves_menu_genres_and_requires_explicit_retry(quiet_p
         assert 'hx-trigger="every 2s"' not in response.text
         assert 'aria-label="Find fresh songs"' in response.text
     refreshed = http.get('/home/cards')
-    assert re.findall(r'data-title="([^"]*)"', refreshed.text) == titles
+    assert re.findall(r'data-name="([^"]*)"', refreshed.text) == titles
     assert 'data-requested-genres=\'["jazz"]\'' in refreshed.text
     assert case.calls == [parameters] and not case.refreshes
     assert len(case.calculations) == int(boundary == 'prepare')
@@ -59,12 +60,12 @@ def test_fresh_failure_preserves_menu_genres_and_requires_explicit_retry(quiet_p
         assert ctx.jobs.latest('fresh_pool', parameters) is recovered
         assert case.calls == [parameters, parameters]
         assert len(case.calculations) == 1
-        assert fresh_pool.prepare(case.store, ctx.now_fn() + candidate_refresh.CHECK_INTERVAL_S) is not None
+        assert pool_composition.prepare_fresh(case.store, ctx.now_fn() + candidate_refresh.CHECK_INTERVAL_S) is not None
     result = http.get(f'/home/fresh-pool/{recovered.id}')
     assert recovered.done and not recovered.error
     assert 'Not enough matching songs yet' in result.text and DIAGNOSTIC not in result.text
     assert 'hx-trigger="every 2s"' not in result.text
-    assert case.calls == [parameters, parameters] and len(case.refreshes) == 1
+    assert case.calls == [parameters, parameters] and not case.refreshes
     assert len(case.calculations) == int(boundary == 'prepare') + 1
 
 
@@ -77,7 +78,7 @@ def test_actual_fresh_input_validation_uses_fixed_codes(quiet_pool, monkeypatch,
         monkeypatch.setattr(fresh_pool.home_themes, 'genre_options', lambda owner: [])
     from yt_playlist.core.accounts import catalog_client
     with pytest.raises(ActionInputError) as raised:
-        fresh_pool.populate(case.store, catalog_client(case.ctx.client_provider()), case.ctx.now_fn())
+        pool_composition.populate_fresh(case.store, catalog_client(case.ctx.client_provider()), case.ctx.now_fn())
     assert raised.value.code == ('fresh_account_required' if validation == 'account' else 'fresh_genres_required')
     assert not case.calculations
 
@@ -93,6 +94,7 @@ def test_closed_real_work_admission_finishes_pool_reservation(quiet_pool):
         assert failed.done and failed.outcome == 'failed' and failed.error
         assert not quiet_pool.calls
     finally:
+        assert ctx.work.wait(5)
         ctx.work.open()
     retry = start_fresh_pool(ctx, parameters)
     assert ctx.work.wait(5)

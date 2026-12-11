@@ -27,9 +27,14 @@ def response(**changes):
         'usage': {'prompt_tokens': 167, 'completion_tokens': 152, 'total_tokens': 319}}
 
 
+def _describe(album, send):
+    document, usage = deepseek.description_response(send(deepseek.description_request(album)), deepseek.MODEL)
+    return deepseek.project_description(album, document, usage)
+
+
 def test_flash_request_is_bounded_and_sends_only_public_album_identity(monkeypatch):
     sent = []
-    result = deepseek.describe(ALBUM, lambda payload: sent.append(payload) or response())
+    result = _describe(ALBUM, lambda payload: sent.append(payload) or response())
     payload, = sent
     assert payload['model'] == 'deepseek-flash' and payload['thinking'] == {'type': 'disabled'}
     assert payload['max_tokens'] == 400
@@ -44,7 +49,7 @@ def test_flash_request_is_bounded_and_sends_only_public_album_identity(monkeypat
     {'confidence': 'low'}, {'description': None}, {'description': ''},
 ])
 def test_unknown_or_low_confidence_records_abstain(monkeypatch, changes):
-    assert deepseek.describe(ALBUM, lambda payload: response(**changes))['description'] is None
+    assert _describe(ALBUM, lambda payload: response(**changes))['description'] is None
 
 
 @pytest.mark.parametrize('bad', [
@@ -61,7 +66,7 @@ def test_unknown_or_low_confidence_records_abstain(monkeypatch, changes):
 ])
 def test_invalid_truncated_or_wrong_model_copy_is_rejected(monkeypatch, bad):
     with pytest.raises(deepseek.DescriptionUnavailable, match='invalid_response'):
-        deepseek.describe(ALBUM, lambda payload: bad)
+        _describe(ALBUM, lambda payload: bad)
 
 
 @pytest.mark.parametrize('status,reason', [(401, 'auth'), (403, 'auth'), (402, 'balance'),

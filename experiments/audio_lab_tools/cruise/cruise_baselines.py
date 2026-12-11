@@ -11,6 +11,9 @@ from pathlib import Path
 import shutil
 import sqlite3
 
+from yt_playlist.repos.research_audio import sample_filenames
+from yt_playlist.core.sqlite_lifecycle import enable_query_only
+
 import numpy as np
 from threadpoolctl import threadpool_limits
 
@@ -50,6 +53,8 @@ def reserve_groups(rows, prior_ids):
 
 
 def code_paths():
+    from ..replay.repo_sources import SOURCES
+
     paths = [*TOOLS.rglob('__init__.py'), Path(__file__), Path(train_vibes.__file__), Path(training.__file__),
              Path(specialist.__file__), Path(followup.__file__), Path(rules.__file__),
              source_path('external_transfer.py'),
@@ -60,13 +65,15 @@ def code_paths():
              source_path('external_binary_calibration.py'),
              source_path('external_ranking.py'), EXPERIMENTS / 'run.py']
     result = {str(p.relative_to(EXPERIMENTS)): p for p in paths}
+    result.update({str(p.relative_to(EXPERIMENTS)): p for p in SOURCES if p.is_relative_to(EXPERIMENTS)})
     result.update({'product/' + p.name: p for p in (Path(specialist.shared.__file__),
                   Path(specialist.audio_embedding.__file__))})
+    result.update({'product/' + p.name: p for p in SOURCES if not p.is_relative_to(EXPERIMENTS)})
     return result
 
 
 def freeze(directory, database):
-    from yt_playlist.core import sample_files
+    from yt_playlist.repos import sample_files
     from ..studies.mapped_vibe_round import PRIOR
     if directory.exists():
         raise ValueError('Preserve previous evidence; choose a new --directory')
@@ -94,8 +101,8 @@ def freeze(directory, database):
     # Reopen read-only only to locate immutable excerpt files selected by the
     # export's own transaction. Verify identity, provenance and pooled features.
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-        conn.execute('PRAGMA query_only=ON')
-        files = dict(conn.execute('SELECT id,filename FROM sample_attributes'))
+        enable_query_only(conn)
+        files = sample_filenames(conn)
     for row in rows:
         samples, relative = [], []
         for sample_id in row['sample_ids']:
@@ -356,7 +363,7 @@ def evaluate(directory):
         arrays[target + '__retained'] = keep
         print(json.dumps({'external_target': target, 'state': 'complete', 'rows': int(keep.sum())}), flush=True)
     # Every artifact and external comparison is fixed before opening outcomes.
-    from yt_playlist.core import sample_files
+    from yt_playlist.repos import sample_files
     held = load(directory / 'inputs/reserved.json')
     inventory = load(directory / 'inputs/inventory.json')
     rows = held['rows']

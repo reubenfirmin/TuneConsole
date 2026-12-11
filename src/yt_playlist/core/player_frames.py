@@ -1,7 +1,7 @@
 """#91 Ingest raw player/curation events pushed by the extension ({type:'pevent'} bridge frames).
 
 Everything lands append-only in player_events. Confirmed rating actions feed the like/dislike
-model; exact choice-linked exits are also copied to immutable response evidence. Unseen uploads
+model; exact choice-linked exits are also copied to immutable response evidence. Unseen YouTube sources
 retain their exact-video rating while the recommendation worker resolves metadata. Interpretation
 (skip vs completion, sessions, curation signals) happens later, at read time, so thresholds stay
 server-tunable without extension releases."""
@@ -9,7 +9,7 @@ import json
 from urllib.parse import parse_qs, urlsplit
 
 
-PLAYBACK_KINDS = {"track_exit", "ended", "state", "tick", "volume", "bye", "next"}
+PLAYBACK_KINDS = {"track_exit", "ended", "state", "tick", "volume", "bye", "next", "listening"}
 CURATION_KINDS = {"rate", "playlist_edit", "feedback", "subscription", "share_intent"}
 
 # Server-written kinds: recorded directly via store.record_player_event by server-side routes, never
@@ -22,7 +22,7 @@ _BODY_CAP = 4096
 # A successful request is authoritative, including an explicit unlike. Player-bar readouts
 # remain untrusted for clearing a rating (see live_plays._STATUSES).
 _RATE_STATUS = {"like": "LIKE", "dislike": "DISLIKE", "removelike": "INDIFFERENT"}
-_PAYLOAD_EXTRAS = ("state", "volume", "muted", "tabMuted", "paused", "shuffle", "repeat")
+_PAYLOAD_EXTRAS = ("state", "volume", "muted", "tabMuted", "paused", "shuffle", "repeat", "outputEnded")
 
 
 def _extract_action_from_url(url):

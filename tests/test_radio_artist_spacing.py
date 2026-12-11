@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from yt_playlist.controllers.genres import Genres
-from yt_playlist.rec import measurement, radio_tuning
+from yt_playlist.rec import radio_tuning
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
@@ -11,16 +11,11 @@ from tests.prepared_fixture_support import prepared_template
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 from yt_playlist.util.matching import identity_key
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Candidate/SQL checks do not construct the web application."""
 
 
 @pytest.fixture(scope='module')
@@ -52,7 +47,7 @@ def store(spacing_schema, tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def completed_spacing_genres(spacing_schema, monkeypatch):
-    from yt_playlist.core import genre_identity
+    from yt_playlist.repos import genre_identity
 
     # Artist spacing varies history and candidates against one fixed taxonomy.
     # Resolve its actual lower-layer meanings once, keeping the complete
@@ -88,13 +83,7 @@ def prepare(store, groups):
     # artist populations without running provider ingestion for each recording.
     seed_publication_subjects(store, [{**track, 'album': '', 'year': '2002', 'duration_s': 200}
                                      for tracks in pools for track in tracks])
-    store.modes.replace_modes(modes, [], 1)
-    # Spacing consumes a completed candidate policy; model fingerprinting is
-    # below the history and artist-selection behavior exercised here.
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                      ('spacing-input', {'schema': 4, 'algorithm': 'spacing-input'}))
-        publish_bundles(store, bundles)
+    publish_bundles(store, bundles)
     return pools
 
 
@@ -113,7 +102,6 @@ def test_artist_spacing_input_keeps_all_repeated_artists_and_published_candidate
     assert len({track['artist'] for track in tracks}) == 9
     source = spacing_template.source
     assert source.conn.execute('SELECT count(*) FROM recordings').fetchone()[0] == 54
-    assert len(source.modes.list_modes()) == 1
     assert source.recommendations.head('home')
     assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
 
@@ -195,5 +183,6 @@ def test_single_artist_can_continue_when_there_is_no_alternative(store):
     history = [tracks[0]]
     for _ in range(2):
         history.append(c.next_track(history))
-    assert c.next_track(history) is None
     assert len({t["video_id"] for t in history}) == 3
+    replay = c.next_track(history)
+    assert replay is not None and replay["video_id"] == tracks[0]["video_id"] and replay.get("_radio_replay")

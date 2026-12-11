@@ -2,7 +2,8 @@
 import pytest
 
 from tests.conftest import FakeClient
-from yt_playlist.library import ratings, sync
+from yt_playlist.library import ratings
+from tests import sync_support as sync
 
 
 def _track(status):

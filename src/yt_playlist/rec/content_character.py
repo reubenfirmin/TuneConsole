@@ -6,7 +6,6 @@ import numpy as np
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.core.audio_vibe_contract import POOLED_SOURCES
 from yt_playlist.rec import musical_profiles, vibe_intensity
-from yt_playlist.rec.vibe_score_policy import compatible_profile_vibes
 
 VERSION = 'content-character-2/' + musical_profiles.VERSION
 
@@ -21,8 +20,7 @@ def _specialist(fit, *, learned):
     source = fit.get('source')
     if not learned:
         return fit if source == 'audio_measurement' else None
-    # The caller has checked the fit version. Its support already discounts
-    # posterior uncertainty and coverage.
+    # Its support already discounts posterior uncertainty and coverage.
     if source in POOLED_SOURCES:
         support = musical_profiles.number(fit.get('support'))
         if support:
@@ -37,7 +35,7 @@ def evidence(profile):
     only receives the independent subset, since estimates share conditioning
     with other recordings, including the artist being described.
     """
-    if not profile or profile.get('version') != musical_profiles.VERSION:
+    if not profile:
         return {}, {}
     dimensions = profile['dimensions']
     original = {}
@@ -52,7 +50,7 @@ def evidence(profile):
             original[name] = (value, support * (.5 if _conflicted(dimension) else 1))
 
     intensity = dimensions.get('intensity') or {}
-    fits = compatible_profile_vibes(profile.get('vibes') or {}).get('intensity_fits', {})
+    fits = (profile.get('vibes') or {}).get('intensity_fits', {})
     if intensity.get('override'):
         return original, original
     measured = vibe_intensity.ensemble({name: _specialist(fit, learned=False) for name, fit in fits.items()})

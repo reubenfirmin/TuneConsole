@@ -8,11 +8,6 @@ from yt_playlist.rec import trend_rollups
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Rollups retain actual SQL and publication without HTTP startup."""
-
-
 DAY = 86400
 STAMP = 1704844800  # 2024-01-10 UTC
 
@@ -54,6 +49,6 @@ def test_private_index_does_not_publish_over_continuing_evidence(installed):
         assert snapshot.store.trends.first_play_map('track')[key] == STAMP // DAY - 10
         assert list(map(tuple, store.conn.execute('SELECT * FROM trend_first_play'))) == before
         store.history.record_history_plays(account, STAMP - 20 * DAY, [(key, 'today')], source_timezone='UTC')
-        assert not snapshot.publish(lambda: pytest.fail('Stale recap was published'))
+        assert not snapshot.publish(lambda: pytest.fail('Stale recap was published'), validate_inputs=True)
     assert trend_rollups.build(store, STAMP + 30 * DAY) is not None
     assert store.trends.first_play_map('track')[key] == STAMP // DAY - 20

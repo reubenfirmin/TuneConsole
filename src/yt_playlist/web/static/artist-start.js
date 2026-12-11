@@ -92,19 +92,75 @@ function artistStart(initial) {
       this.stage = 'listen';
       this.$nextTick(() => htmx.ajax('GET', '/home/onboard/artists/listen', {target: '#artist-first-listen', swap: 'innerHTML'}));
     },
-    async playback(data) {
-      const playing = data?.now_playing;
-      if (this.pendingPlaylist && data.connected && playing?.paused === false
-          && playing.video_id && playing.playlist_ytm_id === this.pendingPlaylist && !this.checkingPlayback) {
-        this.checkingPlayback = true;
-        try {
-          const response = await fetch('/home/onboard/artists/state');
-          if (response.ok && (await response.json()).complete) {
-            this.$dispatch('artist-started');
-            await htmx.ajax('GET', '/home/onboard/start', {target: '#onboarding-start', swap: 'outerHTML'});
+    async resume() {
+      try { await window.tcPlayPlaylist(this.pendingPlaylist); }
+      catch (error) { console.debug('[Music setup] first set playback not confirmed', error); }
+    },
+    checkingPlayback: false,
+    playbackRecheck: false,
+    playbackRetry: null,
+    playbackRetryDelay: 250,
+    clearPlaybackRetry() {
+      if (this.playbackRetry !== null) clearTimeout(this.playbackRetry);
+      this.playbackRetry = null;
+      this.playbackRetryDelay = 250;
+      this.playbackRecheck = false;
+    },
+    async playback(state = window.playbackController?.state(), {urgent = false} = {}) {
+      // Creation and source dispatch do not prove listening. Observe the same
+      // confirmed recording queue used by every playlist, then check history.
+      const playingPending = !!(this.pendingPlaylist && state?.entry?.playlistId === this.pendingPlaylist
+          && state.paused === false && !state.starting && !state.failed);
+      if (!playingPending) {
+        this.clearPlaybackRetry();
+        return;
+      }
+      if (this.checkingPlayback) {
+        if (urgent) this.playbackRecheck = true;
+        return;
+      }
+      if (this.playbackRetry !== null) {
+        if (!urgent) return;
+        clearTimeout(this.playbackRetry);
+        this.playbackRetry = null;
+      }
+      this.checkingPlayback = true;
+      let graduated = false;
+      try {
+        const response = await fetch('/home/onboard/artists/state', {signal: AbortSignal.timeout(3500)});
+        if (response.ok && (await response.json()).complete && !this.destroyed) {
+          const el = this.$el;
+          const host = el?.parentElement;
+          await htmx.ajax('GET', '/home/onboard/start', {target: '#onboarding-start', swap: 'outerHTML'});
+          if (!el || !el.isConnected) {
+            graduated = true;
+            this.clearPlaybackRetry();
             try { sessionStorage.removeItem('tc-artist-first-playlist'); } catch (_) {}
+            if (host?.isConnected) {
+              host.dispatchEvent(new CustomEvent('artist-started', {bubbles: true}));
+            } else if (typeof this.$dispatch === 'function') {
+              this.$dispatch('artist-started');
+            }
           }
-        } catch (_) {} finally { this.checkingPlayback = false; }
+        }
+      } catch (_) {} finally {
+        this.checkingPlayback = false;
+        const recheck = this.playbackRecheck;
+        this.playbackRecheck = false;
+        if (!graduated && !this.destroyed) {
+          const current = window.playbackController?.state();
+          if (this.pendingPlaylist && current?.entry?.playlistId === this.pendingPlaylist
+              && current.paused === false && !current.starting && !current.failed) {
+            const delay = recheck ? 0 : this.playbackRetryDelay;
+            this.playbackRetryDelay = recheck ? 250 : Math.min(2000, delay * 2);
+            this.playbackRetry = setTimeout(() => {
+              this.playbackRetry = null;
+              if (!this.destroyed) this.playback();
+            }, delay);
+          } else {
+            this.clearPlaybackRetry();
+          }
+        }
       }
     },
     init() {
@@ -112,26 +168,31 @@ function artistStart(initial) {
       if (this.selected.length) this.suggestions();
       try {
         const pending = JSON.parse(sessionStorage.getItem('tc-artist-first-playlist') || 'null');
-        if (pending && /^[A-Za-z0-9_-]{3,150}$/.test(pending.id) && pending.expires > Date.now()) {
-          this.pendingPlaylist = pending.id; this.stage = 'listen'; this.resuming = true;
+        const id = Number(pending?.id);
+        if (Number.isSafeInteger(id) && id > 0 && pending.expires > Date.now()) {
+          this.pendingPlaylist = id; this.stage = 'listen'; this.resuming = true;
         }
       } catch (_) {}
-      this.$nextTick(() => this.$dispatch('artist-stage'));
+      this.$nextTick(() => { this.$dispatch('artist-stage'); this.playback(); });
       this.beforeSwap = event => {
         if (!event.detail.requestConfig?.elt?.hasAttribute('data-artist-first-play') || event.detail.isError) return;
         const page = new DOMParser().parseFromString(event.detail.serverResponse, 'text/html');
-        this.pendingPlaylist = page.querySelector('[data-generated-playlist]')?.dataset.generatedPlaylist || null;
+        this.pendingPlaylist = Number(page.querySelector('[data-generated-playlist]')?.dataset.generatedPlaylist) || null;
         if (this.pendingPlaylist) {
           try { sessionStorage.setItem('tc-artist-first-playlist', JSON.stringify({id: this.pendingPlaylist, expires: Date.now() + 600000})); } catch (_) {}
         }
-        this.playback(window.playbackStatus?.snapshot);
+        this.playback(undefined, {urgent: true});
       };
+      this.onSetupProgress = () => { if (!this.destroyed) this.playback(undefined, {urgent: true}); };
       document.addEventListener('htmx:beforeSwap', this.beforeSwap);
+      window.addEventListener('setup-progress', this.onSetupProgress);
     },
     destroy() {
       this.destroyed = true;
+      this.clearPlaybackRetry();
       this.relatedVersion++;
       document.removeEventListener('htmx:beforeSwap', this.beforeSwap);
+      if (this.onSetupProgress) window.removeEventListener('setup-progress', this.onSetupProgress);
     },
   };
 }

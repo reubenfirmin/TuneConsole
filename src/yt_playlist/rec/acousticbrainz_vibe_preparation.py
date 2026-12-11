@@ -26,7 +26,7 @@ def step(store):
         previous, checked = _checked(raw, now)
         if checked:
             return False
-        rows = reader.vibe_predictions.acousticbrainz_training_rows(model.measurement_version())
+        rows = reader.vibe_predictions.acousticbrainz_training_rows()
         revision = model.fingerprint(rows)
         active = model.coefficients(previous)
         coefficients = active
@@ -62,15 +62,32 @@ def rescore(store, limit):
             return False
         raw = reader.vibe_predictions.acousticbrainz_model()
         coefficients = model.coefficients(model.saved_model(raw))
-        version = model.estimate_version(coefficients)
         rows = reader.vibe_predictions.acousticbrainz_estimate_page(pending['cursor'], limit)
-        updates, count, last = [], 0, None
-        for (recording, classifiers), fits in groupby(rows, key=lambda row: (row[0], row[1])):
+        updates, sources, count, last = [], {}, 0, None
+        for (recording, source_key, mbid, classifiers), fits in groupby(
+                rows, key=lambda row: (row['recording_id'], row['source_key'], row['mbid'], row['classifiers'])):
             count += 1
             last = recording
-            stale = {vibe: coefficients[vibe] for _, _, vibe, previous in fits if previous != version}
-            if stale:
-                scores = model.score(json.loads(classifiers), stale)
-                updates.extend((score, version, recording, vibe) for vibe, score in scores.items())
-        cursor = last if count == limit else None
-        return captured.publish(lambda: store.vibe_predictions.publish_acousticbrainz_page(updates, cursor))
+            sources[recording] = (source_key, mbid, classifiers)
+            fits = list(fits)
+            saved = {fit['vibe']: fit['score'] for fit in fits}
+            labeled = {fit['vibe'] for fit in fits if fit['labeled']}
+            scores = model.score(json.loads(classifiers), {vibe: coefficients[vibe] for vibe in saved})
+            updates.extend((score, recording, vibe) for vibe, score in scores.items()
+                           if score != saved[vibe] or vibe in labeled)
+        cursor = str(last) if count == limit else None
+        published = False
+
+        def publish():
+            nonlocal published
+            published = store.vibe_predictions.publish_acousticbrainz_page(
+                updates, cursor,
+                expected_model=raw,
+                expected_revision=pending['revision'],
+                expected_cursor=pending['cursor'],
+                expected_sources=sources,
+            )
+
+        # Publish valid rescored pages even when unrelated metadata or listens arrive;
+        # newer models, pending-cursor resets, and changed/removed recordings are checked concretely.
+        return captured.publish_ordered(publish, validate_inputs=False) and published

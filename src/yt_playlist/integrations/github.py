@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
 
 RELEASES_URL = 'https://api.github.com/repos/reubenfirmin/TuneConsole/releases/latest'
@@ -22,37 +22,16 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 _LOG = logging.getLogger(__name__)
 
 
-class GitHubReleasesIAO:
+class GitHubReleasesIAO(BaseIAO):
     """Serialize public release reads and share one bounded result and cooldown."""
 
+    provider_name = 'github'
+    min_interval = 1.0
     configured = True
 
     def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic, open_fn=None, pacer=None):
-        self.now, self.monotonic = now_fn, monotonic_fn
-        self.open = open_fn
-        self.pacer = pacer or RateLimiter(1.0)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('github_release_scope', default=None)
-        self._availability = Availability()
-        self._failures = 0
+        super().__init__(now_fn=now_fn, monotonic_fn=monotonic_fn, open_fn=open_fn, pacer=pacer)
         self._cached = None
-
-    @contextmanager
-    def context(self, state=None):
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
-
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('github') if state is not None else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
 
     @staticmethod
     def _reset_at(headers, now):
@@ -65,19 +44,16 @@ class GitHubReleasesIAO:
             return 0
 
     def _defer(self, retry_at, message):
-        state = self._scope.get()
-        if state is not None:
-            retry_at = state.defer_integration('github', now=self.now(),
-                retry_after=retry_at, error=message)['retry_at']
-        self._availability = Availability(retry_at, message)
-        return self._availability
+        return Availability(self._record_outage(retry_at, message, now=self.now()), message)
 
     def _unavailable(self, wait):
         error = IntegrationUnavailable('github', wait.error or 'GitHub release access is backing off',
                                        wait.retry_at)
         net.record_probe_failure(error)
-        if self._cached and self._cached[0] is not None:
-            return deepcopy(self._cached[0])
+        with self._lock:
+            cached = self._cached
+        if cached and cached[0] is not None:
+            return deepcopy(cached[0])
         raise error
 
     @staticmethod
@@ -100,6 +76,11 @@ class GitHubReleasesIAO:
             check_cancellable_work()
             if self._cached and self.monotonic() < self._cached[1]:
                 return deepcopy(self._cached[0])
+        with self._inflight.key('latest'):
+            with self._lock:
+                check_cancellable_work()
+                if self._cached and self.monotonic() < self._cached[1]:
+                    return deepcopy(self._cached[0])
             availability = self.availability()
             if not availability.ready(self.now()):
                 return self._unavailable(availability)
@@ -123,21 +104,25 @@ class GitHubReleasesIAO:
                 if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
                     data = None  # The public repository has no latest release.
                 else:
-                    self._failures += 1
+                    with self._lock:
+                        self._failures += 1
+                        failures = self._failures
                     now = self.now()
                     message = ('GitHub release HTTP ' + str(exc.code)
                                if isinstance(exc, urllib.error.HTTPError)
                                else 'GitHub release ' + type(exc).__name__)
-                    wait = self._defer(max(now + min(3600, 60 * 2 ** min(self._failures - 1, 6)),
+                    wait = self._defer(max(now + min(3600, 60 * 2 ** min(failures - 1, 6)),
                         net.retry_after(exc, now), self._reset_at(getattr(exc, 'headers', None), now)), message)
                     _LOG.info('GitHub latest-release outcome=retry retry_at=%.3f', wait.retry_at)
                     return self._unavailable(wait)
             state = self._scope.get()
             if state is not None:
                 state.clear_integration_cooldown('github', availability.retry_at)
-            self._failures = 0
-            self._availability = Availability()
-            self._cached = (deepcopy(data), self.monotonic() + CACHE_TTL)
+            cached_value = deepcopy(data)
+            with self._lock:
+                self._failures = 0
+                self._availability = Availability()
+                self._cached = (cached_value, self.monotonic() + CACHE_TTL)
             reset_at = self._reset_at(headers, self.now())
             if reset_at:
                 self._defer(reset_at, 'GitHub public request budget exhausted')

@@ -74,7 +74,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     outputs:
       artifact_ids: ${{ steps.inspect.outputs.artifact_ids }}
       source_run: ${{ steps.inspect.outputs.source_run }}

@@ -36,7 +36,7 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
     reader_connections = []
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
-        logger=logging.getLogger(__name__), now_fn=lambda: 86400), debounce_s=0)
+        logger=logging.getLogger(__name__), now_fn=lambda: 86400))
 
     first_play_map = TrendsRepo.first_play_map
 
@@ -62,7 +62,7 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
 
     with ThreadPoolExecutor(1) as ui:
         try:
-            worker.trigger()
+            worker._schedule(full=True)
             assert entered.wait(5)
             assert reader_connections[0] is not store.conn
             assert ui.submit(asyncio.run, ui_interaction()).result(2) == "saved"
@@ -174,7 +174,7 @@ def test_reader_cannot_modify_source_and_retains_its_input_snapshot(database):
             reader.settings.set_setting("input", "unauthorized")
         store.settings.set_setting("input", "new")
         assert reader.settings.get_setting("input") == "old"
-        assert snapshot.publish(lambda: pytest.fail("stale snapshot published")) is False
+        assert snapshot.publish(lambda: pytest.fail("stale snapshot published"), validate_inputs=True) is False
     assert store.settings.get_setting("input") == "new"
 
 
@@ -185,7 +185,7 @@ def test_other_connection_commit_is_detected_even_without_primary_connection_cha
         with store.read_snapshot() as snapshot:
             with sqlite3.connect(path) as writer:
                 writer.execute("INSERT INTO settings(key,value) VALUES ('external','changed')")
-            assert snapshot.publish(lambda: pytest.fail("stale external snapshot published")) is False
+            assert snapshot.publish(lambda: pytest.fail("stale external snapshot published"), validate_inputs=True) is False
         assert store.settings.get_setting("external") == "changed"
     finally:
         store.conn.close()

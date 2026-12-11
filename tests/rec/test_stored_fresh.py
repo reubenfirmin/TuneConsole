@@ -5,10 +5,11 @@ import pytest
 
 from tests.legacy_recommendation_fixture_support import recommendations
 from tests.enrichment_support import seed_discovered_enrichment
-from tests.recommendation_support import seed_compact_group_history
+from tests.recommendation_support import mark_video_unavailable, seed_compact_group_history
 from tests.store_fixture_support import native_sql_calls
 from tests.repos.test_typed_recommendation_publication import publish, plan
-from yt_playlist.core import recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import recommendation_pools as pools
+from yt_playlist.repos import recommendation_outputs as outputs
 from yt_playlist.rec import fresh_pool
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 from yt_playlist.controllers.recommendation_publications import RecommendationPublications
@@ -18,22 +19,17 @@ from yt_playlist.repos import recommendation_publication as publication
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Synchronous recommendation readers do not construct the web app."""
-
-
 def seed_stored_fresh(store):
     seed_compact_group_history(store)
     records = [(index + 3, f'fresh-{index}', 'jazz' if index >= 258 else 'rock')
                for index in range(260)]
-    items = [(f'fresh-upload-{index}', recording, key + ' title', f'artist-{index}', 'album')
+    items = [(f'fresh-video-{index}', recording, key + ' title', f'artist-{index}', 'album')
              for index, (recording, key, _genre) in enumerate(records)]
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key) VALUES (?,?)',
                                [(recording, key) for recording, key, _ in records])
-        store.conn.executemany('INSERT INTO track_sources(video_id,recording_id,title,artist,album) '
-                               'VALUES (?,?,?,?,?)', items)
+        store.conn.executemany('INSERT INTO track_sources(video_id,recording_id,title,artist,album,source_type) '
+                               "VALUES (?,?,?,?,?,'youtube')", items)
         store.conn.execute('UPDATE recordings SET discovery_entry_id=t.id,discovery_found_at=1 '
                            'FROM track_sources t WHERE recordings.id=t.recording_id AND recordings.id BETWEEN 3 AND 262')
     for _recording, key, genre in records:
@@ -41,7 +37,7 @@ def seed_stored_fresh(store):
     candidates = [pools.Candidate(recording, 1 / (index + 1))
                   for index, (recording, _key, _genre) in enumerate(records)]
     original = plan(store)
-    ranked = pools.prepare('fresh', original.policy_version, 'c' * 64, 'fresh', candidates)
+    ranked = pools.prepare('fresh', 'c' * 64, 'fresh', candidates)
     prepared = replace(original, slots=(publication.Slot('fresh', 'all', 'fresh', ranked),),
         outputs=(publication.Output('fresh', 'empty', outputs.encode('fresh', 'empty', {})),))
     return publish(store, prepared).generation_id
@@ -100,10 +96,9 @@ def test_small_unfiltered_preview_preserves_source_order(fresh, monkeypatch):
 def test_live_membership_and_availability_changes_do_not_hide_later_fresh_candidates(fresh, monkeypatch):
     store, _ = fresh
     forbid_legacy(monkeypatch)
-    with store.conn:
-        entry = store.conn.execute('SELECT discovery_entry_id FROM recordings WHERE id=3').fetchone()[0]
-        store.conn.execute("UPDATE track_sources SET library_origin='import',library_added_at=5 WHERE id=? AND library_origin IS NULL", (entry,))
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='fresh-upload-1'")
+    promoted = store.tracks.track_detail('fresh-video-0')
+    store.tracks.repository.add_library_membership(promoted['id'], 5)
+    mark_video_unavailable(store, 'fresh-video-1', now=5)
     seed_discovered_enrichment(store, 'fresh-2', 'jazz', None)
     tracks = fresh_pool.pick(store, 10, include_genres=('rock-classic',), size=2, minimum=2)
     assert [track['key'] for track in tracks] == ['fresh-3', 'fresh-4']

@@ -15,13 +15,17 @@ CROSSOVER_SIMILARITY = 0.8
 SEEDS_PER_INPUT = 4
 
 
+def source_id(row):
+    return row.get('local_id') or row['video_id']
+
+
 @dataclass(frozen=True)
 class TrackRanking:
     passenger_fit: dict[str, float] = field(default_factory=dict)
     driver_fit: dict[str, float] = field(default_factory=dict)
 
     def annotate(self, candidate):
-        similarity = self.passenger_fit.get(candidate["video_id"])
+        similarity = self.passenger_fit.get(source_id(candidate))
         return {**candidate, "passenger_similarity": similarity} if similarity is not None else candidate
 
 
@@ -40,7 +44,7 @@ def _seed_rows(own, passengers, artists, genres, keys, index, artist_refs):
                 label = ("genre", genre)
             else:
                 continue
-            vector = index.get(keys.get(row["video_id"]))
+            vector = index.get(keys.get(source_id(row)))
             if vector is not None and vector not in seeds and used[label] < SEEDS_PER_INPUT:
                 seeds.add(vector)
                 used[label] += 1
@@ -51,7 +55,7 @@ def rank_tracks(own, passengers, artists, genres, keys, content, now_scores, *, 
     """Use published recording evidence where present and keep unknowns neutral."""
     scores = {}
     for row in own:
-        video = row["video_id"]
+        video = source_id(row)
         score = now_scores.get(keys.get(video))
         if score is not None and math.isfinite(score):
             scores[video] = score
@@ -64,7 +68,7 @@ def rank_tracks(own, passengers, artists, genres, keys, content, now_scores, *, 
     passenger_fit = {}
     if seeds:
         seed_vectors = matrix[seeds].T
-        videos = [row["video_id"] for row in [*own, *passengers]]
+        videos = [source_id(row) for row in [*own, *passengers]]
         for start in range(0, len(videos), 512):
             check_stopping()
             modeled = [(video, idx) for video in videos[start:start + 512]
@@ -76,11 +80,11 @@ def rank_tracks(own, passengers, artists, genres, keys, content, now_scores, *, 
     return TrackRanking(passenger_fit, driver_fit)
 
 
-def sample_order(candidates, rng, familiarity, penalized, ranking):
+def sample_order(candidates, rng, familiarity, penalized, ranking, *, draw_key=None, draws=None):
     """Weighted draws retain familiarity and repeat avoidance on both trip sides."""
     keyed = []
     for candidate in candidates:
-        video = candidate["video_id"]
+        video = source_id(candidate)
         weight = candidate["score"]
         weight *= math.exp(-((candidate["fam"] - familiarity) ** 2) / (2 * FAMILIARITY_SIGMA ** 2)) + .05
         weight *= 1 + ranking.passenger_fit.get(video, 0)
@@ -89,6 +93,13 @@ def sample_order(candidates, rng, familiarity, penalized, ranking):
         if video in penalized:
             weight *= REPEAT_PENALTY
         if weight > 0:
-            keyed.append((rng.random() ** (1.0 / weight), candidate))
+            if draw_key is None:
+                draw = rng.random()
+            else:
+                token = draw_key(candidate)
+                if token not in draws:
+                    draws[token] = rng.random()
+                draw = draws[token]
+            keyed.append((draw ** (1.0 / weight), candidate))
     keyed.sort(key=lambda pair: -pair[0])
     return [candidate for _, candidate in keyed]

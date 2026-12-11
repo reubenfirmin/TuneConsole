@@ -3,8 +3,8 @@ import pytest
 
 from tests.core.test_discovery_reassociation import discover, move, subject
 from tests.store_fixture_support import initialize_consumer
-from yt_playlist.core import recommendation_impressions
-from yt_playlist.core.store import Store
+from yt_playlist.repos import recommendation_impressions
+from yt_playlist.composition.store import Store
 
 
 @pytest.mark.parametrize(('partial', 'owner', 'method'), [

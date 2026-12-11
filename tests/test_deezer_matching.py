@@ -1,4 +1,6 @@
 """Provider metadata cannot enter the catalogue on search rank alone."""
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
 
 from yt_playlist.providers import deezer
@@ -17,7 +19,7 @@ def _stub(monkeypatch, tracks, *, search=None):
         if "/search/track" in url:
             return {"data": search if search is not None else tracks}
         return next(t for t in tracks if url.endswith(f"/track/{t['id']}"))
-    monkeypatch.setattr(deezer, "_get_json", get)
+    monkeypatch.setattr(deezer._iao, "get", get)
     return calls
 
 
@@ -42,6 +44,26 @@ def test_valid_later_candidate_and_benign_formatting(monkeypatch):
         _track(2, "Café! (2011 Remastered)", "Björk")])
     assert deezer.lookup("Cafe", "Bjork")["bpm"] == 120
     assert "limit=10" in calls[0]
+
+
+def test_empty_fielded_search_retries_plain_query_with_the_same_identity_checks(monkeypatch):
+    calls = []
+    def get(url):
+        calls.append(url)
+        if '/search/track' in url:
+            query = parse_qs(urlsplit(url).query)['q'][0]
+            if query.startswith('artist:'):
+                return {'data': []}
+            assert query == 'Animal Trainer Dragon Games'
+            return {'data': [_track(1, 'Dragon Games', 'Animal Trainer', duration=484),
+                             _track(2, 'Dragon Games (Mixed)', 'Animal Trainer', duration=441)]}
+        if url.endswith('/track/1'):
+            return _track(1, 'Dragon Games', 'Animal Trainer', duration=484)
+        raise AssertionError(url)
+    monkeypatch.setattr(deezer._iao, 'get', get)
+    assert deezer.lookup('Dragon Games', 'Animal Trainer', duration=485)['bpm'] == 120
+    assert len([url for url in calls if '/search/track' in url]) == 2
+    assert len([url for url in calls if '/track/1' in url]) == 1
 
 
 def test_separate_version_field_keeps_meaningful_qualifiers(monkeypatch):
@@ -100,7 +122,7 @@ def test_unread_candidate_cannot_establish_uniqueness(monkeypatch):
         if url.endswith("/track/1"):
             return _track()
         raise TimeoutError()
-    monkeypatch.setattr(deezer, "_get_json", get)
+    monkeypatch.setattr(deezer._iao, "get", get)
     assert deezer.lookup("Song", "Artist")["bpm"] is None
 
 

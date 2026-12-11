@@ -6,8 +6,8 @@ import pytest
 
 from tests.core.test_playlist_page_accounting import first, item
 from tests.test_saved_album_snapshot import _production_client
-from yt_playlist.core import playlist_snapshot
-from yt_playlist.core import youtube_playlist_report as youtube
+from yt_playlist.integrations import youtube_music_playlists as playlist_snapshot
+from yt_playlist.integrations import youtube_music_report as youtube
 
 
 def test_report_compares_explicit_original_ids_without_exposing_private_values(monkeypatch):

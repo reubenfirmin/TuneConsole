@@ -274,7 +274,8 @@ def diagnostics(directory, data):
 
 
 def local_and_resources(directory, plan):
-    from yt_playlist.core import audio_embedding, sample_files
+    from yt_playlist.core import audio_embedding
+    from yt_playlist.repos import sample_files
     model_path = directory / 'models/full.json'
     model = load(model_path)
     local = Path(plan['local'])

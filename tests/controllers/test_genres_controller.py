@@ -80,6 +80,15 @@ def test_reset_restores_defaults_and_drops_custom_membership(genres):
     assert set(enabled) == {('rock', 'default'), ('jazz', 'default'), ('new', 'default')}
 
 
+def test_catalog_setup_is_only_due_for_initialization_or_upgrade(genres):
+    settings = genres.repository.configuration_settings.return_value
+    assert genres.catalog_needs_setup()
+    settings['genre_catalog_revision'] = genre_catalog.REVISION
+    assert not genres.catalog_needs_setup()
+    del settings['genres_seeded']
+    assert genres.catalog_needs_setup()
+
+
 def test_current_catalog_does_not_resurrect_removed_defaults(genres):
     genres.repository.configuration_settings.return_value['genre_catalog_revision'] = genre_catalog.REVISION
     genres.configure_catalog()

@@ -9,18 +9,13 @@ import pytest
 from yt_playlist.core import db_diagnostics, work_diagnostics
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.db_revisions import Revisions
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import album_choices, album_notes, choice_evidence, home_prepared, measurement, permanent_taste
-from yt_playlist.library import mode_composition
+from yt_playlist.composition import mode_composition
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.rec.worker_tasks import ServingTasks
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects
 from tests.store_fixture_support import initialize_consumer
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Maintenance diagnostics do not construct an HTTP app."""
 
 
 @pytest.fixture
@@ -66,7 +61,7 @@ def test_publication_summaries_are_bounded_and_keep_phase_reason_and_progress_co
                     if attempt % 2 == 0:
                         store.settings.set_setting('input', str(clock[0]))
                     published = snapshot.publish(lambda: store.settings.set_setting(
-                        'logging-probe-output', str(int(clock[0]))))
+                        'logging-probe-output', str(int(clock[0]))), validate_inputs=True)
                     assert published == (attempt % 2 == 1)
             store.maintenance_diagnostics.record('deferred', phase='rec: Home collections',
                                                  reasons=('time_budget',))
@@ -196,13 +191,15 @@ def test_bundle_failure_preserves_traceback_retry_and_last_good_pool(store, monk
     def failed(*args):
         raise RuntimeError('forced preparation failure')
 
-    monkeypatch.setattr(mode_composition, 'preparation', lambda owner:
+    monkeypatch.setattr(mode_composition, 'preparation', lambda owner, *, checkpoint=None:
         SimpleNamespace(prepare=failed))
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
-                                      logger=logging.getLogger('test')), debounce_s=0)
+                                      logger=logging.getLogger('test')))
     try:
+        caplog.clear()
         assert worker._refresh_bundles() is None
-        warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        warnings = [record for record in caplog.records
+                    if record.name == 'test' and record.levelno >= logging.WARNING]
         assert len(warnings) == 1
         assert warnings[0].exc_info and 'retry_backoff=' in warnings[0].message
         assert 'forced preparation failure' in caplog.text
@@ -336,8 +333,8 @@ def test_home_revisit_stale_slice_cannot_be_hidden_by_other_publications(store, 
     start = store.maintenance_diagnostics.waiting[phase]
 
     def stale(reader, *args, **kwargs):
-        reader.settings.get_setting('revisit-input')
-        store.settings.set_setting('revisit-input', 'changed')
+        # Simulate a concrete destination change while this revisit slice runs.
+        store.rec_proposals.save_revisit_remaining(['rediscover', 'rediscover_albums'])
         return ['stale']
 
     monkeypatch.setattr(home_prepared.surfaces, 'rediscover_playlists', stale)

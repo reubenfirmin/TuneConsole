@@ -4,9 +4,56 @@ import numpy as np
 NORM_EPS = 1e-9
 
 
+def clamp(value, lo, hi):
+    """Bound a scalar into the closed interval [lo, hi]."""
+    return lo if value < lo else hi if value > hi else value
+
+
 def normalize(v):
     """L2-normalize one vector; degenerate zero vectors remain finite."""
     return v / (np.linalg.norm(v) + NORM_EPS)
+
+
+def unit(v):
+    """L2-normalize a vector using its exact norm, returning v unchanged when zero."""
+    norm = float(np.sqrt(np.einsum("i,i->", v, v, optimize=False)))
+    return v / norm if norm > 0 else v
+
+
+def cosine(a, b):
+    """Dot product of two unit-normalized vectors."""
+    return float(np.einsum("i,i->", a, b, optimize=False))
+
+
+def centroid(matrix, rows):
+    """Unit centroid of `matrix[rows]`, or None when `rows` is empty or degenerate."""
+    if not rows:
+        return None
+    center = matrix[rows].mean(0)
+    norm = np.linalg.norm(center)
+    return center / norm if norm > 0 else None
+
+
+def top_k_scores(keys, matrix, target, exclude=(), topn=12):
+    """Return the top-`topn` (key, score) pairs by dot product, skipping `exclude`."""
+    if topn <= 0 or len(keys) == 0:
+        return []
+    sims = matrix @ target
+    limit = topn + len(exclude)
+    if limit < len(sims):
+        candidates = np.argpartition(-sims, limit - 1)[:limit]
+        order = candidates[np.argsort(-sims[candidates], kind='stable')]
+    else:
+        order = np.argsort(-sims, kind='stable')
+    out = []
+    for j in order:
+        key = keys[j]
+        if key in exclude:
+            continue
+        out.append((key, float(sims[j])))
+        if len(out) >= topn:
+            break
+    return out
 
 
 def rank_by_context(keys, vectors, context, eligible, k=20):

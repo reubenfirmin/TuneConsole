@@ -28,7 +28,7 @@ def test_cold_and_repeated_panel_requests_never_fit(store, monkeypatch):
 
 def worker_for(store, monkeypatch):
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
-        client_provider=lambda: {}, logger=logging.getLogger(__name__)), debounce_s=0)
+        client_provider=lambda: {}, logger=logging.getLogger(__name__)))
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
     return worker
 
@@ -47,7 +47,7 @@ def test_health_requests_coalesce_and_refresh_only_after_input_changes(store, mo
         list(requests.map(lambda _: worker.trigger_health_refresh(), range(20)))
     assert worker.jobs.has(Job.MODEL_HEALTH)
     assert not worker.jobs.visible
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
     assert len(calls) == 1
     assert not model_health.view(store, 1000)['health_pending']
     worker.projections.retry_at.clear()
@@ -56,7 +56,7 @@ def test_health_requests_coalesce_and_refresh_only_after_input_changes(store, mo
     store.tracks.upsert_track('new', 'New song', 'Artist', None, 180)
     assert model_health.view(store, 1000)['health_pending']
     worker.trigger_health_refresh()
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
     assert len(calls) == 2
     assert not model_health.view(store, 1000)['health_pending']
 
@@ -65,31 +65,36 @@ def test_health_requests_coalesce_and_refresh_only_after_input_changes(store, mo
 def test_failed_or_conflicting_refresh_preserves_last_good(store, monkeypatch, failure):
     previous = model_health.prepare(store, 1000)
     assert previous is not None
+    newer = {**previous, 'built_at': 1005}
 
     def interrupted(*args, **kwargs):
         if failure == 'budget':
             raise WorkBudgetExceeded('bounded diagnostic')
         if failure == 'cancel':
             raise WorkClosing('shutdown')
-        store.tracks.upsert_track('new', 'New song', 'Artist', None, 180)
+        # A concurrent newer report on the destination must not be overwritten.
+        store.rec_proposals.put_proposals(model_health.SURFACE, newer, 1005)
         return previous['proj']
 
     monkeypatch.setattr(eval_recs, 'projection_recall', interrupted)
     if failure == 'conflict':
         assert model_health.prepare(store, 1001) is None
+        assert store.rec_proposals.get_proposals(model_health.SURFACE) == newer
     else:
         with pytest.raises(WorkBudgetExceeded if failure == 'budget' else WorkClosing):
             model_health.prepare(store, 1001)
-    assert store.rec_proposals.get_proposals(model_health.SURFACE) == previous
+        assert store.rec_proposals.get_proposals(model_health.SURFACE) == previous
 
 
 def test_worker_failure_retries_with_backoff(store, monkeypatch):
     worker = worker_for(store, monkeypatch)
     previous = model_health.prepare(store, 1000)
     store.tracks.upsert_track('new', 'New song', 'Artist', None, 180)
-    monkeypatch.setattr(model_health, 'prepare', lambda *a: None)
+    def fail(*_args):
+        raise RuntimeError('diagnostic failure')
+    monkeypatch.setattr(model_health, 'prepare', fail)
     worker.trigger_health_refresh()
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
     assert worker.projections.failures['model_health'] == 1
     assert worker.health_refresh_failed
     failed_view = model_health.view(store, 1000, failed=worker.health_refresh_failed)
@@ -152,7 +157,7 @@ def test_future_listening_excludes_date_only_plays_at_window_boundaries(store, m
     worker = worker_for(store, monkeypatch)
     worker.ctx.now_fn = lambda: now
     worker.trigger_health_refresh()
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
 
     window = windows[0]
     assert window['cutoff'] == cutoff + 1e-6
@@ -185,10 +190,11 @@ def test_new_embedding_publication_invalidates_report_and_rejects_stale_refresh(
 
     with monkeypatch.context() as patch:
         patch.setattr(eval_recs, 'projection_recall', replace_while_fitting)
-        assert model_health.prepare(store, 1001) is None
-    assert store.rec_proposals.get_proposals(model_health.SURFACE) == previous
+        intermediate = model_health.prepare(store, 1001)
+        assert intermediate is not None and intermediate['inputs'] != previous['inputs']
+    assert store.rec_proposals.get_proposals(model_health.SURFACE) == intermediate
     assert model_health.view(store, 1001)['health_pending']
 
     refreshed = model_health.prepare(store, 1002)
-    assert refreshed is not None and refreshed['inputs'] != previous['inputs']
+    assert refreshed is not None and refreshed['inputs'] != intermediate['inputs']
     assert not model_health.view(store, 1002)['health_pending']

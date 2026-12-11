@@ -1,5 +1,5 @@
 {# #61 Takeout import result. The route sets HX-Retarget to #takeout-import-block, so on success
-   this REPLACES the instructions + upload form with a completed state, instead of stacking a
+   this REPLACES the instructions + import form with a completed state, instead of stacking a
    run-on one-liner under the button. Each number gets its own label and the counts that look
    alarming out of context (unmatched, especially) get an honest plain-language explanation. #}
 <p class="section-note text-ok"><strong>&#10003; Import complete</strong></p>
@@ -34,5 +34,5 @@
 <p class="section-note">Re-importing the same or a newer export is always safe: plays already
   recorded are skipped, never duplicated.</p>
 <div class="btn-row">
-  <a class="btn-ghost btn-sm" href="/setup?tab=import">Import another file</a>
+  <a class="btn-ghost btn-sm" href="/setup?tab=import&amp;source=takeout">Import another file</a>
 </div>

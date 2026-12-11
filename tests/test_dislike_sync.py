@@ -1,5 +1,5 @@
 # tests/test_dislike_sync.py
-from yt_playlist.library import sync
+from tests import sync_support as sync
 from yt_playlist.util.matching import identity_key
 from tests.conftest import FakeClient
 

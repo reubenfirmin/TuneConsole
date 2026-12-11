@@ -7,8 +7,8 @@ import pytest
 
 from tests.web_support import _client
 from tests.test_saved_album_snapshot import SnapshotBridge
-from yt_playlist.core.identities import build_client
-from yt_playlist.core import playlist_snapshot
+from yt_playlist.integrations.identities import build_client
+from yt_playlist.integrations import youtube_music_playlists as playlist_snapshot
 
 
 def test_liked_music_report_without_cached_playlist_selects_explicit_account(store, monkeypatch):

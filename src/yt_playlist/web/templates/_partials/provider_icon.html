@@ -1,0 +1,30 @@
+{# Shared provider illustrations, with accents supplied by the containing icon. #}
+{% macro provider_icon(name) -%}
+<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+  {% if name == 'musicbrainz' %}
+    <path d="m16 3 11 6.5v13L16 29 5 22.5v-13Z" fill="currentColor" fill-opacity=".12"/>
+    <path d="m5 9.5 11 6.4 11-6.4M16 16v13M10.5 6.3l11 6.4v6.5"/>
+  {% elif name == 'wikidata' %}
+    <path d="M4 6v20M8 6v20M15 6v20M20 6v20M25 6v20M29 6v20"
+          stroke-width="2.5" stroke-linecap="butt"/>
+    <path d="M11 6v20" stroke-width="1" stroke-linecap="butt"/>
+  {% elif name in ('acousticbrainz', 'acoustid') %}
+    <path d="M4 13v6M10 8v16M16 3v26M22 8v16M28 13v6" stroke-width="3"/>
+  {% elif name == 'lastfm' %}
+    <path d="m12 20-1.3 1.4A5.8 5.8 0 0 1 2 17c0-4 2.5-7 6-7 3.1 0 4.4 1.7 6 6l1.1 3c1.3 3.7 3.2 5 7 5 4.2 0 7-2.1 7-5 0-2.7-1.6-4-4.7-4.8l-2.1-.5c-1.6-.4-2.3-1.2-2.3-2.4 0-1.6 1.3-2.6 3.3-2.6 1.8 0 3 .7 4 2" stroke-width="2.8"/>
+  {% elif name == 'discogs' %}
+    <circle cx="16" cy="16" r="12" fill="currentColor" fill-opacity=".12"/>
+    <circle cx="16" cy="16" r="4"/><circle cx="16" cy="16" r="1" fill="currentColor" stroke="none"/>
+    <path d="M8 14a8.2 8.2 0 0 1 6-6M18 24a8.2 8.2 0 0 0 6-6"/>
+  {% elif name == 'deezer' %}
+    <path d="M4 25h3m3 0h3m3 0h3m3 0h3M4 20h3m3 0h3m3 0h3m3 0h3M10 15h3m3 0h3m3 0h3M10 10h3m9 0h3M22 5h3"
+          stroke-width="3" stroke-linecap="square"/>
+  {% elif name == 'itunes' %}
+    <circle cx="16" cy="16" r="12" fill="currentColor" fill-opacity=".12"/>
+    <path d="M12 20V11l11-2v10M12 11l11-2"/>
+    <ellipse cx="9.5" cy="21" rx="2.5" ry="2" fill="currentColor" stroke="none"/>
+    <ellipse cx="20.5" cy="20" rx="2.5" ry="2" fill="currentColor" stroke="none"/>
+  {% endif %}
+</svg>
+{%- endmacro %}

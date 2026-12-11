@@ -98,6 +98,47 @@ def test_cross_group_duplicates_belong_to_library_before_shares_and_quotas(libra
     assert spec == before
 
 
+@pytest.mark.parametrize('library_first', [False, True])
+@pytest.mark.parametrize('local', [False, True], ids=['youtube-copies', 'local-and-youtube'])
+def test_confirmed_recording_copies_have_one_library_slot(local, library_first):
+    owned = {**track('owned', genre='Rock'), 'key': 'confirmed-recording'}
+    if local:
+        owned.update(video_id=None, local_id='local-file')
+    copy = track('passenger-copy', source='theirs', genre='Pop', duration=600)
+    guest = track('guest', source='theirs', genre='Pop')
+    rows = [owned, copy, guest] if library_first else [copy, guest, owned]
+    spec = request(rows, genres=['Rock'], target_minutes=8,
+                   version_keys={'passenger-copy': 'confirmed-recording'})
+    before = deepcopy(spec)
+
+    result = mix(spec)
+
+    assert result.groups == {'yours': [], 'blend': [owned], 'theirs': [guest]}
+    assert len(result.ordered) == 2
+    assert sum(row['duration'] for row in result.ordered) == 8 * 60
+    assert spec == before
+
+
+@pytest.mark.parametrize('banned', ['local-file', 'passenger-copy'])
+def test_banning_either_copy_excludes_the_recording(banned):
+    owned = {**track('owned'), 'video_id': None, 'local_id': 'local-file', 'key': 'recording'}
+    copy = track('passenger-copy', source='theirs')
+    result = mix(request([owned, copy], banned=[banned], version_keys={'passenger-copy': 'recording'}))
+
+    assert result.ordered == []
+    assert not any(result.groups.values())
+
+
+def test_same_names_do_not_merge_unconfirmed_recordings():
+    owned = {**track('owned'), 'key': 'studio-recording'}
+    other = {**owned, 'video_id': 'other-version', 'source': 'theirs', 'key': 'live-recording'}
+    unknown = {**other, 'video_id': 'unidentified', 'key': None}
+
+    result = mix(request([owned, other, unknown], target_minutes=12))
+
+    assert {row['video_id'] for row in result.ordered} == {'owned', 'other-version', 'unidentified'}
+
+
 @pytest.mark.parametrize("building,expected_count,missing_minutes", [(True, 5, 21), (False, 10, 18)])
 def test_missing_side_reports_shortfall_and_final_mix_fills_from_available_side(building, expected_count, missing_minutes):
     rows = [track(i, source="theirs") for i in range(20)]

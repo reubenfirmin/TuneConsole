@@ -18,6 +18,13 @@ def build(ctx) -> APIRouter:
             raise HTTPException(status_code=404, detail="playlist not found")
         return templates.TemplateResponse(request, "_partials/playlist_suggestions.html", model)
 
+    @router.get('/track/recording/{recording_id}/similar')
+    def recording_similar(request: Request, recording_id: int, pid: int | None = None):
+        if not (track := store.tracks.recording_detail(recording_id)):
+            raise HTTPException(404, 'Track not found')
+        return templates.TemplateResponse(request, '_partials/similar_modal.html',
+            Ctx.suggestions(ctx).similar(track['video_id'], pid, now_fn(), key=track['identity_key']))
+
     @router.get("/track/{vid}/similar")
     def track_similar(request: Request, vid: str, pid: int | None = None):
         """'Songs like this': embedding neighbours of one track, rendered as a modal fragment. When
@@ -25,13 +32,6 @@ def build(ctx) -> APIRouter:
         into that playlist, slotted just below `vid`."""
         return templates.TemplateResponse(request, "_partials/similar_modal.html",
                                           Ctx.suggestions(ctx).similar(vid, pid, now_fn()))
-
-    @router.post("/recs/rebuild")
-    def recs_rebuild():
-        """Kick off a model rebuild + proposal materialization. Dispatched to the background worker
-        (coalesced) so a hung YTM/Last.fm call during materialization can't tie up a request worker."""
-        result = Ctx.suggestions(ctx).request_rebuild()
-        return JSONResponse(result, status_code=200 if result['ok'] else 503)
 
     @router.post("/recs/feedback")
     def recs_feedback(request: Request, form=Depends(request_form)):
@@ -45,9 +45,7 @@ def build(ctx) -> APIRouter:
 
     @router.post("/recs/mood")
     def recs_mood(request: Request, form=Depends(request_form)):
-        """Transient mood feedback: tilts the Home lanes toward (+) or away (-) from a vibe. #85: it
-        fades on the wall clock (mood_halflife_d), reactive, but NOT a permanent taste signal. Two
-        shapes:
+        """More/less like this requests steer current picks and can teach lasting preferences over time.
           - whole-mix (simple panel): `pid` -> seeds with the whole playlist; swaps in a confirmation.
           - facet/track levers: explicit `keys` (JSON list) of just that subset; returns a light ack.
         `intensity=lot` doubles the magnitude (a stronger tilt)."""
@@ -73,9 +71,7 @@ def build(ctx) -> APIRouter:
 
     @router.post("/recs/journey")
     def recs_journey(request: Request, form=Depends(request_form)):
-        """Permanent feedback on a generated mix's JOURNEY (its ordering shape). 👍/👎 nudges that
-        journey's weight via the same graduation ledger as genres/eras, so preferred flows roll more
-        often. Reads the journey from the playlist's stored recipe."""
+        """Adjust the generated playlist's ordering strategy for this session and record the vote."""
         try:
             pid = int(form.get("pid"))
             direction = int(form.get("dir", 1))

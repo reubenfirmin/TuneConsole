@@ -2,7 +2,7 @@
 import hashlib
 import math
 
-from yt_playlist.core import mix_choices
+from yt_playlist.core import mix_choice_policy as mix_choices
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.controllers.choice_context import ChoiceContexts
 
@@ -15,6 +15,18 @@ class ChoiceEvidence:
     def issue(self, record, context, *, reuse=False):
         identity = record['id']
         if reuse and self.ledger.get('opportunity', identity) is not None:
+            return identity
+        if record.get('album_pool'):
+            # Preparation already published the exact model context and album
+            # pool. Retain those identities instead of expanding and copying
+            # their contents into a new artifact for every menu.
+            context_id = context['artifact']
+            if self.ledger.get('artifact', context_id) is None:
+                raise ValueError('Prepared listening context is no longer retained')
+            expanded = self.ledger.project_opportunity(record)
+            prediction = issued_record(expanded, context_id=context_id)
+            record = {**prediction, 'options': record['options']}
+            self.ledger.put('opportunity', identity, record)
             return identity
         contexts = ChoiceContexts(self.ledger)
         context = (contexts.mix(context) if record['format'] == 'mixes'
@@ -39,16 +51,17 @@ class ChoiceEvidence:
                 raise ValueError('Response ID was reused for another action')
             return False
         self.retain('response', record['id'], {'artifact': offer['context']}, now)
-        return self.ledger.put('response', record['id'], record)
+        saved = self.ledger.put('response', record['id'], record)
+        return saved
 
 
-def issued_record(record, context):
+def issued_record(record, context=None, *, context_id=None):
     options = record['options']
     scores = [option.get('score') for option in options]
     scored = all(isinstance(score, (int, float)) and math.isfinite(score) for score in scores)
     prediction = [str(options[i]['id']) for i in sorted(range(len(options)),
         key=lambda i: (-scores[i], i))] if scored else None
-    return {**record, 'context': hashlib.sha256(canonical(context)).hexdigest(),
+    return {**record, 'context': context_id or hashlib.sha256(canonical(context)).hexdigest(),
             'prediction': prediction, 'prediction_status': 'issued' if scored else 'unscored'}
 
 

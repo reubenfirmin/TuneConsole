@@ -5,6 +5,7 @@ from contextvars import ContextVar
 
 from yt_playlist.rec import mix_tuning, musical_character
 from yt_playlist.rec.ordering import _field
+from yt_playlist.core.vibe_confidence import ranking_score
 from yt_playlist.rec.vibe_presets import (
     PRESETS as PRESETS,
     axis_fit as axis_fit,
@@ -12,8 +13,9 @@ from yt_playlist.rec.vibe_presets import (
 )
 
 SETTING = "home_mix_vibe"
-VERSION = 'musical-vibes-7'
-FIT_STEP = .04
+VERSION = 'musical-vibes-10'
+# Retained pools contain candidates that can be ranked with current scores.
+READABLE_POOL_VERSIONS = (VERSION, 'musical-vibes-9', 'musical-vibes-8', 'musical-vibes-7')
 _NATURAL = ContextVar('onboarding_natural_mix', default=False)
 _AUTHORIZED = ContextVar('authorized_vibe_request', default=None)
 _ACCESS = ContextVar('vibe_access_policy', default=None)
@@ -70,7 +72,8 @@ def current(store, now):
     same_operation = authorized is not None and authorized[0] is getattr(store, '_evidence_source', store)
     if same_operation and authorized[1] is not None:
         return authorized[1]
-    mix_tuning.expire(store, now)
+    if mix_tuning.expiry(store, now)['vibe']:
+        return ''
     value = store.settings.get_setting(SETTING)
     if value not in PRESETS:
         return ''
@@ -83,23 +86,18 @@ def current(store, now):
 
 
 def affinity(item, preset, profiles=None):
-    """Rank with a prepared Vibe score or the neutral midpoint."""
+    """Rank by Vibe fit tempered by confidence; low confidence never excludes."""
     profile = _field(item, 'musical') or (profiles or {}).get(_field(item, 'key'))
     fit = (profile or {}).get('vibes', {}).get('fits', {}).get(preset, {})
     resolved = fit.get('score')
-    if (fit.get('source') not in ('provider_measurement', 'heuristic')
+    if (fit.get('source') not in ('provider_measurement', 'heuristic') and fit.get('support', 1) > 0
             and type(resolved) in (int, float) and math.isfinite(resolved) and 0 <= resolved <= 1):
-        return resolved
-    return .5
+        return ranking_score(fit)
 
 
 def affinities(store, keys, preset):
-    current = store.vibe_predictions.fit_scores(keys, preset)
-    return {key: score_or_neutral(current.get(key)) for key in keys}
-
-
-def score_or_neutral(score):
-    return score if type(score) in (int, float) and math.isfinite(score) and 0 <= score <= 1 else .5
+    current = store.vibe_predictions.ranking_fits(keys, preset)
+    return {key: ranking_score(current[key]) if key in current else None for key in keys}
 
 
 def taste_score(item):
@@ -115,8 +113,12 @@ def taste_score(item):
 
 
 def order_key(item, preset, profiles=None):
-    fit = affinity(item, preset, profiles)
-    return (-round((fit - .5) / FIT_STEP), -taste_score(item), -fit)
+    return score_order(item, affinity(item, preset, profiles))
+
+
+def score_order(item, fit):
+    """Use taste to break equal scores and to order candidates without scores."""
+    return (fit is None, -fit if fit is not None else 0, -taste_score(item))
 
 
 class Ranker:

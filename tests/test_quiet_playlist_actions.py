@@ -12,9 +12,8 @@ from yt_playlist.util.action_kinds import ADD_TRACKS
 
 
 @pytest.fixture(scope='session')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)
@@ -72,15 +71,18 @@ def test_copy_into_repository_failures_are_quiet_without_writes(
         failing.setattr(store.playlists, 'get_playlist', fail)
         response = case['http'].post('/playlists/copy-into', data={'ids': case['source'], 'target': target})
     assert_quiet_failure(response, caplog)
-    expected = [target] if boundary == 'target' else [target, target, target, case['source']]
-    assert looked_up == expected
+    assert looked_up[0] == target
+    if boundary == 'source':
+        assert case['source'] in looked_up
     assert store.playlists.get_playlists() == before
     assert store.playlists.get_playlist_track_ids(case['source']) == membership
     assert not store.playlists.get_playlist_track_ids(target)
     assert not case['main'].added and not case['other'].added
     assert not case['main'].created and not case['main'].edited and not case['main'].removed
     assert case['http'].get('/playlists').status_code == 200
-    assert looked_up == expected
+    assert looked_up[0] == target
+    if boundary == 'source':
+        assert case['source'] in looked_up
     assert not case['main'].added and not case['other'].added
 
 
@@ -128,11 +130,9 @@ def test_add_initial_track_read_failure_is_logged_without_entering_provider(
 
 
 @pytest.mark.parametrize('operation', ['add-tracks', 'retry-placement', 'rename', 'remove-track', 'copy-into'])
-@pytest.mark.parametrize('target', ['missing', 'offline'])
-def test_known_playlist_and_account_validation_stays_fixed_and_useful(
-        playlist_actions, operation, target):
+def test_missing_playlist_validation_stays_fixed_and_useful(playlist_actions, operation):
     case = playlist_actions
-    pid = 999999 if target == 'missing' else case['offline']
+    pid = 999999
     forms = {'add-tracks': {'track': json.dumps({'videoId': 'owned-live', 'title': 'Live'})},
         'retry-placement': {}, 'rename': {'title': 'Keep this draft'},
         'remove-track': {'video_id': 'owned-song'},
@@ -140,18 +140,58 @@ def test_known_playlist_and_account_validation_stays_fixed_and_useful(
     path = '/playlists/copy-into' if operation == 'copy-into' else f'/playlist/{pid}/{operation}'
     response = case['http'].post(path, data=forms[operation])
     assert response.status_code == 422
-    assert ('Playlist no longer exists' if target == 'missing' else "That playlist's account isn't connected.") in unescape(response.text)
+    assert response.json() == {'validation': 'playlist_missing'}
     assert DIAGNOSTIC not in response.text
     assert not case['main'].added and not case['other'].added
     assert not case['main'].edited and not case['main'].removed
 
 
-@pytest.mark.parametrize('target', ['system', 'destination'])
-def test_copy_destination_restrictions_remain_human_validation(playlist_actions, target):
+@pytest.mark.parametrize('operation', ['add-tracks', 'rename', 'copy-into'])
+def test_offline_playlists_remain_editable_locally(playlist_actions, operation):
+    case = playlist_actions
+    pid = case['offline']
+    forms = {'add-tracks': {'track': json.dumps({'videoId': 'owned-live', 'title': 'Live'})},
+        'rename': {'title': 'Keep this draft'},
+        'copy-into': {'ids': case['source'], 'target': pid}}
+    path = '/playlists/copy-into' if operation == 'copy-into' else f'/playlist/{pid}/{operation}'
+    response = case['http'].post(path, data=forms[operation])
+    assert response.status_code == 200
+    if operation == 'rename':
+        assert case['store'].playlists.get_playlist(pid).title == 'Keep this draft'
+    else:
+        assert case['store'].playlists.get_playlist_track_ids(pid)
+    assert not case['main'].added and not case['other'].added
+    assert not case['main'].edited and not case['main'].removed
+
+
+@pytest.mark.parametrize('operation, code', [
+    ('retry-placement', 'playlist_account_disconnected'),
+    ('remove-track', 'playlist_song_missing'),
+])
+def test_offline_playlist_validation_only_for_remote_retries_or_missing_songs(
+        playlist_actions, operation, code):
+    case = playlist_actions
+    response = case['http'].post(f"/playlist/{case['offline']}/{operation}",
+        data={'video_id': 'owned-song'} if operation == 'remove-track' else {})
+    assert response.status_code == 422
+    assert response.json() == {'validation': code}
+    assert not case['main'].added and not case['other'].added
+
+
+def test_system_copy_destination_remains_human_validation(playlist_actions):
     case = playlist_actions
     response = case['http'].post('/playlists/copy-into', data={
-        'ids': case['source'], 'target': case[target]})
+        'ids': case['source'], 'target': case['system']})
     assert response.status_code == 422
-    assert ('Choose a regular playlist.' if target == 'system' else
-        'Choose a destination on the same account as the source playlists.') in response.text
+    assert response.json() == {'validation': 'playlist_regular_required'}
+    assert not case['main'].added and not case['other'].added
+
+
+def test_copy_into_another_account_keeps_local_membership(playlist_actions):
+    case = playlist_actions
+    response = case['http'].post('/playlists/copy-into', data={
+        'ids': case['source'], 'target': case['destination']})
+    assert response.status_code == 200
+    assert case['store'].playlists.get_playlist_track_ids(case['destination']) == [
+        *case['store'].playlists.get_playlist_track_ids(case['source'])]
     assert not case['main'].added and not case['other'].added

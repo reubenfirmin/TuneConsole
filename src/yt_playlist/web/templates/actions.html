@@ -1,22 +1,33 @@
 {% extends "base.html" %}{% from "_macros.html" import banner %}{% block title %}Action Log · TuneConsole{% endblock %}{% block page_class %}page-workflow page-actions{% endblock %}{% block body %}
+{% include "_audit_tabs.html" %}
 {% if flash %}{% call banner('ok') %}{{ flash }}{% endcall %}{% endif %}
 <div class="page-head">
   <h1>Action Log</h1>
-  <p>Review playlist changes, newest first. Use Undo to reverse a completed change when available.</p>
+  <p>Review playlist changes, newest first. Completed actions and Undo history are kept for 7 days.</p>
 </div>
 
 <div class="card workflow-sheet">
   <div class="table-scroll"><table>
-    <thead><tr><th class="num">#</th><th>When</th><th>Action</th><th>Status</th><th></th></tr></thead>
+    <thead><tr><th>When</th><th>Action</th><th aria-label="Available controls"></th></tr></thead>
     <tbody>
     {% for row in rows %}
       {% set a = row.a %}
-      <tr>
-        <td class="num">{{ a.id }}</td>
+      <tr data-action-id="{{ a.id }}">
         <td class="mono nowrap text-dim">{{ row.when }}</td>
-        <td>{{ row.desc }} <span class="tag">{{ a.kind }}</span>
-          {% if a.status == 'delete_pending' %}<p class="text-dim" role="alert">Deletion is unconfirmed or local cleanup is incomplete. The backup is saved. Recheck YouTube before retrying; recovery does not repeat the deletion.</p>
-          {% elif a.status == 'delete_failed' %}<p class="text-dim" role="alert">Deletion did not complete. The backup is saved; Undo preserves a surviving original playlist.</p>{% endif %}
+        <td class="action-log-detail"><div class="action-log-description">{{ row.desc }}</div>
+          {% if a.status in ('cancelled', 'undone') %}<span class="tag action-log-state">{{ a.status }}</span>
+          {% elif a.status == 'planned' %}<span class="tag amber action-log-state">Planned</span>
+          {% elif a.status == 'pending' %}<span class="tag amber action-log-state">{{ 'Checking library change' if a.kind in ('save_song', 'save_catalog_entity') else 'Creating playlist' if a.kind == 'copy_playlist' else 'Placement pending' }}</span>
+          {% elif a.status == 'delete_pending' %}<span class="tag amber action-log-state">Deletion pending</span>
+          {% elif row.deletion_retried %}<span class="tag action-log-state">Deletion retried</span>
+          {% elif a.status == 'delete_failed' %}<span class="tag amber action-log-state">Deletion failed</span>
+          {% elif a.status == 'undo_failed' %}<span class="tag amber action-log-state">Recovery incomplete · {{ row.recovery_progress }}</span>
+          {% elif a.status == 'undoing' %}<span class="tag amber action-log-state">Recovering · {{ row.recovery_progress }}</span>{% endif %}
+          {% if row.deletion_retried %}<p class="text-dim">Deletion was retried.</p>
+          {% elif row.deletion_queued %}<p class="text-dim">Deletion is queued; the playlist is hidden locally while YouTube is updated.</p>
+          {% elif a.status == 'delete_pending' %}<p class="text-dim" role="alert">Deletion is unconfirmed or local cleanup is incomplete. The backup is saved. Recheck YouTube before retrying; recovery does not repeat the deletion.</p>
+          {% elif a.status == 'delete_failed' and row.undoable %}<p class="text-dim" role="alert">Deletion did not complete. The backup is saved; Undo preserves a surviving original playlist.</p>
+          {% elif a.status == 'delete_failed' %}<p class="text-dim">Deletion did not complete on YouTube.</p>{% endif %}
           {% if (row.uncertain or row.unattempted) and a.status != 'undone' %}<p class="text-dim" role="alert">{{ row.uncertain }} addition(s) remain unconfirmed; {{ row.unattempted }} were not attempted. Confirmed progress was retained. Review the destination before retrying; unconfirmed additions may still appear.</p>{% endif %}
           {% if row.missing_snapshot and a.status != 'undone' %}<p class="text-dim">The change was recorded, but its post-action snapshot could not be verified or was not saved. Automatic Undo cannot safely remove these changes. Review the playlist in YouTube Music before recovering manually.</p>
             {% if row.copy_ytm %}<a href="https://music.youtube.com/playlist?list={{ row.copy_ytm|urlencode }}" target="_blank" rel="noopener">Review created playlist</a>{% endif %}
@@ -27,21 +38,15 @@
             {% for ytm in row.recovered %}<a href="https://music.youtube.com/playlist?list={{ ytm|urlencode }}" target="_blank" rel="noopener">View playlist</a>{% if not loop.last %}, {% endif %}{% endfor %}
           </p>{% endif %}
         </td>
-        <td>
-          {% if a.status == 'executed' %}<span class="tag teal">{{ a.status }}</span>
-          {% elif a.status in ('cancelled', 'undone') %}<span class="tag">{{ a.status }}</span>
-          {% elif a.status == 'planned' %}<span class="tag amber">{{ a.status }}</span>
-          {% elif a.status == 'pending' %}<span class="tag amber">{{ 'checking library change' if a.kind in ('save_song', 'save_catalog_entity') else 'creating playlist' if a.kind == 'copy_playlist' else 'placement pending' }}</span>
-          {% elif a.status == 'delete_pending' %}<span class="tag amber">deletion pending</span>
-          {% elif a.status == 'delete_failed' %}<span class="tag amber">deletion failed</span>
-          {% elif a.status == 'undo_failed' %}<span class="tag amber">recovery incomplete · {{ row.recovery_progress }}</span>
-          {% elif a.status == 'undoing' %}<span class="tag amber">recovering · {{ row.recovery_progress }}</span>
-          {% else %}<span class="tag">{{ a.status }}</span>{% endif %}
-        </td>
-        <td>
-          {% if a.status in ('delete_pending', 'delete_failed') and row.deletions %}
+        <td class="action-log-controls">
+          {% if a.status in ('delete_pending', 'delete_failed') and row.deletions and not row.deletion_queued and not row.deletion_retried %}
             <form method="post" action="/actions/{{ a.id }}/recheck-deletion" class="inline">
               <button class="btn-ghost btn-sm">Recheck deletion</button>
+            </form>
+          {% endif %}
+          {% if row.deletion_retryable %}
+            <form method="post" action="/actions/{{ a.id }}/retry-deletion" class="inline">
+              <button class="btn-ghost btn-sm">Retry deletion</button>
             </form>
           {% endif %}
           {% if a.status in ('executed', 'delete_pending', 'delete_failed', 'undo_failed', 'undoing') and row.undoable %}
@@ -52,7 +57,7 @@
         </td>
       </tr>
     {% else %}
-      <tr><td colspan="4" class="empty">No actions yet.</td></tr>
+      <tr><td colspan="3" class="empty">No actions yet.</td></tr>
     {% endfor %}
     </tbody>
   </table></div>

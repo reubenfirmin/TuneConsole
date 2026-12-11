@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from yt_playlist.controllers.road_trip_transitions import RoadTripFacts
-from yt_playlist.rec import road_trip as road_trip_rec
+from tests import road_trip_support as road_trip_rec
 from yt_playlist.rec import road_trip_candidates as candidates
 from yt_playlist.rec import scorecard
 from yt_playlist.rec.road_trip_state import ROW_FIELDS
@@ -21,14 +21,16 @@ from yt_playlist.repos.base import GENERATED_GROUP
 from yt_playlist.web.app import create_app
 from yt_playlist.util.matching import identity_key
 from tests.conftest import FakeClient, _track
+from tests.road_trip_support import dispatch_route_workers, route_worker_dispatch
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, native_sql_calls,
     reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
-from yt_playlist.library import playlist_generated, playlist_navigation
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
+from yt_playlist.library import recording_playlists
+from yt_playlist.library import generated_acquisition as playlist_generated
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
@@ -58,6 +60,7 @@ def road_trip_schema():
 @pytest.fixture
 def store(tmp_path, road_trip_schema, monkeypatch):
     database = Store(tmp_path / 'road-trip.db')
+    database._road_trip_test_contexts = []
     try:
         database.conn.execute('PRAGMA synchronous=OFF')
         initialize_consumer(database, road_trip_schema)
@@ -65,6 +68,12 @@ def store(tmp_path, road_trip_schema, monkeypatch):
         with reuse_reporting_reader(database, monkeypatch), schema_inspection.reuse_tables(database.conn):
             yield database
     finally:
+        # These transport checks deliberately omit the TestClient lifespan.
+        # Drain their real coordinator before pytest removes the file fixture.
+        for ctx in database._road_trip_test_contexts:
+            ctx.work.close_admission()
+            ctx.work.coordinator.shutdown()
+            assert ctx.work.coordinator.join(10)
         database.conn.close()
 
 
@@ -73,8 +82,10 @@ def _app(store, client=None, monkeypatch=None):
     if monkeypatch is not None:
         # Run the "fill in their half" worker inline, so a build is complete when the POST returns.
         # Its own staging is covered by test_build_returns_your_half_immediately below.
-        monkeypatch.setattr(road_trip_route, "_spawn", lambda fn: fn())
+        dispatch_route_workers(monkeypatch, lambda fn: fn())
     app = create_app(store, lambda: {iid: client or FakeClient()}, now_fn=lambda: 1000.0)
+    if hasattr(store, '_road_trip_test_contexts'):
+        store._road_trip_test_contexts.append(app.state.ctx)
     return TestClient(app, base_url="http://127.0.0.1"), iid
 
 
@@ -137,6 +148,7 @@ def test_road_trip_page_renders(store):
     r = c.get("/road_trip")
     assert r.status_code == 200
     assert "Road Trip" in r.text
+    assert 'Allow multiple versions' not in r.text
 
 
 
@@ -147,8 +159,11 @@ def test_draft_serving_and_generated_save_are_measured_without_counting_progress
     _stub_pools(monkeypatch, store)
     rid = _recipe(store)
     assert c.post(f"/road_trip/recipes/{rid}/build").status_code == 200
+    from tests.test_music_search import wait_for_projection
+    wait_for_projection(store.playback_feedback.pending, 0)
     draft = store.road_trip.get_road_trip_draft(rid)
-    rows = store.conn.execute("SELECT * FROM rec_served_impressions WHERE surface='road_trip' ORDER BY rank").fetchall()
+    impressions, _ = store.rec_ledger.scorecard_inputs(999, 1001)
+    rows = sorted((row for row in impressions if row['surface'] == 'road_trip'), key=lambda row: row['rank'])
     tracks = road_trip_rec.draft_tracks(draft)
     expected = [identity_key(t['title'], t['artist']) if t['video_id'].startswith('m')
                 else '@unresolved-video:' + t['video_id'] for t in tracks]
@@ -161,14 +176,11 @@ def test_draft_serving_and_generated_save_are_measured_without_counting_progress
     for _ in range(3):
         assert c.get(f"/road_trip/draft/{rid}/progress").status_code == 200
     assert scorecard.recommendation_scorecard(store, 999, 1001)["impressions"] == before
-    generated = Mock(return_value={'new_ytm': 'PL_MEASURED', 'pid': 301, 'added': len(rows)})
-    keys = Mock(return_value=[row['identity_key'] for row in rows])
-    monkeypatch.setattr(playlist_generated, 'create_generated_playlist', generated)
-    monkeypatch.setattr(store.playlists, 'get_playlist_track_keys', keys)
-    assert c.post(f"/road_trip/draft/{rid}/save").status_code == 200
-    generated.assert_called_once()
-    assert generated.call_args.args[2] == tracks
-    keys.assert_called_once_with(301)
+    response = c.post(f"/road_trip/draft/{rid}/save")
+    assert response.status_code == 200 and "Couldn't save" not in response.text
+    wait_for_projection(store.playback_feedback.pending, 0)
+    pid = int(store.road_trip.get_road_trip_recipe(rid)['last_playlist_id'].split(':')[1])
+    assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [t['video_id'] for t in tracks]
     score = scorecard.recommendation_scorecard(store, 999, 1001)
     assert score["save"] == len(rows) and score["conversion"] == 0
     assert score["by_ownership"]["cold"]["impressions"] > 0
@@ -196,8 +208,6 @@ def test_reopening_and_saving_repairs_passenger_genre_membership(store, monkeypa
                                 "share": .33, "target": None, "artists": seeds}
                                for genre in ("Alternative Rock", "Indie Rock", "Singer-Songwriter")]
     store.road_trip.save_road_trip_draft(rid, state, 1000)
-    generated = Mock(return_value={'new_ytm': 'PL_REPAIRED', 'pid': 302, 'added': len(seeds)})
-    monkeypatch.setattr(playlist_generated, 'create_generated_playlist', generated)
 
     html = c.get("/road_trip").text
 
@@ -212,8 +222,8 @@ def test_reopening_and_saving_repairs_passenger_genre_membership(store, monkeypa
     assert set(saved["picks"]) == set(seeds)
     assert {row["video_id"] for row in saved["pool"]} == set(seeds)
     assert {row["video_id"] for row in saved["picked"]} == set(seeds)
-    generated.assert_called_once()
-    assert [track['video_id'] for track in generated.call_args.args[2]] == saved['picks']
+    pid = int(saved['saved_playlist_id'].split(':')[1])
+    assert [track['video_id'] for track in store.charts.playlist_tracks_detail(pid)] == saved['picks']
     reopened = c.get("/road_trip")
     assert reopened.status_code == 200 and "Old singer song" not in reopened.text
     steered = c.post('/road_trip/recipes', data=_recipe_form(store, rid, own_pct=0, familiarity_pct=75))
@@ -265,7 +275,7 @@ def test_build_makes_an_on_screen_draft_and_touches_no_playlist(native_sql_calls
     r = c.post(f"/road_trip/recipes/{rid}/build")
 
     assert r.status_code == 200
-    assert "Save to YouTube" in r.text                 # the playlist is on the page, not on YouTube
+    assert "Save playlist" in r.text
     assert client.created == []
     state = store.road_trip.get_road_trip_draft(rid)
     assert state["stats"]["own_count"] == state["stats"]["their_count"] == 3   # 30 min, 50/50
@@ -291,7 +301,7 @@ def test_build_returns_your_half_immediately_then_fills_in_theirs(store, monkeyp
     tracks, and their half arrives afterwards, one input at a time."""
     _stub_pools(monkeypatch, store)
     workers = []
-    monkeypatch.setattr(road_trip_route, "_spawn", workers.append)     # hold the worker back
+    dispatch_route_workers(monkeypatch, workers.append)     # hold the worker back
     c, _ = _app(store)
     rid = _recipe(store, artists=["Tame Impala", "MGMT"])
 
@@ -306,10 +316,10 @@ def test_build_returns_your_half_immediately_then_fills_in_theirs(store, monkeyp
     assert "Adding their tracks" in r.text               # and the page says so, and polls
     assert "/progress" in r.text
 
-    from yt_playlist.library.update_composition import acquire_shutdown as acquire_restart_locks
+    from yt_playlist.composition.update_composition import acquire_shutdown as acquire_restart_locks
     ctx = c.app.state.ctx
     assert acquire_restart_locks(ctx)[0] is None
-    assert "Road Trip build" in ctx.work.active
+    assert "road_trip" in ctx.work.active
 
     workers[0]()                                         # let the background worker run
     assert ctx.work.wait(0)
@@ -318,7 +328,7 @@ def test_build_returns_your_half_immediately_then_fills_in_theirs(store, monkeyp
     done = store.road_trip.get_road_trip_draft(rid)
     assert done["building"] is False and done["pending"] == []
     assert done["stats"]["their_count"] > 0
-    assert "Save to YouTube" in c.get(f"/road_trip/draft/{rid}/progress").text
+    assert "Save playlist" in c.get(f"/road_trip/draft/{rid}/progress").text
 
 
 def test_rebuilding_gives_a_different_playlist(store, monkeypatch):
@@ -334,7 +344,7 @@ def test_rebuilding_gives_a_different_playlist(store, monkeypatch):
     assert len(set(runs)) == 4
 
 
-def test_build_without_an_account_explains_itself(store, monkeypatch):
+def test_build_without_an_account_uses_the_same_library_tracks(store, monkeypatch):
     _stub_pools(monkeypatch, store)
     app = create_app(store, lambda: {}, now_fn=lambda: 1000.0)
     c = TestClient(app, base_url="http://127.0.0.1")
@@ -342,8 +352,10 @@ def test_build_without_an_account_explains_itself(store, monkeypatch):
 
     r = c.post(f"/road_trip/recipes/{rid}/build")
 
-    assert "Connect an account" in r.text
-    assert store.road_trip.get_road_trip_draft(rid) is None
+    assert 'Save playlist' in r.text
+    draft = store.road_trip.get_road_trip_draft(rid)
+    assert draft['picked'] and not draft['building']
+    assert all(track['source'] == 'mine' for track in draft['picked'])
 
 
 def test_build_missing_recipe_404s(store):
@@ -428,7 +440,7 @@ def test_added_genre_is_balanced_before_discovery_and_can_grow_a_full_pool(nativ
     state['revision'] = uuid4().hex
     store.road_trip.save_road_trip_draft(rid, state, 1000)
     held = []
-    monkeypatch.setattr(road_trip_route, "_spawn", held.append)
+    dispatch_route_workers(monkeypatch, held.append)
     monkeypatch.setattr(candidates, "artist_genre", lambda *args: None)
     monkeypatch.setattr(candidates, "_facts", lambda *args: {"popularity": 500, "year": 1995})
     monkeypatch.setattr(candidates, "other_input_songs", lambda *args: ([
@@ -465,7 +477,7 @@ def test_adding_an_artist_automatically_adds_and_balances_its_genre(native_sql_c
     rid = _recipe(store)
     c.post(f"/road_trip/recipes/{rid}/build")
     held = []
-    monkeypatch.setattr(road_trip_route, "_spawn", held.append)
+    dispatch_route_workers(monkeypatch, held.append)
     monkeypatch.setattr(candidates, "artist_genre",
                         lambda store, name: "Alternative Rock" if name == "Weezer" else None)
     data = {"id": str(rid), "name": "Beach Run", "own_pct": "50", "target_minutes": "30",
@@ -593,7 +605,7 @@ def test_library_genre_slider_counts_yours_and_blend_together(store, monkeypatch
     assert client.post(f'/road_trip/recipes/{rid}/build').status_code == 200
 
     for share, expected_notice in [('50', False), ('25', True)]:
-        response = client.post(f'/road_trip/draft/{rid}/tilt/v2', data={
+        response = client.post(f'/road_trip/draft/{rid}/tilt', data={
             'party': 'mine', 'axis': 'genre:Rock', 'share': share})
         assert response.status_code == 200
         draft = store.road_trip.get_road_trip_draft(rid)
@@ -610,11 +622,11 @@ def test_a_slider_past_the_pool_kicks_off_a_search(native_sql_calls, store, monk
     held = []
     c, _ = _app(store)
     rid = _recipe(store)
-    monkeypatch.setattr(road_trip_route, "_spawn", lambda fn: fn())     # build inline
+    dispatch_route_workers(monkeypatch, lambda fn: fn())     # build inline
     c.post(f"/road_trip/recipes/{rid}/build")
     axis = next(a["key"] for a in store.road_trip.get_road_trip_draft(rid)["axes"]["theirs"]
                 if a["kind"] == "genre")
-    monkeypatch.setattr(road_trip_route, "_spawn", held.append)          # hold the widening worker
+    dispatch_route_workers(monkeypatch, held.append)          # hold the widening worker
 
     r = c.post(f"/road_trip/draft/{rid}/tilt", data={"party": "theirs", "axis": axis, "share": "100"})
 
@@ -674,56 +686,47 @@ def test_saving_the_draft_creates_the_generated_playlist(native_sql_calls, store
     assert r.status_code == 200
     recipe = store.road_trip.get_road_trip_recipe(rid)
     assert recipe["last_playlist_id"] is not None
-    assert store.playlists.get_playlist_groups()[recipe["last_playlist_id"]] == GENERATED_GROUP
-    # what was on screen is exactly what was sent, in order
-    assert client.added == [(recipe["last_playlist_id"], picks)]
+    assert client.created == [] and client.added == []
     assert store.road_trip.get_road_trip_draft(rid)["saved_playlist_id"] == recipe["last_playlist_id"]
-    playlist = next(p for p in store.playlists.get_playlists() if p.provider_playlist_id == recipe["last_playlist_id"])
+    playlist = store.playlists.get_playlist(int(recipe['last_playlist_id'].split(':')[1]))
+    assert store.playlists.is_quarantined_playlist(playlist.playlist_scope_id)
     assert f'window.location.assign("/playlist/{playlist.id}")' in r.text
-    assert f'data-generated-playlist="{recipe["last_playlist_id"]}"' in r.text
+    assert f'data-generated-playlist="{playlist.id}"' in r.text
     assert [t['video_id'] for t in store.charts.playlist_tracks_detail(playlist.id)] == picks
-    assert [t['videoId'] for t in client.get_playlist(recipe['last_playlist_id'])['tracks']] == picks
-    assert f'genComplete("road-trip-success", "{recipe["last_playlist_id"]}", false, false, true)' in r.text
+    assert 'genComplete("road-trip-success", false)' in r.text
+    assert f'window.tcPlayPlaylist({playlist.id})' in r.text
 
 
-def test_saving_plays_in_the_connected_youtube_tab_when_ready(store, monkeypatch):
+def test_saving_uses_common_playlist_playback_and_preserves_retry_identity(store, monkeypatch):
     _stub_pools(monkeypatch, store)
     client = FakeClient()
     c, _ = _app(store, client, monkeypatch)
     rid = _recipe(store)
     c.post(f"/road_trip/recipes/{rid}/build")
-    bridge = c.app.state.ctx.bridge = SimpleNamespace(connected=True, begin_playback_intent=lambda: 7)
-    navigated, calls = threading.Event(), []
-
-    def navigate(*args, **kwargs):
-        calls.append((args, kwargs))
-        navigated.set()
-
-    monkeypatch.setattr(playlist_navigation, "navigate_when_ready", navigate)
-    generated = Mock(return_value={'new_ytm': 'PL_NAVIGATE', 'pid': 303, 'added': 2})
-    monkeypatch.setattr(playlist_generated, 'create_generated_playlist', generated)
-    response = c.post(f"/road_trip/draft/{rid}/save")
-    assert response.status_code == 200
-    generated.assert_called_once()
-    assert generated.call_args.args[2] == road_trip_rec.draft_tracks(store.road_trip.get_road_trip_draft(rid))
-    assert navigated.wait(2)
-    ytm = store.road_trip.get_road_trip_recipe(rid)["last_playlist_id"]
-    assert calls == [((client, bridge, ytm, f"https://music.youtube.com/watch?list={ytm}"), {"intent": 7})]
+    revision = store.road_trip.get_road_trip_draft(rid)['revision']
+    response = c.post(f"/road_trip/draft/{rid}/save", data={'draft_revision': revision})
+    assert response.status_code == 200 and "Couldn't save" not in response.text
+    saved = store.road_trip.get_road_trip_recipe(rid)['last_playlist_id']
+    pid = int(saved.split(':')[1])
+    assert f'window.tcPlayPlaylist({pid})' in response.text
+    assert client.created == [] and client.added == []
+    response = c.post(f"/road_trip/draft/{rid}/save", data={'draft_revision': revision})
+    assert response.status_code == 200 and "Couldn't save" not in response.text
+    assert store.road_trip.get_road_trip_recipe(rid)['last_playlist_id'] == saved
+    assert len(store.playlists.get_playlists()) == 1
 
 
-@pytest.mark.parametrize("failure", ["youtube", "account", "missing"])
+@pytest.mark.parametrize("failure", ["save", "missing"])
 def test_save_failures_use_the_standard_feedback_and_leave_no_saved_link(native_sql_calls, store, monkeypatch, failure):
     _stub_pools(monkeypatch, store)
     c, _ = _app(store, monkeypatch=monkeypatch)
     rid = _recipe(store)
     c.post(f"/road_trip/recipes/{rid}/build")
     draft_before = store.road_trip.get_road_trip_draft(rid)
-    if failure == "youtube":
+    if failure == "save":
         def failed(*args, **kwargs):
             raise RuntimeError("private provider details")
-        monkeypatch.setattr(playlist_generated, "create_generated_playlist", failed)
-    elif failure == "account":
-        c.app.state.ctx.client_provider = lambda: {}
+        monkeypatch.setattr(recording_playlists, "save_generated", failed)
     else:
         store.road_trip.delete_road_trip_draft(rid)
 
@@ -734,7 +737,7 @@ def test_save_failures_use_the_standard_feedback_and_leave_no_saved_link(native_
     completion = re.search(r'\bgenComplete\((.*?)\);', response.text, re.S)
     assert completion is not None
     assert json.loads('[' + completion.group(1) + ']') == [
-        'road-trip-failure', None, True, False, False, None, None]
+        'road-trip-failure', False]
     assert "private provider details" not in response.text
     assert "window.location.assign" not in response.text
     assert store.road_trip.get_road_trip_recipe(rid)["last_playlist_id"] is None
@@ -750,12 +753,12 @@ def test_draft_survives_a_reload_and_is_discardable(native_sql_calls, store, mon
     rid = _recipe(store)
     c.post(f"/road_trip/recipes/{rid}/build")
 
-    assert "Save to YouTube" in c.get("/road_trip").text     # reopens with the draft in place
+    assert "Save playlist" in c.get("/road_trip").text
 
     c.request("DELETE", f"/road_trip/draft/{rid}")
 
     assert store.road_trip.get_road_trip_draft(rid) is None
-    assert "Save to YouTube" not in c.get("/road_trip").text
+    assert "Save playlist" not in c.get("/road_trip").text
 
 
 def test_draft_endpoints_recover_when_the_draft_is_gone(store):

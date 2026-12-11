@@ -8,11 +8,9 @@ import json
 from tests.enrichment_support import seed_enrichment
 
 import pytest
-from fastapi.testclient import TestClient
 
 from yt_playlist.rec import recipes
 from yt_playlist.util.matching import identity_key
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import without_metadata_providers
 from tests.playlist_fixture_support import library_catalog
@@ -21,6 +19,7 @@ from tests.store_fixture_support import (
     file_consumer_store as cluster_store, native_sql_calls, without_query_timing,
 )
 from tests.web_consumer_support import install_routes
+from tests.web_support import account_client
 
 
 @pytest.fixture
@@ -49,9 +48,7 @@ def _recipe_tracks(store, rows):
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {iid: FakeClient(catalog=library_catalog(store))}, now_fn=lambda: 1.0)
-    return TestClient(app, base_url="http://127.0.0.1"), iid
+    return account_client(store, FakeClient(catalog=library_catalog(store)))[:2]
 
 
 def _track(store, vid, title, artist, *, genre="", year=""):

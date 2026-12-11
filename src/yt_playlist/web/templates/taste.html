@@ -4,231 +4,28 @@
   <h1>Taste Model</h1>
 </div>
 
-<div x-data="tastePage()" @hashchange.window="readHash()">
-  {{ tt.bar([('overview', 'Overview'), ('groups', 'Music groups'), ('experiment', 'Experiment'), ('profile', 'Taste profile'),
-             ('generated', 'Listening choices'),
-             ('recommendations', 'Recommendations'), ('learning', 'Recent & learning'),
-             ('health', 'Model health'), ('feedback', 'Feedback')]) }}
+<div x-data="tastePage()" @hashchange.window="readHash()" @resize.window="revealCurrentTab()">
+  {{ tt.bar([('overview', 'Overview'), ('groups', 'Music groups'), ('profile', 'Taste profile'),
+             ('vibes', 'Vibes'), ('generated', 'Listening choices'), ('learning', 'Recent & learning'),
+             ('patterns', 'Listening patterns'), ('health', 'Model health'), ('feedback', 'Feedback'),
+             ('settings', 'Settings'), ('experiment', 'Experiment')]) }}
 
-  {% for key, title in [('overview', 'Overview'), ('groups', 'music groups'), ('experiment', 'experiments'), ('profile', 'taste profile'),
-                         ('generated', 'listening choices'), ('recommendations', 'recommendations'),
-                         ('learning', 'recent listening and learning'), ('health', 'model health'),
-                         ('feedback', 'feedback')] %}
+  {% for key, title in [('overview', 'Overview'), ('groups', 'music groups'), ('profile', 'taste profile'),
+                         ('vibes', 'Vibes'), ('generated', 'listening choices'), ('learning', 'recent listening and learning'),
+                         ('patterns', 'listening patterns'), ('health', 'model health'), ('feedback', 'feedback'),
+                         ('settings', 'settings'), ('experiment', 'experiments')] %}
   <div {{ tt.panel(key) }}>
     <div class="taste-panel-content" hx-get="/taste/panels/{{ key }}" hx-trigger="intersect once, taste-retry" hx-swap="innerHTML settle:0ms"
-         hx-on::after-request="if(event.detail.elt === this &amp;&amp; !event.detail.successful) { this.querySelector('[role=status]').textContent = 'Could not load {{ title }}.'; this.querySelector('button').hidden = false; }">
-      <p class="section-note" role="status">Loading {{ title }}…</p>
-      <button type="button" class="btn-ghost btn-sm" hidden onclick="htmx.trigger(this.parentElement, 'taste-retry')">Try again</button>
+         hx-on::after-request="if(event.detail.elt === this &amp;&amp; (event.detail.xhr.status === 0 || event.detail.xhr.status >= 400)) {
+           const loading = this.querySelector(':scope > [data-taste-loading]');
+           const retry = this.querySelector(':scope > [data-taste-retry]');
+           if(loading) loading.hidden = true;
+           if(retry) retry.hidden = false;
+         }">
+      <p class="section-note" role="status" data-taste-loading>Loading {{ title }}…</p>
+      <button type="button" class="btn-ghost btn-sm" data-taste-retry hidden onclick="htmx.trigger(this.parentElement, 'taste-retry')">Try again</button>
     </div>
   </div>
   {% endfor %}
 </div>{# /taste tabs #}
-
-<script>
-function tastePage(){
-  return {
-    tab: 'overview',
-    tabs: ['overview', 'groups', 'experiment', 'profile', 'generated', 'recommendations', 'learning', 'health', 'feedback'],
-    recommendationTab: 'intro',
-    recommendationTabs: ['intro', 'main', 'genres', 'features'],
-    experimentTab: 'starting',
-    experimentTabs: ['starting', 'preview'],
-    init(){ this.readHash(); },
-    readHash(){
-      var [topic, subtopic] = location.hash.slice(1).split('/');
-      if(topic === 'recommendations' && subtopic === 'preview'){
-        this.selectExperiment('preview');
-        return;
-      }
-      if(!this.tabs.includes(topic)) return;
-      if(topic === 'recommendations')
-        this.recommendationTab = this.recommendationTabs.includes(subtopic) ? subtopic : 'intro';
-      if(topic === 'experiment')
-        this.experimentTab = this.experimentTabs.includes(subtopic) ? subtopic : 'starting';
-      this.select(topic, false);
-    },
-    selectRecommendation(topic){
-      if(!this.recommendationTabs.includes(topic)) return;
-      this.recommendationTab = topic;
-      this.select('recommendations');
-    },
-    selectExperiment(topic){
-      if(!this.experimentTabs.includes(topic)) return;
-      this.experimentTab = topic;
-      this.select('experiment');
-    },
-    select(topic, updateHash = true){
-      this.tab = topic;
-      var subtopic = '';
-      if(topic === 'recommendations' && this.recommendationTab !== 'intro') subtopic = this.recommendationTab;
-      if(topic === 'experiment' && this.experimentTab !== 'starting') subtopic = this.experimentTab;
-      if(updateHash) history.replaceState(null, '', '#' + topic + (subtopic ? '/' + subtopic : ''));
-      this.$nextTick(() => {
-        var ids = ['taste-' + topic + '-tab'];
-        if(topic === 'recommendations') ids.push('taste-recommendation-' + this.recommendationTab + '-tab');
-        if(topic === 'experiment') ids.push('taste-experiment-' + this.experimentTab + '-tab');
-        for(var id of ids) revealTasteTab(document.getElementById(id));
-      });
-    }
-  };
-}
-function revealTasteTab(button){
-  var bar = button && button.parentElement;
-  if(!bar) return;
-  var bounds = bar.getBoundingClientRect();
-  var buttonBounds = button.getBoundingClientRect();
-  var left = bounds.left + bar.clientLeft;
-  var right = left + bar.clientWidth;
-  if(buttonBounds.left < left) bar.scrollLeft -= Math.ceil(left - buttonBounds.left);
-  else if(buttonBounds.right > right) bar.scrollLeft += Math.ceil(buttonBounds.right - right);
-}
-function moveTasteTab(event){
-  var vertical = event.currentTarget.getAttribute('aria-orientation') === 'vertical';
-  var previous = vertical ? 'ArrowUp' : 'ArrowLeft';
-  var next = vertical ? 'ArrowDown' : 'ArrowRight';
-  if(![previous, next, 'Home', 'End'].includes(event.key)) return;
-  event.stopPropagation();
-  var tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'));
-  var index = tabs.indexOf(event.target);
-  if(index < 0) return;
-  event.preventDefault();
-  if(event.key === 'Home') index = 0;
-  else if(event.key === 'End') index = tabs.length - 1;
-  else index = (index + (event.key === next ? 1 : -1) + tabs.length) % tabs.length;
-  tabs[index].click();
-  tabs[index].focus();
-}
-function learningDate(timestamp){
-  return new Date(timestamp * 1000).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'});
-}
-function learningRows(rows){
-  return {
-    rows, query: '', filter: 'all', page: 0, size: 6,
-    counts: {all: rows.length, boost: rows.filter(row => row.direction === 'boost').length,
-             reduction: rows.filter(row => row.direction === 'reduction').length,
-             chosen: rows.filter(row => row.direction === 'chosen').length,
-             unchosen: rows.filter(row => row.direction === 'unchosen').length},
-    get filtered(){
-      var term = this.query.trim().toLocaleLowerCase();
-      return this.rows.filter(row => (this.filter === 'all' || row.direction === this.filter) &&
-        row.name.toLocaleLowerCase().includes(term));
-    },
-    get pages(){ return Math.max(1, Math.ceil(this.filtered.length / this.size)); },
-    get visible(){ return this.filtered.slice(this.page * this.size, (this.page + 1) * this.size); },
-    get range(){
-      var count = this.filtered.length;
-      return count ? (this.page * this.size + 1) + '–' + Math.min(count, (this.page + 1) * this.size) + ' of ' + count : '0 results';
-    },
-    selectFirst(){},
-    search(){
-      this.page = 0;
-      this.selectFirst();
-    },
-    setFilter(direction){
-      this.filter = direction;
-      this.search();
-    },
-    move(delta){
-      this.page = Math.max(0, Math.min(this.pages - 1, this.page + delta));
-      this.selectFirst();
-    }
-  };
-}
-function learningCard(rows, kind = 'progress', maximum = 3){
-  rows = rows.map(row => {
-    if(kind === 'choices') return {...row, facet: row.mode_id, name: row.label,
-      direction: row.picked ? 'chosen' : 'unchosen'};
-    if(kind === 'sources') return {...row, facet: row.name, name: row.label,
-      percent: Math.max(0, Math.min(100, row.weight / maximum * 100)),
-      direction: row.weight > 1.005 ? 'boost' : row.weight < .995 ? 'reduction' : 'neutral'};
-    if(kind === 'changes') return {...row, facet: row.id};
-    return row;
-  });
-  var browser = learningRows(rows);
-  Object.defineProperties(browser, {
-    current: {get(){ return this.rows.find(row => row.facet === this.selected) || null; }},
-    emptyTitle: {get(){
-      if(this.query.trim()) return kind === 'progress' ? 'No matching preference' : 'No matching entry';
-      if(kind === 'choices') return this.filter === 'chosen' ? 'No groups chosen yet' : this.filter === 'unchosen' ? 'No unchosen groups' : 'No mix choices yet';
-      if(kind === 'sources') return this.filter === 'boost' ? 'No sources above neutral' : this.filter === 'reduction' ? 'No sources below neutral' : 'No sources yet';
-      if(kind === 'changes') return this.filter === 'boost' ? 'No recorded boost steps' : this.filter === 'reduction' ? 'No recorded reduction steps' : 'No saved changes yet';
-      return this.filter === 'boost' ? 'No boosts building' : this.filter === 'reduction' ? 'No reductions building' : 'No evidence yet';
-    }}
-  });
-  browser.selected = rows.length ? rows[0].facet : null;
-  browser.selectFirst = function(){ this.selected = this.visible.length ? this.visible[0].facet : null; };
-  browser.reading = function(row){
-    if(!row) return '—';
-    if(kind === 'choices') return row.picked.toLocaleString();
-    if(kind === 'sources') return '×' + row.weight.toFixed(2);
-    if(kind === 'changes') return '×' + row.new_weight.toFixed(2);
-    return row.percent + '%';
-  };
-  browser.direction = function(row){
-    if(!row) return this.query.trim() || this.filter !== 'all' ? 'Try another search or filter' :
-      kind === 'progress' ? 'Listening and feedback build evidence here' : kind === 'choices' ? 'Choose a mix on Home to start' : 'Completed learning steps will appear here';
-    if(kind === 'choices') return row.offered ? row.picked + ' selected · ' + row.offered + ' offered' : 'Waiting for an offer before these choices affect mixes';
-    if(kind === 'sources') return row.direction === 'boost' ? 'Favors this source' : row.direction === 'reduction' ? 'Less of this source' : 'Neutral balance';
-    if(kind === 'changes') return row.direction === 'boost' ? 'Boost step' : row.direction === 'reduction' ? 'Reduction step' : 'Neutral step';
-    return row.direction === 'boost' ? 'Evidence toward a boost' : row.direction === 'reduction' ? 'Evidence toward a reduction' : 'No change building';
-  };
-  browser.entryDirection = function(row){
-    if(kind === 'choices') return row.offered + ' offered';
-    if(kind === 'sources') return row.direction === 'boost' ? 'More' : row.direction === 'reduction' ? 'Less' : 'Neutral';
-    return row.direction === 'boost' ? 'Boost' : row.direction === 'reduction' ? 'Reduce' : 'Balanced';
-  };
-  browser.axisName = function(row){ return ({artist: 'Artist', genre: 'Genre', era: 'Era'})[row.axis] || 'Preference'; };
-  browser.updatedDate = function(row){
-    if(row.updated_at == null) return kind === 'sources' ? (row.has_record ? 'Saved date unavailable' : 'No adjustment recorded') : 'Update time unavailable';
-    return (kind === 'changes' ? this.axisName(row) + ' · ' : 'Updated ') + learningDate(row.updated_at);
-  };
-  return browser;
-}
-function updateOut(s){
-  var o = document.getElementById('out-' + s.id);
-  s.style.setProperty('--knob-position', 100 * (+s.value - +s.min) / (+s.max - +s.min) + '%');
-  if(s.dataset.percentage){
-    var text = +(100 * (+s.value - +s.min) / (+s.max - +s.min)).toFixed(2) + '%';
-    if(o) o.textContent = text;
-    s.setAttribute('aria-valuetext', text);
-    return;
-  }
-  if(o) o.textContent = (s.dataset.prefix || '') + (s.dataset.int ? Math.round(s.value) : (+s.value).toFixed(s.dataset.precision || 2));
-}
-function resetKnob(btn){
-  var s = document.getElementById(btn.dataset.target);
-  if(s){ s.value = btn.dataset.default; updateOut(s); }
-}
-document.body.addEventListener('htmx:afterRequest', function(event){
-  var path = event.detail.requestConfig && event.detail.requestConfig.path;
-  if(!['/taste/param', '/taste/weight', '/taste/reset-param'].includes(path)) return;
-  var learning = event.detail.elt && event.detail.elt.closest('#taste-learning-panel');
-  if(event.detail.successful && learning)
-    htmx.ajax('GET', '/taste/panels/learning', {target: '#taste-learning-readings', select: '#taste-learning-readings', swap: 'outerHTML'});
-  var generated = event.detail.elt && event.detail.elt.closest('#taste-generated-panel');
-  var status = document.getElementById(generated ? 'taste-generated-save-status' : learning ? 'taste-learning-save-status' : 'taste-save-status');
-  if(status) status.textContent = event.detail.successful
-    ? (generated ? 'Change saved. This source weight will be used when the candidate pool next refreshes.' : learning ? 'Change saved.' : 'Change saved. Check your picks in Experiment.')
-    : 'This change could not be saved. Reload the page to see your saved settings, then try again.';
-});
-function markWeightSaved(control){
-  var knob = control.closest('.knob');
-  var slider = knob && knob.querySelector('input[type="range"]');
-  var origin = knob && knob.querySelector('.knob-origin');
-  if(slider && origin) origin.textContent = 'Saved ×' + (+slider.value).toFixed(2) + ' · just now';
-}
-// A knob change marks the sample stale (no auto-recompute); refreshing it clears the state.
-document.body.addEventListener('taste-stale', function(){
-  var p = document.getElementById('foryou-sample'); if(p) p.classList.add('stale');
-  var note = p && p.querySelector('.sample-note');
-  if(note) note.textContent = 'Settings changed. Refresh the sample to see their effect.';
-});
-document.body.addEventListener('htmx:afterSwap', function(e){
-  if(e.target && e.target.id === 'sample-body'){
-    var p = document.getElementById('foryou-sample'); if(p) p.classList.remove('stale');
-    var note = p && p.querySelector('.sample-note');
-    if(note) note.textContent = 'Sample updated with your saved settings.';
-  }
-});
-</script>
 {% endblock %}

@@ -30,7 +30,7 @@ import math
 import random
 from dataclasses import dataclass, field
 from copy import deepcopy
-from yt_playlist.core.version_policy import VersionPolicy
+from yt_playlist.util.version_policy import VersionPolicy, VersionSelection, freshness_key
 
 from yt_playlist.rec import road_trip_axes, road_trip_candidates as candidates, road_trip_mix
 from yt_playlist.rec.road_trip_candidates import other_cap, own_candidates
@@ -38,7 +38,7 @@ from yt_playlist.rec.road_trip_axes import canonical_genre
 from yt_playlist.rec.road_trip_artists import artist_item, recipe_inputs, selected_artist
 from yt_playlist.rec.road_trip_mix import _axis_genre, _bucket, _mix_source, _quota_weights
 from yt_playlist.rec.road_trip_neighborhoods import ArtistNeighborhoods
-from yt_playlist.rec.road_trip_ranking import TrackRanking, sample_order
+from yt_playlist.rec.road_trip_ranking import TrackRanking, sample_order, source_id
 from yt_playlist.rec.road_trip_state import (DraftState, MAX_OTHER_POOL, ROW_FIELDS, draft_tracks,
                                           normalize_shape, restat)
 
@@ -55,6 +55,8 @@ class DraftInputs:
     version_policy: VersionPolicy | None = None
     ranking: TrackRanking = field(default_factory=TrackRanking)
     excluded: frozenset[str] = frozenset()
+    version_keys: dict[str, str] = field(default_factory=dict)
+    version_snapshot: VersionPolicy | None = None
 
 
 def _neighborhoods(state: DraftState) -> ArtistNeighborhoods:
@@ -131,7 +133,7 @@ def _pool_targets(recipe):
 
 def _picked_row(candidate):
     row = {key: candidate[key] for key in ROW_FIELDS}
-    for key in ('passenger_similarity', 'artist_ids', 'artist_browse_id', 'input'):
+    for key in ('passenger_similarity', 'artist_ids', 'artist_browse_id', 'input', 'local_id', 'key'):
         if key in candidate:
             row[key] = candidate[key]
     return row
@@ -146,7 +148,7 @@ def repick_values(state: DraftState, inputs: DraftInputs) -> DraftState:
     pool rather than reading it twice. The full collection remains eligible, without network I/O."""
     own = inputs.own
     if inputs.version_policy is not None:
-        state['version_policy'] = deepcopy(inputs.version_policy)
+        state['version_policy'] = deepcopy(inputs.version_snapshot or inputs.version_policy)
     _refresh_genre_families(state, inputs.genre_axes, own)
     _repair_artist_clusters(state)
     for party in ("mine", "theirs"):
@@ -159,7 +161,8 @@ def repick_values(state: DraftState, inputs: DraftInputs) -> DraftState:
         targets=state.get("targets") or {}, banned=[*state["banned"], *sorted(inputs.excluded)],
         previous=state.get("prev") or [],
         building=bool(state.get("building")), genre_families=state['genre_families'],
-        ranking=inputs.ranking, artist_refs=state.get('inputs', {}).get('artist_refs', {})),
+        ranking=inputs.ranking, artist_refs=state.get('inputs', {}).get('artist_refs', {}),
+        version_policy=inputs.version_policy, version_keys=inputs.version_keys),
         random.Random(state["seed"]))
     groups, picked, short = result.groups, result.picked, result.short
     state["blend_available"] = result.blend_available
@@ -168,8 +171,8 @@ def repick_values(state: DraftState, inputs: DraftInputs) -> DraftState:
     # The chosen rows are stored in full, not as ids into a pool: your side isn't kept anywhere, and
     # rendering the playlist (or saving it to YouTube) shouldn't have to reconstruct it.
     state["picked"] = [_picked_row(c) for c in ordered]
-    state["picks"] = [c["video_id"] for c in ordered]
-    state["stats"] = {"short": short}
+    state["picks"] = [source_id(c) for c in ordered]
+    state["stats"] = {"short": short, "version_short": result.version_short}
     state["mix_version"] = 2
     restat(state)
     state["axes"] = {"mine": road_trip_axes.merge(state.get("axes", {}).get("mine"), mine,
@@ -198,29 +201,41 @@ def reroll_values(state: DraftState, index, inputs: DraftInputs) -> DraftState:
     if not (0 <= index < len(rows)):
         return state
     gone = rows[index]
-    state["banned"] = sorted(set(state["banned"]) | {gone["video_id"]})
+    state["banned"] = sorted(set(state["banned"]) | {source_id(gone)})
+    if (inputs.version_policy is not None and freshness_key(state.get('version_policy'))
+            != freshness_key(inputs.version_policy)):
+        return repick_values(state, inputs)
     banned = set(state["banned"]) | inputs.excluded
-    used = {r["video_id"] for r in rows}
+    used = {source_id(r) for r in rows}
     # Replace like with like, so crossing out a track doesn't quietly shift the mine/theirs balance.
     side = "mine" if gone.get("source") == "mine" else "theirs"
-    pool = (inputs.own if side == "mine"
-            else [c for c in state["pool"] if c["source"] != "mine"])
+    known = {**{source_id(row): row['key'] for row in rows if row.get('key')}, **inputs.version_keys}
+    pool = road_trip_mix.unique_candidates(
+        inputs.own + [c for c in state['pool'] if c['source'] != 'mine'], known, banned | used)
+    pool = [c for c in pool if ('mine' if c['source'] == 'mine' else 'theirs') == side]
     if _refresh_genre_families(state, inputs.genre_axes, pool):
         eligible = [inputs.ranking.annotate(candidate) for candidate in inputs.own]
         if side != 'mine':
             _refresh_genre_families(state, inputs.genre_axes, eligible)
-        state['blend_available'] = any(c['video_id'] not in banned and _mix_source(c,state)=='blend'
+        state['blend_available'] = any(source_id(c) not in banned and _mix_source(c,state)=='blend'
                                        for c in eligible)
     # ...and, where a slider is pinned, from the same genre/decade, so one swap can't breach a quota.
     quotas = _quota_weights(state, side)
     eligible = (inputs.ranking.annotate(c) for c in pool
-                if c["video_id"] not in used and c["video_id"] not in banned)
+                if source_id(c) not in used and source_id(c) not in banned)
     cands = [c for c in eligible if _mix_source(c, state) == _mix_source(gone, state)
              and all(_bucket(c, kind, q) == _bucket(gone, kind, q) for kind, q in quotas.items())]
     rng = random.Random(state["seed"] + len(state["banned"]))
     fam = state["familiarity_pct"] / 100.0
     penalized = set(state.get("prev") or [])
-    order = sample_order(cands, rng, fam, penalized, inputs.ranking)
+    def key_for(row):
+        return inputs.version_keys.get(source_id(row), row.get('key'))
+
+    versions = VersionSelection(inputs.version_policy,
+                                existing=(key_for(row) for pos, row in enumerate(rows) if pos != index))
+    order = sample_order([c for c in cands if versions.permits(key_for(c))], rng, fam, penalized, inputs.ranking,
+                         draw_key=(lambda row: versions.draw_key(key_for(row) or '@' + source_id(row)))
+                         if versions.memberships else None, draws={})
     if side == "theirs":
         seeds = state.get("inputs", {})
         artists, refs = seeds.get("artists", []), seeds.get("artist_refs", {})
@@ -231,7 +246,7 @@ def reroll_values(state: DraftState, index, inputs: DraftInputs) -> DraftState:
         rows[index] = _picked_row(order[0])
     else:
         rows.pop(index)                       # nothing left to offer: the slot just goes away
-    state["picks"] = [r["video_id"] for r in rows]
+    state["picks"] = [source_id(r) for r in rows]
     restat(state)
     return state
 
@@ -362,7 +377,7 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
         banned = set(state['banned'])
         own = inputs.own or []
         _refresh_genre_families(state, inputs.genre_axes, own)
-        state['blend_available'] = any(c['video_id'] not in banned
+        state['blend_available'] = any(source_id(c) not in banned
                                        and _mix_source(inputs.ranking.annotate(c), state) == 'blend'
                                        for c in own)
     repaired = _repair_artist_clusters(state)
@@ -378,14 +393,14 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
                             if c["source"] == "theirs" else c)
                            for c in state.get("picked", [])
                            if c["source"] != "theirs" or c["video_id"] in pool]
-        state["picks"] = [c["video_id"] for c in state["picked"]]
+        state["picks"] = [source_id(c) for c in state["picked"]]
         restat(state)
         state["axes"]["theirs"] = road_trip_axes.merge(state["axes"]["theirs"],
                                              [c for c in state["picked"] if c["source"] == "theirs"],
                                              state["pool"])
     if inputs is not None and inputs.excluded:
-        state['picked'] = [row for row in state.get('picked', []) if row['video_id'] not in inputs.excluded]
-        state['picks'] = [row['video_id'] for row in state['picked']]
+        state['picked'] = [row for row in state.get('picked', []) if source_id(row) not in inputs.excluded]
+        state['picks'] = [source_id(row) for row in state['picked']]
     for axis in state["axes"]["theirs"]:
         if axis["kind"] == "genre":
             axis["artists"] = list(_neighborhoods(state).for_genre(axis["name"]))

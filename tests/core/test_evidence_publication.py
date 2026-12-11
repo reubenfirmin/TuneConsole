@@ -1,14 +1,12 @@
 """Deliberate native receipt, interruption, restart and recovery checks."""
 from contextlib import closing, contextmanager
-from pathlib import Path
-import shutil
 import sqlite3
 
 import pytest
 
-from yt_playlist.core import choice_evidence_files, evidence_ledger, fao
+from yt_playlist.core import fao
 from yt_playlist.core.evidence_paths import record_path
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_pinned_preparation_reader_publishes_context_through_the_original_writer(file_backed_store):
@@ -76,33 +74,3 @@ def test_pending_evidence_is_hidden_after_file_and_sql_interruptions_and_reopens
         reopened.conn.close()
 
 
-def test_backup_restores_native_and_installed_evidence_with_their_identities_and_clocks(file_backed_store, tmp_path):
-    store = file_backed_store
-    ledger = store.rec_ledger.evidence()
-    installed = evidence_ledger.EvidenceLedger(ledger.directory, ledger.byte_budget)
-    installed.put('response', 'old', {'id': 'old'})
-    context = {'saved': {'values': [0.7]}}
-    identity = ledger.artifact(context)
-    ledger.put('opportunity', 'menu', {'id': 'menu', 'context': identity})
-    before = {path: fao.read(path).info for path in choice_evidence_files.references(store.conn)}
-    with store.conn.atomic():
-        manifest = choice_evidence_files.export(store.conn, tmp_path / 'backup')
-    shutil.rmtree(ledger.directory)
-    choice_evidence_files.restore(store.conn, manifest)
-    assert ledger.get('response', 'old') == {'id': 'old'}
-    assert ledger.get('artifact', identity) == context
-    assert ledger.get('opportunity', 'menu')['context'] == identity
-    assert set(choice_evidence_files.references(store.conn)) == set(before)
-    for path, age in before.items():
-        restored = fao.read(path).info
-        assert (restored.mtime_ns, restored.ctime_ns) == (age.mtime_ns, age.ctime_ns)
-
-
-def test_backup_rejects_a_missing_selected_native_file(file_backed_store, tmp_path):
-    store = file_backed_store
-    ledger = store.rec_ledger.evidence()
-    ledger.put('response', 'required', {'id': 'required'})
-    ledger._path('response', 'required').unlink()
-    with pytest.raises(FileNotFoundError, match='Missing SQL-owned'):
-        with store.conn.atomic():
-            choice_evidence_files.export(store.conn, tmp_path / 'backup')

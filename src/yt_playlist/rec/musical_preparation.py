@@ -28,7 +28,7 @@ def source_step(store, now, *, batch=32, seconds=2):
             check_stopping()
             if snapshot.publish_ordered(lambda: store.musical_profiles.publish_source(
                     key, pending, ids, payload, profiles.VERSION,
-                    profiles.digest(profile), now, batch)):
+                    profiles.digest(profile), now, batch), validate_inputs=True):
                 return True
     except WorkBudgetExceeded:
         pass
@@ -41,12 +41,6 @@ def source_step(store, now, *, batch=32, seconds=2):
 def load_inputs(reader, rows):
     """The source/override/truncation inputs `recordings` needs, by recording key."""
     return reader.musical_profiles.recording_inputs([row[0] for row in rows])
-
-
-def load_masked_inputs(reader, rows):
-    """The source/override/truncation inputs `masked_recordings` needs, by recording key."""
-    return reader.musical_profiles.recording_inputs([row[0] for row in rows],
-                                                   source_scopes=('artist', 'release'))
 
 
 def recordings(rows, *, inputs):

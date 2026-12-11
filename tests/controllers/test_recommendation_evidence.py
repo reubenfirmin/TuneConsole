@@ -31,27 +31,39 @@ def evidence():
 
 
 def test_membership_duplicates_and_ineligible_songs_cannot_create_a_basket(evidence):
-    evidence.repository.playlist_memberships.return_value = [
-        (1, 'a'), (1, 'a'), (1, 'tainted'), (2, 'b'), (2, 'c'), (2, 'absent')]
+    def memberships(*, excluded=None, included=None):
+        if included is not None:
+            return []
+        return [(1, 'a'), (1, 'a'), (1, 'tainted'), (2, 'b'), (2, 'c'), (2, 'absent')]
+    evidence.repository.playlist_memberships.side_effect = memberships
     evidence.eligibility.generated_only_keys.return_value = {'tainted'}
     evidence.repository.eligible_keys.return_value.add('tainted')
     assert [set(basket) for basket in evidence.rec_baskets()] == [{'b', 'c'}]
-    evidence.repository.playlist_memberships.assert_called_once_with(excluded={4, 8})
+    from unittest.mock import call
+    assert evidence.repository.playlist_memberships.call_args_list == [
+        call(included={8}), call(excluded={4, 8})]
     evidence.repository.eligible_keys.assert_called_once_with(
         maximum_duration=1200, excluded_video_types=('MUSIC_VIDEO_TYPE_UGC',))
 
 
-@pytest.mark.parametrize('method,cap,kwargs', [
-    ('album_memberships', 30, {}), ('album_memberships', 2, {'max_album': 2}),
-    ('artist_memberships', 50, {}), ('session_memberships', 120, {}),
-    ('session_memberships', 2, {'max_session': 2}),
+@pytest.mark.parametrize('method,cap,kwargs,splits', [
+    ('album_memberships', 30, {}, True), ('album_memberships', 2, {'max_album': 2}, True),
+    ('artist_memberships', 50, {}, True), ('session_memberships', 120, {}, False),
+    ('session_memberships', 2, {'max_session': 2}, False),
 ])
-def test_relationship_caps_count_distinct_eligible_recordings(evidence, method, cap, kwargs):
-    keys = [f'key-{index}' for index in range(cap + 1)]
+def test_relationship_caps_count_distinct_eligible_recordings(evidence, method, cap, kwargs, splits):
+    keys = [f'key-{index}' for index in range(cap + 2)]
     evidence.repository.eligible_keys.return_value = set(keys)
     getattr(evidence.repository, method).return_value = [
         *((1, key) for key in keys[:cap]), (1, keys[0]), *((2, key) for key in keys)]
-    assert [set(basket) for basket in evidence.rec_baskets(**kwargs)] == [set(keys[:cap])]
+    baskets = [set(basket) for basket in evidence.rec_baskets(**kwargs)]
+    if splits:
+        # Albums and artists split oversized groups into bounded sub-baskets rather than dropping them.
+        assert baskets[0] == set(keys[:cap])
+        assert len(baskets) >= 2 and all(len(b) <= cap for b in baskets)
+        assert set().union(*baskets[1:]) == set(keys)
+    else:
+        assert baskets == [set(keys[:cap])]
 
 
 def test_content_groups_follow_current_families_and_decades(evidence):

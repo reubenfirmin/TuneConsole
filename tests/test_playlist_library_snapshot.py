@@ -9,11 +9,11 @@ import pytest
 
 from tests.test_saved_album_snapshot import _first_page, _page, _production_client, _renderer
 from tests.test_sync_outcomes import Client
-from yt_playlist.core.album_snapshot import (
+from yt_playlist.integrations.youtube_music_library import (
     LibrarySnapshotError, complete_library_playlists, response_shape,
 )
 from yt_playlist.integrations.youtube_music import for_bridge
-from yt_playlist.library import sync
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 
 
@@ -261,7 +261,7 @@ def test_terminal_diagnostic_distinguishes_empty_tracking_and_hidden_fields():
 
 
 @pytest.mark.parametrize("verified_empty", [False, True, "terminal-continuation"])
-def test_only_verified_empty_library_can_remove_cached_playlists(store, monkeypatch, verified_empty):
+def test_verified_empty_library_retains_local_playlists(store, monkeypatch, verified_empty):
     monkeypatch.setattr(acquisition, "with_retry", lambda fn, **kw: fn())
     iid = store.accounts.upsert_account("Main", None, True)
     sync.sync_all(store, {iid: Client()}, 100)
@@ -280,11 +280,10 @@ def test_only_verified_empty_library_can_remove_cached_playlists(store, monkeypa
     result = sync.sync_identity(store, iid, client, 200,
                                 on_auth_expired=lambda *args: expired.append(args))
     assert not expired
+    assert store.playlists.get_playlists() == before
     if verified_empty:
-        assert not store.playlists.get_playlists()
         assert result["resources"]["playlist_listing"]["status"] == "complete"
     else:
-        assert store.playlists.get_playlists() == before
         assert result["resources"]["playlist_listing"]["status"] == "failed"
 
 

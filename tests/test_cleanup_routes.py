@@ -9,6 +9,27 @@ from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, _track
 from tests.web_support import _client
 from tests.web_consumer_support import install_routes, route_schema, route_store
+
+
+def test_cleanup_distinguishes_unsynced_from_caught_up(route_store, monkeypatch):
+    install_routes(monkeypatch, 'cleanup')
+    store = route_store
+    c = _client(store, lambda: {})
+    new_library = c.get('/cleanup').text
+    assert 'Sync your playlists to check for duplicates and overlaps.' in new_library
+    assert 'id="cleanup-clear-title"' not in new_library
+    assert 'aria-label="Cleanup sections"' not in new_library
+    account = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.upsert_playlist(account, 'PLKEPT', 'Kept playlist', 0, 'h', 1.)
+    assert 'id="empty"' in c.get('/cleanup').text
+    provider_id = store.playlists.get_playlist(playlist).playlist_scope_id
+    assert c.post('/cleanup/ignore', data={'ytm': provider_id, 'category': 'empty'}).status_code == 200
+    reviewed = c.get('/cleanup').text
+    assert '<h2 id="cleanup-clear-title">No cleanup suggestions</h2>' in reviewed
+    assert 'id="empty"' not in reviewed and 'id="overlaps"' not in reviewed
+    assert '<summary>Skipped cleanup suggestions</summary>' in reviewed
+
+
 def test_dupe_detail_renders(store):
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PLA", "A", 1, "h", 1.0)
@@ -17,7 +38,7 @@ def test_dupe_detail_renders(store):
     store.playlists.set_playlist_tracks(a, [t]); store.playlists.set_playlist_tracks(b, [t])
     app = create_app(store, lambda: {}, now_fn=lambda: 1.0)
     c = TestClient(app)
-    r = c.get(f"/dupe/{a}/{b}")
+    r = c.get(f"/merge?ids={a},{b}")
     assert r.status_code == 200
     assert "shared|x" in r.text.lower() or "shared" in r.text.lower()
     assert "Where should the result go" in r.text and "Keep" in r.text
@@ -39,9 +60,9 @@ def test_overlap_suppress_and_unsuppress(store):
     r = c.post("/overlaps/suppress", data={"a": "PLFAV", "b": "PLSML"})
     assert r.status_code == 200 and r.headers.get("hx-refresh") == "true"   # pair -> Hidden, recompute
     # check the section header specifically (other copy may mention "hidden")
-    assert 'Hidden overlaps <span class="count">' in c.get("/cleanup").text
+    assert '<summary>Hidden overlaps</summary>' in c.get("/cleanup").text
     c.post("/overlaps/unsuppress", data={"a": "PLSML", "b": "PLFAV"})
-    assert 'Hidden overlaps <span class="count">' not in c.get("/cleanup").text
+    assert '<summary>Hidden overlaps</summary>' not in c.get("/cleanup").text
 
 
 def test_overlaps_suppress_many(store):
@@ -72,8 +93,8 @@ def test_overlaps_suppress_many_ignores_malformed_input(store, pairs):
     assert store.overlaps.get_suppressed_overlaps() == []
 
 
-def test_inline_dupe_delete_refuses_survivor(store, monkeypatch, tmp_path):
-    # Foot-gun guard: after one copy is gone, deleting the other must be refused (kept copy missing).
+def test_dupe_keep_one_refuses_when_kept_copy_missing(store, monkeypatch, tmp_path):
+    # Foot-gun guard: after one copy is gone, deleting the survivor must be refused (kept copy missing).
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     iid = store.accounts.upsert_account("main", None, True)
     t = store.tracks.upsert_track("v1", "Song", "X", None, 1)
@@ -82,9 +103,9 @@ def test_inline_dupe_delete_refuses_survivor(store, monkeypatch, tmp_path):
     # remote: SURV has the track, GONE no longer exists (deleted) -> cannot serve as the kept copy
     client = FakeClient(tracks={"SURV": [_track("v1", "Song", "X")]})
     c = _client(store, lambda: {iid: client})
-    r = c.post("/dupe/delete", data={"source": survivor, "target": gone})  # delete survivor, "keep" the gone one
-    assert r.status_code == 422 and r.json()["ok"] is False
-    assert 'Refusing to delete' in r.json()['error']
+    r = c.post("/dupe/keep-one", data={"keep": gone})  # keep the gone one -> refuses to delete survivor
+    assert r.status_code == 422
+    assert 'Refusing to delete' in r.text
     assert client.deleted == [] and store.playlists.get_playlist(survivor) is not None  # survivor untouched
 
 
@@ -105,25 +126,6 @@ def test_dupe_keep_one_deletes_whole_cluster(store, monkeypatch, tmp_path):
     remaining = {p.provider_playlist_id for p in store.playlists.get_playlists()}
     assert remaining == {"PLa"}                      # only the kept copy survives
     assert sorted(client.deleted) == ["PLb", "PLc"]
-
-
-def test_inline_dupe_delete_refreshes_cached_cleanup_summary(store, monkeypatch, tmp_path):
-    # /dupe/delete returns JSON without a page reload, so it must refresh the cached cleanup
-    # summary itself or the home card keeps showing the deleted playlist as pending (issue #73).
-    monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    iid = store.accounts.upsert_account("main", None, True)
-    t = [store.tracks.upsert_track(f"v{i}", f"S{i}", "X", None, 1) for i in range(4)]
-    tr = [_track(f"v{i}", f"S{i}", "X") for i in range(4)]
-    keep = store.playlists.upsert_playlist(iid, "KEEP", "Storm", 4, "h", 1.0); store.playlists.set_playlist_tracks(keep, t)
-    dele = store.playlists.upsert_playlist(iid, "DEL", "Storm", 4, "h", 1.0); store.playlists.set_playlist_tracks(dele, t)
-    actions.refresh_cleanup(store, 1.0)
-    assert store.rec_proposals.get_proposals(CLEANUP_SURFACE)["count"] == 2
-    client = FakeClient(tracks={"KEEP": tr, "DEL": tr})
-    c = _client(store, lambda: {iid: client})
-    r = c.post("/dupe/delete", data={"source": dele, "target": keep})
-    assert r.status_code == 200 and r.json()["ok"] is True
-    assert store.rec_proposals.get_proposals(CLEANUP_SURFACE)["count"] == 0      # survivor is no longer a dupe
-    assert client.deleted == ["DEL"] and store.playlists.get_playlist(dele) is None
 
 
 def test_delete_empty_refreshes_cached_cleanup_summary(store, monkeypatch, tmp_path):
@@ -171,7 +173,9 @@ def test_delete_empty_failed_read_keeps_row_and_cleanup_summary(store, monkeypat
     c = _client(store, lambda: {iid: client})
     r = c.post("/playlist/delete-empty", data={"playlist": empty})
     assert r.status_code == 503 and r.headers["hx-reswap"] == "none" and r.content == b''
-    assert str(failure) in caplog.text
+    diagnostic = ('YouTube Music response could not be read'
+                  if isinstance(failure, KeyError) else str(failure))
+    assert diagnostic in caplog.text
     assert client.deleted == [] and store.playlists.get_playlist(empty) is not None
     assert store.rec_proposals.get_proposals(CLEANUP_SURFACE) == summary
     assert store.actions.get_actions() == []
@@ -188,19 +192,18 @@ def test_overlap_ignore_excludes_playlist(route_store, monkeypatch):
     t1 = store.tracks.upsert_track("v1", "S1", "X", None, 1); t2 = store.tracks.upsert_track("v2", "S2", "X", None, 1)
     store.playlists.set_playlist_tracks(fav, [t1, t2]); store.playlists.set_playlist_tracks(a, [t1]); store.playlists.set_playlist_tracks(b, [t2])
     c = _client(store, lambda: {iid: FakeClient()})
-    assert "Big Mixtape" in c.get("/cleanup").text                       # overlaps present
+    assert 'data-section="overlaps"' in c.get("/cleanup").text
     r = c.post("/overlaps/ignore", data={"ytm": "PLFAV"})
     assert r.status_code == 200 and r.headers.get("hx-refresh") == "true"
     body = c.get("/cleanup").text
-    # overlaps card spans from its header to the next section header
-    overlaps_card = body.split('id="overlaps"')[1].split('<h2 class="section')[0]
-    assert "Big Mixtape" not in overlaps_card                     # gone from overlaps table
+    assert 'data-section="overlaps"' not in body
     assert "Playlists excluded from overlap checks" in body
     c.post("/overlaps/unignore", data={"ytm": "PLFAV"}, follow_redirects=False)
-    assert "Big Mixtape" in c.get("/cleanup").text                       # back
+    assert 'data-section="overlaps"' in c.get("/cleanup").text
 
 def test_system_playlist_excluded_from_overlaps(store):
-    from yt_playlist.library.analysis import find_overlaps, prepare_cleanup
+    from yt_playlist.controllers.cleanup import prepare_cleanup
+    from yt_playlist.library.cleanup_analysis import find_overlaps
     iid = store.accounts.upsert_account("main", None, True)
     lm = store.playlists.upsert_playlist(iid, "LM", "Liked Music", 2, "h", 1.0)   # system
     a = store.playlists.upsert_playlist(iid, "PLa", "A", 1, "h", 1.0)
@@ -218,7 +221,7 @@ def test_undo_via_dupe_delete(store, monkeypatch, tmp_path):
     client = FakeClient(tracks={"KEEP": [_track("v1", "Song", "X")], "DEL": [_track("v1", "Song", "X")]},
                         catalog={"v1": _track("v1", "Song", "X")})
     c = _client(store, lambda: {iid: client})
-    assert c.post("/dupe/delete", data={"source": dele, "target": keep}).json()["ok"] is True
+    assert c.post("/dupe/keep-one", data={"keep": keep}).status_code == 200
     aid = store.actions.get_actions()[0].id
     assert "/undo/" in c.get("/actions").text                       # undo offered for the executed delete
     r = c.post(f"/undo/{aid}", follow_redirects=False)

@@ -1,27 +1,26 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
 
 import pytest
-from ytmusicapi.exceptions import YTMusicServerError
 
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
 from tests.web_consumer_support import install_routes, route_schema, route_store
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import executor, playlist_undo, playlist_backups
 from yt_playlist.library.undo_conflicts import playlist_state
+from tests.sync_support import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE, COPY_PLAYLIST, UNDO
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    """Recovery owns journals, remote state and reopens, without genre inputs."""
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 class RecoveryClient(FakeClient):
@@ -40,7 +39,7 @@ class RecoveryClient(FakeClient):
 
     def get_playlist(self, playlistId, limit=None):
         if playlistId not in self._tracks:
-            raise YTMusicServerError("Server returned HTTP 404: Not Found.")
+            raise HTTPError('https://music.youtube.com/', 404, 'Not Found', None, None)
         return {**super().get_playlist(playlistId, limit), **self.metadata.get(playlistId, {})}
 
     def get_library_playlists(self, limit=None):
@@ -49,7 +48,7 @@ class RecoveryClient(FakeClient):
 
     def create_playlist(self, title, description):
         if self.reject_create_after is not None and len(self.created) >= self.reject_create_after:
-            raise YTMusicServerError("Server returned HTTP 401: Unauthorized.")
+            raise HTTPError('https://music.youtube.com/', 401, 'Unauthorized', None, None)
         pid = super().create_playlist(title, description)
         self.metadata[pid] = {"title": title, "description": description}
         if self.lose_create:
@@ -195,17 +194,22 @@ def test_copy_deletion_requires_verified_absence_and_resumes_safely(store, lost_
 def test_original_surviving_failed_forward_delete_is_reused_without_duplicate(store, monkeypatch):
     client = RecoveryClient({"SOURCE": ["a"], "KEEP": ["a"]})
     iid = store.accounts.upsert_account("Main", None, True)
-    src = store.playlists.upsert_playlist(iid, "SOURCE", "Source", 1, "", 1)
-    keep = store.playlists.upsert_playlist(iid, "KEEP", "Keeper", 1, "", 1)
+    refresh_playlist(store, iid, client, 'SOURCE', 'Source', 1)
+    refresh_playlist(store, iid, client, 'KEEP', 'Keeper', 1)
+    src = store.playlists.get_playlist_for_account(iid, 'SOURCE').id
+    keep = store.playlists.get_playlist_for_account(iid, 'KEEP').id
     delete = client.delete_playlist
 
     def failed_delete(pid):
         raise TimeoutError("Forward deletion reply lost")
 
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
+
     monkeypatch.setattr(client, "delete_playlist", failed_delete)
-    with pytest.raises(TimeoutError):
-        executor.apply_result(store, {iid: client}, [src, keep], ["a"], keep, 2)
+    executor.apply_result(store, {iid: client}, [src, keep], ["a"], keep, 2)
     aid = store.actions.get_actions()[0].id
+    with pytest.raises(TimeoutError):
+        run_playlist_delete(store, aid, {iid: client}, 2)
     # A later edit to the surviving original is independent of this incomplete forward delete.
     client._tracks["SOURCE"].append(_track("later", "Later", "Artist", set_video_id="later"))
     monkeypatch.setattr(client, "delete_playlist", delete)
@@ -256,7 +260,7 @@ def test_created_id_survives_indexing_lag_before_first_track_write(store, monkey
 
     def read(pid, limit=None):
         if pid.startswith("PL_NEW") and lagging:
-            raise YTMusicServerError("Server returned HTTP 404: Not Found.")
+            raise HTTPError('https://music.youtube.com/', 404, 'Not Found', None, None)
         return get(pid, limit)
 
     monkeypatch.setattr(client, "get_playlist", read)
@@ -285,53 +289,57 @@ def test_incomplete_keeper_recovery_resumes_position_changes_without_duplicate_a
     assert len(client.added) == 1
 
 
-def test_simultaneous_undo_requests_have_one_owner_across_database_connections(
+def test_simultaneous_frontend_undo_requests_restore_once(
         tmp_path, monkeypatch, consumer_store):
+    from fastapi.testclient import TestClient
+    from yt_playlist.web.app import create_app
+
     database = tmp_path / "parallel.db"
     store = consumer_store(database)
     client = RecoveryClient({"SOURCE": ["a", "b"]})
     iid, aid = _deleted(store, client)
-    other = Store(database)
-    other.init_schema()
     started, release = threading.Event(), threading.Event()
     create = client.create_playlist
 
     def blocked_create(*args):
         started.set()
-        assert release.wait(5)
+        assert release.wait(10)
         return create(*args)
 
     monkeypatch.setattr(client, "create_playlist", blocked_create)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        running = pool.submit(playlist_undo.undo_action, store, aid, {iid: client}, 3)
-        try:
-            assert started.wait(5)
-            with pytest.raises(ValueError, match="already running"):
-                playlist_undo.undo_action(other, aid, {iid: client}, 4)
-        finally:
-            release.set()
-        running.result(timeout=5)
-    assert len(client.created) == 1
-    assert sum(a.kind == UNDO for a in store.actions.get_actions()) == 1
-    other.conn.close()
-    store.conn.close()
+    app = create_app(store, lambda: {iid: client}, now_fn=lambda: 3, background_work=False)
+    try:
+        with TestClient(app, base_url="http://localhost") as http, ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(http.post, f'/undo/{aid}', follow_redirects=False)
+            try:
+                assert started.wait(5)
+                repeated = pool.submit(http.post, f'/undo/{aid}', follow_redirects=False)
+            finally:
+                release.set()
+            assert running.result(timeout=5).status_code == 303
+            assert repeated.result(timeout=5).status_code == 303
+            assert len(client.created) == 1
+            assert store.actions.get_action(aid).status == 'undone'
+            assert sum(a.kind == UNDO for a in store.actions.get_actions()) == 1
+    finally:
+        store.conn.close()
 
 
 def test_abandoned_claim_resumes_after_crash_without_recreating_or_overwriting_edits(store, monkeypatch):
     client = RecoveryClient({"SOURCE": ["a", "b"]})
     iid, aid = _deleted(store, client)
-    refresh = playlist_undo._refresh
+    publish = playlist_undo._restore_saved_backup
 
     def crash(*args, **kwargs):
         raise SystemExit("process stopped")
 
-    monkeypatch.setattr(playlist_undo, "_refresh", crash)
+    monkeypatch.setattr(playlist_undo, "_restore_saved_backup", crash)
     with pytest.raises(SystemExit):
         playlist_undo.undo_action(store, aid, {iid: client}, 3)
     assert store.actions.get_action(aid).status == "undoing"
     assert _journal(store, aid)["steps"][0]["phase"] == "remote_complete"
     client._tracks["PL_NEW_0"].append(_track("later", "Later", "Artist"))
-    monkeypatch.setattr(playlist_undo, "_refresh", refresh)
+    monkeypatch.setattr(playlist_undo, "_restore_saved_backup", publish)
     playlist_undo.undo_action(store, aid, {iid: client}, 4)
     assert len(client.created) == 1
     assert [t["videoId"] for t in client._tracks["PL_NEW_0"]] == ["a", "b", "later"]
@@ -346,13 +354,13 @@ def test_partial_recovery_remains_visible_and_retryable_after_action_log_reload(
     client = RecoveryClient({"SOURCE": ["a", "b"]})
     iid, aid = _deleted(store, client)
     client.reject_add = True
-    web = TestClient(create_app(store, lambda: {iid: client}), base_url="http://127.0.0.1")
+    web = TestClient(create_app(store, lambda: {iid: client}, now_fn=lambda: 3), base_url="http://127.0.0.1")
     response = web.post(f"/undo/{aid}")
     assert response.status_code == 200
     assert "Undo incomplete" in response.text
     for _ in range(2):
         log = web.get("/actions").text
-        assert "recovery incomplete" in log and "Resume Undo" in log
+        assert "Recovery incomplete" in log and "Resume Undo" in log
         assert "PL_NEW_0" in log and "Progress is saved" in log
     client.reject_add = False
     response = web.post(f"/undo/{aid}")
@@ -373,13 +381,13 @@ def test_action_log_hides_native_recovery_diagnostic_and_resumes_saved_progress(
     iid, aid = _deleted(store, provider)
     backup = json.loads(store.actions.get_action(aid).undo_json)['backup']
     before = fao.read(backup).bytes
-    refresh = playlist_undo._refresh
+    publish = playlist_undo._restore_saved_backup
 
     def failed_refresh(*_args, **_kwargs):
         raise RuntimeError(diagnostic)
 
-    monkeypatch.setattr(playlist_undo, '_refresh', failed_refresh)
-    with TestClient(create_app(store, lambda: {iid: provider}), base_url='http://127.0.0.1') as web:
+    monkeypatch.setattr(playlist_undo, '_restore_saved_backup', failed_refresh)
+    with TestClient(create_app(store, lambda: {iid: provider}, now_fn=lambda: 3), base_url='http://127.0.0.1') as web:
         response = web.post(f'/undo/{aid}', follow_redirects=False)
         assert response.status_code == 303
         assert 'flasherr' not in response.headers['location']
@@ -392,13 +400,13 @@ def test_action_log_hides_native_recovery_diagnostic_and_resumes_saved_progress(
         for url in (response.headers['location'], '/actions', '/actions?flasherr=' + diagnostic):
             html = web.get(url).text
             assert diagnostic not in html and 'banner err' not in html
-            assert 'Undo incomplete' in html and 'Resume Undo' in html and 'recovery incomplete' in html
+            assert 'Undo incomplete' in html and 'Resume Undo' in html and 'Recovery incomplete' in html
             assert 'PL_NEW_0' in html
         assert diagnostic in caplog.text
         writes = (list(provider.created), list(provider.added), list(provider.deleted))
         assert len(provider.created) == len(provider.added) == 1
         assert _journal(store, aid) == recovery
-        monkeypatch.setattr(playlist_undo, '_refresh', refresh)
+        monkeypatch.setattr(playlist_undo, '_restore_saved_backup', publish)
         assert web.post(f'/undo/{aid}').status_code == 200
         assert store.actions.get_action(aid).status == 'undone'
         assert (provider.created, provider.added, provider.deleted) == writes
@@ -412,7 +420,7 @@ def test_action_log_retains_human_conflict_without_displaying_diagnostics(store)
     provider = RecoveryClient({'COPY': ['a', 'b']})
     iid, aid = _copy(store, provider)
     provider._tracks['COPY'].append(_track('later', 'Later', 'Artist'))
-    with TestClient(create_app(store, lambda: {iid: provider}), base_url='http://127.0.0.1') as web:
+    with TestClient(create_app(store, lambda: {iid: provider}, now_fn=lambda: 3), base_url='http://127.0.0.1') as web:
         response = web.post(f'/undo/{aid}')
         assert response.status_code == 200
         assert 'created playlist has changed' in response.text

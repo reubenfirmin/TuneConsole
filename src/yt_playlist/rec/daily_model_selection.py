@@ -14,9 +14,9 @@ import numpy as np
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_stopping
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core import embeddings
-from yt_playlist.core.model_state import RecordingModelUpdate
-from yt_playlist.rec import embedding_training as training, model_refresh, model_setup, progressive
+from yt_playlist.repos import embeddings
+from yt_playlist.repos.model_state import RecordingModelUpdate
+from yt_playlist.rec import embedding_training as training, model_calculations as model_refresh, model_setup, progressive
 from yt_playlist.rec.vector_math import rank_by_context
 from yt_playlist.core.rec_model_policy import VectorChanges
 
@@ -155,11 +155,9 @@ def _finish(store, run, now, *, status, reason):
 def _publish_fit(store, snapshot, run, now):
     reader = snapshot.store
     selected = run['selected']
-    # This reader also checks the historical evidence again; corrected imports
-    # must invalidate the saved comparison before a model can be published.
+    cooc_weighting = reader.settings.get_setting('rec_cooc_weighting') == '1'
     baskets = training.canonical_baskets(reader.rec_evidence.rec_baskets())
-    weights = (training.cooc_weights(reader.rec_query.play_counts())
-               if reader.settings.get_setting('rec_cooc_weighting') == '1' else None)
+    weights = training.cooc_weights(reader.rec_query.play_counts()) if cooc_weighting else None
     previous_rows = dict(reader.rec_model.get_rec_vectors())
     previous_basis = reader.rec_model.collaborative_basis()
     snapshot.release_reader()
@@ -185,14 +183,25 @@ def _publish_fit(store, snapshot, run, now):
                   else 'No alternative showed a supported improvement. The current setup was retrained.')
     encoded = json.dumps(result)
     def publish():
+        # Check concrete user-intent, configuration and serving-model guards under the writer lock
+        # so ordinary listening or metadata arrivals do not discard a completed comparison fit.
+        if store.settings.get_setting('rec_selection_paused') == '1':
+            raise ValueError('Automatic selection was paused before publication')
+        if store.model_selection.restore_pending():
+            raise ValueError('A model restore was requested before publication')
+        if model_setup.current_setup(store) != run['previous']:
+            raise ValueError('The serving setup changed before publication')
+        if (store.settings.get_setting('rec_cooc_weighting') == '1') != cooc_weighting:
+            raise ValueError('Model weighting changed before publication')
+        if store.rec_model.collaborative_basis() != previous_basis:
+            raise ValueError('The serving model changed before publication')
         store.model_selection.publish_selection(run['id'], encoded, rows if applied else None, selected)
         if not applied:
             store.rec_model.publish_training_generation(changes)
         store.rec_model.publish_model_state(recording=RecordingModelUpdate(fit_fingerprint=fit_inputs))
-        store.model_selection.retire_model_display()
         store.model_selection.schedule_daily(run['ran_at'] + DAY, now)
     if not snapshot.publish_ordered(publish):
-        raise ValueError('Model inputs changed before publication; the serving model was kept')
+        raise ValueError('Database state changed before publication; the serving model was kept')
     return result
 
 
@@ -291,7 +300,6 @@ def maintain(store, now, *, checkpoint=None):
     except (ValueError, np.linalg.LinAlgError, model_refresh.MemoryBudgetExceeded) as exc:
         durable = store.model_selection.selection_run(run['id'])
         if durable and durable.get('phase') == 'complete':
-            store.model_selection.retire_model_display()
             store.model_selection.schedule_daily(durable['ran_at'] + DAY, now)
             return durable
         run['selected'] = run['previous']

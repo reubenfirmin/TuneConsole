@@ -1,30 +1,14 @@
 """Cross-process claims shared by forward playlist writes and recovery workflows."""
 import os
-import json
 from contextlib import contextmanager
 
 from yt_playlist.core import paths
+from yt_playlist.core.domain_lock import domain_claim
 
 
 @contextmanager
 def claim_action(store, action_id, *, operation="Undo"):
     with _claim(store, action_id, f"{operation} is already running for this action. Reload the Action Log."):
-        yield
-
-
-@contextmanager
-def claim_playlist_deletion(store, playlist):
-    """Admit one deletion owner before reading intent or taking a backup."""
-    with claim_deletion_target(store, playlist.account_id, playlist.provider_playlist_id):
-        if store.playlists.get_playlist(playlist.id) is None:
-            raise ValueError("playlist no longer exists")
-        yield
-
-
-@contextmanager
-def claim_deletion_target(store, account_id, remote_id):
-    key = json.dumps(["playlist-deletion", account_id, remote_id])
-    with _claim(store, key, "Deletion is already running for this playlist. Reload the Action Log."):
         yield
 
 
@@ -51,4 +35,5 @@ def _claim(store, key, message):
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError(message) from exc
-        yield
+        with domain_claim('playlist action admission'):
+            yield

@@ -19,25 +19,25 @@ def _serialized(operation):
 
 
 class Cursor(sqlite3.Cursor):
-    @_serialized
     def _run(self, target, *args):
-        try:
-            return target(*args)
-        except StopIteration:
-            raise
-        except BaseException:
-            # Connection.execute() owns its implicit cursor. Retire its SQLite
-            # statement here, before an exception traceback can retain it for
-            # collection on another thread using this shared connection.
-            # Explicit cursors remain reusable after an unsuccessful operation.
-            if getattr(self, '_implicit', False):
-                try:
-                    self.close()
-                except sqlite3.Error:
-                    # A closed connection has already retired its statements.
-                    # Preserve the original operation's failure.
-                    pass
-            raise
+        with self.connection._sqlite_lock:
+            try:
+                return target(*args)
+            except StopIteration:
+                raise
+            except BaseException:
+                # Connection.execute() owns its implicit cursor. Retire its SQLite
+                # statement here, before an exception traceback can retain it for
+                # collection on another thread using this shared connection.
+                # Explicit cursors remain reusable after an unsuccessful operation.
+                if getattr(self, '_implicit', False):
+                    try:
+                        sqlite3.Cursor.close(self)
+                    except sqlite3.Error:
+                        # A closed connection has already retired its statements.
+                        # Preserve the original operation's failure.
+                        pass
+                raise
 
     def execute(self, sql, parameters=()):
         return self._run(super().execute, sql, parameters)
@@ -60,7 +60,9 @@ class Cursor(sqlite3.Cursor):
     def __next__(self):
         return self._run(super().__next__)
 
-    close = _serialized(sqlite3.Cursor.close)
+    def close(self):
+        with self.connection._sqlite_lock:
+            return sqlite3.Cursor.close(self)
 
 
 class Connection(sqlite3.Connection):
@@ -116,7 +118,12 @@ class Connection(sqlite3.Connection):
             for connection in connections:
                 if isinstance(connection, Connection):
                     locks.enter_context(connection._sqlite_lock)
-            return super().backup(target, **kwargs)
+            result = super().backup(target, **kwargs)
+            if hasattr(target, 'bump_write_epoch'):
+                target.bump_write_epoch()
+            elif hasattr(target, '_write_epoch'):
+                target._write_epoch += 1
+            return result
 
     @_serialized
     def close(self):

@@ -3,7 +3,6 @@ import base64
 import binascii
 from copy import deepcopy
 import json
-import threading
 import zlib
 
 from yt_playlist.core import bounded_json
@@ -12,9 +11,6 @@ from yt_playlist.core.activity import check_cancellable_work
 MARKER = '__yt_playlist_cache__'
 LEGACY_FORMAT = 'zlib-json-v1'
 FORMAT = 'zlib-json-v2'
-HOME_MENUS = 'home-menus-v1'
-HOME_MENU_SCHEMA = 2
-HOME_PART_CHARS = 256 * 1024
 MIN_BYTES = 64 * 1024
 
 
@@ -157,20 +153,10 @@ def _check_profile_expansion(value, profiles, limit, original_profiles=None, pre
     visit(value)
 
 
-def _profiles(encoded):
-    profiles = bounded_json.loads(unpack(encoded))
-    if not isinstance(profiles, list) or any(not isinstance(item, str) for item in profiles):
-        raise ValueError('Invalid compressed recommendation cache profiles')
-    return profiles
-
-
-def encode(value, *, group_pools=False, references=(), shared_profiles=True):
+def encode(value, *, group_pools=False):
     encoded = json.dumps(value, separators=(',', ':'))
     if len(encoded) < MIN_BYTES:
         return encoded
-    if not shared_profiles:
-        compact = json.dumps({MARKER: LEGACY_FORMAT, 'json': _pack(encoded)}, separators=(',', ':'))
-        return compact if len(compact.encode()) < len(encoded.encode()) else encoded
     profiles, positions = [], {}
     body = _share_profiles(value, profiles, positions)
     envelope = {MARKER: FORMAT}
@@ -181,9 +167,6 @@ def encode(value, *, group_pools=False, references=(), shared_profiles=True):
         envelope['groups'] = _pack(json.dumps(pools, separators=(',', ':')))
     envelope['json'] = _pack(json.dumps(body, separators=(',', ':')))
     envelope['profiles'] = _pack(json.dumps(profiles, separators=(',', ':')))
-    # Retention can inspect these without inflating a large body under its
-    # write transaction. Keep the existing pool_policy reference convention.
-    envelope['policies'] = [{'pool_policy': version} for version in sorted(set(references))]
     compact = json.dumps(envelope, separators=(',', ':'))
     return compact if len(compact.encode()) < len(encoded.encode()) else encoded
 
@@ -191,50 +174,6 @@ def encode(value, *, group_pools=False, references=(), shared_profiles=True):
 def _select(value, keys):
     return {key: item for key, item in value.items() if key in keys} if (
         keys is not None and isinstance(value, dict)) else value
-
-
-def encode_home_menus(menus, index):
-    """Put selection fields first, followed by individually compressed menus."""
-    sections = [json.dumps(_pack(json.dumps(menu, separators=(',', ':')))) +
-                (',\n' if position + 1 < len(menus) else ']}')
-                for position, menu in enumerate(menus)]
-    parts = [(len(section) + HOME_PART_CHARS - 1) // HOME_PART_CHARS for section in sections]
-    header = json.dumps({MARKER: HOME_MENUS, 'index': _pack(json.dumps(index, separators=(',', ':'))),
-                         'parts': parts}, separators=(',', ':'))
-    return header[:-1] + ',"menus":[\n' + ''.join(sections)
-
-
-def home_menu_parts(raw):
-    header, *sections = raw.splitlines(keepends=True)
-    if not sections or not header.endswith(',"menus":[\n') or len(header) > HOME_PART_CHARS:
-        raise ValueError('Invalid Home menu index')
-    return (header, *(section[start:start + HOME_PART_CHARS] for section in sections
-                      for start in range(0, len(section), HOME_PART_CHARS)))
-
-
-def home_menu_index(header, *, max_bytes):
-    if not header.endswith(',"menus":[\n'):
-        raise ValueError('Invalid Home menu index')
-    envelope = json.loads(header.removesuffix(',"menus":[\n') + '}')
-    if envelope.get(MARKER) != HOME_MENUS:
-        raise ValueError('Invalid Home menu encoding')
-    return _home_index(envelope, lambda value: unpack(value, max_bytes=max_bytes))
-
-
-def _home_index(envelope, expand):
-    index = bounded_json.loads(expand(envelope.get('index')))
-    parts = envelope.get('parts')
-    if (not isinstance(index, dict) or not isinstance(index.get('menus'), list) or not isinstance(parts, list)
-            or not 0 < len(parts) == len(index['menus']) <= 12
-            or any(type(count) is not int or count <= 0 for count in parts)):
-        raise ValueError('Invalid Home menu sections')
-    return index, parts
-
-
-def decode_home_menu(parts, *, max_bytes):
-    section = ''.join(parts)
-    packed = json.loads(section.removesuffix(',\n').removesuffix(']}'))
-    return bounded_json.loads(unpack(packed, max_bytes=max_bytes))
 
 
 def _read(encoded, keys, *, max_bytes=None):
@@ -248,16 +187,8 @@ def _read(encoded, keys, *, max_bytes=None):
         if remaining is not None:
             remaining -= len(raw.encode())
         return raw
-    envelope_keys = {MARKER, 'json', 'groups', 'profiles', 'index', 'parts'}
+    envelope_keys = {MARKER, 'json', 'groups', 'profiles'}
     value = bounded_json.loads(encoded, keys=keys | envelope_keys if keys is not None else None)
-    if isinstance(value, dict) and value.get(MARKER) == HOME_MENUS:
-        index, sections = _home_index(value, expand)
-        if keys is None or 'menus' in keys:
-            menus = value.get('menus')
-            if not isinstance(menus, list) or len(menus) != len(sections):
-                raise ValueError('Incomplete Home menu sections')
-            index['menus'] = [bounded_json.loads(expand(menu)) for menu in menus]
-        return index, None
     if isinstance(value, dict) and value.get(MARKER) == LEGACY_FORMAT:
         return bounded_json.loads(expand(value.get('json')), keys=keys), None
     if isinstance(value, dict) and value.get(MARKER) == FORMAT:
@@ -339,56 +270,3 @@ def decode(encoded, *, keys=None, project=None, profile_fields=None, preserve_pr
     return _finish(value, profiles, keys, project, max_bytes=max_bytes)
 
 
-class DecodeCache:
-    """Share one exact payload's parsing, with independently mutable results.
-
-    Projections must only read their input. They run outside the parsing lock;
-    the selected result alone is copied/restored, rather than all stored pools.
-    """
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._key = None
-        self._value = None
-        self._projections = {}
-
-    def decode(self, encoded, *, keys=None, project=None, cache_projection=False):
-        keys = frozenset(keys) if keys is not None else None
-        key = encoded, keys
-        # Do not hold a serving/database lock while waiting for another decoder.
-        # A stopped constructor must remain cancellable even on a shared miss.
-        while not self._lock.acquire(timeout=.05):
-            check_cancellable_work()
-        try:
-            check_cancellable_work()
-            if self._key != key:
-                value = _read(encoded, keys)
-                self._key, self._value = key, value
-                self._projections.clear()
-            value, profiles = self._value
-            if cache_projection:
-                # Only opt in for stable, pure projections. Bound their count
-                # as well as the single encoded document retained above.
-                if project not in self._projections:
-                    projected = _finish(value, profiles, keys, project)
-                    if len(self._projections) >= 2:
-                        self._projections.clear()
-                    self._projections[project] = projected
-                projected = self._projections[project]
-        finally:
-            self._lock.release()
-        if cache_projection:
-            return deepcopy(projected)
-        return _finish(value, profiles, keys, project, detach=True)
-
-
-def decode_groups(encoded, cache_format, profiles=None):
-    if cache_format == LEGACY_FORMAT:
-        return unpack(encoded)
-    if cache_format == FORMAT:
-        groups = _restore_profiles(bounded_json.loads(unpack(encoded)), _profiles(profiles))
-        if not isinstance(groups, dict):
-            raise ValueError('Invalid compressed recommendation cache groups')
-        return json.dumps({'all': groups.get('all', {}), '_meta': groups.get('_meta', {})},
-                          separators=(',', ':'))
-    return encoded

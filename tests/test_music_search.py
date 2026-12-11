@@ -1,7 +1,11 @@
 """Native song saves retain ownership, account scope and uncertain-write safety."""
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import pytest
+from anyio import fail_after
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
@@ -15,10 +19,9 @@ from yt_playlist.web.app import create_app
 pytestmark = pytest.mark.usefixtures('without_metadata_providers', 'without_query_timing')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema((), snapshot_guards=False) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema_unguarded):
+    return _pristine_empty_schema_unguarded
 
 
 @pytest.fixture(autouse=True)
@@ -212,6 +215,101 @@ def test_confirmed_remote_entity_recovers_a_failed_local_publication_without_ano
 
 def app_for(store, clients):
     return create_app(store, lambda: clients, now_fn=lambda: 1000., background_work=False)
+
+
+def wait_for_projection(read, expected, store=None):
+    """Run the observation worker's turns (the app here has no background jobs) until the read matches."""
+    from yt_playlist.composition import playback_feedback
+    deadline = time.monotonic() + 5
+    while True:
+        if store is not None:
+            playback_feedback.drain(store)
+        result = read()
+        if result == expected or time.monotonic() >= deadline:
+            assert result == expected
+            return result
+        time.sleep(.01)
+
+
+@pytest.mark.parametrize('source,outcome', [('catalog', 'playing'), ('library', 'playing'),
+                                           ('catalog', 'unavailable')])
+def test_search_play_uses_the_shared_recording_player_and_only_counts_confirmed_starts(store, monkeypatch, source, outcome):
+    from yt_playlist.rec import choice_evidence
+    from yt_playlist.web import app as webapp
+    from yt_playlist.web.routes import app_update, music_api, search, track
+    monkeypatch.setattr(webapp, 'build_all', lambda ctx: [
+        module.build(ctx) for module in (app_update, music_api, search, track)])
+    account = store.accounts.upsert_account('main', None, True)
+    fake = SongCatalog()
+    search_rows = fake.search
+    fake.search = lambda *args, **kwargs: [{**row, 'year': '2001'} for row in search_rows(*args, **kwargs)]
+    async def playback_command(socket):
+        with fail_after(5):
+            message = await socket._send_rx.receive()
+        return json.loads(message['text'])
+    action = str(uuid4())
+    if source == 'library':
+        store.tracks.upsert_track('exact-song', 'A favorite song', 'Favorite artist')
+        recording = store.tracks.recording_for_source('exact-song')
+    with TestClient(app_for(store, {account: fake}), base_url='http://127.0.0.1') as client:
+        with client.websocket_connect('/api/music/player', headers={'host': '127.0.0.1'}) as socket:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                if source == 'catalog':
+                    future = executor.submit(client.post, '/search/songs/play', json={
+                        'video_id': 'exact-song', 'query': 'favorite', 'action_id': action})
+                else:
+                    future = executor.submit(client.post, '/api/music/play', json={
+                        'kind': 'track', 'id': recording, 'origin': 'search', 'action_id': action})
+                try:
+                    command = socket.portal.call(playback_command, socket)
+                except TimeoutError:
+                    if future.done():
+                        response = future.result()
+                        pytest.fail(f'Playback returned {response.status_code}: {response.text}')
+                    raise
+                entry = command['entries'][0]
+                recording = store.tracks.recording_for_source('exact-song')
+                assert entry['recordingId'] == recording
+                assert entry['listeningChoice'] == 'search:' + action
+                assert choice_evidence.compile_report(store, 1001)['intent']['rows']['search']['songs_played'] == 0
+                socket.send_json({'id': command['id'], 'status': outcome})
+                assert future.result(timeout=5).json()['status'] == outcome
+        if source == 'catalog':
+            assert not store.tracks.library_identity_key_for_video('exact-song')
+            source_id = store.tracks.track_ids_for_videos(['exact-song'])['exact-song']
+            assert store.enrichment_state.source_observation(
+                source_id, 'youtube', 'release', 'MPREfavorite', 'year') == '2001'
+        wait_for_projection(lambda: choice_evidence.compile_report(store, 1001)['intent']['rows']['search'],
+                            dict(days=1, sessions=1, songs_played=int(outcome == 'playing'),
+                                 finished=0, skipped=0, liked=0), store)
+        if outcome == 'playing':
+            response = client.post(f'/track/recording/{recording}/rating', data={
+                'status': 'LIKE', 'advance': 'false', 'listening_choice': entry['listeningChoice']})
+            assert response.json()['ok'] is True
+            wait_for_projection(lambda: choice_evidence.compile_report(store, 1002)['intent']['rows']['search'],
+                                dict(days=1, sessions=1, songs_played=1, finished=0, skipped=0, liked=1), store)
+    assert not fake.writes
+
+
+def test_search_save_reconciliation_keeps_the_original_choice_after_restart(store):
+    from yt_playlist.rec import choice_evidence
+    account = store.accounts.upsert_account('main', None, True)
+    fake = SongCatalog()
+    fake.uncertain = True
+    original = str(uuid4())
+    intent = {'video_id': 'exact-song', 'query': 'favorite', 'action_id': original}
+    with TestClient(app_for(store, {account: fake}), base_url='http://127.0.0.1') as client:
+        assert client.post('/search/songs/save', json=intent).json()['state'] == 'pending'
+    fake.saved.add('exact-song')
+    with TestClient(app_for(store, {account: fake}), base_url='http://127.0.0.1') as client:
+        checking = {**intent, 'check': True, 'action_id': str(uuid4())}
+        assert client.post('/search/songs/save', json=checking).json()['state'] == 'saved'
+        assert client.post('/search/songs/save', json=checking).json()['state'] == 'saved'
+        wait_for_projection(lambda: choice_evidence.compile_report(store, 1001)['intent']['rows']['search'],
+                            dict(days=1, sessions=1, songs_played=0, finished=0, skipped=0, liked=0), store)
+        offer = next(row for row in store.rec_ledger.evidence().records('opportunity') if row['format'] == 'search')
+        assert offer['id'] == 'search:' + original
+    assert len(fake.writes) == 1
 
 
 def test_catalog_keeps_the_identified_artist_from_a_native_top_result(store):
@@ -545,10 +643,10 @@ def test_unknown_save_survives_restart_and_only_reconciles(store):
     assert not store.actions.get_pending_actions('save_song')
 
 
-def test_catalog_pending_save_matches_both_account_and_upload(store):
+def test_catalog_pending_save_matches_both_account_and_video(store):
     account = store.accounts.upsert_account('main', None, True)
     other = store.accounts.upsert_account('other', None, False)
-    for owner, video in [(other, 'exact-song'), (account, 'other-upload')]:
+    for owner, video in [(other, 'exact-song'), (account, 'other-video')]:
         params = dict(account_id=owner, query='favorite', song={'video_id': video}, onboarding=False, saved=False)
         store.actions.record_action('save_song', json.dumps(params), '{}', 'pending', '{}', 1000.)
     fake = SongCatalog()
@@ -560,7 +658,7 @@ def test_catalog_pending_save_matches_both_account_and_upload(store):
 
 
 def test_song_only_onboarding_keeps_the_draft_and_builds_exact_first_set(store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
 
     account = store.accounts.upsert_account('main', None, True)
     store.settings.set_setting('last_sync_at', '999')
@@ -575,7 +673,9 @@ def test_song_only_onboarding_keeps_the_draft_and_builds_exact_first_set(store):
         assert state['selected'] == [] and state['ready'] and not state['complete']
         assert [row['video_id'] for row in state['saved_songs']] == ['exact-song']
         assert 'Start with songs or artists you love.' in client.get('/home/onboard/start').text
-        assert 'data-vid="exact-song"' in client.get('/home/onboard/artists/listen').text
+        preview = client.get('/home/onboard/artists/listen')
+        payload = preview.text.split("data-tracks='", 1)[1].split("'", 1)[0]
+        assert json.loads(payload) == preview.context['proto']['tracks']
     proto = artist_start.first_set(store, 1000)
     assert [row['video_id'] for row in proto['tracks']] == ['exact-song']
     assert artist_start.required(store)
@@ -604,13 +704,13 @@ def test_query_cannot_supply_a_save_token_or_an_unreturned_video(store):
     fake = SongCatalog()
     with TestClient(app_for(store, {account: fake}), base_url='http://127.0.0.1') as client:
         assert client.post('/search/songs/save', json={
-            'video_id': 'another-upload', 'query': 'favorite'}).json()['state'] == 'unavailable'
+            'video_id': 'another-video', 'query': 'favorite'}).json()['state'] == 'unavailable'
     assert fake.writes == []
 
 
 def test_native_song_sync_imports_ownership_without_inventing_ratings_and_retries_independently(store):
-    from yt_playlist.core.album_snapshot import PlaylistSnapshot
-    from yt_playlist.library.sync import sync_all
+    from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot
+    from tests.sync_support import sync_all
     from yt_playlist.library.sync_outcomes import sync_due
 
     account = store.accounts.upsert_account('main', None, True)
@@ -674,18 +774,29 @@ def test_native_snapshot_cannot_restore_a_later_confirmed_removal(store, monkeyp
             captured = fake.search('favorite')
             if when in ('read', 'pending'):
                 remove()
-            return captured + ([{'videoId': 'missing-title'}] if when == 'partial' else [])
+            if when == 'partial':
+                filler = [
+                    {'videoId': f'filler-{index}', 'title': f'Filler {index}',
+                     'artists': [{'name': 'Filler artist', 'id': 'UCfiller'}]}
+                    for index in range(24)
+                ]
+                return captured + filler + [{'videoId': 'missing-title'}]
+            return captured
 
-        original = store.tracks.upsert_track
+        original = store.tracks.upsert_tracks_batch
+        removed_during_import = False
 
         def import_after_removal(*args, **kwargs):
-            remove()
+            nonlocal removed_during_import
+            if not removed_during_import:
+                removed_during_import = True
+                remove()
             return original(*args, **kwargs)
 
         fake.get_library_songs = captured_listing
         with monkeypatch.context() as patch:
             if when in ('import', 'partial'):
-                patch.setattr(store.tracks, 'upsert_track', import_after_removal)
+                patch.setattr(store.tracks, 'upsert_tracks_batch', import_after_removal)
             outcome, auth_bad = _sync_saved_songs(store, account, fake, 1001.)
         assert outcome['status'] == ('failed' if when == 'partial' else 'complete')
         assert not auth_bad
@@ -730,12 +841,13 @@ def test_liking_still_admits_a_song_through_liked_music(store):
     store.tracks.observe_track_entry('exact-song', 'A favorite song', 'Favorite artist', now=999.)
     liked = store.playlists.upsert_playlist(account, 'LM', 'Liked Music', 0, '', 999.)
     assert not store.tracks.library_identity_key_for_video('exact-song')
-    PlaylistOps(store, lambda: {account: fake}, lambda: 1000.).set_rating('exact-song', 'LIKE', acquisition={
-        'title': 'A favorite song', 'artist': 'Favorite artist',
-        'identity_key': store.tracks.identity_key_for_video('exact-song')})
-    assert store.tracks.library_identity_key_for_video('exact-song')
-    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(liked)] == ['exact-song']
-    assert store.tracks.item_rating(account, 'exact-song')['status'] == 'LIKE'
     with TestClient(app_for(store, {account: fake}), base_url='http://127.0.0.1') as client:
+        PlaylistOps(store, lambda: {account: fake}, lambda: 1000.).set_rating('exact-song', 'LIKE', acquisition={
+            'title': 'A favorite song', 'artist': 'Favorite artist',
+            'identity_key': store.tracks.identity_key_for_video('exact-song')})
+        wait_for_projection(lambda: [row['video_id'] for row in store.charts.playlist_tracks_detail(liked)],
+                            ['exact-song'], store)
+        assert store.tracks.library_identity_key_for_video('exact-song')
+        assert store.tracks.item_rating(account, 'exact-song')['status'] == 'LIKE'
         assert client.get('/search/catalog?q=favorite').json()['songs'][0]['owned'] is True
     assert not fake.writes

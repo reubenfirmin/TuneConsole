@@ -1,11 +1,13 @@
 """Library progress policy and ordered attempt publication."""
-from yt_playlist.core.sync_state import restore_progress
+from yt_playlist.repos.sync_state import restore_progress
 from yt_playlist.library.sync_outcomes import stamp_result
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class LibrarySync:
-    def __init__(self, repository, recovery):
+    def __init__(self, repository, recovery, *, changed=None):
         self.repository, self.recovery = repository, recovery
+        self.changed = changed
 
     def state(self):
         with self.recovery.retained():
@@ -18,6 +20,7 @@ class LibrarySync:
                 kind='library-sync', owner=1)
             return restore_progress(result, attempt, facts['cursors'])
 
+    @finalizer
     def begin_attempt(self, now):
         return self.repository.begin_attempt(now)
 
@@ -25,6 +28,7 @@ class LibrarySync:
         return self.finish_attempt(now, result, expected_revision=expected_revision,
                                    previous=previous, checkpoint=True)
 
+    @finalizer
     def finish_attempt(self, now, result, *, expected_revision=None, previous=None, checkpoint=False):
         self.repository.require_revision(expected_revision)
         from copy import deepcopy
@@ -38,4 +42,6 @@ class LibrarySync:
                 now, result, reference=reference, file_id=file_id, expected_revision=expected_revision,
                 last_success=now if result['status'] == 'complete' and not checkpoint else None,
                 checkpoint=checkpoint)
+        if self.changed is not None:
+            self.changed(now)
         return result

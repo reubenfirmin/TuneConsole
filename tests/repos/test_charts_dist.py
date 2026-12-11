@@ -91,12 +91,28 @@ def test_listen_distribution_album(store):
     assert {labels[k]:v for k,v in store.charts.listen_distribution("album", since=None).items()} == {"Album A": 3, "Album B": 1}
 
 
-def test_listen_distribution_playlist_counts_per_membership(store):
+def test_listen_distribution_playlist_counts_own_sessions(store):
+    from types import SimpleNamespace
+    from tests import player_event_support as player_events
+    from yt_playlist.composition.playback_feedback import drain
+
     _seed(store)
-    # Recent: Alpha x2 + Beta x1 all in Mix -> 3. Old: Gamma x1 in Chill -> 1.
+    # Membership history and playback outside a playlist do not count.
+    assert store.charts.listen_distribution('playlist') == {}
+    for at, video, playlist in ((NOW - 100 * 86400, 'v3', 'P2'),
+                                (NOW - 10, 'v1', 'P1'),
+                                (NOW - 5, 'v2', 'P1'),
+                                (NOW - 2, 'v1', 'OLAKalbum')):
+        assert player_events.handle_player_event(SimpleNamespace(store=store), {
+            'kind': 'state', 'state': 'playing', 'videoId': video,
+            'playlist': playlist, 'position': 12}, at)
+    while drain(store):
+        pass
     labels = store.charts.playlist_labels()
     assert {labels[k]: v for k, v in store.charts.listen_distribution("playlist").items()} == {
-        "Mix": 3, "Chill": 1}
+        "Mix": 1, "Chill": 1}
+    assert {labels[k]: v for k, v in store.charts.listen_distribution(
+        'playlist', since=NOW - 7 * 86400).items()} == {'Mix': 1}
 
 
 # --- corpus_distribution -------------------------------------------------------

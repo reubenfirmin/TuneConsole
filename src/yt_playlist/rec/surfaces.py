@@ -6,13 +6,15 @@ from collections import Counter, deque
 
 import numpy as np
 
-from yt_playlist.library import analysis
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.util.duration import ago as _ago
 from yt_playlist.util.matching import normalize
 from yt_playlist.rec import artist_variety, embedding_vectors as vectors, mix_tuning, rec_params, vector_math
 from yt_playlist.rec.content_projection import ContentProjection, project_discoveries
 from yt_playlist.rec.scoring import (axis_adjusted_scores, center_known_weights, content_taste,
-                                     discovery_facet_weight, personalized_track_components, playlist_taste,
+                                     discovery_album_facet_weights, discovery_facet_weight,
+                                     discovery_facet_weight as _scoring_discovery_facet_weight,
+                                     personalized_track_components, playlist_taste,
                                      score_with_traces)
 from yt_playlist.rec.surface_values import (ForYouItem, neighborhood_keys, wheelhouse_values,
     comfort_values, catalog_order, catalog_eligible, catalog_values, CATALOG_CONTENT_FRAC,
@@ -65,8 +67,11 @@ def for_you(store, now, limit=24, include_traces=False, *, mix_listening=None) -
         and genre/era weights (falls back to plain rotation co-occurrence until the model is built)
       - deep cuts: the most-neglected track of each artist you play a lot
     """
-    from yt_playlist.library.surface_composition import queries
+    from yt_playlist.composition.surface_composition import queries
     return queries(store, mix_listening=mix_listening).wheelhouse(now, limit, include_traces)
+
+
+_DEFAULT_FOR_YOU = for_you
 
 
 # HOME CARD: "Comfort" ("Comfort listening"). Most-played favourites that have gone quiet.
@@ -77,7 +82,7 @@ def comfort_listening(store, now, limit=24) -> list[ForYouItem]:
     rest, including listening in generated queues. Rank quiet favorites by plays,
     honoring the for_you suppression set (dismissed/snoozed/muted).
     """
-    from yt_playlist.library.surface_composition import queries
+    from yt_playlist.composition.surface_composition import queries
     return queries(store).comfort(now, limit)
 
 
@@ -168,10 +173,27 @@ def taste_sample(store, now, limit=8, pool_factor=8) -> list[ForYouItem]:
     'refresh sample'. Unlike for_you (a deterministic ranking), this draws a deeper matching pool and
     samples from it, so every refresh is a new set even when the knobs are unchanged.
     """
-    pool = for_you(store, now, limit=limit * pool_factor, include_traces=True)
-    if len(pool) <= limit:
-        return pool
-    return [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]  # keep ranked order in-slice
+    if for_you is not _DEFAULT_FOR_YOU:
+        pool = for_you(store, now, limit=limit * pool_factor, include_traces=True)
+        if len(pool) <= limit:
+            return pool
+        return [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]
+    if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
+        with store.read_view() as reader:
+            return taste_sample(reader, now, limit, pool_factor)
+    from yt_playlist.library import personal_scores
+    from yt_playlist.composition.surface_composition import queries
+    from yt_playlist.rec import scoring
+
+    scored = personal_scores.collaborative(store, now)
+    pool = queries(store).wheelhouse(now, limit=limit * pool_factor, include_traces=False, prepared=scored)
+    selected = pool if len(pool) <= limit else [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]
+    if scored is not None and selected:
+        item_traces = scoring.traces_for_keys(store, scored, [item.key for item in selected])
+        for item in selected:
+            item.trace = item_traces.get(item.key)
+        scoring.attach_context_contributions(store, scored.taste, selected)
+    return selected
 
 
 def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
@@ -184,14 +206,17 @@ def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
             return taste_comparison(reader, now, keys, limit)
-    pt = playlist_taste(store, now=now)
-    model_keys, V, idx = vectors.load_vectors(store)
-    if not pt or V is None:
+    from yt_playlist.library import personal_scores
+    from yt_playlist.composition.surface_composition import queries
+    from yt_playlist.rec import scoring
+
+    scored = personal_scores.collaborative(store, now)
+    if scored is None:
         return []
-    scores, traces = score_with_traces(store, pt, model_keys, V, idx, now)
-    served = for_you(store, now, limit=limit, include_traces=True)
+    served = queries(store).wheelhouse(now, limit=limit, include_traces=False, prepared=scored)
     current = {item.key: (rank, item) for rank, item in enumerate(served, 1)}
     wanted = list(dict.fromkeys([*(keys or []), *current]))
+    traces = scoring.traces_for_keys(store, scored, [key for key in wanted if key in scored.index])
     meta = store.rec_query.tracks_by_keys([key for key in wanted if key in traces])
     suppressed = store.rec_model.suppressed_keys("for_you", now)
     muted = store.rec_model.muted_artists()
@@ -199,7 +224,7 @@ def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
         now=now, revert_halflife_d=rec_params.get_param(store, "weight_revert_halflife_d"))
     genres = store.rec_query.track_genres(wanted)
     genre_axes = store.genres.feature_axes(genres.values())
-    return comparison_values(wanted, current, scores, traces, meta, suppressed, muted, weights, genres, genre_axes)
+    return comparison_values(wanted, current, scored.scores, traces, meta, suppressed, muted, weights, genres, genre_axes)
 
 
 def comparison_values(wanted, current, scores, traces, meta, suppressed, muted, weights, genres, genre_axes):
@@ -268,7 +293,6 @@ def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYo
     Without metadata or a usable artist projection there is no ranking evidence, so the track waits
     for enrichment instead of being surfaced. A missing model never masquerades as a scored result.
     """
-    mix_tuning.expire(store, now)
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
             return cold_candidates(reader, now, limit=limit, mix_listening=mix_listening)
@@ -319,9 +343,14 @@ def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYo
     suppressed = store.rec_model.suppressed_keys("for_you", now)
     muted = store.rec_model.muted_artists()
     genre_axes = store.genres.feature_axes(r.get('genre') for r in rows)
-    family_weights = {family: discovery_facet_weight(store, family, now,
-                                                   leans={} if mix_listening is not None else None)
-                      for family in {genre_axes[r['genre']][0] if r.get('genre') else None for r in rows}}
+    families = {genre_axes[r['genre']][0] if r.get('genre') else None for r in rows}
+    if discovery_facet_weight is _scoring_discovery_facet_weight:
+        family_weights = discovery_album_facet_weights(store, families, now,
+                                                       recent={} if mix_listening is not None else None)
+    else:
+        family_weights = {family: discovery_facet_weight(store, family, now,
+                                                       leans={} if mix_listening is not None else None)
+                          for family in families}
     return cold_values(rows, scores, suppressed, muted, genre_axes, family_weights,
                        rec_params.get_param(store, 'axis_weight_cap'),
                        int(rec_params.get_param(store, 'fresh_artist_cap')), limit)
@@ -406,11 +435,12 @@ def explore_for_you(store, now, limit=24, *, mix_listening=None) -> list[ForYouI
     no matter how well it fits. That's the Wheelhouse's job, not Catalog's. Owned tracks without
     vectors remain eligible, ranked by novelty after the model-ranked candidates.
     """
-    from yt_playlist.library.surface_composition import queries
+    from yt_playlist.composition.surface_composition import queries
     return queries(store, mix_listening=mix_listening).catalog(now, limit)
 
 
-def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None) -> list[ForYouItem]:
+def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None,
+                      on_version_short=None) -> list[ForYouItem]:
     """Genre-compatible tracks by the playlist's own or artist-model-related artists.
 
     Genre is a hard eligibility boundary, evaluated against each genre region present in the
@@ -420,8 +450,9 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None) -
     """
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
-            return complete_playlist(reader, playlist_id, limit=limit, now=now, youtube=youtube)
-    from yt_playlist.rec import artist_model
+            return complete_playlist(reader, playlist_id, limit=limit, now=now, youtube=youtube,
+                                     on_version_short=on_version_short)
+    from yt_playlist.rec import artist_model, recommendation_feedback
 
     members = store.playlists.get_playlist_track_keys(playlist_id)
     if not members:
@@ -452,18 +483,29 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None) -
     for c in dao.tracks_by_artists(seed_artists):
         c["artist_score"] = 1.0
         candidates.append(c)
-
     genre_axes = store.genres.feature_axes(c.get('genre') for c in candidates)
+    version_policy = getattr(store.tracks, 'version_policy', None)
+    playlist = store.playlists.get_playlist(playlist_id) if now is not None else None
+    weights = recommendation_feedback.playlist_weights(store, playlist, now) if playlist else {}
+    multipliers = recommendation_feedback.playlist_candidate_weights(store, candidates, weights)
     return completion_values(candidates, members, seed_artists, artist_refs, families, subgenres,
-                             genre_axes, suppressed, muted, limit)
+                             genre_axes, suppressed, muted, limit,
+                             multipliers=multipliers,
+                             version_policy=version_policy() if version_policy else None,
+                             on_version_short=on_version_short)
 
 
 def completion_values(candidates, members, seed_artists, artist_refs, families, subgenres,
-                      genre_axes, suppressed, muted, limit):
+                      genre_axes, suppressed, muted, limit, *, multipliers=None, version_policy=None,
+                      on_version_short=None):
+    from collections import deque
+    from yt_playlist.util.version_policy import VersionSelection
+
     distinct = len(seed_artists) or 1
     per_artist_cap = max(2, round(limit / distinct))
     ranked = []
     seen = set()
+    multipliers = multipliers or {}
     for c in candidates:
         key, artist, genre = c.get("key"), c.get("artist") or "", c.get("genre") or ""
         family = genre_axes[genre][0] if genre else None
@@ -473,7 +515,7 @@ def completion_values(candidates, members, seed_artists, artist_refs, families, 
         seen.add(key)
         sub = genre_axes.get(genre, ('', None))[1]
         exact = int(bool(sub and sub in subgenres))
-        score = float(c["artist_score"])
+        score = float(c["artist_score"]) * multipliers.get(key, 1.)
         ranked.append((exact, score, key, artist, family, c,
                        bool(set(artist_refs.get(key,())) & seed_artists)))
 
@@ -484,12 +526,24 @@ def completion_values(candidates, members, seed_artists, artist_refs, families, 
     by_artist = {}
     for row in ranked:
         artist_key = tuple(sorted(artist_refs.get(row[2],())))
-        bucket = by_artist.setdefault(artist_key, [])
-        if len(bucket) < per_artist_cap:
-            bucket.append(row)
+        by_artist.setdefault(artist_key, deque()).append(row)
     dealt = []
-    for depth in range(per_artist_cap):
-        dealt.extend(bucket[depth] for bucket in by_artist.values() if depth < len(bucket))
+    excluded_versions = False
+    versions = VersionSelection(version_policy, existing=members)
+    for _ in range(per_artist_cap):
+        for bucket in by_artist.values():
+            while bucket:
+                row = bucket.popleft()
+                if versions.take(row[2]):
+                    dealt.append(row)
+                    break
+                excluded_versions = True
+            if len(dealt) == limit:
+                break
+        if len(dealt) == limit:
+            break
+    if excluded_versions and len(dealt) < limit and on_version_short:
+        on_version_short()
 
     out = []
     for _exact, _score, key, artist, family, c, same_artist in dealt[:limit]:
@@ -500,5 +554,6 @@ def completion_values(candidates, members, seed_artists, artist_refs, families, 
         out.append(ForYouItem(c.get("title") or "", artist, c.get("album") or "",
                               c.get("video_id"), c.get("thumbnail"), 0, reason, key,
                               lane="related_artist", genre=c.get("genre") or "", score=_score,
-                              trace={'artist_sources': c['artist_sources']} if c.get('artist_sources') else None))
+                              trace={'artist_sources': c['artist_sources']} if c.get('artist_sources') else None,
+                              local_id=c.get('local_id'), recording_id=c.get('recording_id')))
     return out

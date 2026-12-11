@@ -3,6 +3,7 @@ from uuid import uuid4
 
 from yt_playlist.core import road_trip_contract as policy
 from yt_playlist.core.catalog_state import rekey_state
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.util.genre_catalog import normalize
 
 
@@ -19,7 +20,7 @@ class RoadTrips:
 
     def save_road_trip_recipe(self, recipe_id, name, own_pct, artists, genres,
                               target_minutes, now, familiarity_pct=policy.DEFAULT_FAMILIARITY_PCT,
-                              blacklist_genres=None):
+                              blacklist_genres=None, song_source='all'):
         policy.validate_recipe_values(own_pct, familiarity_pct, target_minutes, now)
         excluded = blacklist_genres or []
         values = dict(name=name, own_pct=own_pct, target_minutes=target_minutes, familiarity_pct=familiarity_pct,
@@ -59,7 +60,7 @@ class RoadTrips:
                             custom[identity] = label
                     identities.append((label, identity))
                 resolved_genres.append((role, identities))
-            selections = policy.recipe_selections(resolved_artists, resolved_genres)
+            selections = policy.recipe_selections(resolved_artists, resolved_genres, song_source=song_source)
             for key, label in custom.items():
                 self.repository.insert_custom_genre(key, label)
             return self.repository.save_recipe(recipe_id, values, selections=selections)
@@ -91,25 +92,39 @@ class RoadTrips:
         return self._save(recipe_id, state, now, expected_revision=expected_revision, conditional=True)
 
     def _save(self, recipe_id, state, now, *, expected_revision=None, conditional=False):
+        if conditional:
+            current = self.repository.draft_owner(recipe_id)
+            if current is None or current['revision'] != expected_revision:
+                return False
+        revision, status, recovery, selected = policy.draft_document(state)
+
+        @finalizer
+        def capture_destination():
+            with self.repository.transaction():
+                current = self.repository.draft_owner(recipe_id)
+                if conditional and (current is None or current['revision'] != expected_revision):
+                    return None
+                owner = current['id'] if current else uuid4().hex
+                account = current['account_id'] if current else self.repository.master_account()
+                selections = []
+                captured = set()
+                for kind, source, candidate in selected:
+                    if (source not in captured and candidate.get('local_id') != source
+                            and self.repository.source_type(source) != 'local'):
+                        self.repository.captured_video(source, identity_key='@unresolved-video:'+source,
+                            title=candidate.get('title') or '', artist=candidate.get('artist') or '', now=now)
+                        captured.add(source)
+                    selections.append((kind, source))
+                return owner, account, selections
+
         with self.recovery.retained():
             for _ in range(3):
-                with self.repository.transaction():
-                    current = self.repository.draft_owner(recipe_id)
-                    if conditional and (current is None or current['revision'] != expected_revision):
-                        return False
-                    owner = current['id'] if current else uuid4().hex
-                    account = current['account_id'] if current else self.repository.master_account()
-                    if current is None and account is None:
-                        raise ValueError('Choose an active account before creating a draft')
-                    revision, status, recovery, selected = policy.draft_document(state)
-                    selections = []
-                    captured = set()
-                    for kind, video, candidate in selected:
-                        if video not in captured:
-                            self.repository.captured_video(video, identity_key='@unresolved-video:'+video,
-                                title=candidate.get('title') or '', artist=candidate.get('artist') or '', now=now)
-                            captured.add(video)
-                        selections.append((kind, video))
+                destination = capture_destination()
+                if destination is None:
+                    return False
+                owner, account, selections = destination
+                # File serialization/publication stays outside write ownership;
+                # save_draft rechecks the concrete owner and expected revision.
                 integrity = self.recovery.describe('road-trip-draft', owner, recovery)
                 file_id = self.repository.reserve_draft_file(owner, integrity)
                 reference = self.recovery.publish_reserved(file_id, 'road-trip-draft', owner, recovery,

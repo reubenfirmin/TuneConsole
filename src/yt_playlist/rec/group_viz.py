@@ -1,154 +1,153 @@
-"""Taste Model readings over the same immutable graph definitions Home serves."""
-from copy import deepcopy
-from threading import Lock
-from types import MappingProxyType
+"""Taste Model readings over the current likeness groups Home serves."""
+from hashlib import sha256
 
 import numpy as np
 
-from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.library import listening_composition as layers
-from yt_playlist.rec import choice_bandit, rec_params
+from yt_playlist.composition import listening_composition as layers
+from yt_playlist.rec import rec_params
+from yt_playlist.repos import live_group_queries
 
 
-class PublishedGroupGraph:
-    """Keep one decoded publication per library, shared by its readers."""
-
-    def __init__(self):
-        self._current = None
-        self._memberships = None
-        self._lock = Lock()
-
-    def memberships(self, store, generation):
-        key = _graph_key(store, generation)
-        if store.conn.in_transaction and not getattr(store, '_read_only', False):
-            return store.taste_groups.recording_groups(generation)
-        current = self._memberships
-        if current is None or current[0] != key:
-            memberships = store.taste_groups.recording_groups(generation)
-            current = key, MappingProxyType({recording: tuple(versions)
-                                             for recording, versions in memberships.items()})
-            self._memberships = current
-        return current[1]
-
-    def read(self, store):
-        generation = store.taste_groups.head_generation()
-        if generation is None:
-            return None
-        read_only = getattr(store, '_read_only', False)
-        in_transaction = store.conn.in_transaction
-        if in_transaction and not read_only:
-            return _load_graph(store, generation)
-        key = _graph_key(store, generation)
-        current = self._current
-        if current is not None and current[0] == key:
-            return deepcopy(current[1])
-        # A pinned reader may see an old head. A caller holding the writer lock
-        # must never wait for a cache fill that uses an admitted reader.
-        if in_transaction or getattr(store._lock, 'held_by_current_thread', False):
-            return _load_graph(store, generation)
-        if not read_only:
-            with store.read_view() as reader:
-                return self.read(reader)
-
-        while not self._lock.acquire(timeout=.05):
-            check_cancellable_work()
-        try:
-            # Check again after waiting for a concurrent fill or publication.
-            generation = store.taste_groups.head_generation()
-            if generation is None:
-                return None
-            key = _graph_key(store, generation)
-            if self._current is None or self._current[0] != key:
-                self._current = key, _load_graph(store, generation)
-            graph = self._current[1]
-        finally:
-            self._lock.release()
-        return deepcopy(graph)
+def prepared(store, *, shared=False):
+    """Read current groups from the caller's SQL view."""
+    read = lambda: current_head(store.conn)
+    memoized = getattr(store, 'memoized_read', None)
+    return memoized('current-group-head', read) if memoized is not None else read()
 
 
-def _graph_key(store, generation):
-    source = getattr(store, '_evidence_source', store)
-    return getattr(source, '_database_generation', 0), generation
+def available(store):
+    """Check Home readiness without counting and decoding every group."""
+    return live_group_queries.available(store.conn)
 
 
-def prepared(store):
-    cache = getattr(store, '_published_group_graph', None)
-    return (cache.read(store) if cache is not None
-            else _load_graph(store, store.taste_groups.head_generation()))
+def current_head(conn):
+    """Read the current flat partition without a publication generation."""
+    groups = live_group_queries.definitions(conn)
+    return {'groups': groups} if groups else None
 
 
-def recording_groups(store, generation):
-    cache = getattr(store, '_published_group_graph', None)
-    return (cache.memberships(store, generation) if cache is not None
-            else store.taste_groups.recording_groups(generation))
+def current_recording_groups(conn):
+    """Use the same Library-scoped membership for Home and Taste readings."""
+    return live_group_queries.recording_groups(conn)
 
 
-def _load_graph(store, generation):
-    if generation is None:
-        return None
-    groups = [group for group in store.taste_groups.definitions(generation) if not group.get('legacy')]
-    return {'generation': generation, 'groups': groups} if groups else None
+def reading(now, recent, assignments, minimum, *, half=None, play_weights=None):
+    weights, _, matched, total = _reading_weights(now, recent, assignments, minimum, half, play_weights)
+    if total <= 0:
+        return {}, matched, len(recent)
+    return {group: weight / total for group, weight in weights.items()}, matched, len(recent)
 
 
-def reading(now, recent, assignments, minimum, *, half=None):
+def _reading_weights(now, recent, assignments, minimum, half, play_weights):
     mapped = {key: at for key, at in recent.items() if key in assignments}
+    weights = {}
     counts = {}
+    total = 0.
+    play_weights = play_weights or {}
     if len(mapped) >= minimum:
         for key, at in mapped.items():
             group = assignments[key]
-            weight = 2 ** (-(now - at) / (half * 3600)) if half else 1
-            counts[group] = counts.get(group, 0) + weight
-    total = sum(counts.values())
-    return {group: mass / total for group, mass in counts.items()}, len(mapped), len(recent)
+            weight = (2 ** (-(now - at) / (half * 3600)) if half else 1) * play_weights.get(key, 1.)
+            weights[group] = weights.get(group, 0) + weight
+            counts[group] = counts.get(group, 0) + 1
+            total += weight
+    return weights, counts, len(mapped), total
+
+
+def _shares(weights):
+    total = sum(weights.values())
+    return {group: weight / total for group, weight in weights.items()}
 
 
 def mode_layers(store, now, preview, *, observed=False):
     half = rec_params.get_param(store, 'session_halflife_h')
     minimum = int(rec_params.get_param(store, 'now_min_events'))
-    generation = preview['generation']
-    plays = layers.observed_layer_plays(store, now) if observed else layers.layer_plays(store, now)
-    return layer_facts(now, preview, store.taste_groups.leaf_members(generation) if generation else {},
-        plays, half=half, minimum=minimum)
+    members = live_group_queries.member_keys(store.conn)
+    eligible = layers.layer_plays(store, now)
+    plays = layers.observed_layer_plays(store, now) if observed else eligible
+    facts = layer_facts(now, preview, members, plays, half=half, minimum=minimum, observed=observed)
+    if observed:
+        current, today = leaf_readings(now, preview, members, eligible, minimum, half)
+        facts['recommendation_evidence'] = {
+            'now': {'matched': current[1], 'qualified': bool(current[0])},
+            'session': {'matched': today[1], 'qualified': bool(today[0])},
+        }
+    return facts
 
 
-def layer_facts(now, preview, members, plays, *, half, minimum):
-    by_version = {g['version']: g for g in preview['groups']}
-    targets = {}
+def leaf_readings(now, head, members, plays, minimum, half):
+    return (reading(now, plays.current, members, minimum, play_weights=plays.current_weights),
+            reading(now, plays.today, members, minimum, half=half, play_weights=plays.today_weights))
+
+
+def group_readings(store, now, head):
+    """Project the two listening windows onto current group membership."""
+    plays = layers.layer_plays(store, now)
+    minimum = int(rec_params.get_param(store, 'now_min_events'))
+    members = (live_group_queries.member_keys(store.conn, plays.current.keys() | plays.today.keys())
+               if head else {})
+    return leaf_readings(now, head, members, plays, minimum, rec_params.get_param(store, 'session_halflife_h'))
+
+
+def group_prior_source(store, current, today):
+    gain = rec_params.get_param(store, 'now_gain')
+    if current and gain:
+        return 'now', current, gain
+    return 'session', today, rec_params.get_param(store, 'session_alpha')
+
+
+def listening_windows(store, now, head):
+    """Small group-recommendation status for Recent & Learning."""
+    current, today = group_readings(store, now, head)
+    observed = layers.observed_layer_plays(store, now)
+    source, shares, gain = group_prior_source(store, current[0], today[0])
+    return {
+        'has_groups': head is not None,
+        'minimum': int(rec_params.get_param(store, 'now_min_events')),
+        'active': source if shares and gain else None,
+        'now': {'heard': observed.current_count if observed.current_count is not None else len(observed.current),
+                'matched': current[1], 'qualified': bool(current[0]),
+                'enabled': bool(rec_params.get_param(store, 'now_gain'))},
+        'session': {'heard': observed.today_count if observed.today_count is not None else len(observed.today),
+                    'matched': today[1], 'qualified': bool(today[0]),
+                    'enabled': bool(rec_params.get_param(store, 'session_alpha'))},
+    }
+
+
+def layer_facts(now, preview, members, plays, *, half, minimum, observed=False):
     sizes = {}
-    for version in set(members.values()):
-        group = by_version.get(version)
-        while group and not group.get('display'):
-            group = by_version.get(group['parent_version'])
-        targets[version] = group['group_id'] if group else None
-    assignments = {key: targets[version] for key, version in members.items() if targets[version]}
+    visible = {group['group_id'] for group in preview['groups'] if group.get('display', True)}
+    assignments = {key: group for key, group in members.items() if group in visible}
     for gid in assignments.values():
         sizes[gid] = sizes.get(gid, 0) + 1
     modes = [{'mode_id': g['group_id'], 'label': g['name'], 'size': sizes[g['group_id']]}
              for g in preview['groups'] if g['group_id'] in sizes]
-    current, now_n, now_total = reading(now, plays.current, assignments, minimum)
-    session, session_n, session_total = reading(now, plays.today, assignments, minimum, half=half)
     def segments(shares):
         return [{**m, 'share': shares[m['mode_id']], 'color_idx': i}
                 for i, m in enumerate(modes) if shares.get(m['mode_id'])]
+
+    def window(recent, play_weights, half=None):
+        weights, counts, matched, _ = _reading_weights(
+            now, recent, assignments, 1 if observed else minimum, half, play_weights)
+        parts = segments(_shares(weights))
+        for part in parts:
+            gid = part['mode_id']
+            part.update(tracks=counts[gid], weight=weights[gid])
+        total = len(recent)
+        return ({'segments': sorted(parts, key=lambda part: -part['share']), 'n': matched},
+                {'mapped': matched, 'total': total, 'coverage': matched / total if total else 0.})
+
+    current, now_evidence = window(plays.current, plays.current_weights)
+    session, today_evidence = window(plays.today, plays.today_weights, half)
     total = sum(sizes.values())
     return {'adaptive': True, 'modes': modes, 'styles_current': True, 'min_events': minimum,
-            'now': {'segments': segments(current), 'n': now_n},
-            'session': {'segments': segments(session), 'n': session_n, 'halflife_h': half},
-            'permanent': {'segments': segments({gid: n / total for gid, n in sizes.items()}), 'n': total},
-            'evidence': {'now': {'mapped': now_n, 'total': now_total,
-                                 'coverage': now_n / now_total if now_total else 0.},
-                         'session': {'mapped': session_n, 'total': session_total,
-                                     'coverage': session_n / session_total if session_total else 0.}}}
-
-
-def choices(store, now, preview):
-    state = store.rec_proposals.get_proposals('group_choice_bandit') or {}
-    return choice_facts(now, preview, state, parameters=choice_bandit.parameters(store),
-                        window=rec_params.get_param(store, 'bandit_window_d'))
+            'now': current, 'session': {**session, 'halflife_h': half},
+            'permanent': {'segments': segments(_shares(sizes)), 'n': total},
+            'evidence': {'now': now_evidence, 'session': today_evidence}}
 
 
 def choice_facts(now, preview, state, *, parameters, window):
-    if (state.get('generation') != preview['generation']
+    if (state.get('generation') != preview.get('generation')
             or state.get('parameters') != parameters
             or state.get('at', now) > now
             or state.get('expires_at') is not None and now >= state['expires_at']):
@@ -160,10 +159,12 @@ def choice_facts(now, preview, state, *, parameters, window):
         row = stats.get(gid, {})
         alpha, beta = row.get('alpha', 1), row.get('beta', 1)
         offered, picked = row.get('offered', 0), row.get('picked', 0)
-        low, high = (np.quantile(np.random.default_rng(int(gid[:8], 16)).beta(alpha, beta, 4096), [.1, .9])
+        seed = int.from_bytes(sha256(gid.encode()).digest()[:8], 'big')
+        low, high = (np.quantile(np.random.default_rng(seed).beta(alpha, beta, 4096), [.1, .9])
                      if offered else (.1, .9))
         rows.append({'mode_id': gid, 'label': group['name'], 'color_idx': color,
                      'offered': offered, 'picked': picked, 'has_evidence': bool(offered),
+                     'days': row.get('days', 0),
                      'alpha': alpha, 'beta': beta, 'estimate': alpha / (alpha + beta),
                      'low': float(low), 'high': float(high),
                      'profile': {'title': group['name'], 'size': group['size'], 'current': True,

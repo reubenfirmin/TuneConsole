@@ -8,7 +8,7 @@ Each human annotation records acceptable vibe alternatives for a canonical
 recording, with revision/supersession history, playback identity, optional sample
 ID and feedback-time model identity. Selected vibes are positive; unselected
 vibes are unknown. Empty or withdrawn answers remain authoritative across
-alternate uploads and recording redirects.
+alternate YouTube videos and recording redirects.
 
 The retained metadata-transfer cohort contains 115 currently positive canonical
 recordings resolved from 140 annotation revisions: 85 development identities

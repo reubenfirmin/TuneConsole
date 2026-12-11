@@ -6,29 +6,45 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from yt_playlist.core import action_policy
 from yt_playlist.util.action_kinds import (
-    ADD_TRACKS, APPLY_MERGE, COPY_INTO, COPY_PLAYLIST, DELETE_EMPTY, DELETE_PLAYLIST, GC_GENERATED,
+    ADD_TRACKS, APPLY_MERGE, COPY_INTO, COPY_PLAYLIST, DELETE_EMPTY, DELETE_PLAYLIST,
     MOVE_IDENTITY, PLAN, REMOVE_TRACK, REMOVE_LOCAL_PLAYLIST, RENAME_PLAYLIST, SAVE_CATALOG_ENTITY, SAVE_SONG, UNDO, is_undoable)
 from yt_playlist.library.executor import deserialize_plan
 from yt_playlist.library.undo_conflicts import UNDO_NOTICES
+from yt_playlist.library.playlist_deletion import queue_retry_playlist_delete
 
 
 def build(ctx) -> APIRouter:
     router = APIRouter()
     store, now_fn, templates, logger = ctx.store, ctx.now_fn, ctx.templates, ctx.logger
 
-    def _action_desc(action, playlists):
-        # Human summary of what an action touched, surviving pruned playlists (fall back to ytm id).
-        params = {}
+    def _undo_desc(original, playlists):
+        if original is None or original.kind == UNDO:
+            return 'Undid a playlist change'
         try:
-            params = json.loads(action.params_json or "{}")
+            params = json.loads(original.params_json or '{}')
         except (ValueError, TypeError):
-            pass
+            params = {}
+        if original.kind in (DELETE_PLAYLIST, DELETE_EMPTY):
+            return f"Restored playlist “{params['title']}”" if params.get('title') else 'Restored a playlist'
+        if original.kind == COPY_PLAYLIST:
+            return f"Undid playlist copy to “{params['title']}”" if params.get('title') else 'Undid a playlist copy'
+        return 'Undid the change: ' + _action_desc(original, playlists)
+
+    def _action_desc(action, playlists, originals=None, *, params=None):
+        # Human summary of what an action touched, surviving pruned playlists (fall back to ytm id).
+        if params is None:
+            params = {}
+            try:
+                params = json.loads(action.params_json or "{}")
+            except (ValueError, TypeError):
+                pass
         missing = params.get("missing_required")
         contents_notice = (f"The kept playlist is missing {missing} required track(s). The source was kept."
                            if type(missing) is int and missing > 0 else None)
         if action.kind == UNDO:
-            return f"undo of action #{params.get('undid')}"
+            return _undo_desc((originals or {}).get(params.get('undid')), playlists)
         if action.kind == APPLY_MERGE:
             kept = params.get("kept")
             deleted = params.get("deleted") or []
@@ -68,8 +84,6 @@ def build(ctx) -> APIRouter:
             return f"removed empty “{params.get('title')}” from TuneConsole; YouTube unchanged"
         if action.kind == DELETE_PLAYLIST:
             return f"delete playlist “{params.get('title')}”"
-        if action.kind == GC_GENERATED:
-            return f"collect unplayed generated playlist “{params.get('title')}”"
         if action.kind == COPY_PLAYLIST:
             return f"copied “{params.get('source')}” to “{params.get('title')}”"
         if action.kind == COPY_INTO:
@@ -91,7 +105,6 @@ def build(ctx) -> APIRouter:
             return action.kind
         try:
             pe = deserialize_plan(action)
-            params = json.loads(action.params_json or "{}")
         except (ValueError, KeyError, TypeError):
             return action.kind
         src = playlists.get(pe.plan.source_playlist_id)
@@ -112,17 +125,23 @@ def build(ctx) -> APIRouter:
 
     @router.get("/actions")
     def actions(request: Request):
-        # Drafts save merge-editor selections; they haven't changed any playlists.
         rows = []
         captured, playlists = ctx.action_queries().listing()
+        originals = {action.id: action for action in captured}
+        now = now_fn()
         for a in captured:
-            if a.status == "draft":
-                continue
             try:
                 undo = json.loads(a.undo_json or "{}")
                 recovery = undo.get("recovery", {})
             except (ValueError, TypeError, AttributeError):
                 undo, recovery = {}, {}
+            try:
+                params = json.loads(a.params_json or '{}')
+                if not isinstance(params, dict):
+                    params = {}
+            except (ValueError, TypeError, AttributeError):
+                params = {}
+            retry_action = params.get('retry_action_id')
             missing_snapshot = ((undo.get("new_ytm") and undo.get("post") is None)
                                 or any(e.get("post") is None for e in undo.get("restored", [])))
             additions = [undo["addition"]] if undo.get("addition") else [
@@ -138,10 +157,22 @@ def build(ctx) -> APIRouter:
             if recovery.get('error'):
                 recovery_notice = UNDO_NOTICES.get(recovery.get('reason'),
                     'Undo incomplete. Progress is saved; resume this Undo to continue.')
-            rows.append({"a": a, "desc": _action_desc(a, playlists), "undoable": is_undoable(a.kind),
+            deletions = undo.get("deletions", [])
+            rows.append({"a": a, "desc": _action_desc(a, playlists, originals, params=params),
+                         "undoable": (is_undoable(a.kind) and not retry_action
+                                      and not action_policy.undo_expired(a, now)
+                                      and (a.kind != DELETE_PLAYLIST or
+                                           bool(undo.get('backup')) or
+                                           bool(deletions) and all(entry.get('backup') for entry in deletions))),
                          "when": _when(a.created_at), "recovery_notice": recovery_notice,
                          "notice": notice if not recovery_notice else None,
-                         "deletions": undo.get("deletions", []),
+                         "deletions": deletions,
+                         "deletion_queued": any(e.get('phase') == 'prepared' for e in deletions),
+                         "deletion_retried": retry_action,
+                         "deletion_retryable": (a.kind == DELETE_PLAYLIST and a.status == 'delete_failed'
+                             and not retry_action
+                             and any(e.get('phase') == 'failed' and e.get('confirmed_present') is True
+                                     for e in deletions)),
                          "missing_snapshot": missing_snapshot, "copy_ytm": undo.get("new_ytm"),
                          "uncertain": sum(len(e.get("uncertain", [])) for e in additions),
                          "unattempted": sum(len(e.get("unattempted", [])) for e in additions),
@@ -172,16 +203,39 @@ def build(ctx) -> APIRouter:
                    else "The playlist still exists. No deletion was retried; the backup is saved.")
         return RedirectResponse(f"/actions?flash={quote(message)}", status_code=303)
 
+    @router.post('/actions/{action_id}/retry-deletion')
+    def retry_deletion(action_id: int):
+        action = store.actions.get_action(action_id)
+        if action is None or action.kind != DELETE_PLAYLIST or action.status != 'delete_failed':
+            raise HTTPException(404, 'Deletion retry unavailable')
+        try:
+            entries = json.loads(action.undo_json)['deletions']
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(404, 'Deletion retry unavailable') from None
+        if len(entries) != 1 or entries[0].get('confirmed_present') is not True:
+            raise HTTPException(404, 'Deletion retry unavailable')
+        if json.loads(action.params_json).get('retry_action_id'):
+            raise HTTPException(404, 'Deletion retry unavailable')
+
+        try:
+            queue_retry_playlist_delete(store, action_id, now_fn())
+        except ValueError:
+            raise HTTPException(409, 'Deletion retry unavailable') from None
+        ctx.wake_deletions()
+        return RedirectResponse('/', status_code=303)
+
     @router.post("/undo/{action_id}")
     def undo(action_id: int):
         act, playlists = ctx.action_queries().action(action_id)
-        desc = _action_desc(act, playlists) if act is not None else f"action #{action_id}"
+        if act is None:
+            raise HTTPException(404, "Action not found")
+        desc = _undo_desc(act, playlists)
         try:
             ctx.ops().undo(action_id)   # reverts + best-effort targeted refresh of the target
         except Exception:  # noqa: BLE001
             logger.exception("undo %s failed", action_id)
             return RedirectResponse(f"/actions?action={action_id}&notice=undo", status_code=303)
-        return RedirectResponse(f"/actions?flash={quote('Undid #' + str(action_id) + ': ' + desc)}",
+        return RedirectResponse(f"/actions?flash={quote(desc)}",
                                 status_code=303)
 
     return router

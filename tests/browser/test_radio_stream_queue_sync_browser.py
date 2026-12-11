@@ -1,0 +1,543 @@
+"""Switch a live stream through the real player and installed MV3 extension.
+
+Music's queue fetch and provider are controlled; DOM, audio, bridge, selection,
+saved occurrences and cross-tab playback all use their production paths.
+"""
+import json
+import re
+from pathlib import Path
+from threading import Event, Lock
+from urllib.parse import urlsplit
+
+import pytest
+from playwright.sync_api import expect
+
+from tests.browser.test_extension_lifecycle_browser import installed_bridge, _music, _sample  # noqa: F401
+from tests.home_fixture_support import returning_listener
+from tests.test_playlist_mirroring import MirrorClient, settle_mirror
+from yt_playlist.integrations.youtube_music import YouTubeMusicIAO
+
+
+pytestmark = pytest.mark.browser
+
+
+NATIVE_QUEUE = '''<script>
+  fixture.nativeIds = __INITIAL_QUEUE__;
+  fixture.title = 'Song ' + Number(fixture.videoId.slice(-4));
+  fixture.setBar(); fixture.setMedia();
+  fixture.holdRefresh = __HOLD_REFRESH__;
+  fixture.refreshCommands = [];
+  fixture.watchCommands = [];
+  fixture.retained = fixture;
+  fixture.fetchQueue = async () => {
+    const ids = await (await fetch('/fixture-playlist')).json();
+    if (ids.includes(fixture.videoId)) fixture.nativeIds = ids;
+  };
+  fixture.advanceNative = () => {
+    const index = fixture.nativeIds.indexOf(fixture.videoId) + 1;
+    const next = fixture.nativeIds[index];
+    if (!next) throw Error('Native queue exhausted');
+    fixture.videoId = next;
+    fixture.title = 'Song ' + Number(next.slice(-4));
+    const url = new URL(location.href);
+    url.searchParams.set('v', next); url.searchParams.set('index', index);
+    history.replaceState({}, '', url);
+    document.querySelector('video').currentTime = 0;
+    fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
+  };
+  document.querySelector('video').addEventListener('ended', () => {
+    fixture.advanceNative();
+    void document.querySelector('video').play();
+  });
+  const queue = document.createElement('ytmusic-player-queue');
+  queue.queue = {store: {store: {getState: () => ({queue: {
+    selectedItemIndex: fixture.nativeIds.indexOf(fixture.videoId), autoplay: false,
+    items: fixture.nativeIds.map((videoId, index) => ({playlistPanelVideoRenderer: {
+      videoId, navigationEndpoint: {watchEndpoint: {videoId, playlistId: fixture.playlist,
+        index: index + (fixture.rowIndexOffset || 0)}}
+    }}))
+  }})}}};
+  document.body.append(queue);
+  const app = document.createElement('ytmusic-app');
+  app.polymerController = {
+    getState: () => ({playerPage: {playerPageWatchNextResponse: {currentVideoEndpoint: {
+      watchEndpoint: {videoId: fixture.videoId, playlistId: fixture.playlist,
+        index: fixture.nativeIds.indexOf(fixture.videoId), startTimeSeconds: 17}
+    }}}}),
+    handleQueueUpdateCommand(command) {
+      fixture.refreshCommands.push(command);
+      if (!fixture.holdRefresh) {
+        void fixture.fetchQueue().then(() => {
+          const watch = command.queueUpdateCommand.fetchContentsCommand.watchEndpoint;
+          if (watch.videoId === fixture.videoId && fixture.nativeIds.includes(fixture.videoId)) {
+            fixture.playlist = watch.playlistId;
+            fixture.setMedia(); fixture.sample();
+          }
+        });
+      }
+    }
+  };
+  app.addEventListener('yt-navigate', async event => {
+    const watch = event.detail.endpoint.watchEndpoint;
+    fixture.watchCommands.push(watch);
+    await fixture.fetchQueue();
+    if (watch.playlistId !== fixture.playlist ||
+        window.__tcRadioSession.inspect().expected.videoIds[watch.index] !== watch.videoId)
+      throw Error('Playback must use the saved playlist occurrence');
+    // A known video can start before this playlist's updated membership is
+    // readable. Music then has only that song loaded until a later refresh.
+    if (!fixture.nativeIds.includes(watch.videoId)) fixture.nativeIds = [watch.videoId];
+    fixture.videoId = watch.videoId;
+    fixture.title = 'Song ' + Number(watch.videoId.slice(-4));
+    const url = new URL(location.href);
+    url.searchParams.set('v', watch.videoId); url.searchParams.set('list', watch.playlistId);
+    url.searchParams.set('index', watch.index);
+    history.replaceState({}, '', url);
+    document.querySelector('video').currentTime = 0;
+    fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
+    await document.querySelector('video').play();
+  });
+  document.body.append(app);
+</script>'''
+
+
+class HeldBrowserReply:
+    """Withhold one real browser reply without freezing the coordinator.
+
+    The original Bridge future must remain pending while urgent work uses its
+    normal checkpoints. Never replace this with a wait in a domain callback:
+    that would prevent the production handoff from being exercised at all.
+    """
+    def __init__(self, bridge, monkeypatch):
+        self.entered = Event()
+        self.lock = Lock()
+        self.match = None
+        self.request = None
+        self.reply = None
+        self.released = False
+        send = bridge._send
+        self.resolve = bridge.resolve
+
+        async def send_request(frame):
+            with self.lock:
+                if self.request is None and self.match and self.match(frame):
+                    self.request = frame
+            await send(frame)
+
+        def receive_reply(identity, *args, **kwargs):
+            with self.lock:
+                if self.request and identity == self.request['id'] and not self.released:
+                    self.reply = (identity, args, kwargs)
+                    self.entered.set()
+                    return
+            self.resolve(identity, *args, **kwargs)
+
+        monkeypatch.setattr(bridge, '_send', send_request)
+        monkeypatch.setattr(bridge, 'resolve', receive_reply)
+
+    def release(self):
+        with self.lock:
+            self.released = True
+            reply, self.reply = self.reply, None
+        if reply is not None:
+            identity, args, kwargs = reply
+            self.resolve(identity, *args, **kwargs)
+
+
+class HeldRadioObservation:
+    """Lose passive queue readbacks while commands and real media keep moving."""
+    def __init__(self, worker):
+        self.worker = worker
+        worker.evaluate('''() => {
+            const send = tuneConsole.transport.send;
+            const hold = globalThis.__heldRadioObservation = {
+                active: false, entered: false, released: false, latest: null, send
+            };
+            tuneConsole.transport.send = frame => {
+                if (hold.active && frame.type === 'radio-state') {
+                    hold.entered = true; hold.latest = frame;
+                    return true;
+                }
+                return send(frame);
+            };
+        }''')
+
+    def arm(self):
+        self.worker.evaluate('globalThis.__heldRadioObservation.active = true')
+
+    def pending(self):
+        return self.worker.evaluate('''() => {
+            const hold = globalThis.__heldRadioObservation;
+            return hold.active && hold.entered;
+        }''')
+
+    def release(self):
+        # Deliver only the newest actual state. Replaying an old observation
+        # after a later queue revision would manufacture a stale readback.
+        self.worker.evaluate('''() => {
+            const hold = globalThis.__heldRadioObservation;
+            hold.active = false; hold.released = true;
+            if (hold.latest) { hold.send(hold.latest); hold.latest = null; }
+        }''')
+
+
+@pytest.fixture
+def stream_mirror(installed_bridge, monkeypatch):
+    remote = MirrorClient()
+    remote.hold = False
+    remote.reply = HeldBrowserReply(installed_bridge.bridge, monkeypatch)
+    remote.observation = HeldRadioObservation(installed_bridge.worker)
+    access = YouTubeMusicIAO(installed_bridge.bridge, min_interval=0)
+    append = remote.add_playlist_items
+
+    def append_with_browser_receipt(identity, videos, *, duplicates=False):
+        receipt = append(identity, videos, duplicates=duplicates)
+        if remote.hold:
+            remote.hold = False
+            remote.reply.match = lambda frame: frame.get('url', '').endswith('/browse/edit_playlist')
+            # MirrorClient supplies the controlled playlist contents; the
+            # receipt takes the real IAO / Bridge / installed-extension path.
+            # Apply the remote edit before its acknowledgement, as YouTube can.
+            access.request('POST', 'https://music.youtube.com/youtubei/v1/browse/edit_playlist',
+                           {'playlistId': identity, 'actions': []}).raise_for_status()
+        return receipt
+
+    monkeypatch.setattr(remote, 'add_playlist_items', append_with_browser_receipt)
+    try:
+        yield remote
+    finally:
+        remote.reply.release()
+        remote.observation.release()
+
+
+@pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
+@pytest.mark.parametrize('delayed_refresh,delayed_publication,second_switch,delayed_observation,missed_dispatch,reindexed_rows', [
+    (False, True, True, False, False, True),
+], ids=['second-switch-pending-reindexed'])
+def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
+        installed_bridge, monkeypatch, delayed_refresh, delayed_publication, second_switch,
+        delayed_observation, missed_dispatch, reindexed_rows, stream_mirror, pytestconfig):
+    h = installed_bridge
+    artifacts = Path(pytestconfig.getoption('--output'))
+    artifacts.mkdir(parents=True, exist_ok=True)
+    ctx = h.app.state.ctx
+    radio = ctx.radio
+    returning_listener(h.store, 'radio')
+    remote = stream_mirror
+    monkeypatch.setattr(ctx, 'client_provider', lambda: {h.main: remote})
+    # The second switch jumps to Song 5; leave enough later candidates to
+    # replenish after both actual media endings as well.
+    for index in range(10):
+        h.store.tracks.upsert_track(f'switch{index:04d}', f'Song {index}', f'Artist {index}',
+                                    duration_s=180, available=True)
+    rows = {row['video_id']: row for row in h.store.radio_catalog.starter_library_tracks(600)}
+    following = tuple(rows[f'switch{index:04d}'] for index in range(1, 10))
+    monkeypatch.setattr(radio.policy, 'next_track', lambda view: next(
+        (row for row in following if row['key'] not in {saved['key'] for saved in view.selected}), None))
+    started = radio.start(recording_key=rows['switch0000']['key'])
+    # This check starts from a rotated, prepared session; the separate
+    # seed-launch browser check exercises first audio before preparation.
+    assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
+    h.eventually(lambda: (
+        not radio.session.directions_worker_active
+        and len(radio.session.tracks) >= 3
+        and 'PL_MIRROR_1' in remote.playlists
+        and len(remote.playlists['PL_MIRROR_1']['tracks']) >= 3
+        and any(branch for slot, branch in enumerate(radio.session.directions.slots)
+                if slot != radio.session.directions.active)
+    ))
+    assert radio.work.start_worker(settle_mirror,
+        args=(h.store.playlists, started['local_id'], {h.main: remote})).result(10) == 'confirmed'
+    # Freeze the offered recommendations, not the worker that also replenishes
+    # the saved queue after each playing observation. Disabling that scheduler
+    # would make this fixture itself prevent the later playback assertions.
+    monkeypatch.setattr(radio.listening, 'direction_requests', lambda *args, **kwargs: [])
+    slot, branch = next((slot, branch) for slot, branch in enumerate(radio.session.directions.slots)
+                        if branch and slot != radio.session.directions.active)
+    branch['tracks'] = [rows[f'switch{index:04d}'] for index in range(3, 10)]
+    if second_switch:
+        second_slot, second_branch = next(
+            (other, proposal) for other, proposal in enumerate(radio.session.directions.slots)
+            if proposal and other not in (slot, radio.session.directions.active))
+        second_branch['tracks'] = [rows[f'switch{index:04d}'] for index in range(5, 10)]
+
+    def selected_stream_successor(view):
+        # Model the production picker's active-stream selection. A shared
+        # iterator would consume old-branch picks according to worker timing,
+        # even after the listener has selected a different stream.
+        selected = {track['key'] for track in view.selected}
+        active = view.directions.slots[view.directions.active]
+        return next((track for track in active['tracks'] if track['key'] not in selected), None)
+
+    monkeypatch.setattr(radio.policy, 'next_track', selected_stream_successor)
+    base = h.worker.evaluate('TC_CONFIG.appOrigin')
+    page = h.context.new_page()
+    browser_messages = []
+    page.on('console', lambda message: browser_messages.append(message.text))
+    page.on('pageerror', lambda error: browser_messages.append(str(error)))
+    page.set_viewport_size({'width': 1600, 'height': 1100})
+    page.goto(base + '/#radio')
+    page.evaluate('window.__retainedPlayer = window.playbackController')
+    music = _music(h, '?playing=true&v=prior')
+    primary = Path('tests/browser/fixtures/music_player.html').read_text().replace(
+        "params.get('brand') || 'brand-A'", "params.get('brand') || ''")
+
+    def native_player(route):
+        queue = [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']]
+        script = NATIVE_QUEUE.replace('__INITIAL_QUEUE__', json.dumps(queue)).replace(
+            '__HOLD_REFRESH__', json.dumps(delayed_refresh))
+        route.fulfill(content_type='text/html', body=primary + script)
+
+    music.route('https://music.youtube.com/watch?*', native_player)
+    music.route('https://music.youtube.com/fixture-playlist', lambda route: route.fulfill(json=[
+        item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']]))
+    dispatches = []
+    page.on('request', lambda request: dispatches.append(request.post_data_json)
+            if urlsplit(request.url).path == '/play' else None)
+    page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
+    music.wait_for_url('**/watch?v=switch0000&list=PL_MIRROR_1&index=0&tcPlayback=*', timeout=20000)
+    music.wait_for_function('window.fixture && window.__tcNowPoller')
+    _sample(h, music)
+    try:
+        page.wait_for_function('window.playbackController.state()?.paused === false')
+    except Exception:
+        (artifacts / 'startup-observation.json').write_text(json.dumps({
+            'state': page.evaluate('window.playbackController.state()'),
+            'status': page.evaluate('window.playbackStatus?.snapshot'),
+            'actual': h.bridge.now_playing,
+            'media': music.evaluate('({paused: document.querySelector("video").paused, '
+                'ready: document.querySelector("video").readyState, video: fixture.videoId})'),
+            'messages': browser_messages, 'dispatches': dispatches,
+        }, indent=2))
+        page.screenshot(path=artifacts / 'startup-observation.png', full_page=True)
+        raise
+    h.eventually(lambda: radio.session.position == 0 and radio.session.monitoring)
+    token = h.bridge.now_playing['playback_id']
+    initial_dispatches = len(dispatches)
+    # A blob is seekable independently of the fixture HTTP server's range
+    # support. Establish real mid-song audio before making the stream choice.
+    music.evaluate('''async () => {
+        const video = document.querySelector('video');
+        video.src = URL.createObjectURL(await (await fetch(video.currentSrc)).blob());
+        await video.play(); video.currentTime = 10;
+    }''')
+    music.wait_for_function("document.querySelector('video').currentTime >= 10")
+    _sample(h, music)
+    # Initial adoption may legitimately refresh an incomplete native tail.
+    # Establish that saved queue before measuring the later replacement.
+    music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)',
+                            arg=['switch0000', 'switch0001', 'switch0002'])
+    # Prepare the second tab before withholding a reply. Loading an unrelated
+    # page must not consume the real control request's five-second lifetime.
+    other = h.context.new_page()
+    other.goto(base + '/artists')
+    remote.hold = delayed_publication
+    if delayed_observation:
+        # Radio commands have no reply. Hold the independent actual-queue
+        # readbacks; selecting and sounding the new tail must still work.
+        remote.observation.arm()
+        radio.session.wake.set()
+        h.eventually(remote.observation.pending)
+    music.evaluate("window.addEventListener('ended', () => { fixture.boundaryReached = true; }, true)")
+    original_entries = radio.recordings.entries(radio.session)
+    if reindexed_rows:
+        # The native selected row still names the exact current video/playlist,
+        # but its endpoint index no longer uses the saved playlist coordinates.
+        # Start with no loaded successor, as in the owner's missing-tail report.
+        music.evaluate('fixture.rowIndexOffset = 50; fixture.nativeIds = [fixture.videoId]')
+    attempts = []
+    dispatch = radio.playback.dispatch
+    if missed_dispatch:
+        def unavailable(request, **kwargs):
+            attempts.append(request)
+            return False
+        monkeypatch.setattr(radio.playback, 'dispatch', unavailable)
+    refreshes_before_selection = music.evaluate('fixture.refreshCommands.length')
+    with page.expect_response(lambda response: urlsplit(response.url).path == '/radio/select') as receipt:
+        page.locator(f'.radio-direction[data-slot="{slot}"] .radio-direction-heading').click()
+    assert receipt.value.json()['ok']
+    if missed_dispatch:
+        h.eventually(lambda: bool(attempts))
+    h.eventually(lambda: radio.session.directions.active == slot)
+    if delayed_publication:
+        h.eventually(remote.reply.entered.is_set)
+        assert remote.reply.request['id'] in h.bridge._pending
+    if delayed_observation:
+        assert remote.observation.pending()
+    if not missed_dispatch:
+        music.wait_for_function('before => fixture.refreshCommands.length > before',
+                                arg=refreshes_before_selection, timeout=15000)
+    if second_switch:
+        # The first response also publishes a fresh menu identity. Wait for
+        # its ordinary DOM swap before clicking the second visible choice;
+        # provider delivery and passive observations stay held throughout.
+        expect(page.locator(f'.radio-direction[data-slot="{slot}"]')).to_have_class(
+            re.compile(r'\bis-active\b'))
+        with page.expect_response(lambda response: urlsplit(response.url).path == '/radio/select') as receipt:
+            page.locator(f'.radio-direction[data-slot="{second_slot}"] .radio-direction-heading').click()
+        assert receipt.value.json()['ok']
+        h.eventually(lambda: radio.session.directions.active == second_slot)
+        slot = second_slot
+    selected_next = 5 if second_switch else 3
+    if not missed_dispatch:
+        # Receipt-free commands travel independently of the HTTP response.
+        # Deliver the selected intent before deliberately forcing a real end,
+        # without requiring provider publication or a passive queue readback.
+        music.wait_for_function('video => window.__tcRadioSession.inspect().expected?.videoIds[1] === video',
+                                arg=f'switch{selected_next:04d}', timeout=15000)
+    saved = h.store.playlists.device_playlist(started['local_id'])
+    assert saved['entries'][0]['id'] == started['entries'][0]['occurrenceId']
+    assert saved['entries'][1]['identity_key'] == rows[f'switch{selected_next:04d}']['key']
+    expect(page.locator(f'.radio-direction[data-slot="{slot}"]')).to_have_class(
+        re.compile(r'\bis-active\b'))
+    assert music.evaluate('!document.querySelector("video").paused && fixture.retained === fixture')
+    assert music.evaluate('document.querySelector("video").currentTime') >= 10
+    _sample(h, music)
+    page.wait_for_function('''() => Math.abs(window.playbackController.state().position -
+        window.playbackStatus.snapshot.now_playing.position) < 2''')
+    assert radio.session.position == 0 and radio.session.transition == 0
+    assert len(dispatches) == initial_dispatches
+    for command in music.evaluate('fixture.refreshCommands'):
+        watch = command['queueUpdateCommand']['fetchContentsCommand']['watchEndpoint']
+        assert watch['videoId'] == 'switch0000'
+        assert 'index' not in watch and 'startTimeSeconds' not in watch
+    heard = ['switch0000']
+    if delayed_refresh:
+        assert music.evaluate('fixture.nativeIds') == ['switch0000', 'switch0001', 'switch0002']
+    elif not delayed_publication and not delayed_observation:
+        # One-way membership ensures the selected stream's songs on the mirror
+        # without waiting for background mirror removal of superseded entries.
+        music.wait_for_function('ids => ids.every(id => fixture.nativeIds.includes(id))',
+                                arg=[f'switch{index:04d}' for index in (0, selected_next, selected_next + 1)],
+                                timeout=15000)
+    capture_name = ('pending-observation' if delayed_observation else
+                    'pending-publication' if delayed_publication else str(delayed_refresh))
+    if second_switch:
+        capture_name += '-second-switch'
+    if missed_dispatch:
+        capture_name += '-missed-update'
+    if reindexed_rows:
+        capture_name += '-reindexed-rows'
+    page.screenshot(path=artifacts / f'stream-{capture_name}-before-end.png', full_page=True)
+    if missed_dispatch:
+        # The stream choice succeeds without a receipt. If its dispatch was
+        # lost and Music starts the old successor, adopt that actual song in
+        # both app pages and the saved queue before continuing the chosen stream.
+        music.evaluate('''() => {
+            const video = document.querySelector('video');
+            video.loop = false; video.currentTime = video.duration - .15;
+        }''')
+        music.wait_for_function('fixture.videoId === "switch0001" && !document.querySelector("video").paused')
+        _sample(h, music)
+        page.wait_for_function('window.playbackController.state()?.entry.videoId === "switch0001"')
+        expect(other.locator('.hs-now-title')).to_have_text('Song 1')
+        expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows['switch0001']['key'])
+        heard.append('switch0001')
+        h.eventually(lambda: [track['video_id'] for track in radio.session.heard] == heard)
+        adopted = h.store.playlists.device_playlist(started['local_id'])['entries']
+        assert adopted[1]['id'] == original_entries[1]['occurrenceId']
+        assert adopted[2]['identity_key'] == rows['switch0003']['key']
+        assert len(dispatches) == initial_dispatches
+        assert remote.observation.pending()
+        remote.observation.release()
+        # Delivery was unavailable through the first actual native transition.
+        # Restore it only after that song has independently been adopted, then
+        # let ordinary maintenance repair the chosen continuation.
+        monkeypatch.setattr(radio.playback, 'dispatch', dispatch)
+        radio.session.wake.set()
+        h.eventually(lambda: [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']] == [
+            'switch0000', 'switch0001', 'switch0003', 'switch0004'])
+        music.wait_for_function('JSON.stringify(fixture.nativeIds) === JSON.stringify(["switch0000","switch0001","switch0003","switch0004"])')
+    for offset, video in enumerate(f'switch{index:04d}' for index in (selected_next, selected_next + 1)):
+        # End the actual media. Music's target listener would use its stale
+        # loaded successor unless the extension selects the saved occurrence.
+        music.evaluate('''() => {
+            const video = document.querySelector('video');
+            video.loop = false;
+            video.currentTime = video.duration - .15;
+        }''')
+        _sample(h, music)
+        title = f'Song {int(video[-4:])}'
+        try:
+            page.wait_for_function('title => window.playbackController.state()?.entry.title === title', arg=title, timeout=15000)
+        except Exception:
+            (artifacts / f'stream-{capture_name}-transition-{offset}.json').write_text(json.dumps({
+                'expected': title, 'state': page.evaluate('window.playbackController.state()'),
+                'status': page.evaluate('window.playbackStatus.snapshot'), 'actual': h.bridge.now_playing,
+                'extension': music.evaluate('window.__tcRadioSession.inspect()'),
+                'music': music.evaluate('({video: fixture.videoId, native: fixture.nativeIds, '
+                    'watch: fixture.watchCommands, refresh: fixture.refreshCommands, '
+                    'paused: document.querySelector("video").paused, ended: document.querySelector("video").ended})'),
+                'saved': h.store.playlists.device_playlist(started['local_id']),
+                'heard': radio.session.heard, 'dispatches': dispatches, 'messages': browser_messages,
+            }, indent=2))
+            page.screenshot(path=artifacts / f'stream-{capture_name}-transition-{offset}.png', full_page=True)
+            raise
+        try:
+            expect(other.locator('.hs-now-title')).to_have_text(title)
+        except AssertionError:
+            (artifacts / 'stream-title-mismatch.json').write_text(json.dumps({
+                'bridge': h.bridge.now_playing,
+                'music': music.evaluate('''() => ({url: location.href, videoId: fixture.videoId,
+                    title: fixture.title, bar: document.querySelector('ytmusic-player-bar .title').textContent,
+                    watch: fixture.watchCommands, nativeIds: fixture.nativeIds})'''),
+                'other': other.evaluate('window.playbackStatus.snapshot'),
+            }, indent=2))
+            raise
+        expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows[video]['key'])
+        if (delayed_publication or delayed_observation) and not missed_dispatch and offset == 0:
+            # The selected successor is already sounding while the provider
+            # or earlier observation reply is still unavailable.
+            assert music.evaluate('fixture.videoId') == video
+            assert music.evaluate('!document.querySelector("video").paused')
+            if delayed_publication:
+                assert remote.reply.request['id'] in h.bridge._pending
+                remote.reply.release()
+            if delayed_observation:
+                assert remote.observation.pending()
+                remote.observation.release()
+        heard.append(video)
+        h.eventually(lambda: [track['video_id'] for track in radio.session.heard] == heard)
+        h.eventually(lambda: (
+            len(h.store.playlists.device_playlist(started['local_id'])['entries']) == len(heard) + 2
+            and {row['primary_video_id'] for row in h.store.playlists.device_playlist(
+                started['local_id'])['entries']}.issubset(
+                    {row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']})
+        ), message=lambda: json.dumps({
+                'remote': [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']],
+                'saved': [row['primary_video_id'] for row in h.store.playlists.device_playlist(
+                    started['local_id'])['entries']], 'heard': heard}))
+        assert radio.session.transition == len(heard) - 1
+        assert len(dispatches) == initial_dispatches
+        assert h.bridge.now_playing['playback_id'] == token
+        assert music.evaluate('fixture.retained === fixture && !document.querySelector("video").paused')
+        assert page.evaluate('window.__retainedPlayer === window.playbackController')
+        h.eventually(lambda: len([event for event in h.store.history.play_events_since(0)
+                                 if event['video_id'] == video]) == 1)
+        discarded = (('switch0001', 'switch0002', 'switch0003', 'switch0004') if second_switch else
+            ('switch0002',) if missed_dispatch else ('switch0001', 'switch0002'))
+        assert not any(event['video_id'] in discarded
+                       for event in h.store.history.play_events_since(0))
+        if delayed_refresh and offset == 0:
+            music.evaluate('fixture.holdRefresh = false')
+        # The previous song's late end shares the document token.
+        h.bridge.track_ended(heard[-2], token)
+        _sample(h, music)
+        assert page.evaluate('window.playbackController.state().entry.videoId') == video
+        music.wait_for_function('ids => ids.every(id => fixture.nativeIds.includes(id))',
+                                arg=[row['primary_video_id'] for row in h.store.playlists.device_playlist(
+                                    started['local_id'])['entries']])
+    page.screenshot(path=artifacts / f'stream-{capture_name}-selected.png', full_page=True)
+    assert remote.creations == 1
+    assert [track['video_id'] for track in radio.session.heard] == heard
+    watches = music.evaluate('fixture.watchCommands')
+    assert all(watch['videoId'] in heard[1:] for watch in watches)
+    assert len(watches) == len({watch['videoId'] for watch in watches})
+    if delayed_publication:
+        assert remote.reply.released and remote.reply.request['id'] not in h.bridge._pending
+    if delayed_observation:
+        assert not remote.observation.pending()
+    assert 'switch0002' not in heard
+    other.close()
+    music.close()
+    page.close()

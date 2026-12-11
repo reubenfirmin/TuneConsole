@@ -4,11 +4,10 @@ import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
-from fastapi.testclient import TestClient
 
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema
+from tests.web_support import account_client
 
 
 @pytest.fixture(scope='session')
@@ -28,9 +27,7 @@ def conflict_routes(monkeypatch):
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0)
-    return TestClient(app, base_url="http://127.0.0.1"), iid
+    return account_client(store)[:2]
 
 
 def _seed(store, iid):
@@ -65,7 +62,7 @@ def test_resolve_overwrites_column_and_clears_conflict(store):
     r = c.post(f"/playlist/{a}/conflicts/resolve", data={f"{tid}:genre": "Art Pop"})
     assert r.status_code == 200
     # canonical column overwritten with the user's pick...
-    assert store.conn.execute("SELECT genre FROM catalog_tracks WHERE id=?", (tid,)).fetchone()["genre"] == "Art Pop"
+    assert store.tracks.get_track_enrichment(tid)[0] == "Art Pop"
     # ...and the conflict no longer counts
     assert store.enrichment_reports.conflict_count_for_playlist(a) == 0
     assert "Nothing left to resolve" in r.text

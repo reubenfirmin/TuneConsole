@@ -8,23 +8,17 @@ from yt_playlist.providers import waterfall
 from yt_playlist.core.activity import activity_for
 
 
-def run_library_sync(ctx, job, *, automatic=False, retry_now=False, max_age_s=86400):
-    """Run with the caller's sync lock held; publish terminal state only after error handling."""
-    from yt_playlist.library.sync_composition import commands
-    return commands(ctx).run(job, automatic=automatic, retry_now=retry_now, max_age_s=max_age_s)
-
-
 def start_library_sync(ctx):
-    """Start a manual library sync job on a background thread, under the shared sync lock
-    (never overlapping the automatic background sync). Shared by the manual /sync route."""
-    from yt_playlist.library.sync_composition import commands
+    """Queue a manual sync on the same coordinator as automatic sync and workers."""
+    from yt_playlist.composition.sync_composition import commands
     return commands(ctx).start()
 
 
 def start_playlist_enrichment(ctx, playlist_id):
     """Start or rejoin a playlist waterfall, shared by creation and the manual enrich action."""
     return waterfall.start_or_rejoin_enrichment(ctx.jobs, ctx.store, ctx.logger,
-        activity_for(ctx).start_thread, playlist_id=playlist_id)
+        lambda target: activity_for(ctx).start_worker(target, worker='playlist_enrichment', parallel=True),
+        playlist_id=playlist_id)
 
 
 def start_fresh_pool(ctx, parameters):
@@ -34,22 +28,23 @@ def start_fresh_pool(ctx, parameters):
         return job
 
     def run():
-        from yt_playlist.library.pool_composition import builds
+        from yt_playlist.composition.pool_composition import builds
         try:
             result = builds(ctx).fresh(parameters, lambda text: job.events.append({'text': text}))
             job.result, job.outcome = result.result, result.outcome
             job.error, job.validation_code = result.error, result.validation_code
-        except Exception as e:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             ctx.logger.warning('Fresh pool dispatch failed', exc_info=True)
-            job.error = str(e) or type(e).__name__
+            job.error = "Couldn't prepare fresh songs just now. Try again."
             job.outcome = 'failed'
         finally:
             job.done = job.outcome != 'waiting'
 
     try:
-        activity_for(ctx).start_thread(run)
-    except BaseException as exc:
-        job.error = str(exc) or type(exc).__name__
+        activity_for(ctx).start_worker(run, worker='fresh_pool', outcome=lambda: job)
+    except BaseException:
+        ctx.logger.warning('Fresh pool worker failed to start', exc_info=True)
+        job.error = "Couldn't prepare fresh songs just now. Try again."
         job.outcome = 'failed'
         job.done = True
         raise
@@ -64,7 +59,7 @@ def start_library_pool(ctx, parameters, exclude_keys):
     job.exclude_keys = exclude_keys
 
     def run():
-        from yt_playlist.library.pool_composition import builds
+        from yt_playlist.composition.pool_composition import builds
         try:
             result = builds(ctx).library(parameters, lambda text: job.events.append({'text': text}))
             job.result, job.outcome = result.result, result.outcome
@@ -75,7 +70,7 @@ def start_library_pool(ctx, parameters, exclude_keys):
         finally:
             job.done = True
 
-    activity_for(ctx).start_thread(run)
+    activity_for(ctx).start_worker(run, worker='library_pool', outcome=lambda: job)
     return job
 
 

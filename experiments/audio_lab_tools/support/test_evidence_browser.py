@@ -63,10 +63,7 @@ def test_account_provenance_examples(page, width):
             expect(evidence).to_contain_text('Sources disagree.')
         if flag == 'sparse_attributes':
             expect(evidence.locator('> .track-musical-signals')).to_contain_text('Unknown')
-        versions = vibes.get_by_text('Estimate versions', exact=True)
-        if versions.count():
-            versions.click()
-            expect(vibes).to_contain_text(case['profile']['vibes']['inputs_version'])
+        expect(vibes.get_by_text('Estimate versions', exact=True)).to_have_count(0)
         sources = evidence.locator('.track-musical-sources > summary')
         if sources.count():
             sources.click()

@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Playlist Organizer · TuneConsole{% endblock %}
+{% block body %}
+<div class="page-head">
+  <h1>Playlist Organizer</h1>
+</div>
+{% if identities|length > 1 and not read_recovery %}
+  {% set moving = request.url.path == '/move' %}
+  <nav class="tabs" aria-label="Playlist Organizer sections">
+    <a href="/cleanup" class="tab-btn{{ '' if moving else ' active' }}"{% if not moving %} aria-current="page"{% endif %}>Cleanup</a>
+    <a href="/move" class="tab-btn{{ ' active' if moving else '' }}"{% if moving %} aria-current="page"{% endif %}>Move</a>
+  </nav>
+{% endif %}
+{% block organizer_content %}{% endblock %}
+{% endblock %}

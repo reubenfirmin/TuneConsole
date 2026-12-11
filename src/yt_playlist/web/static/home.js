@@ -1,4 +1,8 @@
-const homeAreaLoads = new WeakMap();
+// Page factories can be replaced after an app update. Keep pending reads
+// attached to their elements until the existing page disposes them.
+var homeAreaLoads = homeAreaLoads || new WeakMap();
+var homeScaffoldSwatches = homeScaffoldSwatches || new WeakMap();
+var homeAssetRefresh;
 
 function loadHomeArea(element) {
   if (element.dataset.loaded || homeAreaLoads.has(element)) return;
@@ -6,18 +10,26 @@ function loadHomeArea(element) {
   const dashboard = element.closest('.home-dashboard');
   const load = {timer: null, fragment: false};
   homeAreaLoads.set(element, load);
-  const active = () => homeAreaLoads.get(element) === load &&
-    element.isConnected && Alpine.$data(dashboard).panel === panel;
+  // Keep the last useful panel visible until this destination has both its
+  // scripts and fragment. A failed read must never select an empty container.
+  const active = () => {
+    const state = Alpine.$data(dashboard);
+    // A running server can still serve its cached earlier Home template.
+    return homeAreaLoads.get(element) === load && element.isConnected &&
+      (state.openingPanel ?? state.panel) === panel;
+  };
   const loadAssets = async attempt => {
     if (!active()) return;
     try {
       const assets = JSON.parse(document.getElementById('home-area-assets').textContent);
-      await loadHomeAssets(assets.styles[panel] || [], assets.scripts[panel] || [], assets.version, active);
+      await loadHomeScripts(assets.scripts[panel] || [], assets.version, active);
     } catch (error) {
       if (!active()) return;
       console.debug('[Home tab] assets unavailable', error);
-      if (attempt < 2) load.timer = setTimeout(() => loadAssets(attempt + 1), 350 * 2 ** attempt);
-      else homeAreaLoads.delete(element);
+      // A restart can outlast a few quick attempts. Keep one bounded request
+      // at a time while this tab is selected; leaving cancels its next retry.
+      load.timer = setTimeout(() => loadAssets(attempt + 1),
+        Math.min(2000, 350 * 2 ** Math.min(attempt, 3)));
       return;
     }
     if (!active()) return;
@@ -39,6 +51,87 @@ function cancelHomeArea(element) {
   if (load.fragment) cancelReadFragment(element);
 }
 
+var SCAFFOLD_PROPS = [
+  '--scaffold-l', '--scaffold-c', '--scaffold-h',
+  '--scaffold-hi-l', '--scaffold-hi-c', '--scaffold-hi-h', '--scaffold-delay',
+];
+
+function captureMixScaffold(element) {
+  const skeleton = element.querySelector('[data-home-skeleton]');
+  if (!skeleton) return;
+  const cards = [...skeleton.querySelectorAll('.gen-card')].map(card =>
+    [...card.querySelectorAll('.home-skeleton-swatch')].map(swatch => {
+      const styles = {};
+      for (const prop of SCAFFOLD_PROPS) {
+        const value = swatch.style.getPropertyValue(prop);
+        if (value) styles[prop] = value;
+      }
+      return styles;
+    }),
+  );
+  if (cards.some(swatches => swatches.length)) homeScaffoldSwatches.set(element, cards);
+}
+
+function revealMixScaffold(element) {
+  const cards = homeScaffoldSwatches.get(element);
+  if (!cards) return;
+  homeScaffoldSwatches.delete(element);
+  const board = element.querySelector('#home-mode-cards');
+  if (!board) return;
+  board.dataset.scaffoldReplaced = '1';
+  const renderedCards = [...board.querySelectorAll(':scope > .gen-card')];
+  renderedCards.forEach((card, cardIndex) => {
+    const swatches = cards[cardIndex];
+    if (!swatches?.length) return;
+    [...card.querySelectorAll('.gen-poster-cell')].forEach((cell, cellIndex) => {
+      const styles = swatches[cellIndex];
+      const img = cell.querySelector('img');
+      if (!styles || !img) return;
+      for (const [prop, value] of Object.entries(styles)) cell.style.setProperty(prop, value);
+      cell.classList.add('has-scaffold-backdrop');
+      img.classList.add('is-scaffold-revealing');
+      let done = false;
+      const clearBackdrop = () => {
+        if (done) return;
+        done = true;
+        cell.classList.remove('has-scaffold-backdrop');
+        img.classList.remove('is-scaffold-revealing', 'is-scaffold-revealed');
+        for (const prop of SCAFFOLD_PROPS) cell.style.removeProperty(prop);
+      };
+      const reveal = () => {
+        if (done) return;
+        img.classList.add('is-scaffold-revealed');
+        img.addEventListener('transitionend', clearBackdrop, {once: true});
+        setTimeout(clearBackdrop, 420);
+      };
+      if (img.complete) {
+        if (img.naturalWidth > 0) requestAnimationFrame(reveal);
+        else clearBackdrop();
+      } else {
+        img.addEventListener('load', reveal, {once: true});
+        img.addEventListener('error', () => {
+          // Wait through the inline mqdefault fallback; clear once the img gives up.
+          queueMicrotask(() => {
+            if (!img.isConnected || cell.classList.contains('no-art')) clearBackdrop();
+          });
+        });
+      }
+    });
+  });
+}
+
+function prepareHomeAreaSwap(element, event, area) {
+  refreshHomeForAssetChange(event);
+  if (event.defaultPrevented || event.detail.target !== element) return;
+  if (area === 'directions') captureMixScaffold(element);
+}
+
+function settleHomeAreaSwap(element, event, area) {
+  if (event.detail.target !== element) return;
+  if (area === 'tv') mountHomeTv(element);
+  else if (area === 'directions') revealMixScaffold(element);
+}
+
 function mountHomeTv(element) {
   if (document.querySelector('body > .tv-session')) return;
   const session = element.querySelector('.tv-session-template');
@@ -47,13 +140,46 @@ function mountHomeTv(element) {
 
 function finishHomeArea(element, event) {
   if (!homeAreaLoads.has(element)) return;
+  if (homeAreaAssetChanged(event.detail.xhr)) return;
   const status = event.detail.xhr.status;
   // The shared fragment recovery owns these retries until the tab closes.
   if (status === 0 || status === 429 || status >= 500) return;
   homeAreaLoads.delete(element);
   if (status !== 200 || event.detail.xhr.getResponseHeader('X-Read-Pending')) return;
   element.dataset.loaded = '1';
+  element.removeAttribute('aria-busy');
   window.dispatchEvent(new Event('home-area-loaded'));
+}
+
+function homeAreaAssetChanged(xhr) {
+  const current = document.querySelector('meta[name="app-asset-version"]')?.content;
+  const incoming = xhr.getResponseHeader('X-App-Asset-Version');
+  return !!current && !!incoming && current !== incoming;
+}
+
+function refreshHomeForAssetChange(event) {
+  if (!homeAreaAssetChanged(event.detail.xhr)) return;
+  // Get the matching Home markup and page scripts, keeping the document's
+  // player (including its local audio element) alive throughout the update.
+  event.preventDefault();
+  refreshHomeAssets(event.detail.xhr.getResponseHeader('X-App-Asset-Version'));
+}
+
+function refreshHomeAssets(incoming) {
+  const current = document.querySelector('meta[name="app-asset-version"]')?.content;
+  if (!incoming || !current || current === incoming || !document.querySelector('.home-dashboard')) return;
+  if (!homeAssetRefresh) homeAssetRefresh = refreshHomePage()
+    .finally(() => { homeAssetRefresh = null; });
+  return homeAssetRefresh;
+}
+
+function saveHomePanel(panel) {
+  // Cached tabs do not load another fragment. Use the response we already
+  // request when choosing a tab to discover changed CSS and page scripts.
+  fetch('/home/format', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: new URLSearchParams({panel}), signal: AbortSignal.timeout(5000)})
+    .then(response => response.ok && refreshHomeAssets(response.headers.get('X-App-Asset-Version')))
+    .catch(() => {});
 }
 
 function homeRefreshUrl() {
@@ -178,6 +304,8 @@ function onboardingArrival(artistsRequired = false) {
         } else this.refreshArrival();
       };
       window.addEventListener('app-page-leaving', this._onLeave);
+      this._onVisibility = () => { if (!document.hidden && !window.setupStatus) this.refreshArrival(); };
+      document.addEventListener('visibilitychange', this._onVisibility);
       window.addEventListener('pagehide', this._onHide);
       window.addEventListener('pageshow', this._onShow);
       // Confirmation cues the player immediately. The welcome changes only
@@ -228,6 +356,7 @@ function onboardingArrival(artistsRequired = false) {
       window.removeEventListener('app-page-leaving', this._onLeave);
       window.removeEventListener('pagehide', this._onHide);
       window.removeEventListener('pageshow', this._onShow);
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
       window.removeEventListener('setup-status', this._onSetup);
       this.$el.removeEventListener('htmx:afterSwap', this._onStarter);
       this.$el.removeEventListener('artist-stage', this._onStarter);
@@ -247,11 +376,13 @@ function homeStatus() {
     nowPlaying: null,
     radioActive: false,
     radioReady: false,
+    deviceRadio: window.playbackController?.state()?.entry?.radio ? window.playbackController.state() : null,
     get tvPlaying() {
       return this.connected && this.nowPlaying?.source?.kind === 'tv'
         && !!this.nowPlaying.video_id && this.nowPlaying.paused === false;
     },
     get radioPlaybackState() {
+      if (this.deviceRadio) return this.deviceRadio.paused ? 'paused' : 'playing';
       const song = this.nowPlaying;
       if (!this.connected || !this.radioActive || !this.radioReady || !song?.video_id
           || !(song.title || song.artist)
@@ -272,6 +403,7 @@ function homeStatus() {
       window.removeEventListener('app-page-leaving', this._onLeave);
       window.removeEventListener('pagehide', this._onHide);
       window.removeEventListener('pageshow', this._onShow);
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
     },
     applyBridgeStatus(data) {
       if (this._disposed) return;
@@ -290,7 +422,7 @@ function homeStatus() {
       window.playbackStatus.start();
       if (window.playbackStatus.snapshot) this.applyBridgeStatus(window.playbackStatus.snapshot);
       // Watch completion without surfacing routine background retries as user actions.
-      const scan = () => { if (this._disposed || this._suspended) return;
+      const scan = () => { if (this._disposed || this._suspended || document.hidden) return;
         if (this._refreshPending) this.refreshOffers();
         if (this.running) {
           if (!this._stream) this.checkJob(this._job);
@@ -321,6 +453,8 @@ function homeStatus() {
         scan();
         this._scan = setInterval(scan, 3000);
       };
+      this._onVisibility = () => { if (!document.hidden) scan(); };
+      document.addEventListener('visibilitychange', this._onVisibility);
       window.addEventListener('pagehide', this._onHide);
       window.addEventListener('pageshow', this._onShow);
     },
@@ -399,7 +533,7 @@ function homeStatus() {
         if (!next || next.querySelector('#onboarding-feed') || !active()) return;
         const panel = next.dataset.homePanel;
         const assets = JSON.parse(page.getElementById('home-area-assets').textContent);
-        await loadHomeAssets(assets.styles[panel] || [], assets.scripts[panel] || [], assets.version, active);
+        await loadHomeScripts(assets.scripts[panel] || [], assets.version, active);
         if (!active() || (boardIdle && !boardIdle())) return;
         Alpine.destroyTree(root);
         htmx.swap(root, next.outerHTML, {swapStyle: 'outerHTML', settleDelay: 0});
@@ -411,6 +545,53 @@ function homeStatus() {
         // A guarded or failed refresh stays pending for the next scan.
         this._refreshing = false;
       }
+    },
+  };
+}
+
+function homeDashboard(defaultPanel) {
+  return {
+    panel: defaultPanel,
+    openingPanel: defaultPanel,
+    albumTuningReady: false,
+    openPanel(p) {
+      this.openingPanel = p;
+      const content = this.$el.closest('.home-dashboard').querySelector('[data-dash=' + p + '] > [hx-trigger=home-area-open]');
+      if (!content || content.dataset.loaded) this.panel = p;
+    },
+    go(p) {
+      if (!this.areaAccessible(p)) p = 'unlocks';
+      this.openPanel(p);
+      history.replaceState(null, '', '#' + p);
+      window.dispatchEvent(new Event('hashchange'));
+      saveHomePanel(p);
+    },
+    fromHash() {
+      const destination = this.homePanel(location.hash.slice(1));
+      if ([...this.$el.querySelectorAll('[data-dash]')].some(el => el.dataset.dash === destination)) {
+        this.openPanel(destination);
+      }
+    },
+    homeAreaLoaded(el, event, area) {
+      if (event.detail.elt !== el) return;
+      finishHomeArea(el, event);
+      if (this.openingPanel !== area) return;
+      if (event.detail.xhr.status === 409) this.go('unlocks');
+      if (el.dataset.loaded) {
+        this.panel = area;
+        if (area === 'unlocks') this.refresh?.(true);
+      }
+    },
+    moveFocus(event, step) {
+      const tabs = [...event.currentTarget.querySelectorAll('[role=tab]')].filter(tab => tab.getClientRects().length);
+      tabs[(tabs.indexOf(event.target) + step + tabs.length) % tabs.length]?.focus({preventScroll: true});
+    },
+    revealTab(event) {
+      const nav = event.currentTarget;
+      const tab = event.target.getBoundingClientRect();
+      const view = nav.getBoundingClientRect();
+      const padding = parseFloat(getComputedStyle(nav).scrollPaddingInlineStart) || 0;
+      nav.scrollLeft += Math.min(0, tab.left - view.left - padding) + Math.max(0, tab.right - view.right + padding);
     },
   };
 }

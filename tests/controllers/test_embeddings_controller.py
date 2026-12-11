@@ -8,7 +8,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.embeddings import Embeddings
-from yt_playlist.core.embedding_files import EmbeddingFiles
+from yt_playlist.repos.embedding_files import EmbeddingFiles
 from yt_playlist.repos.embeddings import EmbeddingRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')

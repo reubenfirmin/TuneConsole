@@ -12,6 +12,6 @@ class ModePreparation:
         if resumed:
             return payload
         with self.snapshot() as snapshot:
-            payload, fresh, policies, settings = self.capture(snapshot.store, now)
-            published = self.publish(snapshot, payload, fresh, policies, settings, now)
+            payload, fresh, settings = self.capture(snapshot.store, now)
+            published = self.publish(snapshot, payload, fresh, settings, now)
             return payload if published is not None else None

@@ -1,10 +1,15 @@
 """SQL records for taste weights, feedback, standing controls and checkpoints."""
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.core.db_revisions import column_group_reads, setting_reads
-from yt_playlist.core import artists, catalog, genre_identity, model_state, recording_library, taste_axes, taste_control_state
-from yt_playlist.core import recommendation_impressions
+from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.repos import recording_library
+from yt_playlist.repos import artist_catalog as artists, catalog_keys as catalog, genre_identity
+from yt_playlist.repos import taste_axes, taste_control_state
+from yt_playlist.repos import model_state
+from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos import collection_file_writes
 from yt_playlist.repos.settings import SettingsRepo
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class RecModelRepo(Repo):
@@ -16,11 +21,13 @@ class RecModelRepo(Repo):
     def artist_state(self):
         return model_state.artist(self.conn)
 
+    @finalizer
     @synchronized
     def reserve_encoder(self, owner, integrity):
         with self.conn.atomic():
             return collection_file_writes.reserve(self.conn, 'taste-settings', owner, integrity)
 
+    @finalizer
     @synchronized
     def publish_model_state(self, recording, artist, *, file_writes, related_settings):
         with self.conn.atomic():
@@ -33,6 +40,7 @@ class RecModelRepo(Repo):
             if related_settings:
                 SettingsRepo(self._store).publish_values(related_settings)
 
+    @finalizer
     @synchronized
     def reserve_checkpoint_file(self, integrity):
         with self.conn.atomic():
@@ -91,6 +99,7 @@ class RecModelRepo(Repo):
                                     'WHERE id=? AND weight IS NOT NULL', (taste_axes.identity(self.conn, axis),)).fetchone()
             return dict(row) if row else None
 
+    @finalizer
     @synchronized
     def put_weight(self, axis, weight, now):
         with self.conn.atomic():
@@ -110,19 +119,22 @@ class RecModelRepo(Repo):
     def parameter_values(self, keys):
         with setting_reads(self._store, keys):
             return dict(self.conn.execute('SELECT key,value FROM settings WHERE key IN ('
-                                          + ','.join('?' for _ in keys) + ')', keys))
+                                          + in_placeholders(keys) + ')', keys))
 
+    @finalizer
     @synchronized
     def publish_checkpoint(self, revision, saved_at, weights, reference, *, file_id):
         with self.conn.atomic():
             collection_file_writes.complete(self.conn, file_id, 'taste-checkpoint', 1, reference)
             taste_control_state.save_checkpoint(self.conn, revision, saved_at, reference, weights)
 
+    @finalizer
     @synchronized
     def checkpoint_axes(self, positions):
         with self.conn.atomic():
             return taste_control_state.checkpoint_axes(self.conn, positions)
 
+    @finalizer
     @synchronized
     def replace_weights(self, weights):
         with self.conn.atomic():
@@ -136,7 +148,7 @@ class RecModelRepo(Repo):
 
     @synchronized
     def insert_feedback(self, surface, key, kind, reason, scope, until, now, artist):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             artist_id = artists.state_id(self.conn, artist) if artist is not None else None
             self.conn.execute('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at,artist_id,target_type) '
                 'VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(surface,item_key,scope) DO UPDATE SET '
@@ -147,8 +159,8 @@ class RecModelRepo(Repo):
 
     @snapshot_read
     def feedback_suppression(self, surface, scope, now, keys, *, local_kinds, global_kind, artist_kind):
-        clause = (' AND item_key IN (' + ','.join('?' for _ in keys) + ')') if keys is not None else ''
-        kinds = ','.join('?' for _ in local_kinds)
+        clause = (' AND item_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''
+        kinds = in_placeholders(local_kinds)
         return {row[0] for row in self.conn.execute(
             'SELECT item_key FROM rec_feedback WHERE ((surface=? AND (scope=\'\' OR scope=?) '
             f'AND kind IN ({kinds})) OR kind=?) AND (until IS NULL OR until>?)' + clause +
@@ -156,12 +168,12 @@ class RecModelRepo(Repo):
             f'JOIN {self.entry_artists_table} a ON a.artist_id=f.artist_id '
             'JOIN track_sources e ON e.id=a.entry_id JOIN recordings r ON r.id=e.recording_id '
             'WHERE f.kind=? AND (f.until IS NULL OR f.until>?)' +
-            ((' AND r.identity_key IN (' + ','.join('?' for _ in keys) + ')') if keys is not None else ''),
+            ((' AND r.identity_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''),
             (surface, scope, *local_kinds, global_kind, now, *(keys or []), artist_kind, now, *(keys or [])))}
 
     @snapshot_read
     def genre_rows(self, keys):
-        clause = (' AND identity_key IN (' + ','.join('?' for _ in keys) + ')') if keys is not None else ''
+        clause = (' AND identity_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''
         library = recording_library.TRACKS_SQL
         return [tuple(row) for row in self.conn.execute(
             f"SELECT identity_key,genre FROM ({library}) WHERE genre<>''" + clause +
@@ -170,12 +182,12 @@ class RecModelRepo(Repo):
     @lookup_read
     def rating_rows(self, keys):
         result = []
-        for start in range(0, len(keys), 500):
-            batch = keys[start:start + 500]
+        for batch in chunked(keys):
             result.extend(dict(row) for row in self.conn.execute('SELECT * FROM rec_feedback '
-                'WHERE item_key IN (' + ','.join('?' for _ in batch) + ')', batch))
+                'WHERE item_key IN (' + in_placeholders(batch) + ')', batch))
         return result
 
+    @finalizer
     @synchronized
     def publish_ratings(self, deleted, actions, inserted):
         with self.conn.atomic(join=True):
@@ -187,9 +199,10 @@ class RecModelRepo(Repo):
         self.conn.executemany('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at) '
                               "VALUES (?,?,?,?,'',?,?)", inserted)
 
+    @finalizer
     @synchronized
     def publish_association_ratings(self, deleted, actions, inserted, ages, guards, *, association=None):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             self._publish_ratings(deleted, actions, inserted)
             self.conn.executemany(
                 "UPDATE rec_feedback SET created_at=?,until=?,reason=? WHERE surface=? AND item_key=? AND scope=''", ages)
@@ -197,16 +210,16 @@ class RecModelRepo(Repo):
                 "VALUES ('like_grad',?,'like_grad',?,'',NULL,?) ON CONFLICT(surface,item_key,scope) "
                 'DO UPDATE SET created_at=excluded.created_at,reason=excluded.reason '
                 'WHERE rec_feedback.created_at IS NULL OR excluded.created_at<rec_feedback.created_at', guards)
-            from yt_playlist.core.association_work import complete
+            from yt_playlist.repos.association_work import complete
             complete(self.conn, association, 'model')
 
     @lookup_read
     def unban_facts(self, key):
         key = catalog.resolve_key(self.conn, key) or key
         recording = self.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
-        cutoff = self.conn.execute('SELECT MAX(ir.observed_at) FROM item_ratings ir JOIN track_sources y '
-            'ON y.video_id=ir.video_id JOIN recordings r ON r.id=y.recording_id '
-            "WHERE r.identity_key=? AND ir.source='api' AND ir.status='DISLIKE'", (key,)).fetchone()[0]
+        cutoff = self.conn.execute('SELECT MAX(ir.observed_at) FROM item_ratings ir LEFT JOIN track_sources y '
+            'ON y.video_id=ir.video_id JOIN recordings r ON r.id=COALESCE(ir.recording_id,y.recording_id) '
+            "WHERE r.identity_key=? AND ir.source IN ('api','action') AND ir.status='DISLIKE'", (key,)).fetchone()[0]
         return key, recording[0] if recording else None, cutoff
 
     @synchronized
@@ -229,7 +242,7 @@ class RecModelRepo(Repo):
             keys = list(dict.fromkeys(keys))
             if not keys:
                 return set()
-            sql += ' AND item_key IN (' + ','.join('?' for _ in keys) + ')'
+            sql += ' AND item_key IN (' + in_placeholders(keys) + ')'
             args.extend(keys)
         return {row[0] for row in self.conn.execute(sql, args)}
 
@@ -251,9 +264,17 @@ class RecModelRepo(Repo):
         return rows[:limit] if limit else rows
 
     @lookup_read
-    def recent_liked_with_ts(self, limit=None):
+    def recent_liked_with_ts(self, limit=None, *, since=None, until=None):
+        conditions, params = ["kind='like'", "reason='action'", "created_at IS NOT NULL"], []
+        if since is not None:
+            conditions.append('created_at>=?')
+            params.append(since)
+        if until is not None:
+            conditions.append('created_at<=?')
+            params.append(until)
         rows = [(row[0], float(row[1])) for row in self.conn.execute(
-            "SELECT item_key,created_at FROM rec_feedback WHERE kind='like' AND reason='action' ORDER BY created_at DESC")]
+            'SELECT item_key, MAX(created_at) AS at FROM rec_feedback WHERE ' + ' AND '.join(conditions)
+            + ' GROUP BY item_key ORDER BY at DESC, item_key', params)]
         return rows[:limit] if limit else rows
 
     @lookup_read
@@ -261,6 +282,7 @@ class RecModelRepo(Repo):
         row = self.conn.execute("SELECT reason FROM rec_feedback WHERE kind='like' AND item_key=? AND scope=''", (key,)).fetchone()
         return row[0] if row else None
 
+    @finalizer
     @synchronized
     def mark_graduated_once(self, key, kind, now):
         if self.conn.execute("SELECT 1 FROM rec_feedback WHERE surface=? AND item_key=? AND scope='' AND kind=?", (kind, key, kind)).fetchone():
@@ -275,6 +297,7 @@ class RecModelRepo(Repo):
         return [(row[0], float(row[1])) for row in self.conn.execute(
             "SELECT item_key,created_at FROM rec_feedback WHERE kind='dislike' ORDER BY created_at DESC")]
 
+    @finalizer
     @synchronized
     def set_lean(self, axis, value, now):
         reference = taste_axes.identity(self.conn, axis, create=True)
@@ -301,6 +324,7 @@ class RecModelRepo(Repo):
                 'lean_updated_at updated_at,lean_last_graduated_day last_graduated_day '
                 'FROM taste_axes a WHERE lean IS NOT NULL').fetchall()
 
+    @finalizer
     @synchronized
     def set_lean_graduated_day(self, axis, day):
         self.conn.execute('UPDATE taste_axes SET lean_last_graduated_day=? WHERE id=? AND lean IS NOT NULL',
@@ -361,7 +385,7 @@ class RecModelRepo(Repo):
         return {row[0] for row in self.conn.execute('SELECT DISTINCT p.provider_id FROM album_provider_ids p '
             'JOIN album_artists a ON a.album_id=p.album_id JOIN rec_feedback f ON f.artist_id=a.artist_id '
             "WHERE p.provider='youtube' AND f.kind='mute' AND (f.until IS NULL OR f.until>?) AND p.provider_id IN ("
-            + ','.join('?' for _ in browse_ids) + ')', (now, *browse_ids))}
+            + in_placeholders(browse_ids) + ')', (now, *browse_ids))}
 
     @lookup_read
     def muted_artists(self, now=None):
@@ -379,20 +403,10 @@ class RecModelRepo(Repo):
     def feedback_summary(self):
         return dict(self.conn.execute("SELECT kind,COUNT(*) FROM rec_feedback WHERE kind<>'unban' GROUP BY kind"))
 
-    @lookup_read
-    def recent_rating_inputs(self, since, until):
-        rows = self.conn.execute("WITH inputs AS (SELECT kind,item_key,MAX(CASE WHEN reason='action' THEN 1 ELSE 0 END) action "
-            "FROM rec_feedback WHERE kind IN ('like','dislike') AND created_at>=? AND created_at<=? GROUP BY kind,item_key) "
-            "SELECT kind,CASE WHEN kind='like' AND action=1 THEN 'action' ELSE 'sync' END provenance,COUNT(*) n "
-            'FROM inputs GROUP BY kind,provenance', (since, until))
-        counts = {(row['kind'], row['provenance']): row['n'] for row in rows}
-        return {'likes': counts.get(('like', 'action'), 0), 'synced_likes': counts.get(('like', 'sync'), 0),
-                'dislikes': sum(count for (kind, _), count in counts.items() if kind == 'dislike')}
-
     @synchronized
     def clear_feedback(self, *, retained_kinds):
         with self.conn.atomic():
-            self.conn.execute('DELETE FROM rec_feedback WHERE kind NOT IN (' + ','.join('?' for _ in retained_kinds) + ')', retained_kinds)
+            self.conn.execute('DELETE FROM rec_feedback WHERE kind NOT IN (' + in_placeholders(retained_kinds) + ')', retained_kinds)
             recommendation_impressions.clear(self.conn)
 
     @lookup_read

@@ -3,61 +3,18 @@
 These reads know about catalogue joins and evidence eligibility. They do not
 choose explanation kinds, rank explanations, or construct surface responses.
 """
-from dataclasses import dataclass
-from yt_playlist.core.catalog_query import LIBRARY_TRACKS_SQL
-from yt_playlist.core import embedding_files, genre_identity
+from yt_playlist.core.cluster_models import (
+    AlbumNeighbor, ConnectionEvidence, PlaylistNeighbor, SeedGroup, SeedMatches, SeedSong,
+)
+from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
+from yt_playlist.repos.recording_library import library_playback_sources_sql
+from yt_playlist.repos import genre_identity
+from yt_playlist.repos import embedding_file_references
 
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
 from yt_playlist.util.matching import search_squash
-
-
-@dataclass(frozen=True)
-class PlaylistNeighbor:
-    playlist_id: int
-    artist: str
-
-
-@dataclass(frozen=True)
-class AlbumNeighbor:
-    title: str
-    artist: str
-
-
-@dataclass(frozen=True)
-class ConnectionEvidence:
-    artist: str = ""
-    genre: str = ""
-    year: str = ""
-    same_artist: str | None = None
-    playlists: tuple[PlaylistNeighbor, ...] = ()
-    album: AlbumNeighbor | None = None
-    same_day: bool = False
-    path_genres: tuple[str, ...] = ()
-    path_years: tuple[str, ...] = ()
-    family: str | None = None
-    path_families: tuple[str,...] | None = None
-
-
-@dataclass(frozen=True)
-class SeedGroup:
-    name: str
-    count: int
-    keys: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class SeedSong:
-    title: str
-    artist: str
-    key: str
-
-
-@dataclass(frozen=True)
-class SeedMatches:
-    artists: tuple[SeedGroup, ...] = ()
-    playlists: tuple[SeedGroup, ...] = ()
-    songs: tuple[SeedSong, ...] = ()
+from yt_playlist.core.sql import in_placeholders
 
 
 class ClusterEvidenceRepo(Repo):
@@ -72,7 +29,7 @@ class ClusterEvidenceRepo(Repo):
         path = [k for k in dict.fromkeys(path_keys) if k and k != key]
         if not key or not path:
             return ConnectionEvidence()
-        qs = ",".join("?" * len(path))
+        qs = in_placeholders(path)
         child = self.conn.execute(
             "SELECT MIN(artist) artist, MIN(NULLIF(genre,'')) genre, "
             f"MIN(NULLIF(mb_year,'')) yr FROM ({LIBRARY_TRACKS_SQL}) WHERE identity_key=?", (key,)).fetchone()
@@ -135,11 +92,15 @@ class ClusterEvidenceRepo(Repo):
         if not qn:
             return SeedMatches()
         like, prefix = '%' + qn + '%', qn + '%'
-        vectors = embedding_files.relation('recording')
+        vectors = embedding_file_references.relation('recording')
+        candidates = (
+            f"SELECT t.identity_key,t.title,t.artist FROM ({LIBRARY_TRACKS_SQL}) t JOIN {vectors} rv "
+            "ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
+            f"UNION SELECT identity_key,source_title,source_artist FROM ({library_playback_sources_sql('local')})")
         artists = self.conn.execute(
             "SELECT t.artist label,COUNT(DISTINCT t.identity_key) n,"
             "GROUP_CONCAT(DISTINCT t.identity_key) keys "
-            f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN {vectors} rv ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
+            f"FROM ({candidates}) t "
             "WHERE searchnorm(t.artist) LIKE ? AND t.artist<>'' "
             "GROUP BY t.artist ORDER BY n DESC LIMIT ?", (like, limit)).fetchall()
         playlists = self.conn.execute(
@@ -151,7 +112,7 @@ class ClusterEvidenceRepo(Repo):
             "GROUP BY p.id ORDER BY n DESC LIMIT ?", (like, generated_group, limit)).fetchall()
         songs = self.conn.execute(
             "SELECT MIN(t.title) title,MIN(t.artist) artist,t.identity_key key "
-            f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN {vectors} rv ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
+            f"FROM ({candidates}) t "
             "WHERE searchnorm(t.title) LIKE ? GROUP BY t.identity_key "
             "ORDER BY CASE WHEN searchnorm(MIN(t.title))=? THEN 0 "
             "WHEN searchnorm(MIN(t.title)) LIKE ? THEN 1 ELSE 2 END,"

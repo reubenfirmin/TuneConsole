@@ -1,0 +1,26 @@
+{% macro source_detail(source) -%}
+  <span class="metadata-provider">{{ source.provider }}</span>
+  {% if source.links %}<span class="metadata-source-links">{% for link in source.links %}<a href="{{ link.url }}" target="_blank" rel="noopener noreferrer">{{ link.label }}</a>{% endfor %}</span>{% endif %}
+  {% if source.at or source.identity %}<small>{% if source.identity %}{{ source.identity }}{% endif %}{% if source.at %}{% if source.identity %} · {% endif %}{{ source.at }}{% endif %}</small>{% endif %}
+{%- endmacro %}
+{% if metadata_sources %}
+<section id="track-metadata-sources" class="track-detail-section" aria-labelledby="track-metadata-sources-title">
+  <h2 id="track-metadata-sources-title">Metadata sources</h2>
+  <table class="track-metadata-sources" aria-label="Metadata sources">
+    <colgroup><col class="metadata-field"><col class="metadata-value"><col class="metadata-origin"><col class="metadata-alternatives"></colgroup>
+    <thead><tr><th scope="col">Field</th><th scope="col">Used value</th><th scope="col">Source</th><th scope="col">Other reported values</th></tr></thead>
+    <tbody>
+    {% for row in metadata_sources %}
+      <tr data-metadata-field="{{ row.field }}">
+        <th scope="row">{{ row.label }}</th>
+        <td class="metadata-used-value">{% if row.url %}<a href="{{ row.url }}" target="_blank" rel="noopener noreferrer">{{ row.text }}</a>{% else %}{{ row.text }}{% endif %}</td>
+        <td>{{ source_detail(row.selected) }}</td>
+        <td>{% if row.alternatives %}<ul class="metadata-offers">{% for offer in row.alternatives %}
+          <li><span class="metadata-offer-value">{% if offer.url %}<a href="{{ offer.url }}" target="_blank" rel="noopener noreferrer">{{ offer.text }}</a>{% else %}{{ offer.text }}{% endif %}</span>{{ source_detail(offer) }}</li>
+        {% endfor %}</ul>{% else %}<span class="muted">—</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}

@@ -1,6 +1,6 @@
 """Order explicit rating mutations across operations instances sharing a library.
 
-Only queue administration holds the condition. Different accounts/uploads perform their network
+Only queue administration holds the condition. Different accounts/sources perform their network
 writes independently. The owner keeps its turn through retries, local publication and any native
 player reconciliation; an HTTP waiter disappearing does not cancel that owner's remote work.
 """

@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from yt_playlist.core import radio_provenance
+from yt_playlist.repos import radio_provenance
 from tests.repository_mock_support import no_database, repository_store, transient_store
 from yt_playlist.rec import rec_params, transient
 from yt_playlist.util.matching import identity_key
@@ -14,7 +14,7 @@ def _jazz_track(store, vid, title, artist="A", year="1960"):
 
 
 def _recent_exact(store, plays):
-    store.history.play_events_since.return_value = [
+    store.history.listening_window_plays.return_value = [
         {'identity_key': key, 'played_at': at} for key, at in plays]
 
 
@@ -150,7 +150,7 @@ def test_play_exposure_batches_metadata_without_changing_per_track_decay(store, 
     for key, video, at in ((first, 'v1', 5), (second, 'v2', 500), (first, 'v1', 1000)):
         store.history.record_play_event(identity, key, video, at, source_timezone='UTC')
     now = 86410
-    plays = transient.evidence_plays(store, rec_params.get_param(store, 'recent_play_limit'))
+    plays = transient.evidence_plays(store)
     assert len(plays) == 2 and dict(plays)[first] == 1000
     expected = {}
     for key, at in plays:

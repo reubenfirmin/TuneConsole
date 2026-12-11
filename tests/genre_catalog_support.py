@@ -18,13 +18,17 @@ def use_shipped_catalog(patch):
 
 def isolate_catalog_caches(patch):
     """Derived values must have the same lifetime as the patched vocabulary."""
+    from yt_playlist.providers import genres
     from yt_playlist.rec import musical_profiles
     from yt_playlist.util import genre_family_data, genre_map
 
     for module, name in ((genre_family_data, 'load'), (genre_catalog, '_parents'),
-                         (genre_catalog, '_ancestors'), (musical_profiles, 'genre_profile')):
+                         (genre_catalog, '_ancestors'), (musical_profiles, 'genre_profile'),
+                         (genres, '_builtin_canon')):
         cached = getattr(module, name)
         patch.setattr(module, name, lru_cache(**cached.cache_parameters())(cached.__wrapped__))
+    patch.setattr(genres, '_active', None)
+    patch.setattr(genres, '_active_keys', None)
     patch.setattr(genre_map, '_load', genre_family_data.load)
 
 

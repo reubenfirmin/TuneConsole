@@ -125,6 +125,7 @@ window.createModelMapLayout = function(data) {
   anchor('cluster-expansion', 'clusters', -24);
   anchor('cluster-connections', 'clusters', 106);
   anchor('ranked-library-pools', 'mixtapes', 64);
+  anchor('prepared-radio-pools', 'on-air', 90);
   anchor('ppr', 'on-air', -100);
   anchor('group-choice', 'on-air', 160);
   anchor('prepared-fresh-pool', 'on-air', 85);
@@ -236,7 +237,7 @@ window.createModelMapLayout = function(data) {
   const widths = levels.map(level => Math.max(0, ...level.map(cluster => cluster.width)));
   const columns = [0];
   for (let index = 1; index < levels.length; index++) {
-    const gap = levels[index].some(cluster => cluster.taste) ? 360 : 160;
+    const gap = levels[index].some(cluster => cluster.taste) ? 360 : 185;
     columns.push(columns[index - 1] + (widths[index - 1] + widths[index]) / 2 + gap);
   }
   for (const [rank, level] of levels.entries()) {
@@ -261,8 +262,10 @@ window.createModelMapLayout = function(data) {
     // lane beside the row's exit for links that continue down to Stories.
     if (node.id === 'revisit') return -Infinity;
     if (node.id === 'vibe-feedback') return featureLeft + 88;
-    // Leave a lane beside the album cards for connections from the taste row.
-    if (node.id === 'taste-page') return featureLeft + 510;
+    // Leave room for the approach from Permanent past the discovery and album cards.
+    if (node.id === 'completion') return featureLeft + 340;
+    // Keep an approach to Taste open past the intervening Home and album cards.
+    if (node.id === 'taste-page') return featureLeft + 610;
     return featureLeft + (node.id === 'stories' ? 64 : 0);
   }
   const rightEdge = node => node ? node.x + node.width / 2 : -Infinity;
@@ -312,7 +315,7 @@ window.createModelMapLayout = function(data) {
       const gap = (source.width + target.width) / 2 + (target.tasteLayer ? 250 : 100);
       const overlap = gap - (target.x + target.vx - source.x - source.vx);
       if (overlap <= 0) continue;
-      const push = overlap * .5;
+      const push = overlap * .65;
       if (source.fx == null) source.vx -= push;
       if (target.fx == null) target.vx += push;
     }

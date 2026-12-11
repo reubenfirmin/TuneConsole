@@ -11,10 +11,13 @@ from tests.legacy_recommendation_fixture_support import recommendations
 from tests.repos.test_typed_recommendation_publication import (
     publish, plan, collect,
 )
-from yt_playlist.core import group_documents, home_outputs, mix_choices, recommendation_custody
-from yt_playlist.library import group_lifetimes
+from yt_playlist.core import group_documents
+from yt_playlist.repos import home_outputs
+from yt_playlist.repos import mix_choices
+from yt_playlist.repos import recommendation_custody
+from yt_playlist.rec import group_roots
 from yt_playlist.rec import choice_evidence, group_roots, recommendation_roots
-from yt_playlist.rec.choice_capture import CaptureQueue
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.core.activity import WorkBudgetExceeded
 
 
@@ -51,7 +54,7 @@ def test_reader_selects_and_retains_the_head_atomically_until_idempotent_close(r
     store = recommendations
     first = publish(store, plan(store)).generation_id
     selecting, switched = threading.Event(), threading.Event()
-    writer = group_lifetimes.writer
+    writer = group_roots.writer
 
     @contextmanager
     def before_selection(source):
@@ -77,7 +80,7 @@ def test_reader_selects_and_retains_the_head_atomically_until_idempotent_close(r
         with ThreadPoolExecutor(1) as executor:
             worker = executor.submit(replacement)
             with monkeypatch.context() as patch:
-                patch.setattr(group_lifetimes, 'writer', before_selection)
+                patch.setattr(group_roots, 'writer', before_selection)
                 generation, close = group_roots.pending_head(store, ('radio', 'home'), 10)
             second = worker.result(2)
         assert generation == second and close is not None
@@ -108,14 +111,13 @@ def test_reader_without_a_head_leaves_no_pending_sql_or_lifetime_file(recommenda
         store.conn.execute('PRAGMA query_only=OFF')
     assert not any(sql.startswith(('BEGIN', 'INSERT', 'UPDATE', 'DELETE')) for sql in statements)
     assert not roots(store, 'pending')
-    assert not store.conn.execute("SELECT 1 FROM group_evidence_contexts WHERE kind='pending'").fetchone()
     assert not list(store._db_path.parent.glob(store._db_path.name + '.groups/.pending/*.lock'))
 
 
 @pytest.mark.parametrize('has_head', [False, True])
 def test_sql_reader_during_evidence_publication_retains_its_head_until_reaped(recommendations, has_head):
     store = recommendations
-    directory = group_documents.directory(store.conn) / '.pending'
+    directory = group_documents.root_for_database(store._db_path, store._evidence_key) / '.pending'
     first, close = None, None
     if has_head:
         first = publish(store, plan(store)).generation_id
@@ -166,7 +168,6 @@ def test_sql_reader_during_evidence_publication_retains_its_head_until_reaped(re
         worker.result(2)
     group_roots.reap_pending(store)
     assert not roots(store, 'pending')
-    assert not store.conn.execute("SELECT 1 FROM group_evidence_contexts WHERE kind='pending'").fetchone()
     assert not list(directory.glob('*.lock'))
     if close is not None:
         close()
@@ -234,8 +235,6 @@ def test_radio_during_maintenance_defers_its_lease_until_writes_resume(recommend
 def test_queued_mix_capture_and_late_response_survive_retiring_track_generation(recommendations):
     store = recommendations
     first = publish(store, plan(store)).generation_id
-    jobs = []
-    store.choice_capture = CaptureQueue(lambda job: jobs.append(job) or True)
     assert issue(store, first) == 'menu'
     assert not roots(store, 'pending')
     assert not store.rec_ledger.evidence().get('opportunity', 'menu')
@@ -244,8 +243,7 @@ def test_queued_mix_capture_and_late_response_survive_retiring_track_generation(
     publish(store, plan(store, 'second'))
     collect(store)
     assert not exists(store, first)
-    assert jobs[0].run() == 'menu'
-    jobs[0].close()
+    assert drain(store, limit=1) == 1
     offer = store.rec_ledger.evidence().get('opportunity', 'menu')
     expanded = [mix_choices.expand(store.conn, option) for option in offer['options']]
     assert [(o['id'], o['label'], o['intent'], o['genres']) for o in expanded] == [
@@ -253,8 +251,7 @@ def test_queued_mix_capture_and_late_response_survive_retiring_track_generation(
         ('two', 'Explore', 'discovery', ['Ambient'])]
     assert all('tracks' not in o and 'serving_context' not in o for o in offer['options'])
     assert not roots(store, 'offer')
-    assert jobs[1].run()
-    jobs[1].close()
+    assert drain(store, limit=1) == 1
     assert not roots(store, 'pending')
     response = store.rec_ledger.evidence().get('response', 'menu:choice:one')
     assert response['option_id'] == 'one' and response['at'] == 11
@@ -263,22 +260,20 @@ def test_queued_mix_capture_and_late_response_survive_retiring_track_generation(
     assert not exists(store, first)
 
 
-def test_cancelled_duplicate_mix_capture_does_not_release_an_active_reader(recommendations):
+def test_duplicate_mix_capture_does_not_release_an_active_reader(recommendations):
     store = recommendations
     first = publish(store, plan(store)).generation_id
     generation, close_reader = group_roots.pending_head(store, ('home',), 10)
     assert generation == first
-    jobs = []
-    store.choice_capture = CaptureQueue(lambda job: jobs.append(job) or True)
     assert issue(store, first) == issue(store, first) == 'menu'
-    assert len(jobs) == len(roots(store, 'pending')) == 1
+    assert store.choice_capture.pending() == len(roots(store, 'pending')) == 1
     group_roots.reap_pending(store)
     assert len(roots(store, 'pending')) == 1
     publish(store, plan(store, 'second'))
     collect(store)
     assert exists(store, first)
-    jobs[0].close()
-    jobs[0].close()
+    assert drain(store) == 1
+    assert drain(store) == 0
     collect(store)
     assert exists(store, first)
     assert len(roots(store, 'pending')) == 1
@@ -293,6 +288,7 @@ def test_actual_file_retirement_expires_compact_offer_without_pinning_track_publ
     store = recommendations
     first = publish(store, plan(store)).generation_id
     assert issue(store, first) == 'menu'
+    assert drain(store) == 1
     publish(store, plan(store, 'second'))
     collect(store)
     assert not exists(store, first)
@@ -311,40 +307,36 @@ def test_prepared_menus_retain_track_generations_with_atomic_replacement_and_sql
     store = recommendations
     first = publish(store, plan(store)).generation_id
     data = {'menus': [{'protos': options(first)}]}
-    store.rec_proposals.put_proposals('home_prepared', data, 10)
+    store.rec_proposals.put_proposals('album_prepared', data, 10)
     second = publish(store, plan(store, 'second')).generation_id
     replacement = {'protos': options(second)}
-    with store.rec_proposals.prepare_home(json.dumps(replacement), 11) as prepared:
+    with store.rec_proposals.prepare_home(json.dumps(replacement), 11, surface='album_prepared') as prepared:
         with pytest.raises(RuntimeError, match='controlled rollback'), store.conn:
             store.conn.execute('BEGIN IMMEDIATE')
             store.rec_proposals.publish_home(prepared)
             raise RuntimeError('controlled rollback')
-    assert roots(store, 'prepared') == [(display_root(store, 'home_prepared'), first)]
-    assert store.rec_proposals.get_proposals('home_prepared') == data
+    assert roots(store, 'prepared') == [(display_root(store, 'album_prepared'), first)]
+    assert store.rec_proposals.get_proposals('album_prepared') == data
     collect(store)
     assert exists(store, first)
-    store.rec_proposals.put_proposals('home_prepared', replacement, 12)
-    assert roots(store, 'prepared') == [(display_root(store, 'home_prepared'), second)]
+    store.rec_proposals.put_proposals('album_prepared', replacement, 12)
+    assert roots(store, 'prepared') == [(display_root(store, 'album_prepared'), second)]
     collect(store)
     assert not exists(store, first)
     with store.conn:
         store.conn.execute('BEGIN IMMEDIATE')
-        home_outputs.clear(store.conn, ('home_prepared',))
+        home_outputs.clear(store.conn, ('album_prepared',))
     assert not roots(store, 'prepared')
 
 
 def test_nonexistent_publication_is_rejected_for_readers_but_not_retained_by_mix_capture(recommendations):
     store = recommendations
-    jobs = []
-    store.choice_capture = CaptureQueue(lambda job: jobs.append(job) or True)
     with pytest.raises(sqlite3.IntegrityError):
         group_roots.pending(store, {'recommendation_generations': [999999]}, 10)
-    assert not jobs and not roots(store, 'pending')
-    assert not store.conn.execute("SELECT 1 FROM group_evidence_contexts WHERE kind='pending'").fetchone()
+    assert not store.choice_capture.pending() and not roots(store, 'pending')
     assert issue(store, 999999) == 'menu'
-    assert len(jobs) == 1 and not roots(store, 'pending')
-    assert jobs[0].run() == 'menu'
-    jobs[0].close()
+    assert store.choice_capture.pending() == 1 and not roots(store, 'pending')
+    assert drain(store) == 1
     offer = store.rec_ledger.evidence().get('opportunity', 'menu')
     assert all('tracks' not in option for option in offer['options'])
     assert not roots(store, 'offer')
@@ -355,11 +347,11 @@ def test_malformed_prepared_options_preserve_the_existing_root(recommendations, 
     store = recommendations
     first = publish(store, plan(store)).generation_id
     data = {'protos': options(first)}
-    store.rec_proposals.put_proposals('home_prepared', data, 10)
+    store.rec_proposals.put_proposals('album_prepared', data, 10)
     with pytest.raises(ValueError):
-        store.rec_proposals.put_proposals('home_prepared', {'protos': value}, 11)
-    assert store.rec_proposals.get_proposals('home_prepared') == data
-    assert roots(store, 'prepared') == [(display_root(store, 'home_prepared'), first)]
+        store.rec_proposals.put_proposals('album_prepared', {'protos': value}, 11)
+    assert store.rec_proposals.get_proposals('album_prepared') == data
+    assert roots(store, 'prepared') == [(display_root(store, 'album_prepared'), first)]
 
 
 def test_references_use_only_declared_track_context_and_never_recursive_json():
@@ -377,8 +369,8 @@ def test_display_track_boundaries_retain_the_served_generation(recommendations, 
     tracks = options(first)[0]['tracks']
     data = ({'menu': {'protos': options(first)}} if shape == 'held_menu' else
             {'items': [{'companion': tracks}]} if shape == 'album_companions' else {'tracks': tracks})
-    store.rec_proposals.put_proposals('home_choice', data, 10)
+    store.rec_proposals.put_proposals('album_prepared', data, 10)
     publish(store, plan(store, 'second'))
     collect(store)
-    assert roots(store, 'prepared') == [(display_root(store, 'home_choice'), first)]
+    assert roots(store, 'prepared') == [(display_root(store, 'album_prepared'), first)]
     assert exists(store, first)

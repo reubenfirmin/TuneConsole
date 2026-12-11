@@ -1,5 +1,6 @@
 # tests/test_acousticbrainz.py
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -20,6 +21,70 @@ LOWLEVEL = {"rhythm": {"bpm": 128.0}, "tonal": {"key_key": "A", "key_scale": "mi
             "lowlevel": {"average_loudness": 0.9, "dynamic_complexity": 3.2}}
 
 
+def genre_highlevel(**changes):
+    high = deepcopy(HIGHLEVEL)
+    high['highlevel'].update({
+        'genre_dortmund': {'all': {'electronic': .8, 'rock': .2}, 'value': 'electronic',
+                           'probability': .8, 'version': {'models_git_sha': 'dortmund-model'}},
+        'genre_rosamerica': {'all': {'dan': .7, 'roc': .3}, 'value': 'dan', 'probability': .7},
+        'genre_tzanetakis': {'all': {'roc': .6, 'dis': .4}, 'value': 'roc', 'probability': .6},
+        'genre_electronic': {'all': {'house': .9, 'ambient': .1}, 'value': 'house', 'probability': .9},
+        **changes})
+    return high
+
+
+def test_genre_predictions_retain_distributions_and_only_submit_classifier_winners():
+    result = ab.project({'mb_recording_id': 'recording'}, 'recording', LOWLEVEL, genre_highlevel())
+    assert result.genre_tags == ('House', 'Electronic', 'Dance', 'Rock')
+    assert 'Ambient' not in result.genre_tags
+    native = next(row for row in result.observations if row.field == 'genre_dortmund')
+    assert native.scope == 'recording' and native.entity_id == 'recording'
+    assert native.value == {'all': {'electronic': .8, 'rock': .2}, 'value': 'electronic'}
+    assert native.kind == 'prediction' and native.model_version == {'models_git_sha': 'dortmund-model'}
+
+
+def test_electronic_specialist_cannot_classify_rock_or_unknown_broad_result():
+    rock = {'all': {'rock': .6, 'electronic': .4}}
+    result = ab.project({}, 'recording', {}, genre_highlevel(genre_dortmund=rock))
+    assert result.genre_tags == ('Rock', 'Dance')
+    assert any(row.field == 'genre_electronic' for row in result.observations)
+    unknown = {'all': {'folkcountry': .7, 'electronic': .3}}
+    result = ab.project({}, 'recording', {}, {'highlevel': {
+        'genre_dortmund': unknown, 'genre_electronic': {'all': {'house': 1.}}}})
+    assert result.genre_tags == ()
+
+
+def test_classifier_agreement_beats_one_confident_alternative_and_ties_stay_unclassified():
+    high = {'highlevel': {
+        'genre_dortmund': {'all': {'pop': .51, 'rock': .49}},
+        'genre_rosamerica': {'all': {'pop': .51, 'roc': .49}},
+        'genre_tzanetakis': {'all': {'roc': .99, 'pop': .01}},
+    }}
+    assert ab.project({}, 'recording', {}, high).genre_tags == ('Pop', 'Rock')
+    tied = {'highlevel': {'genre_dortmund': {'all': {'pop': .5, 'rock': .5}}}}
+    result = ab.project({}, 'recording', {}, tied)
+    assert result.genre_tags == ()
+    assert result.observations[0].value == {'all': {'pop': .5, 'rock': .5}, 'value': None}
+
+
+def test_recording_genre_predictions_flow_through_waterfall_into_saved_metadata(store, monkeypatch):
+    from yt_playlist.providers.waterfall import run_waterfall
+    store.genres.configure_catalog()
+    entry = store.tracks.upsert_track('genre', 'Song', 'Artist', None, 200)
+    monkeypatch.setattr(ab, '_get_json', lambda url: genre_highlevel() if url.endswith('/high-level') else LOWLEVEL)
+    monkeypatch.setattr(ab.musicbrainz, 'recording_mbid', lambda *args, **kwargs:
+                        '8f991bda-b01a-46af-ae41-5b05e27e4a75')
+    events = []
+    done = run_waterfall(store, [store.tracks.track_for_waterfall(entry)],
+        [{'name': 'acousticbrainz', 'enabled': True}], events.append, registry={'acousticbrainz': ab})
+    assert done == [entry], events
+    assert store.tracks.get_track_enrichment(entry)[0] == 'House'
+    state = store.enrichment_state.enrichment_attempts('song|artist')['acousticbrainz']
+    assert state['genre_tags'][0] == 'House' and state['fields']['genre'] == 'House'
+    native = store.enrichment_state.metadata_observations('song|artist')
+    assert next(row for row in native if row['field'] == 'genre_dortmund')['value']['value'] == 'electronic'
+
+
 def test_enrich_returns_feature_dict(monkeypatch):
     def fake_get_json(url):
         if url.endswith("/high-level"):
@@ -28,7 +93,7 @@ def test_enrich_returns_feature_dict(monkeypatch):
             return LOWLEVEL
         raise AssertionError(url)
     monkeypatch.setattr(ab, "_get_json", fake_get_json)
-    feat = ab.enrich("mbid-1")
+    feat = ab._features(*ab._read("mbid-1"))
     assert feat["bpm"] == 128.0
     assert "energy" not in feat
     assert feat["danceability"] == 0.92
@@ -51,7 +116,7 @@ def test_enrich_none_when_no_data(monkeypatch):
     def fake_get_json(url):
         raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
     monkeypatch.setattr(ab, "_get_json", fake_get_json)
-    assert ab.enrich("mbid-unknown") == ab._empty()
+    assert ab._features(*ab._read("mbid-unknown")) == ab._empty()
     assert not ab.tripped()   # Endpoint absence does not impose a host cooldown.
 
 
@@ -163,7 +228,7 @@ def test_partial_failure_keeps_previous_evidence_and_retries_for_both_catalogs(s
     else:
         store.discovery.upsert_discovered_track('song|artist', 'video', 'Song', 'Artist', '',
                                                 '', None, None, None, 10)
-        tid = store.conn.execute("SELECT id FROM track_sources WHERE video_id='video'").fetchone()[0]
+        tid = store.tracks.track_ids_for_videos(['video'])['video']
     monkeypatch.setattr(ab.musicbrainz, 'recording_mbid', lambda *args, **kwargs: 'mbid')
     phase = ['healthy']
 
@@ -188,12 +253,18 @@ def test_partial_failure_keeps_previous_evidence_and_retries_for_both_catalogs(s
     phase[0] = 'broken'
     assert run('partial', 2000) == []
     after = store.enrichment_state.metadata_observations('song|artist')
-    assert after[:len(before)] == before
+    def captured(row):
+        return {key: row[key] for key in ('delivery_id', 'provider', 'entry_id', 'recording_id', 'observed_at', 'field', 'value')}
+    assert {json.dumps(captured(row), sort_keys=True) for row in before} <= {
+        json.dumps(captured(row), sort_keys=True) for row in after}
+    for old in before:
+        retained = next(row for row in after if captured(row) == captured(old))
+        assert all(retained['provenance'].get(key) == value for key, value in old['provenance'].items())
     assert store.tracks.get_track_audio(tid) == (140, 0.92)
     state = store.enrichment_state.enrichment_provider_state(
         store.tracks.catalog_subject(tid)['recording_id'])['acousticbrainz']
     assert state['status'] == 'retry' and state['retry_at'] > 2000
-    assert {row['field'] for row in after[len(before):]} == {'bpm'}
+    assert {row['field'] for row in after if row['delivery_id'] == 'partial'} == {'bpm'}
     phase[0] = 'healthy'
     assert run('recovery', 10000) == [tid]
     assert store.tracks.get_track_audio(tid) == (128, 0.92)

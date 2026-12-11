@@ -6,7 +6,8 @@ import time
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.core import embedding_files, fao
+from yt_playlist.core import fao
+from yt_playlist.repos import embedding_files
 from yt_playlist.core.embedding_paths import record_path
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -55,7 +56,8 @@ def test_collection_honors_readers_and_abandoned_file_age(tmp_path):
         assert list(candidates) == []
     with fao.read(path) as stream:
         raw, info = stream.read(), stream.info
-    fao.write(path, fao.Content(raw, metadata=replace(info, ctime_ns=info.ctime_ns - 31*86400*10**9)))
+    fao.write(path, fao.Content(raw, metadata=replace(
+        info, mtime_ns=info.mtime_ns - 31*86400*10**9, ctime_ns=info.ctime_ns - 31*86400*10**9)))
     with files.retained(), files.garbage(time.time() - 30*86400, limit=256) as candidates:
         assert list(candidates) == []
     found = []

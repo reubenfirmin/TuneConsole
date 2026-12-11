@@ -5,6 +5,11 @@ from yt_playlist.util.duration import parse_duration
 
 VIDEO_ID = re.compile(r'[A-Za-z0-9_-]{3,150}\Z')
 ARTIST_ID = re.compile(r'UC[A-Za-z0-9_-]{6,98}\Z')
+OWNED_RELEASE_PREFIX = "FEmusic_library_privately_owned_release_detail"
+
+
+def is_owned_youtube_album(browse_id: str | None) -> bool:
+    return (browse_id or "").startswith(OWNED_RELEASE_PREFIX)
 
 # Stable across sources and query types: creator, recording, release, collection.
 # Missing sections simply disappear without changing the remaining order.
@@ -21,6 +26,19 @@ def thumbnail(rows):
         if url.startswith('https://'):
             return url
     return ''
+
+
+def _availability(row):
+    value = row.get('available', row.get('isAvailable'))
+    return int(value) if isinstance(value, bool) else value
+
+
+def release_year(value):
+    """Read a supplied release year, never a video's upload/publication date."""
+    if type(value) not in (str, int):
+        return None
+    text = str(value).strip()
+    return text if re.fullmatch(r'[0-9]{4}', text) and int(text) else None
 
 
 def artist(row):
@@ -53,4 +71,28 @@ def song(row):
                 artist_browse_id=next((item.get('id') for item in credits if item.get('id')), None),
                 thumbnail=thumbnail(row.get('thumbnails')), credits=credits,
                 duration_s=row.get('duration_seconds') or parse_duration(row.get('duration')),
-                duration=row.get('duration') or '', video_type=row.get('videoType'))
+                duration=row.get('duration') or '', video_type=row.get('videoType'),
+                available=_availability(row),
+                year=release_year(row.get('year')), year_source=row.get('year_source') or 'year',
+                **{field: row[field] for field in ('provider_title', 'provider_artists', 'metadata_basis',
+                                                  'uploaders', 'unclassified_credits') if field in row})
+
+
+def source_fields(row):
+    """Preserve supplied YouTube source metadata in raw and normalized catalog rows.
+
+    An album occurrence supplies no implicit availability or official-track
+    status. Keep unknown values unknown, and retain the full performing credit.
+    """
+    credits = row.get('credits') or row.get('artists')
+    album = row.get('album') or ''
+    release = album if isinstance(album, dict) else {}
+    return dict(album=release.get('name') if release else album,
+        album_browse_id=row.get('album_browse_id') or row.get('album_browse') or release.get('id'),
+        artist_browse_id=row.get('artist_browse_id') or next(
+            (person.get('id') for person in credits or [] if isinstance(person, dict) and person.get('id')), None),
+        credits=credits,
+        duration_s=row.get('duration_s') or row.get('duration_seconds') or parse_duration(row.get('duration') or row.get('length')),
+        available=_availability(row),
+        video_type=row.get('video_type') or row.get('videoType'),
+        year=release_year(row.get('year')), year_source=row.get('year_source') or 'year')

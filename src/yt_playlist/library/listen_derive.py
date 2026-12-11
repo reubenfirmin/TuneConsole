@@ -30,23 +30,17 @@ def classify_exit(position, duration) -> str:
     return "partial"
 
 
-def skip_blackouts(events, now):
-    """Temporary recording exclusions, independent of likes and taste weights.
+def skip_events(events):
+    """One skip per playback, shared by Charts and temporary recording breaks.
 
-    Repeated skips within thirty days extend the break to two, four, then seven
-    days, counting repetitions at the time of each skip. A break keeps its expiry
-    as old repetitions age out; future skips can start with a shorter break.
-    Duplicate exit/goodbye observations of the same playback do not extend it.
-    Callers must supply SKIP_HISTORY_DAYS of history to cover active breaks.
+    The query owner excludes advances caused by a rating. An explicit Next and
+    the subsequent measured exit/goodbye are observations of the same skip.
     """
     import math
 
-    expiries, recent, previous = {}, {}, {}
-    since = now - SKIP_HISTORY_DAYS * 86400
+    previous = {}
     for event in sorted(events, key=lambda row: row['at']):
         at, position, duration = event['at'], event['position'], event['duration']
-        if not since <= at <= now:
-            continue
         explicit = event['kind'] == 'next'
         position_known = isinstance(position, (int, float)) and math.isfinite(position)
         measured = all(
@@ -68,6 +62,22 @@ def skip_blackouts(events, now):
                     or (position_known and prior[1] is not None and abs(position - prior[1]) <= 5)))):
             continue
         previous[episode] = (at, position if position_known else None, explicit)
+        yield event
+
+
+def skip_blackouts(events, now):
+    """Temporary recording exclusions, independent of likes and taste weights.
+
+    Repeated skips within thirty days extend the break to two, four, then seven
+    days, counting repetitions at the time of each skip. A break keeps its expiry
+    as old repetitions age out; future skips can start with a shorter break.
+    Duplicate exit/goodbye observations of the same playback do not extend it.
+    Callers must supply SKIP_HISTORY_DAYS of history to cover active breaks.
+    """
+    expiries, recent = {}, {}
+    since = now - SKIP_HISTORY_DAYS * 86400
+    for event in skip_events(event for event in events if since <= event['at'] <= now):
+        key, at = event['key'], event['at']
         skips = recent.setdefault(key, deque(maxlen=len(SKIP_BLACKOUT_DAYS)))
         while skips and skips[0] < at - SKIP_REPEAT_WINDOW_DAYS * 86400:
             skips.popleft()

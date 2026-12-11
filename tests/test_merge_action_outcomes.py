@@ -8,7 +8,7 @@ from tests.test_quiet_action_validation import quiet_actions
 
 
 @pytest.mark.parametrize('kind', ['json', 'value'])
-@pytest.mark.parametrize('operation', ['merge', 'legacy-delete'])
+@pytest.mark.parametrize('operation', ['merge', 'keep-one'])
 def test_playlist_lookup_diagnostic_is_logged_without_changing_draft_or_library(
         quiet_actions, monkeypatch, kind, operation, caplog):
     case, store = quiet_actions, quiet_actions['store']
@@ -27,9 +27,8 @@ def test_playlist_lookup_diagnostic_is_logged_without_changing_draft_or_library(
             response = case['http'].post('/merge/apply?ids=' + ids)
             assert response.content == b'' and response.headers['hx-reswap'] == 'none'
         else:
-            response = case['http'].post('/dupe/delete', data={
-                'source': case['source'], 'target': case['destination']})
-            assert response.json() == {'ok': False}
+            response = case['http'].post('/dupe/keep-one', data={'keep': case['destination']})
+            assert response.content == b'' and response.headers['hx-reswap'] == 'none'
     assert response.status_code == 503
     assert DIAGNOSTIC not in response.text and 'toast-err' not in response.text
     assert DIAGNOSTIC in caplog.text

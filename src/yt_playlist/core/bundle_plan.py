@@ -7,16 +7,15 @@ unresolved historical rows enter bounded opaque output chunks.
 import hashlib
 from dataclasses import replace
 
-from yt_playlist.core import policy_documents, recommendation_outputs as outputs, recommendation_pools as pools
-from yt_playlist.core import artist_policy, policy_config
-from yt_playlist.core.policy_config import BASE_FIELD
+from yt_playlist.core import recommendation_content as outputs, recommendation_pools as pools
+from yt_playlist.core import artist_policy
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.evidence_ledger import canonical
 from . import recommendation_plan as publication
 
 LANES = frozenset({'wheelhouse', 'explore', 'comfort', 'fresh', 'temporal'})
-ITEM_FIELDS = frozenset({'key', 'video_id', 'title', 'artist', 'album', 'thumbnail', 'plays', 'reason',
-                        'lane', 'genre', 'year', 'score', 'pool_policy', 'musical', 'artist_ids'})
+ITEM_FIELDS = frozenset({'key', 'video_id', 'local_id', 'title', 'artist', 'album', 'thumbnail', 'plays', 'reason',
+                        'lane', 'genre', 'year', 'score', 'musical', 'artist_ids'})
 EXPLANATION_BYTES = 64 * 1024
 REUSE_GENERATIONS = 4
 
@@ -71,51 +70,20 @@ def _framing(bundle):
     return framing, opaque
 
 
-def prepare(bundle, fresh, *, recording_ids, policy_families, external_key, policy_version, input_revision, created_at,
-            group_generation_id=None, pending_policies=(), home_surface='home', surface_prefix='', allow_unobserved=False,
+def prepare(bundle, fresh, *, recording_ids, external_key, input_revision, created_at,
+            home_surface='home', surface_prefix='', allow_unobserved=False,
             reuse_existing=False):
     _object(bundle, 'Mode bundle')
     framing, metadata = _framing(bundle)
     if any(key.startswith('_') and key not in {'_meta', '_radio', '_ppr', '_vibes'} for key in bundle):
         raise ValueError('Unsupported mode-bundle owner')
     slots, documents, explanations, distinct = [], [], set(), set()
+    prepared_sizes = {}
     admitted = 0
-    # Pending policies are privately calculated inputs. The controller publishes
-    # them before claiming the generation that references their SQL identities.
-    pending, pending_bytes = {}, 0
-    for index, (version, raw, created) in enumerate(pending_policies):
-        if index >= policy_config.MAX_BATCH_VARIANTS:
-            raise ValueError('Pending recommendation policies exceed their publication budget')
-        value, digest = policy_documents._record(version, raw, created)
-        pending_bytes += len(raw.encode())
-        if pending_bytes > policy_config.MAX_BATCH_BYTES:
-            raise ValueError('Pending recommendation policies exceed their publication budget')
-        previous = pending.get(version)
-        if previous is not None and previous[1] != digest:
-            raise ValueError('Conflicting pending recommendation policy')
-        base = value.get(BASE_FIELD)
-        if base is not None and (not isinstance(base, str) or not base):
-            raise ValueError('Invalid pending recommendation policy base')
-        pending[version] = (base or version, digest)
-
-    def resolve_family(version):
-        if version in pending:
-            return pending[version][0]
-        family = policy_families.get(version)
-        if family is None:
-            raise ValueError('Missing recommendation generation or candidate policy: ' + version)
-        return family
-
-    root = resolve_family(policy_version)
-
     def recording(key):
         if not isinstance(key, str) or not key:
             raise ValueError('Invalid exact recommendation recording key')
         return recording_ids.get(key)
-
-    def family(version):
-        if resolve_family(version) != root:
-            raise ValueError('Prepared candidate policies belong to different input generations')
 
     def chunks(surface, digest, values):
         pending, used = [], 0
@@ -147,11 +115,12 @@ def prepare(bundle, fresh, *, recording_ids, policy_families, external_key, poli
     dependencies = ([framing.radio_generation, framing.radio_space] if reuse_existing else
                     [framing.musical_generation, framing.radio_generation, framing.radio_space])
 
-    def ranked(surface, mode, lane, values, purpose, *, bands=None, default_policy=None):
+    def ranked(surface, mode, lane, values, purpose, *, bands=None):
         nonlocal admitted
         if not isinstance(values, list):
             raise ValueError('Prepared candidates must be a ranked array')
-        candidates, display, versions = [], [], set()
+        candidates, display = [], []
+        has_display = False
         inputs = hashlib.sha256(canonical([
             'prepared-pool-inputs-2' if reuse_existing else 'prepared-pool-inputs-1', dependencies]))
         for rank, value in enumerate(values):
@@ -159,10 +128,6 @@ def prepare(bundle, fresh, *, recording_ids, policy_families, external_key, poli
             _candidate(value)
             key = value.get('key')
             owner = recording(key)
-            version = value.get('pool_policy') or default_policy
-            if not isinstance(version, str) or not version:
-                raise ValueError('Prepared candidate has no recorded policy')
-            versions.add(version)
             band, genre = bands.get(key, (None, None)) if bands is not None else (None, None)
             candidate = (pools.Candidate(owner, value.get('score'), band, genre) if owner is not None
                          else pools.UnresolvedCandidate(key, value.get('score'), band, genre))
@@ -171,44 +136,45 @@ def prepare(bundle, fresh, *, recording_ids, policy_families, external_key, poli
             # the copied profile/sample history itself is never pool metadata.
             musical = value.get('musical')
             inputs.update(canonical([pools.owner(candidate), musical.get('digest') if isinstance(musical, dict) else None]))
-            opaque = {field: value[field] for field in ('reason', 'lane') if field in value}
+            # Readers already supply these defaults from the selected slot.
+            # Only publish display data that adds to the canonical pool.
+            has_display |= owner is None or 'reason' in value or 'lane' in value
+            opaque = {field: value[field] for field, default in (('reason', ''), ('lane', lane))
+                      if field in value and value[field] != default}
             if owner is None:
                 opaque = {'unresolved_candidate': {field: item for field, item in value.items()
                                                    if field != 'artist_ids'}, 'reason': 'missing_recording'}
             if opaque:
                 display.append([rank, pools.owner(candidate), opaque])
-        if len(versions) > 1:
-            raise ValueError('One ranked pool contains conflicting policies')
-        version = next(iter(versions), default_policy or policy_version)
-        family(version)
         fingerprint = inputs.hexdigest()
-        prepared = pools.prepare(lane, version, fingerprint, purpose, candidates)
+        prepared, size = pools.prepare_with_size(lane, fingerprint, purpose, candidates)
+        prepared_sizes[id(prepared)] = size
         selected_surface = surface_prefix + (home_surface if surface == 'home' else surface)
         if prepared.content_digest not in distinct:
-            admitted += sum(len(row) for row in pools.rows(prepared))
+            admitted += size
             distinct.add(prepared.content_digest)
         if admitted > publication.MAX_PLAN_BYTES or len(slots) + len(documents) >= publication.MAX_SLOTS:
             raise ValueError('Recommendation bundle exceeds its admitted publication budget')
-        slots.append(publication.Slot(selected_surface, mode, lane, prepared,
-            revalidated_policy=version if prepared.policy_version != version else None))
-        if display and (surface, prepared.content_digest) not in explanations:
-            chunks(surface, prepared.content_digest, display)
+        slots.append(publication.Slot(selected_surface, mode, lane, prepared))
+        if has_display and (surface, prepared.content_digest) not in explanations:
+            if display:
+                chunks(surface, prepared.content_digest, display)
             explanations.add((surface, prepared.content_digest))
 
-    for surface, mode, lane, candidates, purpose, bands, default_policy in rankings(bundle, fresh, policy_version):
-        ranked(surface, mode, lane, candidates, purpose, bands=bands, default_policy=default_policy)
+    for surface, mode, lane, candidates, purpose, bands in rankings(bundle, fresh):
+        ranked(surface, mode, lane, candidates, purpose, bands=bands)
     if metadata:
         document('home', 'ranking-evidence', metadata)
     if (not any(slot.surface == surface_prefix + home_surface for slot in slots)
             and not any(output.surface == surface_prefix + home_surface for output in documents)):
         document('home', 'empty', {})
-    prepared = publication.Plan(external_key, policy_version, group_generation_id, input_revision, created_at,
+    prepared = publication.Plan(external_key, input_revision, created_at,
                                 tuple(slots), tuple(documents), framing)
-    publication.validate(prepared, allow_unobserved=allow_unobserved)
+    publication.validate(prepared, allow_unobserved=allow_unobserved, _prepared_sizes=prepared_sizes)
     return prepared
 
 
-def rankings(bundle, fresh, policy_version):
+def rankings(bundle, fresh):
     """Visit every supported ranking without consulting database owners."""
     for mode, bucket in bundle.items():
         if mode.startswith('_'):
@@ -216,9 +182,9 @@ def rankings(bundle, fresh, policy_version):
         _keys(bucket, LANES, 'mode bucket')
         for lane, candidates in bucket.items():
             yield ('home', mode, lane, candidates,
-                   'temporal' if lane == 'temporal' else 'fresh' if lane == 'fresh' else 'card', None, None)
+                   'temporal' if lane == 'temporal' else 'fresh' if lane == 'fresh' else 'card', None)
     if fresh is not None:
-        yield 'fresh', 'all', 'fresh', fresh, 'fresh', None, None
+        yield 'fresh', 'all', 'fresh', fresh, 'fresh', None
     radio = bundle.get('_radio', {})
     members = _object(radio.get('members', {}), 'Radio membership')
     clusters = _object(radio.get('intensity', {}).get('clusters', {}), 'Radio intensity clusters')
@@ -242,29 +208,29 @@ def rankings(bundle, fresh, policy_version):
         if bands and set(bands) != set(keys):
             raise ValueError('Radio intensity index does not match complete membership')
         yield ('radio', mode, 'membership', [{'key': key, 'score': scores.get(key)} for key in keys],
-               'radio', bands, policy_version)
+               'radio', bands)
     if scores:
         yield ('radio', 'all', 'scores', [{'key': key, 'score': score} for key, score in sorted(scores.items())],
-               'radio', None, policy_version)
+               'radio', None)
     for mode, keys in _object(bundle.get('_ppr', {}), 'Mode PPR rankings').items():
         if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
             raise ValueError('Invalid mode PPR ranking')
-        yield 'radio', mode, 'ppr', [{'key': key} for key in keys], 'ppr', None, policy_version
+        yield 'radio', mode, 'ppr', [{'key': key} for key in keys], 'ppr', None
     vibes = bundle.get('_vibes', {})
     for preset, lanes in _object(vibes.get('pools', {}), 'Vibe candidate pools').items():
         for lane, candidates in _object(lanes, 'Vibe lanes').items():
-            yield 'vibe:' + preset, '', lane, candidates, 'vibe', None, None
+            yield 'vibe:' + preset, '', lane, candidates, 'vibe', None
     for preset, lanes in _object(vibes.get('genres', {}), 'Vibe genre pools').items():
         for lane, genres in _object(lanes, 'Vibe genre lanes').items():
             for genre, candidates in _object(genres, 'Vibe genre membership').items():
-                yield 'vibe:' + preset, genre, lane, candidates, 'vibe', None, None
+                yield 'vibe:' + preset, genre, lane, candidates, 'vibe', None
 
 
-def requirements(bundle, fresh, policy_version):
+def requirements(bundle, fresh):
     _object(bundle, 'Mode bundle')
     _framing(bundle)
-    keys, versions = {}, {policy_version: None}
-    for _, _, _, values, _, _, default_policy in rankings(bundle, fresh, policy_version):
+    keys = {}
+    for _, _, _, values, _, _ in rankings(bundle, fresh):
         if not isinstance(values, list):
             raise ValueError('Prepared candidates must be a ranked array')
         for value in values:
@@ -272,13 +238,8 @@ def requirements(bundle, fresh, policy_version):
             key = value.get('key')
             if not isinstance(key, str) or not key:
                 raise ValueError('Invalid exact recommendation recording key')
-            version = value.get('pool_policy') or default_policy
-            if version is not None and (not isinstance(version, str) or not version):
-                raise ValueError('Prepared candidate has no recorded policy')
             keys[key] = None
-            if version is not None:
-                versions[version] = None
-    return list(keys), list(versions)
+    return list(keys)
 
 
 def reuse_options(plan, recent):
@@ -294,25 +255,26 @@ def reuse_options(plan, recent):
                     prepared.purpose, len(prepared.candidates))
         candidates = []
         for old in recent.get((slot.surface, slot.mode_key, slot.purpose), ()):
-            identity, key, policy, fingerprint, purpose, count, digest = old
-            if (key, fingerprint, purpose, count) == expected:
-                candidates.append((identity, replace(prepared, policy_version=policy, content_digest=digest)))
+            identity, key, fingerprint, purpose, count, digest = old
+            if (key, fingerprint, purpose, count) == expected and digest == prepared.content_digest:
+                # Older pool formats can share these visible inputs while
+                # hashing different content. Their digest is not reusable.
+                candidates.append((identity, prepared))
         yield prepared.content_digest, candidates
 
 
-def revalidate(plan, reused, *, allow_unobserved=False):
-    """Record reused immutable pools under the current captured input policy."""
+def reuse(plan, reused, *, allow_unobserved=False):
+    """Reuse only identical ranked content under the current pool format."""
     slots = []
     for slot in plan.slots:
         old = reused.get(slot.pool.content_digest, slot.pool)
-        slots.append(replace(slot, pool=old,
-            revalidated_policy=slot.pool.policy_version if old.policy_version != slot.pool.policy_version else None))
+        slots.append(replace(slot, pool=old))
     documents, seen = [], set()
     for output in plan.outputs:
         selected = reused.get(output.pool_digest)
         if selected is not None:
             key = canonical(['pool-display', selected.content_digest, output.first_rank]).decode()
-            value = outputs._decode(output.encoded, output.surface, output.chunk_key)['output']
+            value = outputs.decode(output.encoded, output.surface, output.chunk_key)['output']
             output = replace(output, chunk_key=key, encoded=outputs.encode(output.surface, key, value),
                              pool_digest=selected.content_digest)
         if (output.surface, output.chunk_key) not in seen:

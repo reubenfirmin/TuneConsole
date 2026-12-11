@@ -10,14 +10,18 @@ logger = logging.getLogger(__name__)
 
 
 def fetch_song_duration(client, video_id):
-    """Return a best-effort duration; unavailable metadata never blocks a playlist add."""
+    """Read this video's duration for comparison or a playlist add, when available."""
     if not video_id:
         return None
     try:
         details = (with_retry(lambda: client.get_song(video_id)) or {}).get("videoDetails") or {}
+        if details.get("videoId") != video_id:
+            return None
         seconds = details.get("lengthSeconds")
-        return int(seconds) if seconds not in (None, "") else None
+        duration = int(seconds) if seconds not in (None, "") else None
+        return duration if duration is not None and duration > 0 else None
     except Exception:
+        logger.debug("duration lookup unavailable for %s", video_id, exc_info=True)
         return None
 
 
@@ -50,7 +54,7 @@ def search_versions(client, title, artist, exclude=None, limit=14):
 
 
 def version_candidates(previous, results, *, kind, exclude, limit):
-    """Project one acquired search page; preserve upload order and duration backfill."""
+    """Project one acquired search page; preserve YouTube source order and duration backfill."""
     out = [dict(candidate) for candidate in previous]
     by_video = {candidate['videoId']: candidate for candidate in out}
     for result in results:

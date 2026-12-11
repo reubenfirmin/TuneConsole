@@ -1,0 +1,39 @@
+{
+  "captured_at": "2026-12-04T16:30:23Z",
+  "provider": "Public YouTube Music get_song and get_song_credits responses; no cookies or audio",
+  "sources": [
+    {
+      "video_id": "Qvu033SBMYU",
+      "details": {
+        "videoId": "Qvu033SBMYU",
+        "title": "Freed From Desire",
+        "lengthSeconds": "213",
+        "channelId": "UCbT0Pis4QzTyWI6UOfqmwjA",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Gala", "Molella", "Phil Jay"]},
+        "written_by": {"localized_title": "Written by", "data": ["M. Molella", "F. Carmeni", "G. Rizzatto"]},
+        "produced_by": {"localized_title": "Produced by", "data": ["Molella", "Phil Jay"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Do It Yourself"]}
+      }
+    },
+    {
+      "video_id": "bPj-4GmqGME",
+      "details": {
+        "videoId": "bPj-4GmqGME",
+        "title": "Freed From Desire (Radio Edit)",
+        "lengthSeconds": "213",
+        "channelId": "UCbT0Pis4QzTyWI6UOfqmwjA",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Gala"]},
+        "written_by": {"localized_title": "Written by", "data": ["M. Molella/F. Carmeni/G. Rizzatto"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["ARVA"]}
+      }
+    }
+  ]
+}

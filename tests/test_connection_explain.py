@@ -14,21 +14,18 @@ from tests.repository_mock_support import no_database
 
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
 from yt_playlist.rec import embed
 from yt_playlist.rec.cluster_explain import connection_reasons
 from yt_playlist.repos.cluster_evidence import ConnectionEvidence, PlaylistNeighbor
 from yt_playlist.util.matching import identity_key
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.web_consumer_support import install_routes, route_schema, route_store
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0)
-    return TestClient(app, base_url="http://127.0.0.1"), iid
+    return account_client(store)[:2]
 
 
 def _unit(deg):
@@ -37,19 +34,17 @@ def _unit(deg):
 
 
 def _track(store, title, artist, *, album="", album_browse_id=None, genre="", year="", xy=None):
-    """Insert a track (optionally genre/year/vector) and return its identity_key."""
+    """Return the identity key and exact video ID of the seeded track."""
     entry = store.tracks.upsert_track(f"v_{title}_{artist}", title, artist, album, 200, thumbnail="t.jpg",
                               album_browse_id=album_browse_id)
     k = identity_key(title, artist)
     if genre or year:
         seed_enrichment(store, entry, genre, year)
-    return k
+    return k, entry
 
 
-def _playlist(store, iid, title, keys, ytm=None):
-    pid = store.playlists.upsert_playlist(iid, ytm or ("PL_" + title), title, len(keys), title, 1.0)
-    tids = [store.conn.execute("SELECT id FROM catalog_tracks WHERE identity_key=? LIMIT 1", (k,)).fetchone()["id"]
-            for k in keys]
+def _playlist(store, iid, title, tids, ytm=None):
+    pid = store.playlists.upsert_playlist(iid, ytm or ("PL_" + title), title, len(tids), title, 1.0)
     store.playlists.set_playlist_tracks(pid, tids)
     return pid
 
@@ -86,7 +81,7 @@ def test_no_direct_basket_returns_empty(no_database):
 
 def test_child_excluded_from_its_own_path(store):
     store.accounts.upsert_account("m", None, True)
-    a = _track(store, "Solo", "Solo Artist")
+    a, _ = _track(store, "Solo", "Solo Artist")
     # path is just the child itself -> nothing to compare against
     assert connection_reasons(store.cluster_evidence.connection(a, [a])) == []
 
@@ -105,7 +100,7 @@ def _vector_rows(vecs):
 def _put(store, vecs):
     from tests.conftest import seed_catalog_track
     for key in vecs:
-        if store.conn.execute('SELECT 1 FROM recording_aliases WHERE alias=?', (key,)).fetchone() is None:
+        if store.tracks.resolve_identity_key(key) is None:
             seed_catalog_track(store,key,key,'Artist')
     store.rec_model.replace_rec_vectors(_vector_rows(vecs))
 
@@ -140,9 +135,9 @@ def test_geometry_empty_before_model(no_database):
 
 def test_explain_route_returns_headline_from_shared_playlist(store):
     c, iid = _client(store)
-    child = _track(store, "Train", "Younger Brother")
-    seed = _track(store, "Spektrum", "Ritmo")
-    _playlist(store, iid, "Psy night", [child, seed])
+    child, child_entry = _track(store, "Train", "Younger Brother")
+    seed, seed_entry = _track(store, "Spektrum", "Ritmo")
+    _playlist(store, iid, "Psy night", [child_entry, seed_entry])
     _put(store, {child: _unit(10), seed: _unit(0)})
 
     res = c.post("/clusters/explain", json={"key": child, "path_keys": [seed]}).json()
@@ -183,9 +178,9 @@ def test_explain_route_falls_back_to_bridge_only_with_two_positive_similarities(
     store = route_store
     install_routes(monkeypatch, 'clusters')
     c, _ = _client(store)
-    child = _track(store, "Edge", "A")
-    seed = _track(store, "Root", "B")
-    bridge = _track(store, "Middle", "C")
+    child, _ = _track(store, "Edge", "A")
+    seed, _ = _track(store, "Root", "B")
+    bridge, _ = _track(store, "Middle", "C")
     _put(store, {child: _unit(80), seed: _unit(0), bridge: _unit(angle)})
 
     res = c.post("/clusters/explain", json={"key": child, "path_keys": [seed]}).json()

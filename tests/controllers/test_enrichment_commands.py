@@ -8,9 +8,9 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.enrichment import EnrichmentCommands
-from yt_playlist.controllers.enrichment_configuration import EnrichmentConfiguration
+from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
 from yt_playlist.controllers.enrichment_drain import EnrichmentBatch, EnrichmentDrain
-from yt_playlist.controllers.artwork import Artwork
+from yt_playlist.providers.artwork import Artwork
 from yt_playlist.controllers.settings import Settings
 from yt_playlist.providers import album_editorial, discogs, genres, lastfm, musicbrainz, wikipedia, waterfall
 from yt_playlist.core.editorial_catalog import EditorialCatalog
@@ -56,10 +56,14 @@ def test_provider_uses_supplied_vocabulary_instead_of_process_global_matcher(mon
     monkeypatch.setattr(genres, '_active', {'custom sound': 'Wrong global label'})
     monkeypatch.setattr(lastfm, 'access', lambda store: nullcontext())
     monkeypatch.setattr(lastfm, '_get', lambda query: {
-        'track': {'toptags': {'tag': [{'name': 'custom sound'}, {'name': '1996'}]}}})
+        'track': {'name': 'Song', 'artist': {'name': 'Artist'},
+                  'toptags': {'tag': [{'name': 'custom sound'}, {'name': '1996'}]}}})
     result = lastfm.probe({'title': 'Song', 'artist': 'Artist'},
                           SimpleNamespace(genres=vocabulary), key='explicit-key')
-    assert result.fields == {'genre': 'Custom sound', 'year': '1996'}
+    assert result.fields == {'year': '1996'}
+    assert result.genre_tags == ('custom sound', '1996')
+    from yt_playlist.providers.enrichment_genres import ranked_labels
+    assert ranked_labels(result.genre_tags, genres.snapshot(SimpleNamespace(genres=vocabulary))) == ['Custom sound']
     vocabulary.enabled_matcher.assert_called_once_with()
 
 
@@ -95,6 +99,7 @@ def test_drain_prefers_visible_radio_work_and_leaves_unfinished_jobs_queued():
     queue = Mock(spec_set=['priority_enrich_batch', 'next_enrich_batch', 'resweep_batch'])
     batch = [{'job_id': 1, 'identity_key': 'one'}, {'job_id': 2, 'identity_key': 'two'}]
     queue.priority_enrich_batch.return_value = batch
+    queue.next_enrich_batch.return_value = []
     reports = Mock(spec_set=['queue_remaining'])
     state = Mock(spec_set=['expire_provider_alternatives', 'reconcile_provider_configuration'])
     refresh, artwork = Mock(), Mock()
@@ -104,15 +109,17 @@ def test_drain_prefers_visible_radio_work_and_leaves_unfinished_jobs_queued():
         refresh=refresh, logger=Mock())
     assert command.drain(priority=['one', 'two']) == (1, {'one'})
     refresh.assert_called_once_with({'one'})
-    queue.next_enrich_batch.assert_not_called()
+    queue.next_enrich_batch.assert_called_once()
     artwork.assert_not_called()
 
 
-@pytest.mark.parametrize('providers,pending', [([], True), ([], False), (['provider'], True)])
+@pytest.mark.parametrize('providers,pending', [([], True), ([], False), (['provider'], True),
+                                                (['provider'], False)])
 def test_idle_drain_probes_pending_tracks_once_and_retries_artwork(providers, pending):
     settings = Mock(spec_set=['get_setting'])
     settings.get_setting.side_effect = lambda key, default=None: default
-    queue = Mock(spec_set=['priority_enrich_batch', 'next_enrich_batch', 'resweep_batch', 'save_caught_up_at'])
+    queue = Mock(spec_set=['priority_enrich_batch', 'next_enrich_batch', 'resweep_batch',
+                           'save_caught_up_at', 'finish_run'])
     queue.priority_enrich_batch.return_value = []
     queue.next_enrich_batch.return_value = []
     queue.resweep_batch.return_value = []
@@ -137,6 +144,10 @@ def test_idle_drain_probes_pending_tracks_once_and_retries_artwork(providers, pe
         queue.save_caught_up_at.assert_not_called()
     else:
         queue.save_caught_up_at.assert_called_once_with(100)
+    if providers and not pending:
+        queue.finish_run.assert_called_once_with()
+    else:
+        queue.finish_run.assert_not_called()
     if providers:
         queue.priority_enrich_batch.assert_called_once()
         queue.next_enrich_batch.assert_called_once()
@@ -154,8 +165,8 @@ def test_idle_drain_probes_pending_tracks_once_and_retries_artwork(providers, pe
 
 def test_matching_policies_use_supplied_envelopes_and_keep_version_qualifiers():
     recording = {'title': 'Song (Live)', 'artist-credit': [{'name': 'Artist'}]}
-    assert musicbrainz._matches_recording(recording, 'Song (Live)', 'Artist')
-    assert not musicbrainz._matches_recording(recording, 'Song', 'Artist')
+    assert musicbrainz.matches_recording(recording, 'Song (Live)', 'Artist')
+    assert not musicbrainz.matches_recording(recording, 'Song', 'Artist')
     album = {'id': 4, 'title': 'Artist - Album'}
     assert not discogs._matches_release(album, 'Song', 'Artist')
     detail = {'artists': [{'name': 'Artist'}], 'tracklist': [{'title': 'Song'}]}
@@ -178,11 +189,13 @@ def test_editorial_catalog_is_explicit_and_both_file_and_match_results_are_defen
 
 
 def test_enrichment_query_captures_reports_and_live_worker_state():
-    reports = Mock(spec_set=['coverage_stats', 'queue_stats', 'processed_timeline',
-        'enrichment_activity_stats', 'outstanding_conflicts'])
-    reports.coverage_stats.return_value = {'processed': 5}
+    reports = Mock(spec_set=['scope_coverage', 'queue_stats', 'processed_timeline', 'run_timelines',
+        'current_run_coverage', 'recent_enrichment_count', 'outstanding_conflicts'])
+    reports.scope_coverage.return_value = {
+        'all': {'processed': 5}, 'library': {'processed': 4}, 'discovery': {'processed': 1}}
     reports.queue_stats.return_value = {'total': 3}
-    state = Mock(spec_set=['enrichment_retry_status', 'artwork_retry_status'])
+    reports.recent_enrichment_count.return_value = 1
+    state = Mock(spec_set=['enrichment_retry_status'])
     state.enrichment_retry_status.return_value = {'count': 2}
     settings = Mock(spec_set=['get_setting'])
     settings.get_setting.return_value = '1'
@@ -190,22 +203,27 @@ def test_enrichment_query_captures_reports_and_live_worker_state():
     command = EnrichmentCommands(reports, None, state, None, None, settings,
                                   now=lambda: 123, worker=worker)
     result = command.query()
-    assert result['state'] == 'waiting' and result['remaining'] == 3
-    reports.coverage_stats.assert_called_once_with(include_discovery=True)
-    reports.enrichment_activity_stats.assert_called_once_with(123)
+    assert result['state'] == 'waiting' and result['queue']['total'] == 3
+    assert result['recent_enriched'] == 1
+    assert result['cov']['processed'] == 5
+    assert result['library_cov']['processed'] == 4
+    reports.scope_coverage.assert_called_once_with()
+    reports.recent_enrichment_count.assert_called_once_with(123)
 
 
 @pytest.mark.parametrize('source,expected', [('coverart', 'archive'), ('youtube', 'retained')])
 def test_artwork_retry_respects_artwork_ownership_and_records_completion(source, expected):
-    state = Mock(spec_set=['due_artwork_retries', 'record_artwork_result'])
+    state = Mock(spec_set=['due_artwork_retries', 'record_artwork_result', 'subject_guard'])
+    state.subject_guard.side_effect = lambda *args: nullcontext()
     state.due_artwork_retries.return_value = [{'entry_id': 7, 'release_ids': ['release']}]
     tracks = Mock(spec_set=['catalog_subject', 'artwork_source', 'set_track_art'])
-    tracks.catalog_subject.return_value = {'id': 7, 'title': 'Song', 'thumbnail': 'retained'}
+    tracks.catalog_subject.return_value = {'id': 7, 'recording_id': 17, 'title': 'Song', 'thumbnail': 'retained'}
     tracks.artwork_source.return_value = source
     lookup = Mock(return_value=CoverResult('found', 'archive'))
     assert Artwork(state, tracks, lookup, CoverResult, now=lambda: 100).retry_due() == 1
     outcome = state.record_artwork_result.call_args.args[2]
     assert outcome.url == expected
+    state.subject_guard.assert_called_once_with(7, 17)
     state.due_artwork_retries.assert_called_once_with(100, limit=1)
     if source == 'coverart':
         tracks.set_track_art.assert_called_once_with(7, 'archive', source='coverart')
@@ -274,8 +292,8 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
     job = SimpleNamespace(id='job', events=Mock(spec_set=['append']), done=False, error=None)
     jobs = Mock(spec_set=['create_or_rejoin_album'])
     jobs.create_or_rejoin_album.return_value = job, True
-    tracks = Mock(spec_set=['album_tracks_for_waterfall'])
-    tracks.album_tracks_for_waterfall.return_value = [{'id': 7}]
+    tracks = Mock(spec_set=['entries_for_waterfall'])
+    tracks.entries_for_waterfall.return_value = [{'id': 7}]
     settings = Mock(spec_set=['get_setting'])
     settings.get_setting.return_value = None
     store = SimpleNamespace(tracks=tracks, settings=settings, genres=None)
@@ -284,21 +302,25 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
         assert config[0]['name'] == 'musicbrainz'
         progress({'type': 'done', 'total': 1})
     monkeypatch.setattr(waterfall, 'run_waterfall', run)
-    assert waterfall.start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(), album_browse='album') is job
-    tracks.album_tracks_for_waterfall.assert_called_once_with('album')
+    entries = Mock(return_value=[7])
+    assert waterfall.start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(),
+        album_browse='album', album_entries=entries) is job
+    entries.assert_called_once_with('album')
+    tracks.entries_for_waterfall.assert_called_once_with([7])
     job.events.append.assert_called_once_with({'type': 'done', 'total': 1})
     assert job.done and job.error is None
 
 
 def test_provider_acquisition_preserves_remix_scope_and_successful_audio_half():
-    from yt_playlist.controllers.provider_acquisition import acousticbrainz_read, musicbrainz_genre_year
-    matcher = genres.GenreMatcher.from_values({'ambient': 'Ambient'})
+    from yt_playlist.providers.provider_acquisition import acousticbrainz_read, musicbrainz_genre_year
     get = Mock(return_value={'genres': [], 'tags': []})
     recordings = [{'id': 'recording', 'title': 'Song (Remix)',
                    'artist-credit': [{'artist': {'id': 'artist'}}]}]
-    assert musicbrainz_genre_year(musicbrainz, get, recordings, title='Song (Remix)', matcher=matcher) == (None, None)
+    assert musicbrainz_genre_year(musicbrainz, get, recordings,
+        includes=musicbrainz.ENRICHMENT_INCLUDES, title='Song (Remix)') == ([], None)
     # An artist's broad genre must not label the remixer's recording.
-    get.assert_called_once_with('recording/recording', {'inc': 'genres+tags+releases+isrcs', 'fmt': 'json'})
+    get.assert_called_once_with('recording/recording',
+        {'inc': 'artist-credits+genres+tags+releases+isrcs+work-rels', 'fmt': 'json'})
     low = {'rhythm': {'bpm': 120}}
     read = Mock(side_effect=[low, ValueError('high-level unavailable')])
     failure = Mock()

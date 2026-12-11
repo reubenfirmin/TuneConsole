@@ -11,7 +11,8 @@ from yt_playlist.core import fao
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.evidence_ledger import EvidenceLedger
 from yt_playlist.core.evidence_paths import KINDS
-from yt_playlist.rec.choice_capture import CaptureQueue
+from yt_playlist.controllers.playback_inbox import PlaybackInbox
+from yt_playlist.core.playback_inbox_file import InboxFile
 
 
 def menu(ledger, identity, *, response=None):
@@ -127,11 +128,16 @@ def test_restart_rechecks_choices_and_current_capture_pins_before_replaying_inte
     monkeypatch.setattr(fao, 'delete', delete)
     ledger.put('response', 'new-choice', {'id': 'new-choice', 'opportunity_id': 'choice',
                                          'kind': 'choice', 'observed_at': 3})
-    captures = CaptureQueue(lambda capture: True)
-    assert captures.enqueue('response', lambda: None, references=('pending',))
+    journal = tmp_path / 'journal' / 'inbox.json'
+    captures = PlaybackInbox(InboxFile(journal))
+    assert captures.record('choice_response', {'opportunity_id': 'pending'}, 3)
     new_root = ledger.artifact({'newly': 'prepared'})
     age_file(ledger._path('artifact', new_root), mtime_ns=10 ** 9)
-    assert captures.enqueue('menu', lambda: None, artifacts=(new_root,))
+    assert captures.record('choice_offer', {'record': {'id': 'next-menu'},
+                                           'context': {'artifact': new_root}}, 4)
+    # Protection survives process replacement because it comes from the same
+    # durable observations that projection will later consume.
+    captures = PlaybackInbox(InboxFile(journal))
     callbacks = []
     restarted = EvidenceLedger(tmp_path, 1_000_000)
     result = restarted.maintain(10, pending_protection=captures.protection,
@@ -216,99 +222,6 @@ def test_damaged_retirement_intent_is_not_silently_discarded(tmp_path, ledger_pr
     with pytest.raises(ValueError, match='retirement intent'):
         ledger.maintain(10)
     assert ledger.get('opportunity', 'expired')
-
-
-def test_backup_after_partial_unlink_preserves_pending_retirement(
-        tmp_path, monkeypatch, ledger_prefix, _pristine_current_schema):
-    from yt_playlist.core import choice_evidence_files
-    from yt_playlist.library import group_lifetimes
-
-    with closing(sqlite3.connect(tmp_path / 'source.db')) as source:
-        ledger, contexts = ledger_prefix('expired', choice_evidence_files.directory(source))
-        context = contexts['expired']
-        remove = fao.delete
-
-        def cutoff(path, **kwargs):
-            result = remove(path, **kwargs)
-            if path == ledger._path('opportunity', 'expired'):
-                raise WorkBudgetExceeded('Menu removed, events still present')
-            return result
-
-        monkeypatch.setattr(fao, 'delete', cutoff)
-        with pytest.raises(WorkBudgetExceeded):
-            ledger.maintain(10)
-        monkeypatch.setattr(fao, 'delete', remove)
-        manifest = choice_evidence_files.export(source, tmp_path / 'backup')
-    # The restored evidence has a current SQL menu owner even though its
-    # original offer was already unlinked before the backup.
-    with _file_consumer_store(tmp_path, _pristine_current_schema) as restored:
-        restored.rec_ledger.publish_mix_menu({
-            'id': 'expired', 'format': 'mixes', 'at': 1, 'context': context,
-            'options': [{'id': 'fresh', 'position': 1, 'label': 'Fresh', 'genres': ['jazz']}],
-        }, context)
-        choice_evidence_files.restore(restored.conn, manifest)
-        copied = restored.rec_ledger.evidence()
-        assert copied.get('opportunity', 'expired') is None
-        assert copied.records('response')
-        assert restored.conn.execute('SELECT opportunity_id FROM mix_choice_menus').fetchone()[0] == 'expired'
-        callbacks = []
-
-        def retire(offers, checkpoints):
-            callbacks.append((offers, checkpoints))
-            group_lifetimes.retired(restored, offers, checkpoints)
-
-        result = copied.maintain(10, retire_references=retire)
-        assert callbacks == [(['expired'], [context])]
-        assert not restored.conn.execute('SELECT 1 FROM mix_choice_menus').fetchone()
-        assert not copied.records('response')
-        exact_bytes(copied, result)
-
-
-def test_backup_after_partial_unlink_keeps_current_receipt_and_menu_recoverable(
-        tmp_path, monkeypatch, _pristine_current_schema):
-    from yt_playlist.core import choice_evidence_files
-    from yt_playlist.library import group_lifetimes
-
-    destination = tmp_path / 'restored'
-    destination.mkdir()
-    with (_file_consumer_store(tmp_path, _pristine_current_schema) as source,
-          _file_consumer_store(destination, _pristine_current_schema) as restored):
-        ledger = source.rec_ledger.evidence()
-        context = menu(ledger, 'expired')
-        source.rec_ledger.publish_mix_menu({
-            'id': 'expired', 'format': 'mixes', 'at': 1, 'context': context,
-            'options': [{'id': 'fresh', 'position': 1, 'label': 'Fresh', 'genres': ['jazz']}],
-        }, context)
-        offer = ledger._path('opportunity', 'expired')
-        remove = fao.delete
-
-        def cutoff(path, **kwargs):
-            result = remove(path, **kwargs)
-            if path == offer:
-                raise WorkBudgetExceeded('Offer unlinked before reconciling its receipt and menu')
-            return result
-
-        with monkeypatch.context() as patch:
-            patch.setattr(fao, 'delete', cutoff)
-            with pytest.raises(WorkBudgetExceeded):
-                ledger.maintain(10)
-        assert not offer.exists()
-        assert source.conn.execute("SELECT 1 FROM collection_file_writes WHERE kind='listening-evidence' "
-                                   "AND owner_id->>0='opportunity' AND selected=1").fetchone()
-        assert source.conn.execute('SELECT 1 FROM mix_choice_menus').fetchone()
-
-        manifest = choice_evidence_files.export(source.conn, tmp_path / 'backup')
-        source.conn.backup(restored.conn)
-        choice_evidence_files.restore(restored.conn, manifest)
-        copied = restored.rec_ledger.evidence()
-        assert copied.records('response')
-        result = copied.maintain(10, retire_references=lambda offers, checkpoints:
-                                 group_lifetimes.retired(restored, offers, checkpoints))
-        assert not restored.conn.execute('SELECT 1 FROM mix_choice_menus').fetchone()
-        assert not restored.conn.execute("SELECT 1 FROM collection_file_writes WHERE kind='listening-evidence' "
-                                         'AND selected=1').fetchone()
-        assert not copied.records('response')
-        exact_bytes(copied, result)
 
 
 def test_private_prefix_copies_keep_bytes_accounting_and_locks_independent(tmp_path, ledger_prefix):

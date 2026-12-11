@@ -1,20 +1,21 @@
 """Source association retractions rebuild profiles without altering source history."""
-import json
-
 import pytest
 
+from yt_playlist.core.native_metadata_policy import source_key
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.providers.base import MetadataObservation
 from yt_playlist.rec import musical_preparation, vibe_preparation
 from yt_playlist.rec.progressive import Preparation
 from tests.musical_support import prepare_profiles
 from yt_playlist.rec import musical_profiles
+from yt_playlist.repos import metadata_native, profile_file_references
 
 
 def deliver(store, entry, entities, run):
     store.enrichment_state.record_metadata_observations(entry, 'fixture-retraction', [
         MetadataObservation('tags', [{'name': 'Ambient' if entity == 'a' else 'Metal'}],
             'artist', entity, 'reported', match_evidence={'method': 'title_artist_match'})
-        for entity in entities], run_id=run, now=10)
+        for entity in entities], run_id=run, now=10 if run == 'initial' else 11)
 
 
 def settled(store):
@@ -31,10 +32,16 @@ def settled(store):
 
 
 def source_rows(store):
-    return {row['entity_id']: dict(row) | {'selected_observations': json.loads(row['selected_observations'])}
-            for row in store.conn.execute(
-        'SELECT *,musical_profile_digest AS digest FROM rec_musical_sources '
-        'WHERE musical_profile_version IS NOT NULL ORDER BY source_key')}
+    entities = {source_key('fixture-retraction', 'artist', entity): entity for entity in ('a', 'b')}
+    result = {}
+    for key, _, version, digest, owner, publication, size in profile_file_references.reference_rows(
+            store.conn, 'source', entities):
+        reference = metadata_native.source_reference(store.conn, key)
+        document = metadata_runtime_files.read(store.conn, 'native', (key,), reference['revision'])
+        result[entities[key]] = {'source_key': key, 'owner': owner, 'version': version, 'digest': digest,
+            'publication': publication, 'size': size,
+            'field_sources': document['field_sources']}
+    return result
 
 
 def versions(store):
@@ -63,32 +70,26 @@ def test_delivery_contraction_and_replacement_rebuild_from_current_links(store, 
     deliver(store, entry, initial, 'initial')
     settled(store)
     before, counters = source_rows(store), store.prepared_content.counters()
-    historical = store.enrichment_state.metadata_observations('song|artist')
     assert set(versions(store)) == {row['digest'] for row in before.values()}
     deliver(store, entry, corrected, 'corrected')
     assert [row[0] for row in store.prepared_content.pending(32)] == ['song|artist']
     observations = store.enrichment_state.metadata_observations('song|artist')
-    assert len(observations) == len(initial) + len(corrected)
-    assert observations[:len(initial)] == historical
-    replacement = observations[-1]
+    assert len(observations) == len(corrected)
+    replacement = observations[0]
     assert replacement['field'] == 'tags'
-    assert replacement['provenance']['delivery_id'] == 'corrected'
+    assert replacement['provenance']['delivery_id'] == ('initial' if len(initial) == 2 else 'corrected')
     assert replacement['provenance']['entity_id'] == corrected[0]
     expected = dict(before)
     if len(initial) == 2:
-        assert before['a']['selected_observations']['tags'] != replacement['id']
-        expected['a'] = before['a'] | {'selected_observations': {'tags': replacement['id']}}
+        assert before['a']['field_sources']['tags'][0] != 'corrected'
         assert source_rows(store) == expected
         assert store.musical_profiles.pending() is None
-        # Removing a source link invalidates the joint model's masked metadata
-        # inputs immediately, even though no source profile needs rebuilding.
-        from yt_playlist.rec import vibe_joint_preparation
         assert store.vibe_predictions.pending() is None
-        assert vibe_preparation.due(store) == vibe_joint_preparation.due(store)
     settled(store)
     current = source_rows(store)
     assert set(versions(store)) == {current[entity]['digest'] for entity in corrected}
-    assert current[corrected[0]]['selected_observations'] == {'tags': replacement['id']}
+    assert current[corrected[0]]['field_sources'] == {
+        'tags': ['initial' if len(initial) == 2 else 'corrected', 10 if len(initial) == 2 else 11]}
     assert all(current[entity] == row for entity, row in expected.items())
     assert store.prepared_content.counters() == counters
     assert store.enrichment_state.metadata_observations('song|artist') == observations

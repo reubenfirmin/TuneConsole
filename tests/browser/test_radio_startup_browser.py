@@ -1,4 +1,4 @@
-"""An old Radio checkpoint must not hide the launcher after restarting the app."""
+"""A stopped Radio checkpoint must not hide the launcher after app restart."""
 from concurrent.futures import ThreadPoolExecutor
 
 from playwright.sync_api import expect
@@ -8,7 +8,7 @@ from tests.onboarding_support import publish_personal_mix
 from tests.home_fixture_support import returning_listener
 
 
-def test_restart_with_old_radio_keeps_the_seed_grid_visible(poc, store, page, live_app):
+def test_restart_with_stopped_radio_keeps_the_seed_grid_visible(poc, store, page, live_app):
     store.settings.set_setting("last_sync_at", "1")
     store.settings.set_setting("onboard_dismissed", "1")
     publish_personal_mix(store, now=1)
@@ -19,10 +19,12 @@ def test_restart_with_old_radio_keeps_the_seed_grid_visible(poc, store, page, li
     # drives its async bridge on its normal worker thread.
     with ThreadPoolExecutor(max_workers=1) as worker:
         worker.submit(play, c, "v1").result(timeout=5)
-    c.suspend()
+    assert c.stop()['ok']
+    c.stop_workers()
+    assert c.work.wait(5)
     c.seeds()
-    # The new app has this checkpoint but no confirmed Radio playback. Its real
-    # bootstrap and status endpoints must agree, including during heartbeat gaps.
+    # The new app must preserve the explicit Stop instead of restoring this
+    # saved episode or treating player presentation as a new launch.
     page.goto(f"{live_app}/#radio")
     seeds = page.locator(".radio-seeds")
     launch = page.get_by_role("status", name="Starting radio")
@@ -33,4 +35,4 @@ def test_restart_with_old_radio_keeps_the_seed_grid_visible(poc, store, page, li
         page.evaluate("async () => { await Alpine.$data(document.querySelector('.radio-home')).refresh(); }")
         expect(seeds).to_be_visible()
         expect(launch).to_be_hidden()
-    assert len(frames) == 1
+    assert not any(frame['type'] == 'navigate' for frame in frames)

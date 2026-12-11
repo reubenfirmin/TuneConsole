@@ -1,29 +1,35 @@
-"""Immutable bounded model bytes; SQL lives in core.vibe_model_queries."""
+"""Archived model bytes retained for historical prediction receipts and backup.
+
+The retired Bayesian estimator is not loaded or run by this archive reader.
+"""
 import hashlib
 import json
 import math
-import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import fao, file_collection
+from . import fao, file_collection, file_paths
 from .evidence_ledger import canonical
+from .vibe_accuracy_files import VibeAccuracyFiles
 
 MAX_BYTES = 16 * 1024 * 1024
 FILE_KIND = 'vibe-model'
 HEAD_PREFIX = 'rec_vibe_joint_head_'
 STATE_PREFIX = 'rec_vibe_joint_state_'
 REVISION = 'rec_vibe_joint_revision'
-_DIGEST = re.compile(r'[0-9a-f]{64}\Z')
 
 
 class VibeModelFiles:
     def __init__(self, root):
         self.root = Path(root)
+        self.accuracy = VibeAccuracyFiles(self.root)
 
     def read(self, generation, file_id=None):
         return read(self.root, generation, file_id)
+
+    def exists(self, generation, file_id=None):
+        return (self.root / relative(file_id or generation)).is_file()
 
     def stage(self, value):
         return stage(self.root, value)
@@ -44,8 +50,8 @@ class VibeModelFiles:
             if not admitted:
                 yield None
                 return
-            with file_collection.collection(self.root, self.root, name='.collection.json',
-                    valid_shard=lambda name: bool(re.fullmatch('[0-9a-f]{2}', name)),
+            with file_collection.collection(self, self.root, name='.collection.json',
+                    valid_shard=file_paths.is_shard_dir,
                     prefixes=('', 'by-id')) as work:
                 yield ModelCollection(self.root, work)
 
@@ -68,23 +74,25 @@ class ModelCollection:
     def __init__(self, root, cursor):
         self.root, self.cursor = root, cursor
 
-    def generations(self, limit):
-        for _ in range(limit):
-            path = self.cursor.next()
-            if path is not None and path.stem.isdecimal():
+    def generations(self, limit, *, state=None):
+        def classify(path):
+            if path.stem.isdecimal():
                 identity = int(path.stem)
                 if identity > 0 and path.relative_to(self.root) == relative(identity):
-                    yield identity
-                continue
-            if (path is not None and path.suffix == '.json' and _DIGEST.fullmatch(path.stem)
+                    return identity
+                return None
+            if (path.suffix == '.json' and file_paths.is_hex_id(path.stem, 64)
                     and path.relative_to(self.root) == relative(path.stem)):
-                yield path.stem
+                return path.stem
+            return None
+        yield from file_collection.step_cursor(self.cursor, limit, classify, state=state)
 
     def created_at(self, generation):
-        return fao.read(self.root / relative(generation)).info.ctime_ns / 1e9
+        return fao.read(self.root / relative(generation)).info.mtime_ns / 1e9
 
     def remove(self, generation):
-        fao.delete(self.root / relative(generation))
+        path = self.root / relative(generation)
+        return bool(fao.delete(path, missing_ok=True)) or not path.exists()
 
     def save(self):
         self.cursor.save()
@@ -92,10 +100,9 @@ class ModelCollection:
 
 def relative(generation):
     if type(generation) is int and generation > 0:
-        return Path('by-id', f'{generation % 256:02x}', f'{generation}.json')
-    if not isinstance(generation, str) or not _DIGEST.fullmatch(generation):
-        raise ValueError('Invalid shared vibe generation identity')
-    return Path(generation[:2], generation + '.json')
+        return file_paths.sharded_id_path(generation, error='Invalid shared vibe generation identity')
+    return file_paths.sharded_id_path(
+        generation, prefix=(), hex_length=64, error='Invalid shared vibe generation identity')
 
 
 def encode(value):
@@ -107,11 +114,12 @@ def encode(value):
 
 def read(root, generation, file_id=None):
     try:
-        raw = fao.read(root / relative(file_id if file_id is not None else generation), max_bytes=MAX_BYTES).bytes
+        raw = fao.read(root / relative(file_id if file_id is not None else generation),
+                       max_bytes=MAX_BYTES, digest=generation).bytes
     except FileNotFoundError as exc:
         raise fao.CorruptFile('Required shared vibe generation is missing') from exc
-    if hashlib.sha256(raw).hexdigest() != generation:
-        raise fao.CorruptFile('Shared vibe generation differs from its identity')
+    except fao.CorruptFile as exc:
+        raise fao.CorruptFile('Shared vibe generation differs from its identity') from exc
     try:
         value = json.loads(raw)
         rows = value['inputs']
@@ -128,11 +136,16 @@ def read(root, generation, file_id=None):
                        or not math.isfinite(row['score']) or not 0 <= row['score'] <= 1
                        or not math.isfinite(row['support']) or not 0 < row['support'] <= 1
                        or any(not isinstance(row[key], str) or not row[key]
-                              for key in ('source','version','input_digest'))
+                              for key in ('source','input_digest'))
                        for row in rows)):
             raise ValueError('Invalid shared training manifest')
     except (KeyError, TypeError, ValueError) as exc:
         raise fao.CorruptFile('Invalid shared vibe generation') from exc
+    # The digest verifies the original bytes. Retired score labels do not
+    # describe the measurement and need no historical file conversion.
+    for item in rows:
+        item.pop('version', None)
+        item['source'] = item['source'].split('/', 1)[0]
     return value
 
 

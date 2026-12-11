@@ -1,0 +1,38 @@
+<section id="taste-experiment-profiles" class="taste-starting-point" aria-labelledby="taste-experiment-profiles-title"
+         hx-get="/taste/experiment-profiles" hx-trigger="taste-stale from:body, taste-experiment-list-stale from:body"
+         hx-swap="outerHTML">
+  <h2 id="taste-experiment-profiles-title">Saved starting points</h2>
+  <p class="section-note">Save your current ranking settings here. To try different values, change them in <a href="#settings" @click.prevent="select('settings')">Settings</a> and save another starting point.</p>
+  {% if profile_message %}<p role="status" class="section-note">{{ profile_message }}</p>{% endif %}
+  <form class="taste-experiment-form" hx-post="/taste/experiment-profiles" hx-target="#taste-experiment-profiles"
+        hx-swap="outerHTML" hx-disabled-elt="find button">
+    <div class="taste-experiment-name">
+      <label>New starting point <input name="name" maxlength="64" required placeholder="Name"></label>
+      <button type="submit" class="btn-primary btn-sm">Save starting point</button>
+    </div>
+  </form>
+  {% for profile in profiles %}
+  <article class="taste-experiment-profile">
+    <div class="taste-experiment-profile-head">
+      <h3>{{ profile.name }}</h3>
+      <form class="taste-inline-rename" hx-post="/taste/experiment-profiles" hx-target="#taste-experiment-profiles"
+            hx-swap="outerHTML" hx-disabled-elt="find input">
+        <input type="hidden" name="id" value="{{ profile.id }}">
+        <input name="name" maxlength="64" required value="{{ profile.name }}"
+               aria-label="Rename {{ profile.name }}" title="Rename {{ profile.name }}; press Enter to save">
+      </form>
+    </div>
+    {% set differences = namespace(count=0) %}
+    <dl class="taste-experiment-differences">
+      {% for spec in profile_parameters if profile['values'][spec.name] != current_parameters[spec.name] %}
+      {% set differences.count = differences.count + 1 %}
+      <div><dt>{{ spec.label }}</dt><dd>{{ '%g'|format(profile['values'][spec.name]) }} <small>({{ '%g'|format(current_parameters[spec.name]) }} in current settings)</small></dd></div>
+      {% endfor %}
+    </dl>
+    {% if not differences.count %}<p class="section-note">Matches current parameters.</p>{% endif %}
+    <button type="button" class="btn-ghost btn-sm" hx-delete="/taste/experiment-profiles/{{ profile.id }}"
+            hx-target="#taste-experiment-profiles" hx-swap="outerHTML"
+            hx-confirm="Remove {{ profile.name }}?">Remove</button>
+  </article>
+  {% endfor %}
+</section>

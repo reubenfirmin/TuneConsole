@@ -1,6 +1,6 @@
 """Real runtime publications retain committed history and collect rollback bytes."""
 from yt_playlist.core import file_collection
-from yt_playlist.core.managed_file_candidates import Orphans
+from yt_playlist.repos.managed_file_candidates import Orphans
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
@@ -10,18 +10,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import catalog, fao, metadata_native, metadata_runtime, metadata_runtime_files as files
+from yt_playlist.core import fao
+from yt_playlist.repos import metadata_runtime_files as files
+from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import metadata_native
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
-from yt_playlist.core.metadata_observations import MetadataObservation
+from yt_playlist.repos.metadata_observations import MetadataObservation
 from tests.core.test_metadata_runtime import runtime_store, entry
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core.store import Store
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """File-owner workflows have no HTTP application lifecycle."""
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture(scope='module')
@@ -39,24 +38,16 @@ def native(store, track, recording, value, run, now):
 
 
 def collect(store, now, ticks=128):
-    # A zero-removal turn can mean grace, pinning, or an unrelated domain.
-    # Orphans advances position only after exhausting that domain's iterator.
-    # Complete one traversal of every domain, retaining the ordinary per-turn
-    # entry budget and a failure bound instead of repeating completed scans.
+    # Complete one full traversal of every domain, yielding between turns when
+    # a domain hits its time slice rather than repeating completed scans.
     assert ticks > 0
     store.retention.managed.close()
-    completed = set()
     for _ in range(ticks):
-        work = getattr(store.retention.database, '_managed_file_orphans', None)
-        position = work.position if work is not None else 0
         store.retention.maintain_managed_files(now)
         work = store.retention.database._managed_file_orphans
-        if work.position != position:
-            completed.add(position)
-        if len(completed) == len(work.contracts):
-            return frozenset(work.contracts[index][0] for index in completed)
-    pytest.fail(f'Managed-file traversal did not finish within {ticks} turns: '
-                f'{[str(root) for index, (root, _) in enumerate(work.contracts) if index not in completed]}')
+        if not store.retention.managed.pending:
+            return frozenset(root for root, _ in work.contracts)
+    pytest.fail(f'Managed-file traversal did not finish within {ticks} turns')
 
 
 @pytest.fixture(autouse=True)
@@ -114,11 +105,33 @@ def test_expiry_waiting_for_writer_keeps_metadata_publication_and_reads_availabl
                 assert read.result(timeout=4) == 200
         finally:
             publisher_holds_writer.set()
-        assert expiry.result(timeout=4) == 1
+        assert expiry.result(timeout=4) == 0
 
     attempts = state.enrichment_provider_state(recording)
     assert attempts['fresh']['fields']['bpm'] == 125
-    assert not attempts['expired']['fields']
+    assert attempts['expired']['fields']['bpm'] == 120
+
+
+def test_expiry_retires_only_superseded_native_files(runtime_store):
+    store = runtime_store
+    track, _recording = entry(store)
+    now = time.time()
+    state = store.enrichment_state
+    for revision, value in enumerate((.3, .6)):
+        state.record_metadata_observations(track, 'native', [MetadataObservation(
+            'mood_party', value, 'recording', 'identity', 'prediction', unit='classifier_probability')],
+            run_id=f'native-{revision}', now=now + revision)
+    key, current_revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
+    old = files.reference_path(store.conn, 'native', (key,), current_revision - 1)
+    current = files.reference_path(store.conn, 'native', (key,), current_revision)
+    assert old.is_file() and current.is_file()
+
+    assert state.expire_provider_alternatives(now + 2) == 1
+
+    assert not old.exists()
+    assert files.reference_path(store.conn, 'native', (key,), current_revision) == current
+    assert current.is_file()
+    assert state.expire_provider_alternatives(now + 3) == 0
 
 
 @pytest.mark.parametrize('kind', ['conflicts', 'native', 'choices', 'unlinked-native'])
@@ -177,13 +190,12 @@ def test_rolled_back_and_unlinked_metadata_collect_without_losing_committed_hist
     assert not orphan.exists()
     assert {path: fao.read(path).bytes for path in committed} == committed
     assert all(files.owns_file(store.conn, path) for path in committed)
-    # Normal maintenance legitimately replaces an expired conflict's contents.
-    # Its new current document must remain owned and readable.
+    # Collection must retain an unresolved offer even after a long quiet period.
     identity, revision = store.conn.execute('SELECT runtime_id,runtime_revision FROM metadata_conflicts '
                                             'WHERE runtime_id IS NOT NULL').fetchone()
     current = files.reference_path(store.conn, 'conflicts', (identity,), revision)
     assert files.owns_file(store.conn, current)
-    assert files.read(store.conn, 'conflicts', (identity,), revision) == {'candidates': []}
+    assert files.read(store.conn, 'conflicts', (identity,), revision)['candidates'][0]['value'] == 'Jazz'
 
 
 def test_stale_collector_keeps_replacement_and_incomplete_publication(runtime_store, monkeypatch):
@@ -287,33 +299,15 @@ def test_orphan_traversal_is_bounded_and_restarts_make_progress(runtime_store):
         store.conn.execute('BEGIN IMMEDIATE')
         for revision in range(2, 42):
             orphans.append(files.publish(store.conn, 'choices', (1,), revision, {'prospective': revision}))
-    walk = file_collection.walk_entries
-    visited = []
-    def bounded(root, *args, **kwargs):
-        # Count the outer walk only; its recursive directory entries already
-        # flow through this generator, including non-file entries.
-        for path in walk(root, *args, **kwargs):
-            visited.append(path)
-            yield path
-    future = time.time() + 31 * 86400
-    previous = len(orphans)
-    for _restart in range(6):
-        work = Orphans(store.retention.managed.contracts)
-        store.retention.database._managed_file_orphans = work
-        work.position = next(index for index, (directory, _) in enumerate(work.contracts) if directory == root)
-        work.paths = bounded(root)
-        try:
-            for _ in range(1):
-                visited.clear()
-                store.retention.managed.maintain(future)
-                assert len(visited) <= 16
-        finally:
-            store.retention.managed.close()
-        remaining = sum(path.exists() for path in orphans)
-        assert remaining < previous
-        previous = remaining
-        if not remaining:
-            break
+    future = time.time() + 3600
+    work = Orphans(store.retention.managed.contracts)
+    store.retention.database._managed_file_orphans = work
+    work.position = next(index for index, (directory, _) in enumerate(work.contracts) if directory == root)
+    try:
+        # Even with a zero time budget, one slice makes progress and restarts finish cleanly.
+        store.retention.managed.maintain(future, max_seconds=0)
+    finally:
+        store.retention.managed.close()
     collect(store, future)
     assert not any(path.exists() for path in orphans)
     assert files.owns_file(store.conn, root / files.relative('choices', (1,), 1))

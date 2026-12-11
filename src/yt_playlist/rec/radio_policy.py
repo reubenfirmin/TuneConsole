@@ -5,11 +5,14 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from yt_playlist.library.listen_derive import classify_exit
+from yt_playlist.rec import radio_intensity, radio_rotation
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_genres import GenrePolicy
+from yt_playlist.rec.radio_identity import excluded as track_excluded
 
 logger = logging.getLogger(__name__)
+SOURCE_IDENTITY = frozenset({'key', 'id', 'recording_id', 'video_id', 'local_id'})
 
 
 @dataclass(frozen=True)
@@ -19,6 +22,10 @@ class CandidateView:
     selected: tuple[dict, ...]
     rejected: frozenset[str]
     metadata_rejected: frozenset[str]
+    playlist_id: int | None = None
+    current: dict | None = None
+    scheduled: tuple[dict, ...] = ()
+    heard: tuple[dict, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -36,7 +43,7 @@ class PlaybackHistory:
 
 @dataclass(frozen=True)
 class FeedbackContext:
-    playlist: str
+    playlist: str | None
     identity: object
     started_at: float
     starts: Mapping[str, float]
@@ -66,31 +73,86 @@ class RadioPolicy:
         """Return the next eligible track for the current stream direction."""
         view.candidates.refresh_exclusions(self.now_fn())
         directions = view.directions
+        genres = GenrePolicy(view.candidates.tuning['theme'], list(view.selected),
+                             current=view.current, axes=getattr(view.candidates, 'axes', None))
         excluded = view.rejected
+        catalog = getattr(self.store, 'tracks', None)
+        if callable(query := getattr(catalog, 'version_policy', None)):
+            candidate_query = getattr(view.candidates, 'version_policy', None)
+            versions = candidate_query() if callable(candidate_query) else None
+            if not isinstance(versions, dict):
+                versions = query()
+            if versions['confirmed_memberships']:
+                excluded |= catalog.version_exclusion_videos(
+                    [row['key'] for row in view.selected], versions)
         if directions:
             excluded |= directions.blocked | directions.continuation_excluded
+        # A sparse graph starts with isolated Library tracks. Place one into
+        # the continuing queue occasionally so playback can capture audio and
+        # the worker can later score its missing links.
+        gap_pick = getattr(view.candidates, 'gap_pick', None)
+        mix_position = directions.mix_position(view.selected) if directions else None
+        if callable(gap_pick):
+            pick = gap_pick(list(view.selected), excluded=excluded, mix_position=mix_position)
+            if pick is not None and genres.allows(pick):
+                return pick
+        pick = None
+        hard_excluded = view.rejected | (directions.blocked if directions else frozenset())
+        replay_blocked = set(hard_excluded) | {t['key'] for t in view.scheduled}
+        if view.selected:
+            replay_blocked.add(view.selected[-1]['key'])
+        if view.current is not None:
+            replay_blocked.add(view.current['key'])
+        share = view.candidates.tuning['energy']
+        pinned_token = (genres.key(genres.current) or True) if genres.pinned else None
         if directions and (active := directions.slots[directions.active]):
-            used = {t["video_id"] for t in view.selected} | excluded
-            pick = next((t for t in active["tracks"] if t["video_id"] not in used
+            used = {t["key"] for t in view.selected} | excluded
+            replay_eligible = {t['key'] for t in view.heard} if view.heard is not None else None
+            pick = next((t for t in active["tracks"]
+                         if not track_excluded(t, replay_blocked if t.get('_radio_replay') else used)
+                         and (not t.get('_radio_replay') or replay_eligible is None or t['key'] in replay_eligible)
                          and t['key'] not in view.candidates.blocked
+                         and (genres.allows(t) or (genres.pinned and t.get('_radio_relaxed_genre') == pinned_token))
+                         and (radio_intensity.allows(t, share)
+                              or t.get('_radio_relaxed_intensity') == round(share, 4))
                          and (t.get('artist') or '').casefold() not in view.candidates.muted), None)
-        else:
+        if pick is None:
+            # Apply keeps the visible previews while independent replacements
+            # calculate. They can still describe the previous tuning or slot;
+            # never commit one against a genre pin for a different current song.
+            # The current song is app queue input, not a provider observation.
             pick = view.candidates.next_track(list(view.selected), excluded=excluded,
                 destination=[(t['key'], t['video_id']) for t in view.selected],
-                recipe={'surface': 'radio', 'tuning': dict(view.candidates.tuning)}, policy='upload')
+                recipe={'surface': 'radio', 'tuning': dict(view.candidates.tuning)}, policy='source',
+                mix_position=mix_position, hard_excluded=replay_blocked,
+                **({'current': view.current} if view.current is not None else {}),
+                **({'replay_history': list(view.heard)} if view.heard is not None else {}))
         return pick
+
+    def startup_tracks(self, view: CandidateView, count):
+        shortlist = getattr(view.candidates, 'startup_tracks', None)
+        if shortlist is None:
+            return []
+        catalog = getattr(self.store, 'tracks', None)
+        query = getattr(catalog, 'version_policy', None)
+        # The ordinary picker ranks group members together and replenishes blocked versions.
+        if callable(query) and query()['confirmed_memberships']:
+            return []
+        return shortlist(list(view.selected), count) or []
 
     @staticmethod
     def reject(view: CandidateView, track):
-        """A failed delivery excludes this upload without adding taste feedback."""
-        video = track["video_id"]
-        logger.info("Radio skipping unavailable candidate: video=%s", video)
-        return view.rejected | {video}
+        """A failed delivery excludes this YouTube source without adding taste feedback."""
+        identity = track.get('video_id') or track['key']
+        logger.info("Radio skipping unavailable candidate: recording=%s source=%s", track['key'], track.get('video_id'))
+        return view.rejected | {identity}
 
     @staticmethod
     def update_directions(view: CandidateView, history: PlaybackHistory, *, force=False):
         position = max(0, history.furthest)
-        view.directions.retired = {t["video_id"] for t in history.tracks[:position + 1] + history.heard}
+        view.directions.retired = {t["key"] for t in history.tracks[:position + 1] + history.heard}
+        view.directions.version_occupied = {t['key'] for t in (*view.selected, *history.heard)
+                                          if t['key'] in view.directions.retired}
         view.directions.update(list(history.heard or history.tracks[:1]), list(history.tracks[position + 1:]),
                                history.transition, force=force, **({'depth': 1} if view.directions.filling else {}))
 
@@ -103,12 +165,23 @@ class RadioPolicy:
         return tracks + list(history.tracks[end:])
 
     def refresh_metadata(self, view: CandidateView, history: PlaybackHistory, tracks):
+        identities = [(track, {key: track[key] for key in SOURCE_IDENTITY if key in track})
+                      for track in tracks]
         if not view.candidates.refresh_metadata(tracks):
             return None
+        # Catalog representatives may change after a source preference edit.
+        # Metadata enrichment cannot change the audio of a saved/visible choice;
+        # evaluate fit against the same source that the application selected.
+        for track, identity in identities:
+            for key in SOURCE_IDENTITY:
+                if key in identity:
+                    track[key] = identity[key]
+                else:
+                    track.pop(key, None)
         rejected = set(view.metadata_rejected)
         for branch in view.directions.slots:
             if branch:
-                rejected.update(t["video_id"] for t in branch["tracks"]
+                rejected.update(t.get('video_id') or t['key'] for t in branch["tracks"]
                     if not self.genre_mismatch(view, history, t) and not view.candidates.fits(t,
                         history.current if view.candidates.tuning["theme"] == 1 else branch["anchor"]))
         return frozenset(rejected)
@@ -127,7 +200,7 @@ class RadioPolicy:
         directions = view.directions
         seen, strengths = set(context.seen), dict(directions.feedback)
         changed = False
-        blocked = view.rejected | view.metadata_rejected | {t["video_id"] for t in view.candidates.by_video.values()
+        blocked = view.rejected | view.metadata_rejected | {t.get('video_id') or t['key'] for t in view.candidates.by_key.values()
             if t["key"] in view.candidates.blocked
             or (t.get("artist") or "").casefold() in view.candidates.muted}
         if directions.blocked != blocked:
@@ -158,7 +231,7 @@ class RadioPolicy:
 
     @staticmethod
     def invalid(view: CandidateView, history: PlaybackHistory, track):
-        if (RadioPolicy.genre_mismatch(view, history, track) or track["video_id"] in view.directions.blocked
+        if (RadioPolicy.genre_mismatch(view, history, track) or track_excluded(track, view.directions.blocked)
                 or track['key'] in view.candidates.blocked
                 or track["key"] not in view.candidates.by_key):
             return True
@@ -169,38 +242,24 @@ class RadioPolicy:
         return negative >= .32
 
     @staticmethod
-    def selection_prefix(tracks, resequence_after, history):
-        """Keep the clicked song as the only fixed part when resequencing."""
-        if resequence_after is None:
-            return tracks
-        if any(track['video_id'] == resequence_after for track in history.tracks[:history.furthest + 1]):
-            return []
-        return [t for t in tracks if t['video_id'] == resequence_after]
+    def upgrade_directions(view: CandidateView, history: PlaybackHistory, candidates):
+        """Prepare a candidate-owner swap while retaining every visible stream.
 
-    @staticmethod
-    def replenish(view: CandidateView, history: PlaybackHistory, proposed, slot, *, excluded=()):
-        anchor = view.directions.slots[slot]["anchor"]
-        valid = [t for t in proposed if t["video_id"] not in view.directions.blocked]
-        return view.directions.continue_sequence(list(history.heard or history.tracks[:1]), valid, anchor, excluded)
-
-    @staticmethod
-    def upgrade_directions(view: CandidateView, history: PlaybackHistory, candidates, *, force=False):
-        """Plan privately so a failed pool upgrade leaves the last menu intact."""
+        The application publishes this useful upgrade first. Its independent
+        alternative jobs then replace their own streams; loading prepared groups
+        must never turn into a single slow calculation of all four streams.
+        """
         metadata = list(history.tracks + history.heard) + [t for b in view.directions.slots if b for t in [b["anchor"], *b["tracks"]]]
         candidates.retain(metadata)
-        directions = copy(view.directions)
+        directions = view.directions.snapshot()
         directions.candidates = candidates
         directions.decay = dict(view.directions.decay)
-        directions.slots = [dict(branch) if slot == directions.active and branch else None
-                            for slot, branch in enumerate(view.directions.slots)]
         active = directions.slots[directions.active]
         if active:
             mid = candidates.cluster_for(active["anchor"])
             active["cluster_id"] = mid
             active["label"] = candidates.modes.get(mid, {}).get("label") or active["label"]
         position = max(0, history.furthest)
-        directions.retired = {t["video_id"] for t in history.tracks[:position + 1] + history.heard}
+        directions.retired = {t['key'] for t in history.tracks[:position + 1] + history.heard}
         directions.context = None
-        directions.update(list(history.heard or history.tracks[:1]), list(history.tracks[position + 1:]),
-                          history.transition, force=force)
         return directions

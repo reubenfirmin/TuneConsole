@@ -1,4 +1,4 @@
-"""#61 upload route: happy path report, idempotent re-post, HTML-export hint."""
+"""#61 Takeout import route: happy path report, idempotent re-post, HTML-export hint."""
 import json
 
 import pytest
@@ -42,7 +42,7 @@ def takeout_app(store):
         yield client, store, rec_worker
 
 
-def test_upload_reports_and_triggers_rebuild(takeout_app):
+def test_import_reports_and_leaves_recommendations_to_scheduled_worker(takeout_app):
     client, store, rec_worker = takeout_app
     entries = [_entry("Suave", "Danny Wabbit", "vidA", "2024-01-01T10:00:00Z"),
                _entry("Ghost Song", "Nobody", "NOVID9", "2024-01-02T10:00:00Z")]
@@ -60,17 +60,17 @@ def test_upload_reports_and_triggers_rebuild(takeout_app):
     assert "not in your library" in body                  # unmatched gets a plain-language label
     # Success replaces the whole import block (form included), not just the note under the button.
     assert resp.headers.get("HX-Retarget") == "#takeout-import-block"
-    assert rec_worker.calls == 1
+    assert rec_worker.calls == 0
     assert store.settings.get_setting("takeout_imported_at") is not None
 
-    # Re-posting the same file is idempotent: nothing new added, worker not re-triggered.
+    # Re-posting the same file is idempotent and never starts recommendation work.
     resp2 = client.post("/import/takeout",
                         files={"file": ("watch-history.json", payload, "application/json")})
     assert resp2.status_code == 200
-    assert rec_worker.calls == 1
+    assert rec_worker.calls == 0
 
 
-def test_genuinely_unreadable_upload_gets_json_hint(takeout_app):
+def test_genuinely_unreadable_takeout_gets_json_hint(takeout_app):
     # Neither JSON nor HTML (doesn't start with "<" and isn't valid JSON): the dispatcher can't
     # place it at all, so this is the one case that still raises TakeoutFormatError.
     client, store, rec_worker = takeout_app
@@ -111,7 +111,7 @@ def test_html_export_now_parses_and_reports_unreadable_dates(takeout_app):
     body = resp.text
     assert "Import complete" in body       # matched == 1 (Suave, in the library)
     assert "Skipped 1 entry with an unreadable date" in body
-    assert rec_worker.calls == 1
+    assert rec_worker.calls == 0
     assert store.settings.get_setting("takeout_imported_at") is not None
 
 
@@ -133,6 +133,15 @@ def test_seeding_is_automatic_above_threshold(takeout_app):
     pool = store.discovery.get_discovered_artists()
     assert len(pool) == 1
     assert pool[0]["artist"] == "Nobody"
+    assert store.history.takeout_history_stats()['artists'] == 1
+    origin = store.conn.execute(
+        'SELECT o.takeout_import_id,t.account_id FROM discovery_origins o '
+        'JOIN takeout_imports t ON t.id=o.takeout_import_id '
+        "WHERE o.kind='takeout_export'").fetchone()
+    assert origin['takeout_import_id'] is not None and origin['account_id'] == 1
+    assert client.post('/import/takeout', files={
+        'file': ('watch-history.json', _unmatched_payload(), 'application/json')}).status_code == 200
+    assert store.history.takeout_history_stats()['artists'] == 1
 
 
 def test_below_threshold_does_not_seed(takeout_app):
@@ -145,6 +154,7 @@ def test_below_threshold_does_not_seed(takeout_app):
     assert resp.status_code == 200
     assert "to Discovery, so TuneConsole can recommend their music." not in resp.text
     assert store.discovery.get_discovered_artists() == []
+    assert store.history.takeout_history_stats()['artists'] == 0
 
 
 def test_zero_match_import_snoozes_the_nag(takeout_app):
@@ -160,7 +170,7 @@ def test_zero_match_import_snoozes_the_nag(takeout_app):
     assert store.settings.get_setting("takeout_nag_dismissed_at") == "1700000000.0"
 
 
-def test_upload_does_not_purge_uncorroborated_history_between_events(takeout_app):
+def test_import_does_not_purge_uncorroborated_history_between_events(takeout_app):
     client, store, _ = takeout_app
     store.history.record_history_plays(1, 1704672000.0, [('phone-play', 'Today')], source_timezone='UTC')
     entries = [_entry('Suave', 'Danny Wabbit', 'vidA', '2024-01-01T10:00:00Z'),
@@ -169,4 +179,4 @@ def test_upload_does_not_purge_uncorroborated_history_between_events(takeout_app
         'file': ('watch-history.json', json.dumps(entries).encode(), 'application/json')})
     assert response.status_code == 200
     store.init_schema()  # Startup must not reinterpret the additive import as deletion authority.
-    assert store.conn.execute("SELECT 1 FROM listening_observation_subjects WHERE identity_key='phone-play'").fetchone()
+    assert store.history.listening_day_counts(1)['phone-play'] == 1

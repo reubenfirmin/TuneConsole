@@ -15,12 +15,13 @@ from tests.prepared_fixture_support import prepared_template
 from tests.recommendation_support import publish_bundles
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, reuse_reporting_reader)
-from yt_playlist.core.store import Store
-from yt_playlist.core import catalog
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import pool_composition
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.util import genre_catalog, genre_map
-from yt_playlist.rec import (fresh_pool, home_cards, home_prepared, home_vibe, library_pool,
-                             mix_tuning, mode_surfaces, musical_character, musical_profiles,
-                             musical_preparation, surfaces, vibe_pools, vibe_preparation)
+from yt_playlist.rec import (fresh_pool, home_cards, home_prepared, home_vibe, library_pool_inputs as library_pool,
+                             mix_tuning, musical_character, musical_profiles,
+                             musical_preparation, surfaces, vibe_pools)
 from yt_playlist.controllers.musical_profiles import MusicalProfiles
 
 # These are consumer contracts after unlock. Real startup/readiness is covered
@@ -33,7 +34,6 @@ def measured_profile(scores):
     fits = {preset: {'score': score, 'support': .8, 'source': 'audio_measurement'}
             for preset, score in scores.items()}
     profile['vibes'] = {
-        'inputs_version': vibe_preparation.serving_prefix() + 'controlled-measurements',
         'fits': fits,
         'intensity_fits': {preset: fits[preset] for preset in ('energize', 'release') if preset in fits},
     }
@@ -213,7 +213,7 @@ def profile_stamp_store(profile_stamp_template):
         yield store
 
 
-def test_fit_precedes_mode_heads_within_explicit_genres_in_every_cached_fallback(
+def test_fit_precedes_pool_heads_within_explicit_genres_in_cached_fallbacks(
         character_consumer, controlled_profiles, monkeypatch):
     store = character_consumer
     pools = _prepare_opportunities(store, controlled=controlled_profiles)
@@ -231,12 +231,12 @@ def test_fit_precedes_mode_heads_within_explicit_genres_in_every_cached_fallback
     store.recommendations.explain_mix = lambda tracks: None
     fit_reads = []
 
-    def fit_scores(keys, preset):
+    def ranking_fits(keys, preset):
         fit_reads.append((tuple(keys), preset))
         profiles = store.musical_profiles.by_keys(keys)
-        return {key: profile['vibes']['fits'][preset]['score'] for key, profile in profiles.items()}
+        return {key: profile['vibes']['fits'][preset] for key, profile in profiles.items()}
 
-    store.vibe_predictions = SimpleNamespace(fit_scores=fit_scores)
+    store.vibe_predictions = SimpleNamespace(ranking_fits=ranking_fits)
     _controlled_eligibility(monkeypatch, store, pools['library'], pools['fresh'])
     def unexpected(*args, **kwargs):
         pytest.fail('A control must only assemble prepared opportunities')
@@ -246,10 +246,8 @@ def test_fit_precedes_mode_heads_within_explicit_genres_in_every_cached_fallback
     monkeypatch.setattr(store.rec_query, 'library_keys', unexpected)
     monkeypatch.setattr(musical_profiles, 'resolve', unexpected)
     parameters = {'include_genres': ['techno'], 'avoid_genres': ['metal'], 'lane': 'wheelhouse', 'epoch': 0}
-    cards = mode_surfaces.assemble_cards(store, 1000, 0, include_genres=['techno'], avoid_genres=['metal'])
-    assert {card['lane'] for card in cards} == {'wheelhouse', 'fresh'}
-    groups = [card['tracks'] for card in cards]
-    groups += [fresh_pool.pick(store, 1000, ['techno'], ['metal']), library_pool.pick(store, 1000, parameters)]
+    groups = [fresh_pool.pick(store, 1000, ['techno'], ['metal']),
+              library_pool.pick(store, 1000, parameters)]
     service = home_cards.HomeCards(store, SimpleNamespace(latest=lambda *_: None), logging.getLogger(__name__),
                                    genre_options=[])
     groups += [service.built_library(parameters, 1000, [])['tracks'],
@@ -261,85 +259,8 @@ def test_fit_precedes_mode_heads_within_explicit_genres_in_every_cached_fallback
         assert all(int(track['key'].split('-')[-1]) >= 40 for track in tracks)
         assert all(musical_character.intensity(track) < .5 for track in tracks), [
             (track['key'], musical_character.intensity(track)) for track in tracks]
-    assert all(track['serving_context']['vibe'] == 'relax' for card in cards for track in card['tracks'])
-    for card in cards:
-        for track in card['tracks']:
-            context = track['serving_context']
-            assert context['musical_version'] == track['musical']['version']
-            assert context['musical_digest'] == track['musical']['digest']
-            value, support = musical_character.intensity_evidence(track)
-            assert context['intensity'] == value
-            assert context['intensity_support'] == support
-            assert context['intensity_source'] == 'specialist_ensemble'
-            assert context['intensity_vibe'] in ('energize', 'release')
-            fit = track['musical']['vibes']['fits'][context['intensity_vibe']]
-            assert (value, support) == (fit['score'], fit['support'])
 
 
-def test_prepared_profile_stamp_survives_a_new_profile_until_menu_publication(
-        profile_stamp_store, profile_stamp_template):
-    store = profile_stamp_store
-    template = profile_stamp_template
-    keys = [item['key'] for items in template.result.values() for item in items]
-    original_profiles = template.source.musical_profiles.by_keys(keys)
-    assert store.musical_profiles.by_keys(keys) == original_profiles
-
-    # Candidate pools resolve current catalog/profile owners (#486). The
-    # immutable output is the published Home menu (#487), not a new pick from
-    # that pool. Exercise the actual publication and serving boundary.
-    def publish(now, previous=None):
-        with store.read_view() as reader:
-            tracks = vibe_pools.candidates(reader, 'relax', 'wheelhouse')
-            tracks = home_cards._order_by_journey(reader, tracks, 'warm_up', 1)
-            proto = home_cards._proto(reader, 'wheelhouse', 'Your mix', tracks, now, vibe='relax')
-        proto['recipe'] = {'lane': 'wheelhouse', 'vibe': 'relax'}
-        result = home_cards.CardsResult([proto], [{'proto': proto, 'pool': None}],
-            None, None, [], [], home_cards._epoch(store, 'cards'), 'relax')
-        assert home_prepared.remember(store, previous, result, now)
-        with store.read_view() as reader:
-            return home_prepared.peek(reader, now)
-
-    payload = publish(1000)
-    assert payload and payload['menus']
-    service = home_cards.HomeCards(store, home_prepared._NoJobs(), logging.getLogger(__name__), genre_options=[])
-    def served():
-        with store.read_view() as reader:
-            published = home_prepared.peek(reader, 1000)
-            return next(p['tracks'] for p in home_prepared.cards(
-                reader, published, 1000, service, record=False).protos if p['lane'] == 'wheelhouse')
-    before = served()
-    track = before[0]
-    tid = store.tracks.track_ids_for_videos([track['video_id']])[track['video_id']]
-    with store.conn:
-        catalog.choose_field(store.conn, tid, 'mood_relaxed', .01)
-    publish_recording_profiles(store, 1001)
-    current = musical_character.load(store, [track['key']])[track['key']]
-    assert current['digest'] != track['musical']['digest']
-    after = served()
-    assert after == before
-    assert home_prepared.peek(store, 1000)['built_at'] == payload['built_at']
-    # A newly assembled offer can use the new input; it must report that input,
-    # without retroactively changing the already published menu.
-    live = vibe_pools.candidates(store, 'relax', 'wheelhouse')
-    assert next(t for t in live if t['key'] == track['key'])['musical']['digest'] == current['digest']
-    observed = {}
-    from yt_playlist.rec import journeys
-    def inspect(items, journey, seed, feat):
-        observed.update({item['key']: feat(item)['energy'] for item in items})
-        return items
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(journeys, 'journey_order', inspect)
-        home_cards._order_by_journey(store, after, 'warm_up', 1)
-    assert observed[track['key']] == musical_character.intensity(track)
-    replacement = publish(1001, payload)
-    assert replacement and replacement['built_at'] != payload['built_at']
-    refreshed = served()
-    assert refreshed != before
-    profiles = musical_character.load(store, [t['key'] for t in refreshed])
-    assert all(t['musical']['digest'] == profiles[t['key']]['digest'] for t in refreshed)
-
-    assert template.source.musical_profiles.by_keys(keys) == original_profiles
-    assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 def _controlled_eligibility(monkeypatch, store, library, fresh):
@@ -361,8 +282,7 @@ def test_selected_genre_has_reserved_candidates_beyond_the_global_vibe_head(stor
         controlled_profiles(key, .04 if genre == 'Techno' else .2)
         items.append({'key': key, 'video_id': key, 'title': key, 'artist': f'Artist {i}', 'genre': genre})
     bundles = {'all': {'fresh': items}}
-    policies = SimpleNamespace(stamp=lambda tracks, *_: list(tracks))
-    vibe_pools.prepare(store, bundles, 1000, policies)
+    vibe_pools.prepare(store, bundles, 1000)
     _controlled_eligibility(monkeypatch, store, [], items)
     assert all(t['genre'] == 'Techno' for t in vibe_pools.candidates(store, 'relax', 'fresh', bundles=bundles))
     focused = vibe_pools.pick(store, 1000, 'relax', 'fresh', bundles=bundles, include_genres=['jazz'])
@@ -378,9 +298,22 @@ def test_unknown_intensity_stays_neutral_and_weaker_than_a_known_endpoint_fit():
     unknown = {'key': 'unknown'}
     gentle = measured_track('gentle', energize=.1, release=.1)
     intense = measured_track('intense', release=.9)
-    assert radio_intensity.narrow([unknown, gentle, intense], radio_intensity.CHILL) == [gentle]
-    assert radio_intensity.narrow([unknown, gentle, intense], radio_intensity.FULL_ON) == [intense]
+    assert radio_intensity.narrow([unknown, gentle, intense], radio_intensity.preference(0, 0)) == [gentle]
+    assert radio_intensity.narrow([unknown, gentle, intense], radio_intensity.preference(1, 0)) == [intense]
     assert radio_intensity.narrow([unknown, gentle, intense], None) == [unknown, gentle, intense]
+    assert musical_character.provenance(unknown)['intensity'] is None
+
+
+def test_review_missing_evidence_and_known_endpoint_choices_use_current_preference():
+    from yt_playlist.rec import radio_intensity
+
+    unknown = {'key': 'unknown'}
+    gentle = measured_track('gentle', energize=.1, release=.1)
+    intense = measured_track('intense', release=.9)
+    choices = [unknown, gentle, intense]
+    assert radio_intensity.narrow(choices, radio_intensity.preference(0, 0)) == [gentle]
+    assert radio_intensity.narrow(choices, radio_intensity.preference(1, 0)) == [intense]
+    assert radio_intensity.narrow(choices, None) == choices
     assert musical_character.provenance(unknown)['intensity'] is None
 
 
@@ -421,11 +354,13 @@ def test_neighboring_presets_use_their_own_specialist_scores(preset, neighbor):
     assert home_vibe.affinity(preferred, neighbor) < home_vibe.affinity(other, neighbor)
 
 
-def test_actual_taste_scores_break_close_fit_ties_independently_of_pool_order_and_size():
+def test_taste_breaks_equal_vibe_scores_and_preserves_small_score_differences():
     weak = measured_track('weak', taste=100, relax=.2)
     low = measured_track('low', taste=-2, relax=.9)
     high = measured_track('high', taste=2, relax=.89)
-    assert sorted([weak, low, high], key=lambda item: home_vibe.order_key(item, 'relax')) == [high, low, weak]
+    tied = measured_track('tied', taste=2, relax=.9)
+    assert sorted([weak, low, high, tied], key=lambda item: home_vibe.order_key(item, 'relax')) == [
+        tied, low, high, weak]
     assert home_vibe.taste_score(high) == home_vibe.taste_score({**high, 'key': 'in-another-pool'})
     assert home_vibe.taste_score({'key': 'unknown'}) == .5
 
@@ -433,10 +368,10 @@ def test_actual_taste_scores_break_close_fit_ties_independently_of_pool_order_an
 def test_clicked_library_fallback_prepares_the_shared_pools(store, monkeypatch):
     store.settings.set_setting(home_vibe.SETTING, 'release')
     calls = []
-    from yt_playlist.library import mode_composition
-    monkeypatch.setattr(mode_composition, 'preparation', lambda owner:
+    from yt_playlist.composition import mode_composition
+    monkeypatch.setattr(mode_composition, 'preparation', lambda owner, *, checkpoint=None:
         SimpleNamespace(prepare=lambda now: calls.append((owner, now))))
-    library_pool.prepare(store, 1000, {'lane': 'explore', 'include_genres': ['jazz'], 'avoid_genres': []})
+    pool_composition.prepare_library(store, 1000, {'lane': 'explore', 'include_genres': ['jazz'], 'avoid_genres': []})
     assert calls == [(store, 1000)]
 
 
@@ -450,27 +385,6 @@ def preference_store(tmp_path, monkeypatch):
                 yield database
 
 
-def test_prepared_set_from_another_vibe_is_served_with_a_preference_notice(preference_store):
-    store = preference_store
-    # The consumer receives a completed worker menu. Profile inference and
-    # ranking are independent of retaining that menu after a preference change.
-    with mix_tuning.adjusting_vibe(store, 1000):
-        store.settings.set_setting(home_vibe.SETTING, 'relax')
-    payload = publish_menu(store, vibe='relax', tracks_per_card=1)
-    assert payload and payload['menus']
-    service = home_cards.HomeCards(store, home_prepared._NoJobs(), logging.getLogger(__name__), genre_options=[])
-    assert home_prepared.cards(store, payload, 1000, service, record=False).protos
-    with mix_tuning.adjusting_vibe(store, 1000):
-        store.settings.set_setting(home_vibe.SETTING, 'energize')
-    scheduled = []
-    fallback = home_prepared.cards(store, payload, 1000, service, lambda: scheduled.append(True), record=False)
-    assert fallback.protos and fallback.preparing
-    assert fallback.preference_notice == "Heads up - we're unable to create energize mix tapes right now."
-    assert all(p['recipe']['vibe'] == 'relax' for p in fallback.protos)
-    assert scheduled  # Partial menus and stale tuning can each request the same coalesced preparation.
-    with mix_tuning.adjusting_vibe(store, 1000):
-        store.settings.delete_setting(home_vibe.SETTING)
-    assert home_prepared.cards(store, payload, 1000, service, record=False).protos
 
 
 def test_radio_midpoint_is_neutral_and_saved_session_preserves_profile_stamps(radio_profile_store):
@@ -486,15 +400,15 @@ def test_radio_midpoint_is_neutral_and_saved_session_preserves_profile_stamps(ra
     low, high = measured_track('low', energize=0), measured_track('high', energize=1)
     assert c._score({**track, 'musical': low['musical']}, [], None, {}, genres) == c._score(
         {**track, 'musical': high['musical']}, [], None, {}, genres)
-    s = Session(object(), c, 1, 'On Air', phase=Phase.PLAYING, playlist='PL', tracks=[track],
+    s = Session(c, 'On Air', phase=Phase.PLAYING, local_id=7, tracks=[track],
                 position=0, furthest=0, heard=[track])
     s.directions = RadioDirections(c, track)
     s.directions.update([track], [], 0)
     state = json.loads(radio_persistence.encode(s))
     before = deepcopy(state)
     newer = RadioCandidates(store, 1001, radio_tuning.DEFAULTS, now_source=c)
-    restored = radio_persistence.restore(state, object(), 1, newer)
+    restored = radio_persistence.restore(state, newer)
     assert restored.tracks == before['tracks']
     assert restored.directions.slots == before['directions']['slots']
     assert restored.tracks[0]['musical']['version'] == musical_character.VERSION
-    assert restored.position == 0 and restored.playlist == 'PL'
+    assert restored.position == 0 and restored.local_id == 7

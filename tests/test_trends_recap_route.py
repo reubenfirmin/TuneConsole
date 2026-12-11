@@ -11,8 +11,7 @@ from unittest.mock import Mock, call
 import pytest
 from starlette.testclient import TestClient
 
-from yt_playlist.core.store import Store
-from yt_playlist.core.db_revisions import Revisions
+from yt_playlist.composition.store import Store
 from yt_playlist.web.app import create_app
 from yt_playlist.rec.recap_details import slides
 from tests.conftest import FakeClient
@@ -22,7 +21,7 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, native_sql_calls,
     reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import schema_inspection
+from yt_playlist.repos import schema_inspection
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing', 'without_metadata_providers')
@@ -32,7 +31,7 @@ pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing',
 def _pristine_current_schema():
     # Recap readers keep the full prepared story and dashboard menu; the only
     # catalog input used by their actual menu fixture is House.
-    with bounded_consumer_schema((('house', 'House'),), snapshot_guards=False) as schema:
+    with bounded_consumer_schema((('house', 'House'),)) as schema:
         yield schema
 
 
@@ -148,18 +147,14 @@ def _client(_pristine_current_schema, tmp_path, monkeypatch):
     with ExitStack() as resources:
         identities = count()
 
-        def create(story, synced=True, now_fn=lambda: _NOW, *, snapshot_guards=False):
+        def create(story, synced=True, now_fn=lambda: _NOW):
             # Recap visibility owns actual settings/cache persistence and HTTP
             # rendering. Reader admission and snapshot revision coordination
             # sit below it; reuse a real committed reader of this private file.
             store = Store(tmp_path / f'recap-{next(identities)}.db')
             resources.callback(store.conn.close)
             store.conn.execute('PRAGMA synchronous=OFF')
-            initialize_consumer(store, _pristine_current_schema, snapshot_guards=False)
-            if snapshot_guards:
-                # Worker admission fingerprints actual revision owners. Plain
-                # rendering consumers do not need these connection-local guards.
-                store._snapshot_revisions = Revisions(store.conn)
+            initialize_consumer(store, _pristine_current_schema)
             resources.enter_context(schema_inspection.reuse_tables(store.conn))
             resources.enter_context(reuse_reporting_reader(store, monkeypatch))
             app = _recap_app(store, story, synced=synced, now_fn=now_fn)
@@ -171,7 +166,7 @@ def _client(_pristine_current_schema, tmp_path, monkeypatch):
 
 def _story_output(story, directory):
     from yt_playlist.controllers.home_outputs import HomeOutputs
-    from yt_playlist.core import home_outputs, recommendation_outputs
+    from yt_playlist.repos import home_outputs, recommendation_outputs
     from yt_playlist.repos.home_cache import HomeCacheRepo
 
     cache = Mock(spec_set=HomeCacheRepo)
@@ -245,9 +240,12 @@ def test_reel_exits_land_on_the_dashboard_not_the_removed_trends_tab(_client):
     c, _ = _client(_STORY)
     html = c.get("/trends/story/2026-06").text
     assert 'href="/trends"' not in html
-    assert "'/trends'" not in html                  # the Escape and last-slide handlers
+    assert "'/trends'" not in html
     assert 'class="reel-close" href="/"' in html
-    assert html.count("window.location.href = '/'") == 2
+    assert '/static/story-reel.js' in html
+    reel_js = c.get("/static/story-reel.js").text
+    assert "'/trends'" not in reel_js
+    assert reel_js.count("window.location.href = '/'") == 2
 
 
 def test_there_is_no_trends_tab(_client):
@@ -374,3 +372,16 @@ def test_recap_dismiss_route_records_the_month(_client):
     c, store = _client(_STORY)
     assert c.post("/onboard/recap/dismiss?month=2026-06").status_code == 200
     assert store.settings.get_setting("recap_dismissed_month") == "2026-06"
+
+
+def test_trends_story_route_records_viewed_month_through_writer_under_request_read(file_backed_store):
+    from fastapi.testclient import TestClient
+    from yt_playlist.web.app import create_app
+
+    store = file_backed_store
+    store.rec_proposals.put_proposals("trend_rollups", {"story": _STORY}, 1000.)
+    app = create_app(store, lambda: {}, now_fn=lambda: 1000., background_work=False)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/trends/story/2026-06")
+        assert response.status_code == 200
+        assert store.settings.get_setting("recap_viewed_month") == "2026-06"

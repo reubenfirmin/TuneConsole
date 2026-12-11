@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 # YouTube does not 404 when it has no cover: it serves a generic grey disc from this path, so a
-# thumbnail URL is not proof of a cover. Uploads (privately owned releases) get these almost always,
+# thumbnail URL is not proof of a cover. Privately owned releases get these almost always,
 # since YouTube stores no art for your own files. Both variants occur in the wild:
 # cover_track_default and cover_album_default.
 _PLACEHOLDER_MARKERS = ("cover_track_default", "cover_album_default")

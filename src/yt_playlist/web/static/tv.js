@@ -1,5 +1,5 @@
 /* Embedded TV outlives page content until another player takes over. */
-let tvApiPromise;
+var tvApiPromise;
 function loadTvApi() {
   if (window.YT?.Player) return Promise.resolve(window.YT);
   if (tvApiPromise) return tvApiPromise;
@@ -107,25 +107,39 @@ function tvHome(maximum = 15) {
       window.tvPlaybackControls = this.controls;
       // Reparenting an iframe reloads it. Keep the entire TV component mounted
       // here, and align it with Home's replaceable placeholder instead.
-      layoutView = () => {
+      let layoutFrame = 0;
+      const applyLayout = () => {
         const slot = document.querySelector('.tv-slot');
         if (!this.visible || !slot) return;
+        // Batch all DOM layout reads before mutating inline styles to avoid forced reflows.
         const box = slot.getBoundingClientRect();
-        Object.assign(this.$el.style, {left: box.left + scrollX + 'px', top: box.top + scrollY + 'px', width: box.width + 'px'});
+        const sx = scrollX, sy = scrollY;
+        const left = box.left + sx + 'px';
+        const top = box.top + sy + 'px';
+        const width = box.width + 'px';
+        const elStyle = this.$el.style;
+        const widthChanged = elStyle.width !== width;
+        if (elStyle.left !== left) elStyle.left = left;
+        if (elStyle.top !== top) elStyle.top = top;
+        if (widthChanged) elStyle.width = width;
         const height = this.$el.offsetHeight + 'px';
         if (slot.style.height !== height) slot.style.height = height;
+      };
+      layoutView = () => {
+        if (layoutFrame) return;
+        layoutFrame = requestAnimationFrame(() => { layoutFrame = 0; applyLayout(); });
       };
       syncView = () => {
         const slot = document.querySelector('.tv-slot');
         const dashboard = slot?.closest('.home-dashboard');
-        this.setVisible(!!dashboard && Alpine.$data(dashboard).panel === 'tv');
+        this.setVisible(!!dashboard && dashboard.dataset.panel === 'tv');
         viewObserver.disconnect();
         viewObserver.observe(this.$el);
         viewObserver.observe(document.body);
         if (slot) viewObserver.observe(slot);
         const main = document.getElementById('app-page');
         if (main) viewObserver.observe(main);
-        layoutView();
+        applyLayout();
       };
       viewObserver = new ResizeObserver(layoutView);
       updateView = () => this.$nextTick(syncView);
@@ -312,17 +326,12 @@ function tvHome(maximum = 15) {
       this.revealedCount = 0; this.sessionStarted = false;
       this.connecting = true;
     },
-    async acquire() {
-      const response = await fetch('/home/tv/takeover', {method: 'POST', signal: AbortSignal.timeout(20000)});
-      if (!response.ok) {
-        console.debug('[TV] handoff response unavailable', response.status, await response.text());
-        throw new Error('TV handoff failed');
-      }
-      const data = await response.json();
-      if (!data.ok) {
-        console.debug('[TV] handoff not confirmed', data);
-        throw new Error('TV handoff not confirmed');
-      }
+    acquire(start) {
+      return window.playbackController.switchSource(async isCurrent => {
+        const response = await fetch('/home/tv/takeover', {method: 'POST', signal: AbortSignal.timeout(20000)});
+        if (!response.ok || !(await response.json()).ok) throw new Error('TV handoff not confirmed');
+        if (isCurrent()) start();
+      }, {keepTV: true});
     },
     cancelVisualCheck() {
       ++visualSerial; clearTimeout(visualTimer); visualRequest?.abort();
@@ -395,13 +404,14 @@ function tvHome(maximum = 15) {
       const selection = selectionSerial;
       const intent = playbackSerial;
       try {
-        await this.acquire();
-        if (intent !== playbackSerial || attempt !== playerSerial || selection !== selectionSerial || this.destroyed) return;
-        ownsPlayback = true; acquiredAt = clock(); releasePending = false; this.error = ''; this.playerError = '';
-        if (player && loadedVideoId !== this.current?.video_id) {
-          loadedVideoId = this.current.video_id; player.loadVideoById(loadedVideoId);
-        } else player?.playVideo();
-        this.publish();
+        await this.acquire(() => {
+          if (intent !== playbackSerial || attempt !== playerSerial || selection !== selectionSerial || this.destroyed) return;
+          ownsPlayback = true; acquiredAt = clock(); releasePending = false; this.error = ''; this.playerError = '';
+          if (player && loadedVideoId !== this.current?.video_id) {
+            loadedVideoId = this.current.video_id; player.loadVideoById(loadedVideoId);
+          } else player?.playVideo();
+          this.publish();
+        });
       } catch (error) {
         console.debug('[TV] playback handoff not confirmed', error);
         if (intent === playbackSerial && attempt === playerSerial && selection === selectionSerial && !this.destroyed) {
@@ -433,9 +443,11 @@ function tvHome(maximum = 15) {
       if (player?.loadVideoById) {
         try {
           const attempt = playerSerial;
-          await this.acquire();
-          if (intent !== playbackSerial || attempt !== playerSerial || selection !== selectionSerial || this.destroyed) return;
-          ownsPlayback = true; acquiredAt = clock(); releasePending = false; loadedVideoId = this.current.video_id; player.loadVideoById(loadedVideoId);
+          await this.acquire(() => {
+            if (intent !== playbackSerial || attempt !== playerSerial || selection !== selectionSerial || this.destroyed) return;
+            ownsPlayback = true; acquiredAt = clock(); releasePending = false;
+            loadedVideoId = this.current.video_id; player.loadVideoById(loadedVideoId);
+          });
         } catch (error) {
           console.debug('[TV] video selection not confirmed', error);
           if (intent === playbackSerial && selection === selectionSerial && !this.destroyed)

@@ -16,6 +16,7 @@ hand-setting them only degrades quality, so they stay managed by Auto-tune.
 from dataclasses import dataclass
 from yt_playlist.core.recommendation_settings import LANES, LANE_NAMES, MAX_TRACK_MINUTES
 from yt_playlist.core.taste_settings import CHECKPOINT as CHECKPOINT_SETTING
+from yt_playlist.rec.vector_math import clamp
 
 SETTING_PREFIX = "rec_param:"
 
@@ -66,15 +67,8 @@ PARAMS = [
               "Contextual counterevidence for an attributed early track exit under the existing skip rule. "
               "Closing a tab or a missing ending supplies no counterevidence; no artist or genre dislike is inferred.", 0, 1, .05, .25),
     ParamSpec("bandit_window_d", "Mix choice evidence window (days)", "discovery",
-              "Mix menu allocation uses offers and successful creations within this wall-clock window. "
+              "Mix choice evidence uses offers and successful creations within this wall-clock window. "
               "Older evidence expires; this does not remove saved musical interests.", 1, 365, 1, 90, integer=True),
-    ParamSpec("bandit_exploration", "Mix menu exploration share", "discovery",
-              "Share of new Home mix menus allocated uniformly across the eligible prepared menus. "
-              "The remaining share follows windowed choice support; each whole-menu probability is recorded.",
-              0, 1, 0.05, 0.15),
-    ParamSpec("bandit_size_power", "Mix cluster size prior", "discovery",
-              "Standing Home menu allocation multiplier: cluster size raised to this power. "
-              "Zero removes the popularity prior; one gives proportional cluster-size influence.", 0, 1, 0.1, 0),
     ParamSpec("choice_recent_w", "Recent listening choices", "discovery",
               "Shared interest support from deliberate album, mix and On air choices. "
               "Episode influence is capped; passive generated tracks add no separate support.",
@@ -130,8 +124,8 @@ PARAMS = [
               "Number of Home visits before cards show a new set of suggestions. Lower refreshes them sooner.",
               1, 10, 1, 3, integer=True),
     ParamSpec("generated_gc_days", "Generated playlist cleanup (days)", "discovery",
-              "Generated playlists with fewer than half their tracks played are deleted after this "
-              "many days, both locally and on YouTube.",
+              "Generated playlists are removed here and on YouTube if you haven’t played them "
+              "in this many days. Promoted playlists are kept.",
               1, 365, 1, 7, integer=True),
     ParamSpec("discovery_artist_limit", "Discovery: artists scanned", "discovery",
               "Number of your most-listened-to artists checked for albums to recommend. "
@@ -143,7 +137,7 @@ PARAMS = [
               1, 10, 1, 3, integer=True),
     ParamSpec("discovery_gc_days", "Unsaved discovery cleanup (days)", "discovery",
               "How long a discovered album, artist, or track stays in the pool after it is first shown "
-              "to you. Tracks not yet shown expire this many days after being found. "
+              "to you. Items not yet shown have no expiry date. Later views and rediscovery do not restart the clock. "
               "If you have not added it by then, it is removed. A track held in a generated "
               "playlist stays until that playlist is cleaned up.",
               1, 365, 1, 30, integer=True),
@@ -207,28 +201,26 @@ PARAMS = [
               "Excluded genres stay excluded at every setting.",
               1.0, 16.0, 0.1, 1.4),
     ParamSpec("facet_gain", "Recent genre, era, and artist influence", "transient",
-              "How strongly recent genre, era, and artist preferences change recommendation rankings.", 0.0, 1.0, 0.05, 0.35),
-    ParamSpec("play_halflife_d", "Play memory half-life (days)", "transient",
-              "Days until a play has half its original influence. Lower makes recent plays fade sooner.",
+              "Move right to let your recent listening and choices about genres, eras, and artists change picks more. Move left to rely more on your usual taste; 0 turns off this extra effect.", 0.0, 1.0, 0.05, 0.35),
+    ParamSpec("play_halflife_d", "Time for plays to fade halfway (days)", "transient",
+              "After this many days, a play affects your picks half as much. Move right to keep older plays relevant longer.",
               0.5, 30, 0.5, 3),
-    ParamSpec("mood_halflife_d", "Mood memory half-life (days)", "transient",
-              "Days until a mood choice has half its original influence. Lower makes mood choices fade sooner.", 1, 60, 1, 7, integer=True),
-    ParamSpec("like_halflife_d", "Like memory half-life (days)", "transient",
-              "Days until a like has half its original influence on current recommendations.", 1, 90, 1, 21, integer=True),
-    ParamSpec("mood_alpha", "Mood choice influence", "transient",
-              "How strongly a mood choice changes recommendations relative to your saved taste.",
+    ParamSpec("mood_halflife_d", "Time for More/Less choices to fade halfway (days)", "transient",
+              "After this many days, a More/Less request affects your picks half as much. Move right to keep older requests relevant longer. This also applies to earlier genre and artist requests.", 1, 60, 1, 7, integer=True),
+    ParamSpec("like_halflife_d", "Time for likes to fade halfway (days)", "transient",
+              "After this many days, a like affects your picks half as much. Move right to keep older likes relevant longer.", 1, 90, 1, 21, integer=True),
+    ParamSpec("mood_alpha", "Recent music similarity influence", "transient",
+              "Move right to let recent plays, likes, skips, and More/Less requests favor or avoid similar music more strongly. Move left to rely more on saved taste; 0 turns off this extra effect. Current listening and sound have separate controls.",
               0.0, 1.0, 0.05, 0.35),
     ParamSpec("weight_revert_halflife_d", "Learned adjustment fade time (days)", "transient",
               "Days for saved genre and recommendation-mix weights to move halfway back to neutral (1). "
               "Applies to learned and manual changes. Genre weights set to 0 stay muted until changed. "
               "Higher keeps adjustments longer.", 7, 365, 7, 60, integer=True),
-    ParamSpec("recent_play_limit", "Recent plays and likes to consider", "transient",
-              "Number of recent plays and likes used to adjust current recommendations.", 5, 200, 5, 50, integer=True),
-    ParamSpec("facet_mult_min", "Minimum recent-preference multiplier", "transient",
-              "Lowest score multiplier recent negative feedback can apply to a genre, era, or artist.",
+    ParamSpec("facet_mult_min", "Strongest recent reduction", "transient",
+              "When recent activity suggests less of an artist, genre, or era, this limits how far matching songs can move down. Move left for a bigger reduction; 1 prevents this kind of reduction.",
               0.0, 1.0, 0.05, 0.35),
-    ParamSpec("facet_mult_max", "Maximum recent-preference multiplier", "transient",
-              "Highest score multiplier recent positive feedback can apply to a genre, era, or artist.", 1.0, 4.0, 0.1, 2.5),
+    ParamSpec("facet_mult_max", "Strongest recent increase", "transient",
+              "When recent activity suggests more of an artist, genre, or era, this limits how far matching songs can move up. Move right for a bigger increase; 1 prevents this kind of increase.", 1.0, 4.0, 0.1, 2.5),
     # --- NOW/session layers (#88 layered taste model): a confidence-gated posterior over taste modes
     # read from the last few hours of real plays (NOW), plus a slower same-sitting carry-over
     # (session). Defaults tuned so a normal listening session clears the NOW gate within a couple of
@@ -237,26 +229,25 @@ PARAMS = [
               "Hours of recent plays used to choose your current listening style. "
               "Lower reacts faster; higher includes more of the session.",
               1, 24, 1, 6, integer=True),
-    ParamSpec("now_min_events", "Current listening: minimum plays", "transient",
-              "Distinct recent plays with enough track information required before choosing a current listening style.",
+    ParamSpec("now_min_events", "Songs needed before this session changes picks", "transient",
+              "How many different songs must play before TuneConsole follows this session. Move left to respond sooner; move right to wait for more listening.",
               2, 10, 1, 3, integer=True),
-    ParamSpec("now_gain", "Current listening: influence", "transient",
-              "How strongly your current listening style affects Home and Radio once enough plays are available. "
-              "Radio's stream controls and explicit stream choices take precedence.",
+    ParamSpec("now_gain", "How much this session changes picks", "transient",
+              "Once enough songs have played, move right to follow this session more strongly on Home and On Air. Move left to rely more on your usual taste; 0 turns off this effect. Your explicit On Air choices still take priority.",
               0.0, 2.0, 0.05, 0.6),
-    ParamSpec("session_halflife_h", "Today memory half-life (hours)", "transient",
-              "Hours until the influence of a same-day play halves. Today resets at local midnight.", 0.5, 24, 0.5, 4),
-    ParamSpec("session_alpha", "Today influence", "transient",
-              "How strongly earlier listening today affects recommendations.",
+    ParamSpec("session_halflife_h", "Time for today's plays to fade halfway (hours)", "transient",
+              "After this many hours, a play from today affects your picks half as much. Move right to keep earlier plays relevant longer. Today resets at local midnight.", 0.5, 24, 0.5, 4),
+    ParamSpec("session_alpha", "How much earlier listening today changes picks", "transient",
+              "Move right to follow songs you played earlier today more strongly. Move left to rely more on your usual taste; 0 turns off this extra effect.",
               0.0, 1.0, 0.05, 0.25),
-    ParamSpec("recent_horizon_days", "Recent evidence horizon (days)", "transient",
-              "How many local listening days can influence recent preferences.", 7, 90, 1, 30, integer=True),
+    ParamSpec("recent_horizon_days", "How far back recent listening reaches (days)", "transient",
+              "Only activity within this many days can shape recent picks. Move right to include older activity; move left to focus on the newest activity.", 7, 90, 1, 30, integer=True),
     # --- Skips (#84 read-time classification of track_exit/bye rows). Defaults mirror the
     # play and like transient channels: a moderate push with a two-week memory. ---
     ParamSpec("skip_transient_w", "Recent skips: influence", "transient",
-              "How much recent skips reduce recommendations for similar music. 0 ignores skips.", 0.0, 2.0, 0.05, 0.6),
-    ParamSpec("skip_halflife_d", "Skip memory half-life (days)", "transient",
-              "Days until a skip has half its original influence on recommendations.",
+              "Move right to let recent skips reduce similar music more. Move left to keep more of it; 0 ignores skips when choosing similar music.", 0.0, 2.0, 0.05, 0.6),
+    ParamSpec("skip_halflife_d", "Time for skips to fade halfway (days)", "transient",
+              "After this many days, a skip affects your picks half as much. Move right to keep older skips relevant longer.",
               1, 60, 1, 14, integer=True),
     # --- Learning (graduation: recent signals become permanent preferences). ---
     ParamSpec("theme_threshold", "Learning threshold", "graduation",
@@ -273,11 +264,11 @@ PARAMS = [
               "These likes also affect current recommendations immediately.", 0.0, 2.0, 0.05, 1.0),
     ParamSpec("source_w_like_synced", "Speed: likes (found by sync)", "graduation",
               "How quickly likes found during sync update saved preferences. Their original dates "
-              "are unknown, so they do not affect current mood. At the default, about three similar "
+              "are unknown, so they do not affect current preferences. At the default, about three similar "
               "likes produce one saved preference update.",
               0.0, 2.0, 0.05, 0.4),
-    ParamSpec("source_w_vibe", "Speed: mood choices", "graduation",
-              "How quickly mood choices update saved preferences.", 0.0, 2.0, 0.05, 1.0),
+    ParamSpec("source_w_vibe", "Speed: More/less like this requests", "graduation",
+              "How quickly More/less like this requests update saved preferences.", 0.0, 2.0, 0.05, 1.0),
     ParamSpec("source_w_feedback", "Speed: suggestion feedback", "graduation",
               "How quickly dismissed suggestions and Home feedback choices update saved preferences.", 0.0, 2.0, 0.05, 1.0),
     ParamSpec("pop_mainstream_min", "Mainstream threshold", "discovery",
@@ -295,17 +286,6 @@ PARAMS = [
               "How much each day of repeated listening changes saved preferences. "
               "The default learns more slowly from plays than from deliberate slider choices.",
               0.0, 1.0, 0.01, 0.08),
-    ParamSpec("modes_k", "Listening styles: starting groups", "discovery",
-              "Number of track groups tested when finding listening styles. "
-              "Higher finds more specific styles; lower keeps them broader.",
-              4, 40, 1, 14, integer=True),
-    ParamSpec("modes_min_members", "Listening styles: minimum tracks", "discovery",
-              "Minimum tracks a group needs to count as a listening style. Smaller groups are discarded.",
-              10, 200, 5, 40, integer=True),
-    ParamSpec("modes_match_threshold", "Listening styles: matching threshold", "discovery",
-              "Similarity required to recognize a listening style after rebuilding. "
-              "Higher is more likely to treat a changed group as a new style.",
-              0.0, 1.0, 0.05, 0.60),
     ParamSpec("modes_pool_limit", "Listening styles: tracks considered", "discovery",
               "Minimum ranked tracks requested when grouping recommendations by listening style. "
               "Library recommendations also consider every modeled track so smaller genres can fill a mix.",
@@ -355,7 +335,7 @@ PARAMS = [
 PARAMS_BY_NAME = {p.name: p for p in PARAMS}
 
 # Installed preferences and historical comparisons can still read these values.
-LEGACY_MODE_PARAMS = frozenset({'modes_k', 'modes_min_members', 'modes_match_threshold', 'ppr_ab_share'})
+LEGACY_MODE_PARAMS = frozenset({'ppr_ab_share'})
 
 # #114: the everyday controls. Other discovery knobs are grouped into visible feature sections.
 SEMANTIC_PARAMS = ("breadth_bias", "play_transient_w", "like_transient_w", "audio_transient_w")
@@ -374,7 +354,7 @@ DISCOVERY_TRANSIENT_DAMP = 0.5
 
 
 def _clamp(spec, value):
-    v = max(spec.min, min(spec.max, float(value)))
+    v = clamp(float(value), spec.min, spec.max)
     return int(round(v)) if spec.integer else v
 
 

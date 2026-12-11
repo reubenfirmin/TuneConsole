@@ -114,7 +114,7 @@ class _Ctx:
 
 
 def test_run_discovery_accumulates_and_skips_fresh(store, monkeypatch):
-    from yt_playlist.library import discovery_composition
+    from yt_playlist.composition import discovery_composition
     from yt_playlist.rec import discover
     iid = store.accounts.upsert_account("main", None, True)
     for n in ("A", "B"):

@@ -11,15 +11,14 @@
   {% for r in results %}
   <label class="alt-row">
     <input type="checkbox" name="track" data-video-id="{{ r.videoId }}" value='{{ r|tojson }}'>
-    {% if r.thumbnail %}<img class="album-thumb" src="{{ r.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
+    {% from '_partials/thumbnails.html' import track_thumbnail %}
+    {{ track_thumbnail(r.thumbnail, r.title, video_id=r.videoId) }}
     <span class="alt-meta">
       <a class="alt-title" href="{{ track_url(r) }}" @click.stop>{{ r.title }}</a>
       <span class="alt-sub">{{ r.artist }}{% if r.album %} · {{ r.album }}{% endif %}
         {% if r.kind %}<span class="alt-kind">{{ r.kind }}</span>{% endif %}</span>
     </span>
-    <span class="mono alt-dur">{% if r.duration %}{{ '%d:%02d'|format(r.duration // 60, r.duration % 60) }}{% else %}<span class="muted" title="time filled in when added">-</span>{% endif %}</span>
-    <a class="alink" href="https://music.youtube.com/watch?v={{ r.videoId }}"
-       target="_blank" rel="noopener" @click.stop title="Try it on YouTube Music">Play {{ arrow_icon('external') }}</a>
+    <span class="mono alt-dur">{% if r.duration %}{{ '%d:%02d'|format(r.duration // 60, r.duration % 60) }}{% else %}<span class="muted">-</span>{% endif %}</span>
   </label>
   {% endfor %}
 </div>

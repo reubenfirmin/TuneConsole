@@ -36,7 +36,7 @@ def test_dismiss_update_records_version_param_over_latest():
 
 def test_home_renders_backend_update_card(store, monkeypatch):
     from yt_playlist.web.app import create_app
-    from yt_playlist.core import updatecheck
+    from yt_playlist.composition import updatecheck
     from tests.conftest import FakeClient
     from tests.home_fixture_support import returning_listener
     from tests.onboarding_support import publish_personal_mix
@@ -60,7 +60,7 @@ def test_home_renders_backend_update_card(store, monkeypatch):
 
 def test_home_container_update_links_to_instructions(store, monkeypatch):
     from yt_playlist.web.app import create_app
-    from yt_playlist.core import updatecheck
+    from yt_playlist.composition import updatecheck
     from tests.conftest import FakeClient
     from tests.home_fixture_support import returning_listener
     from tests.onboarding_support import publish_personal_mix

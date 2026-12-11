@@ -5,7 +5,7 @@ import threading
 import httpx
 import pytest
 
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.web.app import create_app
 
 

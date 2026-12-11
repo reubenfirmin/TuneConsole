@@ -9,17 +9,12 @@ import pytest
 
 from tests.repos.test_album_aliases import OLD, ALIAS, release
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library.album_catalog import remember_album
 from yt_playlist.rec import choice_evidence, scoring
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Scoring and evidence tests do not construct the web application."""
 
 
 @pytest.fixture(scope='module')
@@ -86,6 +81,9 @@ def test_confirmed_return_days_follow_verified_release_in_both_spaces(store, fir
             choice_evidence.respond(store, oid, 'choice', at + 1, option_id=browse)
             choice_evidence.respond(store, oid, 'start', at + 2, option_id=browse,
                                     details={'video_id': tracks[0]['video_id']})
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     ledger = store.rec_ledger.evidence()
     original = {kind: deepcopy(ledger.records(kind)) for kind in ('opportunity', 'response')}
     now = start + 2 * 86400
@@ -123,12 +121,17 @@ def test_distinct_editions_do_not_pool_days_and_withdrawals_recompute_returns(st
         choice_evidence.respond(store, oid, 'choice', at + 1, option_id=browse)
         choice_evidence.respond(store, oid, 'start', at + 2, option_id=browse,
                                 details={'video_id': first['tracks'][0]['videoId']})
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     now = start + 2 * 86400
     choice_evidence.refresh_report(store, now)
     assert store.rec_proposals.get_proposals('choice_interests')['album_track_days'] == {
         OLD: {'track 0|all them witches': 1}, ALIAS: {'track 0|all them witches': 1}}
     choice_evidence.respond(store, 'edition-1', 'withdraw', now + 1,
                             details={'action_id': f'edition-1:choice:{ALIAS}'})
+    while playback_feedback.drain(store, limit=128):
+        pass
     choice_evidence.refresh_report(store, now + 2)
     assert store.rec_proposals.get_proposals('choice_interests')['album_track_days'] == {
         OLD: {'track 0|all them witches': 1}}
@@ -154,6 +157,9 @@ def test_album_return_report_and_standing_support_use_the_listener_calendar(stor
         choice_evidence.respond(store, offer, 'start', at, option_id=OLD,
                                 details={'video_id': video, 'account_id': account})
 
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     now = at + 60
     report = choice_evidence.refresh_report(store, now)['formats']['albums']
     projection = store.rec_proposals.get_proposals('choice_interests')

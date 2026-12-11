@@ -48,7 +48,7 @@ def test_tokens_resolve_at_runtime(page, live_app):
     vals = page.evaluate("""() => {
       const cs = getComputedStyle(document.documentElement);
       const out = {};
-      for (const t of ['--bg','--surface','--text','--accent','--cta','--danger','--teal',
+      for (const t of ['--canvas','--surface-card','--text','--accent','--cta','--danger','--teal',
                        '--fam-0','--fam-house','--genre-techno','--slot-3','--rose-5','--trunk'])
         out[t] = cs.getPropertyValue(t).trim();
       return out;
@@ -58,7 +58,7 @@ def test_tokens_resolve_at_runtime(page, live_app):
 
     # 2. body actually paints the themed background (proves tokens.css loaded & applied)
     bg = page.evaluate("() => getComputedStyle(document.body).backgroundColor")
-    assert bg == "rgb(11, 9, 32)", f"body background is {bg}, expected the --bg token"
+    assert bg == "rgb(11, 9, 32)", f"body background is {bg}, expected the --canvas token"
 
     # 3. the canvas bridge resolves tokens, including color-mix() ones
     bridged = page.evaluate("""() => ({
@@ -77,7 +77,8 @@ def test_tokens_resolve_at_runtime(page, live_app):
     assert bridged["palette"]["a"] == "rgba(255, 182, 40, 1)", bridged
 
     # 4. no stylesheet failed to load
-    assert page.evaluate("() => [...document.styleSheets].length") >= 3
+    expect(page.locator('head link[rel="stylesheet"]')).to_have_count(1)
+    assert page.evaluate("() => [...document.styleSheets].filter(sheet => sheet.href).length") == 1
 
     # 5. the current text-only brand renders after the identity refresh
     assert page.get_by_role("link", name="TuneConsole home").is_visible()

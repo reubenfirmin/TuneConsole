@@ -1,4 +1,4 @@
-from yt_playlist.rec import into_recently
+from yt_playlist.composition import into_recently
 from yt_playlist.controllers.story_preparation import StoryPreparation
 from types import SimpleNamespace
 from unittest.mock import Mock

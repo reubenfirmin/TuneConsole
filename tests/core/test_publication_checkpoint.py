@@ -7,7 +7,6 @@ import pytest
 
 from yt_playlist.core import db_checkpoint, db_snapshot
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.rec import bundle_storage
 
 
 def publish_setting(store, key, value):
@@ -63,9 +62,9 @@ def test_checkpoint_observes_finished_transaction_without_holding_serving_lock(d
 
         if failure in ('rollback', 'cancel'):
             with pytest.raises(WorkClosing if failure == 'cancel' else ValueError):
-                snapshot.publish(publish)
+                snapshot.publish(publish, validate_inputs=True)
         else:
-            assert snapshot.publish(publish) == (failure is None)
+            assert snapshot.publish(publish, validate_inputs=True) == (failure is None)
     assert observed == ([] if failure else ['new'])
     assert store.settings.get_setting('model') == ('latest' if failure == 'stale' else 'old' if failure else 'new')
     assert store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 17
@@ -124,19 +123,15 @@ def test_projection_outputs_and_settings_are_committed_before_checkpoint(databas
             observed.append(pool.submit(read).result(2))
 
     monkeypatch.setattr(db_snapshot, 'checkpoint_wal', checkpoint)
-    policies = [('projection-policy', '{}', 2.)] if projection == 'bundles' else []
-    if policies:
-        database.rec_ledger.record_prepared_policies(policies)
     with database.read_snapshot() as snapshot:
         if projection == 'trends':
-            build = None
+            prepared = build = None
         else:
-            prepared = bundle_storage.prepare(snapshot.store.conn, {'all': {}}, [],
-                external_key=expected, policy_version='projection-policy', input_revision=0,
-                created_at=2., pending_policies=policies)
+            prepared = snapshot.store.recommendations.prepare_bundle({'all': {}}, [],
+                external_key=expected, input_revision=0, created_at=2.)
             snapshot.release_reader()
-            build = database.recommendations.claim(prepared)
-            database.recommendations.stage(prepared, build)
+            with database.recommendations.build(prepared) as build:
+                database.recommendations.stage(prepared, build)
         # Staging also checkpoints; only the ordered head/settings publication below is under
         # test, so discard observations from hidden preparation.
         observed.clear()
@@ -145,7 +140,7 @@ def test_projection_outputs_and_settings_are_committed_before_checkpoint(databas
             if projection == 'trends':
                 database.trends.publish_rollup('{"generation":"2"}', 2.)
             else:
-                database.recommendations.publish(build, 2.)
+                database.recommendations.publish(prepared, build, 2.)
             database.settings.set_setting('projection-version', '2')
         assert snapshot.publish_ordered(publish)
     assert observed == [(expected, '2')]
@@ -169,7 +164,8 @@ def test_explicitly_disabled_checkpoint_policy_is_preserved(database, monkeypatc
     assert database.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 0
 
 
-def test_in_memory_publication_does_not_attempt_a_file_checkpoint(store, monkeypatch):
+def test_in_memory_publication_does_not_attempt_a_file_checkpoint(memory_store, monkeypatch):
+    store = memory_store
     assert store._db_path is None
     assert store.conn.execute('PRAGMA journal_mode').fetchone()[0] == 'memory'
     policy = store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0]

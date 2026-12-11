@@ -95,7 +95,6 @@ sockets[0].readyState = Socket.OPEN;
   assert.equal(report.respondingTabs, failed ? 0 : 1);
   assert.equal(report.reinjectedTabs, current || failed || scenario === 'upgrade_unavailable' ? 0 : 1);
   assert.equal(frames.at(-1).type, 'sensor-health');
-  assert.equal(frames.at(-1).accountBoundNext, true);
   assert.equal(frames.at(-1).healthy, report.healthy);
   assert.equal(report.versions[0].mainRevision, scenario === 'newer_main_revision' ? currentMain + 1 : currentMain);
   assert.equal(report.versions[0].receiverRevision,
@@ -112,10 +111,10 @@ sockets[0].readyState = Socket.OPEN;
     assert.match(report.error, /MAIN sensor/);
   }
   if (scenario === 'old_receiver' || scenario === 'upgrade_unavailable') {
-    assert.equal(report.error, '', 'a legacy rating receiver does not disconnect playback');
-    const rating = await sensors.ping(1, true, {nativeRating: true});
-    assert.equal(rating.ok, false, 'legacy receivers cannot cancel delayed rating clicks');
-    assert.equal(rating.outdatedReceiver, true);
+    assert.equal(report.error, '', 'a legacy receiver does not disconnect playback');
+    const ping = await sensors.ping(1, true);
+    assert.equal(ping.ok, true);
+    assert.equal(ping.needsUpgrade, true);
   }
   assert.equal(reloads.length, 0, 'repair must never reload audible playback');
 })().catch(error => { console.error(error); process.exitCode = 1; });
@@ -155,15 +154,11 @@ if (!['legacy_bootstrap', 'missing_receiver_option'].includes(scenario))
 const sensors = vm.runInContext('createSensors', context)(options);
 (async () => {
   assert.equal(await sensors.pingContent(1), true, 'fetch readiness is independent of MAIN');
-  const health = await sensors.ping(1, true, {nativeRating: false});
+  const health = await sensors.ping(1, true);
   assert.equal(health.ok, !['wrong_protocol', 'new_protocol', 'stale'].includes(scenario));
-  if (scenario === 'previous_release') assert.equal(health.needsUpgrade, true);
-  const rating = await sensors.ping(1, true, {nativeRating: true});
-  assert.equal(rating.ok,
-    !['legacy_receiver', 'legacy_main', 'older_main', 'wrong_protocol', 'new_protocol', 'stale'].includes(scenario));
-  assert.equal((await sensors.ping(1)).ok, rating.ok,
-    'older rating modules retain strict readiness without the new options argument');
-  if (scenario === 'legacy_receiver') assert.equal(rating.outdatedReceiver, true);
+  if (['previous_release', 'legacy_receiver', 'legacy_main', 'older_main'].includes(scenario)) {
+    assert.equal(health.needsUpgrade, true);
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, "-e", script, scenario], cwd=Path(__file__).resolve().parents[1],

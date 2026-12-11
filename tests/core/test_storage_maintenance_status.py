@@ -38,8 +38,8 @@ def test_status_uses_repository_and_keeps_capturing_during_retirement(monkeypatc
     assert drained['recording'] and drained['capturing_feedback']
     assert not drained['message'] and not drained['banner_message']
 
-    maintenance.store._recommendation_retirement_pending = True
-    maintenance.store._recommendation_retirement_progress = {'pools': 12}
+    maintenance.store.activity_paused = True
+    maintenance.store._retention_progress = {'pools': 12}
     retiring = maintenance.status()
     assert retiring['active'] and not retiring['recording'] and retiring['capturing_feedback']
     assert retiring['pending_feedback'] == 2 and retiring['phase'] == 'recommendation_retirement'
@@ -49,17 +49,15 @@ def test_status_uses_repository_and_keeps_capturing_during_retirement(monkeypatc
     assert all(not call.args and not call.kwargs for call in pending.call_args_list)
 
 
-def test_priority_recommendation_cleanup_pauses_writes_and_reports_progress():
+def test_explicit_activity_pause_reports_status_and_keeps_capturing():
     store = SimpleNamespace(playback_feedback=SimpleNamespace(pending=lambda: 2),
-                            _recommendation_retirement_pending=True,
-                            _recommendation_retirement_progress={'rows': 2048, 'pools': 3},
-                            _recommendation_retirement_error='OperationalError')
+                            activity_paused=True,
+                            _retention_progress={'rows': 2048, 'pools': 3})
     maintenance = StorageMaintenance(store)
     status = maintenance.status()
     assert status['active'] and status['phase'] == 'recommendation_retirement'
     assert 'Cleaning up old recommendations.' in status['message']
     assert not status['recording'] and status['capturing_feedback']
     assert status['progress'] == {'rows': 2048, 'pools': 3}
-    assert status['error'] == 'OperationalError'
-    store._recommendation_retirement_pending = False
+    store.activity_paused = False
     assert maintenance.status()['recording'] and not maintenance.status()['active']

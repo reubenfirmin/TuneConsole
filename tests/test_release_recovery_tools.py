@@ -20,8 +20,9 @@ class Runs:
     repository = "owner/repo"
 
     def __init__(self):
-        self.run_info = {"head_sha": "a" * 40, "path": ".github/workflows/release.yml", "event": "push",
-                         "head_branch": "v1.2.3", "status": "completed", "conclusion": "failure"}
+        self.run_info = {"head_sha": "a" * 40, "path": ".github/workflows/prepare-release.yml",
+                         "event": "workflow_dispatch", "head_branch": "main",
+                         "status": "completed", "conclusion": "success"}
         self.artifacts = [{"name": name, "id": n + 1, "size_in_bytes": 100, "expired": False}
                           for n, name in enumerate(candidates.EXPECTED)]
 
@@ -33,7 +34,8 @@ class Runs:
         (directory / "release-provenance.json").write_text(json.dumps({
             "schema": 1, "tag": "v1.2.3", "version": "1.2.3", "revision": "a" * 40,
             "source_run": "123", "repository": self.repository,
-            "sha256": {f"TuneConsole-macos-{arch}.dmg": "b" * 64 for arch in ("arm64", "x86_64")},
+            "sha256": dict.fromkeys(("TuneConsole-macos-arm64.dmg", "TuneConsole-macos-x86_64.dmg",
+                                     "macos-notarization-arm64.json", "macos-notarization-x86_64.json"), "b" * 64),
             "architectures": {"macos": ["arm64", "x86_64"], "flatpak": ["aarch64", "x86_64"],
                               "container": ["amd64", "arm64"]},
         }))
@@ -50,7 +52,7 @@ def test_complete_candidates_survive_failed_promotion_and_repeated_inspection(tm
     assert all(row["state"] == "complete" for row in json.loads((tmp_path / "status.json").read_text())["assets"])
 
 
-@pytest.mark.parametrize("field,value", [("head_sha", "b" * 40), ("head_branch", "v1.2.4"),
+@pytest.mark.parametrize("field,value", [("head_branch", "feature"),
                                          ("path", ".github/workflows/other.yml"), ("event", "pull_request")])
 def test_source_revision_tag_and_workflow_must_all_match(tmp_path, field, value):
     backend = Runs()
@@ -82,14 +84,6 @@ def test_publication_waits_for_the_candidate_run_to_complete(tmp_path):
     backend.run_info["status"] = "in_progress"
     with pytest.raises(ValueError, match="complete"):
         inspect(backend, tmp_path)
-
-
-def test_recovery_selects_retained_platforms_even_without_provenance():
-    backend = Runs()
-    backend.artifacts = backend.artifacts[:-2]
-    assert candidates.recover(backend, "123", "a" * 40, "v1.2.3") == "1,2,3,4,5,6,7"
-    with pytest.raises(ValueError, match="exact revision"):
-        candidates.recover(backend, "123", "b" * 40, "v1.2.3")
 
 
 def test_artifact_outage_is_not_reported_as_a_missing_platform(tmp_path):
@@ -151,7 +145,7 @@ def test_timeout_kills_sigterm_ignoring_descendant_after_leader_exits(tmp_path, 
     pid = None
     try:
         assert ci_stage.execute("download", [sys.executable, "-c", parent, child, str(child_pid)],
-                                timeout=1, timings=tmp_path / "timings.json") == 124
+                                timeout=.5, timings=tmp_path / "timings.json") == 124
         pid = int(child_pid.read_text())
         wait_for_exit(Path(f"/proc/{pid}/stat"))
     finally:

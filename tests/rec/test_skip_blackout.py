@@ -9,22 +9,18 @@ from yt_playlist.util.matching import identity_key
 import pytest
 
 from tests.test_radio_catalog import catalog_track
+from tests.musical_support import publish_intensities
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
-from yt_playlist.library import player_events
+from yt_playlist.composition.store import Store
+from tests import player_event_support as player_events
 from yt_playlist.rec import eligibility, radio_tuning
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_policy import CandidateView, FeedbackContext, PlaybackHistory, RadioPolicy
 
 DAY = 86400
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Skip feedback tests do not construct the web application."""
 
 
 @pytest.fixture(scope='module')
@@ -46,14 +42,17 @@ def exit_event(store, listener, track, at, *, kind='track_exit', position=20, du
 def test_first_skip_blocks_for_24_hours_without_clearing_a_heart(store, listener):
     track, _ = catalog_track(store, 'skipped')
     seed_like(store, track['key'], 99)
-    feedback = [tuple(row) for row in store.conn.execute('SELECT * FROM rec_feedback')]
+    feedback = store.tracks.repository.rating_feedback_rows([track['key']])
+    assert len(feedback) == 1 and feedback[0]['kind'] == 'like'
+    summary = store.rec_model.repository.feedback_summary()
     exit_event(store, listener, track, 100)
     assert store.player_events.skip_blackouts(100) == {track['key']: 100 + DAY}
     assert track['key'] in store.rec_model.suppressed_keys('for_you', 100 + DAY - 1)
     assert track['key'] in eligibility.home_exclusions(store, [track['key']], 101)
     assert not store.rec_model.suppressed_keys('for_you', 100 + DAY)
     assert track['key'] in store.rec_model.recent_liked_keys()
-    assert [tuple(row) for row in store.conn.execute('SELECT * FROM rec_feedback')] == feedback
+    assert store.tracks.repository.rating_feedback_rows([track['key']]) == feedback
+    assert store.rec_model.repository.feedback_summary() == summary
 
 
 def test_repeated_skips_extend_the_break_but_old_repetitions_are_forgotten(store, listener):
@@ -114,6 +113,9 @@ def test_thumbs_down_advance_is_retained_without_learning_a_skip(store, listener
     track, _ = catalog_track(store, 'rating-advance')
     playback_feedback.record_next(store, listener, track['video_id'], 20, 200, 'PL', 100,
                                   rating_advance=True)
+    # The command captures user intent immediately; its history/taste evidence
+    # is projected by the worker, independently of any extension completion.
+    assert playback_feedback.drain(store) == 1
     automatic = exit_event(store, listener, track, 102, position=22)
     exit_event(store, listener, track, 103, kind='bye', position=22)
     assert len(store.player_events.player_events_since(0)) == 3
@@ -143,6 +145,9 @@ def test_explicit_next_is_retained_without_a_skip_shaped_exit(store, listener, p
     msg = {'kind': 'next', 'videoId': track['video_id'], 'brandKnown': True,
            'brandId': '', 'position': position, 'duration': duration, 'playlist': 'PL'}
     assert player_events.handle_player_event(SimpleNamespace(store=store), msg, 100)
+    # An admitted event is retained first. Read the policy after its ordinary
+    # worker projection, without inventing a command acknowledgement.
+    assert playback_feedback.drain(store) == 1
     assert store.player_events.skip_blackouts(100) == {track['key']: 100 + DAY}
     assert store.player_events.recent_skips_with_ts(0) == []
     assert not store.rec_model.disliked_identity_keys()
@@ -169,13 +174,13 @@ def test_future_ticks_unknown_accounts_and_empty_key_filters_are_excluded(store,
         {'kind': 'next', 'videoId': track['video_id'], 'brandId': 'unknown', 'brandKnown': True}, 100)
 
 
-def test_uploads_share_a_recording_break_and_unknown_uploads_can_be_resolved_later(store, listener):
+def test_videos_share_a_recording_break_and_unknown_videos_can_be_resolved_later(store, listener):
     track, tid = catalog_track(store, 'known')
-    # The request is retained before discovery has a recording for this upload.
-    alternate = {**track, 'video_id': 'later-upload'}
+    # The request is retained before discovery has a recording for this video.
+    alternate = {**track, 'video_id': 'later-video'}
     exit_event(store, listener, alternate, 100)
     assert not store.player_events.skip_blackouts(100)
-    store.tracks.upsert_track(alternate['video_id'], 'Another upload', 'Uploader', '', 200)
+    store.tracks.upsert_track(alternate['video_id'], 'Another video', 'Video artist', '', 200)
     rid = store.tracks.catalog_subject(tid)['recording_id']
     store.tracks.associate_youtube_item(alternate['video_id'], rid, source='fixture',
         evidence={'controlled': 'same recording'}, now=101, same_recording=True)
@@ -209,6 +214,11 @@ def test_live_skip_removes_a_cached_radio_choice_and_cannot_return_on_refill(sto
         for entry, artist in store.conn.execute(
                 'SELECT id,artist FROM track_sources WHERE video_id IS NOT NULL'):
             store.artists.observe(entry, artist, source='fixture')
+    # Genre alone does not establish Chill eligibility. Keep calm, energetic
+    # and unmeasured songs in the same ordinary recording pool.
+    calm = {track['key'] for index, track in enumerate(tracks) if index % 3 == 0}
+    publish_intensities(store, {track['key']: .1 if index % 3 == 0 else .9
+                               for index, track in enumerate(tracks) if index % 3 != 2}, now=99)
     publish_bundles(store, {'all': {'wheelhouse': tracks}})
     candidates = RadioCandidates(store, 100, {**radio_tuning.DEFAULTS, 'energy': energy})
     directions = RadioDirections(candidates, tracks[0])
@@ -232,5 +242,9 @@ def test_live_skip_removes_a_cached_radio_choice_and_cannot_return_on_refill(sto
     # Refills must not overwrite the newer feedback cutoff with prepared_at.
     assert rejected['key'] in candidates.blocked
     assert candidates.eligibility_at == 111
-    assert rejected['key'] not in {track['key'] for track in candidates.seed_offer(32)}
+    offered = {track['key'] for track in candidates.seed_offer(32)}
+    assert rejected['key'] not in offered
+    if energy == 0:
+        assert {rejected['key'], selected['key'], future['key']} <= calm
+        assert offered and offered <= calm
 

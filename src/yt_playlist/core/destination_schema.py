@@ -1,10 +1,4 @@
-"""Shipped complete destination DDL and seeds, compiled outside startup.
-
-Domain owners remain the maintenance sources. Historical definitions serve
-explicit upgrades and the compiler; application initialization reads this data
-resource directly. Installed releases reach the same layout through regular
-schema changes.
-"""
+"""The frozen v0.1.21 baseline and the compiled current database schema."""
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -13,7 +7,9 @@ from .schema_contract import MigrationError
 
 
 FORMAT = 1
-DEFINITION = Path(__file__).with_name('schema') / 'current.json'
+RELEASE_CHANGE = 228
+DEFINITION = Path(__file__).with_name('migrations') / 'schema' / 'current.json'
+RELEASE_DEFINITION = DEFINITION.with_name('release-0.1.21.json')
 
 
 @lru_cache(maxsize=1)
@@ -34,23 +30,24 @@ def definition():
                        for index, row in enumerate(rows, 1))
                 or len({row[1] for row in rows}) != len(rows)):
             raise MigrationError('Incomplete shipped destination history: '+key)
-    for key in ('installed_statements', 'destination_statements', 'destination_seeds'):
+    for key in ('destination_statements', 'destination_seeds'):
         values = document.get(key)
         if not isinstance(values, list) or not values or any(not isinstance(sql, str) or not sql.strip() for sql in values):
             raise MigrationError('Incomplete shipped destination definition: '+key)
     return document
 
 
-def statements(*, normalized=True):
-    yield from definition()['destination_statements' if normalized else 'installed_statements']
+def statements():
+    yield from definition()['destination_statements']
 
 
-def applied_changes(conn):
-    """Read the names of the installed changes after checking the shipped prefix."""
-    if not conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='schema_changes'").fetchone():
-        return set()
-    rows = [list(row) for row in conn.execute('SELECT version,name FROM schema_changes ORDER BY version')]
-    expected = definition()['regular_history']
-    if rows != expected[:len(rows)]:
-        raise MigrationError('Regular schema history is not the supported contiguous prefix')
-    return {name for _, name in rows}
+@lru_cache(maxsize=1)
+def release_definition():
+    """The schema and seeds produced by the published v0.1.21 migration runner."""
+    try:
+        document = json.loads(RELEASE_DEFINITION.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise MigrationError('Cannot read the shipped 0.1.21 baseline') from error
+    if not isinstance(document, dict) or len(document.get('regular_history', ())) != RELEASE_CHANGE:
+        raise MigrationError('Incomplete shipped 0.1.21 change history')
+    return document

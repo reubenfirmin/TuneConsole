@@ -9,7 +9,8 @@ import time
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.core import audio_embedding, sample_files
+from yt_playlist.core import audio_embedding
+from yt_playlist.repos import sample_files
 from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
 from yt_playlist.rec import audio_vibe_relax as runtime
 from ..support.external_experiment import LAB, digest, save, stamp

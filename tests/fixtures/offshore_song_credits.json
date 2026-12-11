@@ -1,0 +1,57 @@
+{
+  "captured_at": "2026-12-04T19:36:05.657529+00:00",
+  "provider": "Public YouTube Music get_song and get_song_credits responses; no cookies or audio",
+  "sources": [
+    {
+      "video_id": "KIGpFVhpXys",
+      "details": {
+        "videoId": "KIGpFVhpXys",
+        "title": "Offshore '97 (Extended Mix)",
+        "channelId": "UClaaxbdoYR4QkSTpOnR_3Fg",
+        "lengthSeconds": "553",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Chicane"]},
+        "written_by": {"localized_title": "Written by", "data": ["Nicholas Bracegirdle", "Christopher Leo Elstob"]},
+        "produced_by": {"localized_title": "Produced by", "data": ["Nicholas Bracegirdle", "Christopher Leo Elstob"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Armada Music Albums"]}
+      }
+    },
+    {
+      "video_id": "ZwqwgjnCgVg",
+      "details": {
+        "videoId": "ZwqwgjnCgVg",
+        "title": "Offshore (Evolution Extended Mix)",
+        "channelId": "UClaaxbdoYR4QkSTpOnR_3Fg",
+        "lengthSeconds": "392",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Chicane"]},
+        "written_by": {"localized_title": "Written by", "data": ["Nicholas Bracegirdle", "Christopher Leo Elstob"]},
+        "produced_by": {"localized_title": "Produced by", "data": ["Nicholas Bracegirdle", "Christopher Leo Elstob"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Armada Music Albums"]}
+      }
+    },
+    {
+      "video_id": "-IQdznysiXg",
+      "details": {
+        "videoId": "-IQdznysiXg",
+        "title": "Offshore (Disco Citizens Evolution Extended Mix)",
+        "channelId": "UClaaxbdoYR4QkSTpOnR_3Fg",
+        "lengthSeconds": "548",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Chicane"]},
+        "written_by": {"localized_title": "Written by", "data": ["Nicholas Bracegirdle", "Christopher Leo Elstob"]},
+        "produced_by": {"localized_title": "Produced by", "data": ["Nicholas Bracegirdle", "Christopher Leo Elstob"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Armada Music Albums"]}
+      }
+    }
+  ]
+}

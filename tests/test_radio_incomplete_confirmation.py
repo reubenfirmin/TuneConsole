@@ -1,6 +1,5 @@
-"""Incomplete provider pages defer confirmation without replaying a saved edit."""
+"""Incomplete provider reads cannot settle ordinary generated-playlist writes."""
 from copy import deepcopy
-import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,11 +8,9 @@ from ytmusicapi.navigation import PLAY_BUTTON
 
 from tests.core.test_playlist_page_accounting import first, item, token
 from tests.test_saved_album_snapshot import _production_client
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
-from yt_playlist.web.radio_edits import AppendOperation, RadioEdits
-from yt_playlist.web.radio_mutations import PlaylistTarget, RadioMutations
-from yt_playlist.web.radio_playlist_io import PlaylistEdit, PlaylistPending, RadioPlaylistIO
-from yt_playlist.web.radio_playlist_tail import RadioPlaylistTail, TailView
+from tests.test_playlist_mirroring import MirrorClient, _video, settle_mirror
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError, YouTubeMusicResponseError
+from yt_playlist.library.playlist_snapshot import playlist_if_present
 
 
 METADATA_ONLY = {'responseContext': {}, 'trackingParams': 'PRIVATE_TRACKING'}
@@ -33,88 +30,80 @@ def _playlist_page(videos, *, continuation=False):
     return first(rows, count=len(videos))
 
 
-@pytest.mark.parametrize('expected', [None, ['a', 'b']])
-def test_metadata_only_continuation_is_pending_even_when_initial_rows_match(expected):
+@pytest.mark.parametrize('videos', [[], ['a', 'b']])
+def test_metadata_only_continuation_cannot_confirm_even_matching_initial_rows(videos):
     client, bridge = _production_client([
-        _playlist_page(['a', 'b'], continuation=True), METADATA_ONLY])
-    io = RadioPlaylistIO(None)
-    with pytest.raises(PlaylistPending) as caught:
-        io.read(client, 'PL', expected=expected)
-    cause = caught.value.__cause__
-    assert isinstance(cause, LibrarySnapshotError)
-    assert cause.page == 2 and 'metadata_only' in str(cause)
-    assert 'PRIVATE_' not in str(cause)
+        _playlist_page(videos, continuation=True), METADATA_ONLY])
+    with pytest.raises(LibrarySnapshotError) as caught:
+        playlist_if_present(client, 'PL')
+    assert caught.value.page == 2 and 'metadata_only' in str(caught.value)
+    assert 'PRIVATE_' not in str(caught.value)
     assert len(bridge.calls) == 2  # No nested retry loop or partial return.
 
 
 @pytest.mark.parametrize('replacement', [False, True], ids=['append', 'tail'])
-def test_incomplete_confirmation_retains_write_until_complete_readback(replacement):
-    before = {'video_id': 'a', 'duration': 180}
-    added = {'video_id': 'b', 'duration': 180}
-    edit = PlaylistEdit('add', ('a', 'b'), track=added)
-    operation = RadioPlaylistTail([before], [added], 0) if replacement else AppendOperation(added)
-    edits = RadioEdits(active=operation)
-    clock = [10.]
+def test_incomplete_read_retains_generated_queue_and_write_until_complete_snapshot(
+        store, monkeypatch, replacement):
+    from yt_playlist.controllers import playlists as playlist_module
+
+    # On Air saves an ordinary generated playlist first. Its shared mirror
+    # owns reconciliation; the separate native Radio write journal is gone.
+    account = store.accounts.upsert_account('main', None, True)
+    before = ['a', 'c'] if replacement else ['a']
+    playlist = store.playlists.create_device_playlist('Radio Session',
+        [_video(store, video) for video in before], account_id=account, generated=True)
+    remote = MirrorClient()
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
+    baseline = store.playlists.mirror_state(playlist)['mirror_baseline']
+    saved = store.playlists.device_playlist(playlist)
+    if replacement:
+        store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
+                                             occurrence=saved['entries'][-1]['id'])
+        saved = store.playlists.device_playlist(playlist)
+    store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
+                                         added=[_video(store, 'b')])
+    saved = deepcopy(store.playlists.device_playlist(playlist))
+    read = remote.get_playlist
     incomplete = [True]
-    remote_ids, reads, writes, journals, published = ['a'], [], [], [], []
+    reads = []
 
-    def read(playlist, limit=None):
-        # Reproduce the production reader's actual page-2 exception after the
-        # provider has already accepted the mutation, not just a parser stub.
-        broken = len(remote_ids) == 2 and incomplete[0]
-        responses = [_playlist_page(remote_ids, continuation=broken)]
-        if broken:
-            responses.append(METADATA_ONLY)
-        client, bridge = _production_client(responses)
-        try:
-            return client.get_playlist(playlist, limit=limit)
-        finally:
-            reads.append(len(bridge.calls))
+    def read_provider(identity, **options):
+        detail = read(identity, **options)
+        videos = [row['videoId'] for row in detail['tracks']]
+        if incomplete[0] and 'b' in videos:
+            client, bridge = _production_client([
+                _playlist_page(videos, continuation=True), METADATA_ONLY])
+            try:
+                return client.get_playlist(identity, limit=None)
+            finally:
+                reads.append(len(bridge.calls))
+        return detail
 
-    def add(playlist, videos):
-        assert journals[-1].write is not None
-        writes.append(videos)
-        remote_ids.extend(videos)
-        return {'status': 'STATUS_SUCCEEDED'}
-
-    persistence = SimpleNamespace(record_edit=lambda episode, op: journals.append(deepcopy(op)))
-    io = RadioPlaylistIO(SimpleNamespace(publish_confirmed_tracks=lambda *a, **kw: published.append(a)))
-    owner = RadioMutations(io, persistence, None, lambda: clock[0])
-    target = PlaylistTarget(SimpleNamespace(get_playlist=read, add_playlist_items=add),
-        'PL', 1, 'Radio', 'episode', threading.Event())
-    view = TailView((before,), 0, 0, frozenset(), {'a': before, 'b': added})
-
-    with pytest.raises(PlaylistPending):
-        if replacement:
-            owner.edit_tail(target, edits, view, edit, (before,))
-        else:
-            owner.append(target, edits, view)
-    pending = operation.write
-    assert pending is not None and journals[-1].write is not None
-    assert pending.receipt == {'status': 'STATUS_SUCCEEDED'}
-    assert writes == [['b']] and remote_ids == ['a', 'b'] and not published
-
-    # An incomplete read cannot prove absence, even beyond the normal timeout.
-    for now in (45., 90.):
-        clock[0] = now
-        previous_reads = len(reads)
-        with pytest.raises(PlaylistPending):
-            if replacement:
-                owner.read_tail(target, operation, view)
-            else:
-                owner.append(target, edits, view)
-        assert len(reads) == previous_reads + 1 and reads[-1] == 2
-        assert operation.write is pending and not published and writes == [['b']]
-
+    monkeypatch.setattr(remote, 'get_playlist', read_provider)
+    # Retry timing has separate coverage. Each turn retains the actual SDK
+    # parser and exposes its page-two failure without retry backoff delays.
+    monkeypatch.setattr(playlist_module, 'with_retry', lambda operation: operation())
+    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
+    writes = remote.writes
+    attempt = store.playlists.mirror_state(playlist)['mirror_attempt']
+    assert attempt is not None
+    for _ in range(2):
+        with pytest.raises(LibrarySnapshotError, match='metadata_only'):
+            store.playlists.reconcile_mirror(playlist, {account: remote})
+        current = store.playlists.mirror_state(playlist)
+        assert current['mirror_attempt'] == attempt and current['mirror_baseline'] == baseline
+        assert store.playlists.device_playlist(playlist) == saved
+        assert remote.writes == writes and reads[-1] == 2
     incomplete[0] = False
-    result = (owner.read_tail(target, operation, view) if replacement
-              else owner.append(target, edits, view))
-    assert result.status == 'confirmed'
-    assert [track['video_id'] for track in result.tracks] == remote_ids
-    assert len(published) == 1 and writes == [['b']]
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
+    assert store.playlists.device_playlist(playlist) == saved
+    assert store.playlists.mirror_state(playlist)['mirror_attempt'] is None
+    assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['a', 'b']
+    assert sum(row['videoId'] == 'b' for row in remote.playlists['PL_MIRROR_1']['tracks']) == 1
+    assert remote.creations == 1
 
 
 def test_unexpected_provider_programming_errors_are_not_hidden_as_pending():
     client = SimpleNamespace(get_playlist=Mock(side_effect=ValueError('unexpected bug')))
-    with pytest.raises(ValueError, match='unexpected bug'):
-        RadioPlaylistIO(None).read(client, 'PL')
+    with pytest.raises(YouTubeMusicResponseError):
+        playlist_if_present(client, 'PL')

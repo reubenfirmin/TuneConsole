@@ -3,7 +3,7 @@ import math
 
 from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, POOLED_SOURCES
 from yt_playlist.rec import home_vibe
-from yt_playlist.rec.musical_profiles import DIMENSIONS, VERSION
+from yt_playlist.rec.musical_profiles import DIMENSIONS
 
 _LABELS = {'intensity': 'Intensity', 'tempo': 'Tempo', 'groove': 'Groove',
            'instrumental': 'Instrumental', 'acoustic': 'Acoustic', 'relaxed': 'Relaxedness',
@@ -41,8 +41,6 @@ def _basis(dimension):
 
 def describe(profile, sources=(), *, truncated=False):
     """Keep probabilities, engineering support and recording matches distinct."""
-    if profile and profile.get('version') != VERSION:
-        profile = None
     rows = []
     for name in DIMENSIONS:
         dimension = (profile or {}).get('dimensions', {}).get(name) or {}
@@ -87,5 +85,5 @@ def describe(profile, sources=(), *, truncated=False):
             'basis': _VIBE_SOURCES[source] if supported else '',
             'recordings': fit.get('recordings') if source in POOLED_SOURCES else None})
     return {'rows': rows, 'known': sum(row['known'] for row in rows), 'total': len(rows),
-            'vibes': vibe_rows, 'vibe_version': vibes.get('version'), 'vibe_inputs_version': vibes.get('inputs_version'),
+            'vibes': vibe_rows,
             'sources': retained, 'truncated': truncated or bool((profile or {}).get('sources_truncated'))}

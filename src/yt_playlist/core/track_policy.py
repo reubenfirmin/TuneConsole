@@ -1,12 +1,13 @@
-"""Recording matching and exact-upload rating decisions."""
+"""Recording matching and exact-source rating decisions."""
 from math import inf, nextafter
 
 from yt_playlist.core.rating_feedback import observed_rating
+from yt_playlist.core.recording_matching import agrees
 from yt_playlist.util.matching import normalize, recording_title
 from yt_playlist.util.thumbnails import is_placeholder_art
 
 
-def equivalent_upload(requested, accepted):
+def equivalent_youtube_source(requested, accepted):
     first, second = requested.get('duration'), accepted.get('duration')
     artists = [set(normalize(track.get('artist') or '').split()) for track in (requested, accepted)]
     return bool(requested.get('title') and accepted.get('title')
@@ -16,10 +17,14 @@ def equivalent_upload(requested, accepted):
                 and first > 0 and second > 0 and abs(first - second) <= 2)
 
 
-def match_recording(rows, title, artist):
-    keys = {row['identity_key'] for row in rows if recording_title(row['title']) == recording_title(title)
-            and normalize(row['artist']) == normalize(artist)}
-    return next(iter(keys)) if len(keys) == 1 else None
+def equivalent_recording_metadata(local, youtube):
+    """Associate storage copies, never merely similar songs or different edits.
+
+    YouTube identification is metadata only. A MusicBrainz candidate on an
+    upload is not verified recording identity. Keep version qualifiers and
+    require measured durations; missing information cannot establish a match.
+    """
+    return agrees(local, youtube, require_duration=True)
 
 
 def known_duration(rows, title, artist):
@@ -43,7 +48,7 @@ def artwork_update(current, url, *, source, chosen=False):
 
 def metadata_edits(current, values):
     edits = []
-    for field in ('title', 'artist', 'genre', 'year'):
+    for field in ('title', 'artist', 'album', 'genre', 'year'):
         if field not in values:
             continue
         value = values[field]
@@ -59,10 +64,10 @@ def item_rating_changes(account_id, statuses, previous, unbanned, *, source, now
     observations, actions = [], []
     for video_id, status in statuses.items():
         at = now
-        if source == 'api' and status == 'DISLIKE' and video_id in unbanned:
+        if source in {'api', 'action'} and status == 'DISLIKE' and video_id in unbanned:
             at = max(now, nextafter(unbanned[video_id], inf))
         prior = previous.get(video_id)
-        if source == 'api' and (prior is None or prior['observed_at'] <= at) and (
+        if source in {'api', 'action'} and (prior is None or prior['observed_at'] <= at) and (
                 prior is None or prior['status'] != status):
             actions.append((account_id, video_id, prior['status'] if prior else None, status, source, at))
         if prior is not None and not (at > prior['observed_at'] or at == prior['observed_at']
@@ -75,8 +80,18 @@ def item_rating_changes(account_id, statuses, previous, unbanned, *, source, now
 
 
 def combined_ratings(rows):
-    result = {}
+    latest_device = {}
+    youtube_sources = []
     for row in rows:
+        if row.get('recording_reference') is None:
+            youtube_sources.append(row)
+            continue
+        key = row['identity_key']
+        current = latest_device.get(key)
+        if current is None or (row['observed_at'], row['observation_id']) > (current['observed_at'], current['observation_id']):
+            latest_device[key] = row
+    result = {}
+    for row in (*youtube_sources, *latest_device.values()):
         candidate = observed_rating(row)
         key = row['identity_key']
         if key not in result or candidate.priority() > result[key].priority():

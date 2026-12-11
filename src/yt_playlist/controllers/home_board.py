@@ -54,19 +54,19 @@ class HomeBoard:
             context['prepare_interval'] = min(30, 3 * 2 ** min(attempt, 4))
         return context
 
-    def controls(self, payload, now, *, vibes_ready):
-        return {'fingerprint': self.fingerprint(payload, now), 'tuning_active': self.tuning(),
-                'vibe_presets': home_vibe.PRESETS, 'vibes_ready': vibes_ready, 'vibe': self.current_vibe(now)}
+    def controls(self, payload, now):
+        return {'fingerprint': self.fingerprint(payload, now), 'tuning_active': self.tuning(now),
+                'vibe_presets': home_vibe.PRESETS, 'vibe': self.current_vibe(now)}
 
-    def feed(self, payload, now, *, vibes_ready, lazy_tuning=False, **options):
+    def feed(self, payload, now, *, lazy_tuning=False, **options):
         has_modes = self.modes()
         if lazy_tuning:
             families = (payload or {}).get('fingerprint', {}).get('breadth', {}).get('families', {})
             controls = {'lazy_tuning': True, 'show_tuning': bool(families or has_modes),
-                        'tuning_active': self.tuning(), 'tuning_remaining': self.remaining(now),
+                        'tuning_active': self.tuning(now), 'tuning_remaining': self.remaining(now),
                         'vibe': self.current_vibe(now)}
         else:
-            controls = self.controls(payload, now, vibes_ready=vibes_ready)
+            controls = self.controls(payload, now)
         board = self.query(payload, now, **options)
         if board['protos']:
             controls['show_tuning'] = True

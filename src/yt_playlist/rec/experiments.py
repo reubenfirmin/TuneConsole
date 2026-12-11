@@ -32,7 +32,7 @@ def decide(store, decision, cohort, reason, now):
         # Publication rejects a concurrent evidence/settings change atomically.
         def publish():
             store.settings.publish_values(dict(rows))
-        if not snapshot.publish_ordered(publish):
+        if not snapshot.publish_ordered(publish, validate_inputs=True):
             raise ValueError("Listening evidence or experiment settings changed. Review the report and try again.")
     return {"state": "retained" if decision == "promote" else "retired",
             "share": 1.0 if decision == "promote" else 0.0, "decision": record}

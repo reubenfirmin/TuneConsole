@@ -1,8 +1,8 @@
 """Genre-family colour tokens, shared by web presenters and detached business code.
 
 Python never names a colour. It names a ROLE, and returns a CSS `var(--token)`
-reference that resolves against static/tokens.css -- the one file in the codebase
-allowed to hold a colour literal. That keeps a retheme to a single file instead
+reference that resolves against the token section of static/app-styles.css, where
+colour literals belong. That keeps a retheme to a single file instead
 of a grep across templates, stylesheets, JS canvases and these modules.
 
 Two genre sets exist on purpose, because they do different jobs:

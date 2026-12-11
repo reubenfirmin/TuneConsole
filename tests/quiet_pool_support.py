@@ -12,7 +12,7 @@ from tests.conftest import FakeClient
 from tests.home_fixture_support import returning_listener, seed_menu_cards
 from tests.recommendation_support import publish_bundles
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.controllers.pool_preparation import FreshAcquisition
 from yt_playlist.rec import choice_evidence, measurement, mode_inputs, road_trip_candidates, taste_analysis
 from yt_playlist.web.app import create_app
@@ -48,12 +48,7 @@ def quiet_pool(quiet_schema, tmp_path, monkeypatch, home_routes_only, without_me
 
 
 def quiet_case(store, selected, monkeypatch):
-    # Retry/error state does not depend on refingerprinting every fitted model
-    # or collecting old policies. Their real owners are test_measurement_isolation
-    # and test_measurement_storage. Policy records and publication remain real.
-    monkeypatch.setattr(measurement, 'serving_policy', lambda owner, now, **kwargs:
-        ('quiet-fresh-inputs', {'schema': 4, 'algorithm': 'quiet-fresh-fixture',
-                              'genres': owner.rec_proposals.get_proposals('home_genre_request')}))
+    # Retry/error state uses completed model inputs; publication remains real.
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args, **kwargs: None)
     # Choice learning is below the rendered job/error state and is not consumed
     # by these assertions. Actual capture has its own test_choice_evidence owners.
@@ -91,13 +86,13 @@ def quiet_case(store, selected, monkeypatch):
             fail()
         return keys()
 
-    def calculate_bundles(reader, now, policies):
+    def calculate_bundles(reader, now):
         case.calculations.append(True)
         if case.boundary == 'prepare' and case.fault:
             fail()
         # Error handling coordinates completed rankings; numerical rankers have
         # separate owners. Keep actual policy capture and SQL/file publication.
-        pools = {lane: policies.stamp(tracks, lane) for lane, tracks in selected.items()}
+        pools = {lane: list(tracks) for lane, tracks in selected.items()}
         pools['fresh'] = []
         return {'all': pools, '_meta': {'full_pools': True, 'comfort_pool': 0}}, []
 
@@ -111,9 +106,10 @@ def quiet_case(store, selected, monkeypatch):
         # Ordinary Home reads may schedule maintenance. A completed explicit
         # build forces publication; failed builds must never do that.
         (case.refreshes if kwargs.get('force') else case.schedules).append(kwargs)
-    monkeypatch.setattr(ctx.rec_worker, 'trigger_home_refresh', refresh)
+    monkeypatch.setattr(ctx.rec_worker, '_schedule', refresh)
     # Reuse one real application/portal lifetime across polling and retries.
     with http:
+        assert ctx.work.wait(5), 'Startup work did not settle before test'
         try:
             yield case
         finally:

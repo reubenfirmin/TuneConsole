@@ -36,6 +36,13 @@ def verify_receipt(root, arch, sha256):
     return receipt["team_id"]
 
 
+def verify_receipts(root, checksums):
+    teams = {verify_receipt(root, arch, checksums[f"TuneConsole-macos-{arch}.dmg"])
+             for arch in ARCHITECTURES}
+    if len(teams) != 1:
+        raise ValueError("macOS downloads must be signed by the same Apple team")
+
+
 def execute(*args, timeout=60):
     completed = subprocess.run([str(arg) for arg in args], text=True, timeout=timeout,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -75,8 +82,8 @@ def notarize(dmg, arch, team_id, keychain):
     if not SUBMISSION_ID.fullmatch(submission_id):
         raise ValueError("Unexpected notarization submission ID")
     try:
-        status = json.loads(execute(*notarytool, "wait", submission_id, *credentials, "--timeout", "6m",
-                                    "--output-format", "json", timeout=380))
+        status = json.loads(execute(*notarytool, "wait", submission_id, *credentials, "--timeout", "25m",
+                                    "--output-format", "json", timeout=1560))
     finally:
         try:
             execute(*notarytool, "log", submission_id, *credentials, dmg.with_suffix(".notary-log.json"), timeout=30)

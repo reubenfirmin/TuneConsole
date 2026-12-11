@@ -11,7 +11,7 @@ import math
 
 from yt_playlist.util import genre_catalog
 
-# The qualified Bayesian covariates already excluded selected catalog scalars.
+# Artist inference uses masked profiles that exclude selected catalog scalars.
 MASKED_VERSION = 'musical-profile-2/genre-priors-1/' + genre_catalog.REVISION
 VERSION = 'musical-profile-3/genre-priors-1/' + genre_catalog.REVISION
 DIMENSIONS = ('intensity', 'tempo', 'groove', 'instrumental', 'acoustic', 'relaxed',

@@ -11,9 +11,11 @@ from pathlib import Path
 import sqlite3
 from statistics import median
 
-from yt_playlist.core import sample_files
-from yt_playlist.library import vibe_composition
+from yt_playlist.repos import sample_files
+from yt_playlist.composition import vibe_composition
 from yt_playlist.rec import audio_vibe_specialists, vibe_intensity
+from yt_playlist.repos.research_audio import complete_sample_runs, samples_in_run
+from yt_playlist.core.sqlite_lifecycle import enable_query_only
 
 
 def audit(database, *, limit=1024):
@@ -26,12 +28,8 @@ def audit(database, *, limit=1024):
     seen, attempted, complete, intense = set(), 0, 0, []
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA query_only=ON')
-        columns = {row[1] for row in conn.execute('PRAGMA table_info(sample_attributes)')}
-        ready = "WHERE file_status='ready'" if 'file_status' in columns else ''
-        groups = conn.execute('SELECT recording_id,run_id,MAX(captured_at) AS newest '
-            f'FROM sample_attributes {ready} GROUP BY recording_id,run_id '
-            'HAVING COUNT(DISTINCT point)=3 ORDER BY newest DESC').fetchall()
+        enable_query_only(conn)
+        groups = complete_sample_runs(conn)
         for group in groups:
             if group['recording_id'] in seen:
                 continue
@@ -39,15 +37,14 @@ def audit(database, *, limit=1024):
             if attempted >= limit:
                 break
             attempted += 1
-            rows = conn.execute('SELECT * FROM sample_attributes WHERE recording_id=? AND run_id=? '
-                'ORDER BY captured_at,id', (group['recording_id'], group['run_id'])).fetchall()
+            rows = samples_in_run(conn, group['recording_id'], group['run_id'])
             if len(rows) != 3:
                 failures['not_three_samples'] += 1
                 continue
             try:
                 samples = [sample_files.read(row['filename'], expected={name: row[name] for name in
                     ('id', 'run_id', 'point', 'video_id')},
-                    digest=row['content_digest'] if 'content_digest' in columns else None) for row in rows]
+                    digest=row['content_digest'] if 'content_digest' in row.keys() else None) for row in rows]
             except (OSError, ValueError) as error:
                 failures[type(error).__name__] += 1
                 continue
@@ -56,7 +53,7 @@ def audit(database, *, limit=1024):
                 failures['incomplete_prediction'] += 1
                 continue
             assert result['vibe'] is None and not result['vibes'] and not result['label']
-            assert result['selection_method'] == 'independent_specialists'
+            assert result['selection_method'] == 'independent_scores'
             ordered = sorted(samples, key=lambda sample: (
                 sample['position_seconds'], sample['target_seconds'], sample['id']))
             for vibe, score in result['suitability'].items():
@@ -83,7 +80,7 @@ def audit(database, *, limit=1024):
         'all_six_available': complete, 'failures': dict(failures),
         'unavailable': dict(unavailable), 'scores': distributions,
         'intensity': {'count': len(intense), 'median': median(intense) if intense else None},
-        'artifacts': {vibe: module.identity() for vibe, module in audio_vibe_specialists.SPECIALISTS},
+        'artifacts': {vibe: model['sha256'] for vibe, _mode, model, _score in captured.specialists},
         'examples': examples,
         'scope': 'Read-only captured excerpts; compatibility and coverage, not taste or calibration.'}
 

@@ -85,10 +85,14 @@ def render(lock, config, exported):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--cache-dir", help="uv cache directory for restricted build environments")
     args = parser.parse_args()
     lock = tomllib.loads((ROOT / "uv.lock").read_text())
     config = tomllib.loads((ROOT / "packaging/platforms.toml").read_text())["flatpak"]
-    exported = subprocess.run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project",
+    uv_command = ["uv"]
+    if args.cache_dir:
+        uv_command.extend(("--cache-dir", args.cache_dir))
+    exported = subprocess.run([*uv_command, "export", "--frozen", "--no-dev", "--no-emit-project",
                                "--no-hashes", "--no-header", "--no-annotate"],
                               cwd=ROOT, check=True, capture_output=True, text=True).stdout
     content = render(lock, config, exported)

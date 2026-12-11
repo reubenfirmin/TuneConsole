@@ -9,7 +9,8 @@ def test_retained_likes_preserve_first_seen_order_limit_and_neutral_removal(stor
     observe_rating(s, 'song|band', 'LIKE', 1000.0)
     observe_rating(s, 'song|band', 'LIKE', 1001.0)
     assert s.rec_model.recent_liked_keys() == ["song|band"]
-    assert s.conn.execute("SELECT created_at FROM rec_feedback WHERE kind='like'").fetchone()[0] == 1000.0
+    assert [row['created_at'] for row in s.tracks.repository.rating_feedback_rows(['song|band'])
+            if row['kind'] == 'like'] == [1000.0]
     observe_rating(s, 'b|y', 'LIKE', 2000.0)
     assert s.rec_model.recent_liked_keys() == ["b|y", "song|band"]  # newest first
     assert s.rec_model.recent_liked_keys(limit=1) == ["b|y"]

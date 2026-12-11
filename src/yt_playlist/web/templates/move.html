@@ -1,8 +1,7 @@
-{% extends "base.html" %}{% from "_macros.html" import banner %}{% block title %}Move · TuneConsole{% endblock %}{% block page_class %}page-workflow page-move{% endblock %}{% block body %}
+{% extends "playlist_organizer.html" %}
+{% from "_macros.html" import banner %}
+{% block page_class %}page-workflow page-move{% endblock %}
+{% block organizer_content %}
 {% if flash %}{% call banner('ok') %}{{ flash }}{% endcall %}{% endif %}
-<div class="page-head">
-  <h1>Move playlists</h1>
-  <p>Copy or move playlists between your identities.</p>
-</div>
 {% include "_partials/move_panel.html" %}
 {% endblock %}

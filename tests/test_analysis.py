@@ -1,7 +1,7 @@
 import pytest
 
 from tests.repository_mock_support import no_database, repository_store
-from yt_playlist.library.analysis import jaccard, find_dupes, find_overlaps
+from yt_playlist.library.cleanup_analysis import jaccard, find_dupes, find_overlaps
 from yt_playlist.repos.models import Playlist, PlaylistMemberships, CleanupPreferences
 from yt_playlist.controllers.cleanup import prepare_cleanup
 
@@ -27,18 +27,14 @@ def _seed_two_playlists(store, keys_a, keys_b):
     iid = store.accounts.upsert_account("main", None, True)
     pa = store.playlists.upsert_playlist(iid, "PLA", "A", len(keys_a), "ha", 100.0)
     pb = store.playlists.upsert_playlist(iid, "PLB", "B", len(keys_b), "hb", 100.0)
-    # Shared fixture songs refer to the same exact upload in both playlists.
+    # Shared fixture songs refer to the same exact video in both playlists.
     tids_a = [store.tracks.upsert_track('track:'+k, k, "x", None, None) for k in keys_a]
     store.playlists.set_playlist_tracks(pa, tids_a)
-    tids_b = []
-    for i, k in enumerate(keys_b):
-        # reuse existing track if key already inserted (shared tracks between playlists)
-        existing = store.conn.execute("SELECT id FROM catalog_tracks WHERE video_id=?", ('track:'+k,)).fetchone()
-        if existing:
-            tids_b.append(existing[0])
-        else:
-            tids_b.append(store.tracks.upsert_track('track:'+k, k, "x", None, None))
-    store.playlists.set_playlist_tracks(pb, tids_b)
+    entries = dict(zip(keys_a, tids_a, strict=True))
+    for key in keys_b:
+        if key not in entries:
+            entries[key] = store.tracks.upsert_track('track:' + key, key, "x", None, None)
+    store.playlists.set_playlist_tracks(pb, [entries[key] for key in keys_b])
 
 def test_jaccard():
     assert jaccard({"a", "b"}, {"a", "b"}) == 1.0
@@ -88,7 +84,7 @@ def test_find_overlaps_honors_suppressed_pairs(analysis_store):
 
 
 def test_empty_playlists_not_grouped_and_listed(analysis_store):
-    from yt_playlist.library.analysis import find_identical_groups, find_empty_playlists
+    from yt_playlist.library.cleanup_analysis import find_identical_groups, find_empty_playlists
     store = analysis_store
     _memberships(store, [('PLe1', 'jazz 2', set()), ('PLe2', 'old stuff', set()),
                          ('SE', 'Episodes for Later', set())])
@@ -98,7 +94,7 @@ def test_empty_playlists_not_grouped_and_listed(analysis_store):
 
 
 def test_find_near_duplicate_groups_clusters_and_honor_merge_ignore(analysis_store):
-    from yt_playlist.library.analysis import find_near_duplicate_groups, merge_signature
+    from yt_playlist.library.cleanup_analysis import find_near_duplicate_groups, merge_signature
     store = analysis_store
     # 3 "Monkey Juice" playlists each sharing 7 of 8 tracks (pairwise ~0.78 ≥ 0.70, not identical)
     base = {f's{i}|x' for i in range(7)}
@@ -113,7 +109,7 @@ def test_find_near_duplicate_groups_clusters_and_honor_merge_ignore(analysis_sto
 
 
 def test_near_duplicate_pairs_only_include_similar_edges(analysis_store):
-    from yt_playlist.library.analysis import find_near_duplicate_groups, near_duplicate_pairs
+    from yt_playlist.library.cleanup_analysis import find_near_duplicate_groups, near_duplicate_pairs
     store = analysis_store
     tracks = [f's{i}|x' for i in range(10)]
     # A-B and B-C are 80% similar; A-C is only 60%, despite sharing a connected group.
@@ -126,7 +122,7 @@ def test_near_duplicate_pairs_only_include_similar_edges(analysis_store):
 
 
 def test_find_overlaps_kept_pair_survives_ignore(analysis_store):
-    from yt_playlist.library.analysis import find_overlaps
+    from yt_playlist.library.cleanup_analysis import find_overlaps
     store = analysis_store
     _memberships(store, [('PLFAV', 'Favorite Songs', {'s0|x', 's1|x', 's2|x'}),
                          ('PLB', 'Favorite Songs 2', {'s0|x', 's1|x'}),
@@ -141,7 +137,7 @@ def test_find_overlaps_kept_pair_survives_ignore(analysis_store):
 
 
 def test_find_tiny_playlists(analysis_store):
-    from yt_playlist.library.analysis import find_tiny_playlists
+    from yt_playlist.library.cleanup_analysis import find_tiny_playlists
     store = analysis_store
     tracks = [f's{i}|x' for i in range(5)]
     _memberships(store, [('PLBIG', 'Big', tracks), ('PL1', 'Lonely', tracks[:1]),
@@ -152,7 +148,7 @@ def test_find_tiny_playlists(analysis_store):
 
 
 def test_empty_and_tiny_honor_category_ignore(analysis_store):
-    from yt_playlist.library.analysis import find_empty_playlists, find_tiny_playlists
+    from yt_playlist.library.cleanup_analysis import find_empty_playlists, find_tiny_playlists
     store = analysis_store
     _memberships(store, [('PLe', 'empty one', set()), ('PL1', 'lonely', {'s0|x'})])
     assert [p.provider_playlist_id for p in find_empty_playlists(prepare_cleanup(store), ignored={"PLe"})] == []
@@ -162,13 +158,13 @@ def test_empty_and_tiny_honor_category_ignore(analysis_store):
 
 
 def test_merge_signature_is_canonical():
-    from yt_playlist.library.analysis import merge_signature
+    from yt_playlist.library.cleanup_analysis import merge_signature
     assert merge_signature(["B", "A", "C"]) == merge_signature(["C", "B", "A"]) == "A|B|C"
 
 
 def test_ignored_merge_reappears_when_membership_changes(store):
     """The dismissal is keyed to the exact set: a NEW copy joining the cluster re-surfaces it."""
-    from yt_playlist.library.analysis import find_identical_groups, merge_signature
+    from yt_playlist.library.cleanup_analysis import find_identical_groups, merge_signature
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PLA", "Mix", 1, "h", 1.0)
     b = store.playlists.upsert_playlist(iid, "PLB", "Mix", 1, "h", 1.0)

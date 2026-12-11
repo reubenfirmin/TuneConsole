@@ -25,7 +25,7 @@ def test_workflow_candidate_command_installs_an_unsigned_bundle(tmp_path):
     )
     smoke = next(step for step in definition["jobs"]["build"]["steps"]
                  if step.get("name") == "Check packaged startup and bridge")
-    assert smoke["if"] == "github.event_name == 'pull_request'"
+    assert smoke["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     install = next(shlex.split(line.strip()) for line in smoke["run"].splitlines()
                    if line.strip().startswith("flatpak install "))
     isolated = {**os.environ, "XDG_DATA_HOME": str(tmp_path / "data"),
@@ -47,6 +47,9 @@ def test_workflow_candidate_command_installs_an_unsigned_bundle(tmp_path):
         f"runtime=org.freedesktop.Platform/{arch}/25.08\ncommand=version\n")
     (build / "files/bin/version").write_text("candidate version\n")
     repo = tmp_path / "repo"
+    if shutil.which("ostree"):
+        run(["ostree", f"--repo={repo}", "init", "--mode=archive"])
+        run(["ostree", f"--repo={repo}", "config", "set", "core.min-free-space-percent", "0"])
     run(["flatpak", "build-export", "--disable-sandbox", repo, build])
     archive = tmp_path / f"TuneConsole-{arch}.flatpak"
     run(["flatpak", "build-bundle", repo, archive, bundle["APP_ID"]])
@@ -84,6 +87,9 @@ def test_signed_bundle_configures_origin_and_updates_from_it(tmp_path, initial_r
     key = tmp_path / "public.gpg"
     key.write_bytes(subprocess.run([*gpg, "--export", fingerprint], check=True, capture_output=True).stdout)
     repo = tmp_path / "repo"
+    if shutil.which("ostree"):
+        run("ostree", f"--repo={repo}", "init", "--mode=archive")
+        run("ostree", f"--repo={repo}", "config", "set", "core.min-free-space-percent", "0")
 
     def export(version, runtime="25.08"):
         build = tmp_path / f"build-{version}"

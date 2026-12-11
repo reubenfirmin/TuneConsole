@@ -34,6 +34,7 @@ def scans_due(artists, scanned, now, ttl_days, budget):
 
 
 def expiry(first_shown, gc_days):
+    """All Discovery entries age from initial presentation, never acquisition or refresh."""
     return first_shown + gc_days * DAY if first_shown is not None else None
 
 

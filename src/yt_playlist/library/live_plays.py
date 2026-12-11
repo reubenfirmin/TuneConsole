@@ -29,12 +29,13 @@ def resolve_identity(store, brand_id):
 
 
 def handle_play_event(ctx, msg, now) -> bool:
-    from yt_playlist.library.playback_composition import observations
-    return observations(ctx.store, getattr(ctx, 'rec_worker', None)).observe('live', msg, now)
-
-
-def persist_play_event(ctx, msg, now, ident, *, inline_analytics=False):
-    from yt_playlist.controllers.playback_observations import Observation
-    from yt_playlist.library.playback_composition import observations
-    return observations(ctx.store, getattr(ctx, 'rec_worker', None)).project(
-        Observation('live', ident, msg, now), inline_analytics=inline_analytics)
+    from yt_playlist.composition.playback_composition import observations
+    store = ctx.store
+    if msg.get('nativeRadioStart') is True:
+        playlist = msg.get('playlist')
+        if not isinstance(playlist, str) or not playlist:
+            return False
+        playlist = playlist.removeprefix('RDAMPL')
+        if playlist not in store.transient_radio_playlists and playlist not in store.playlists.radio_playlist_ids():
+            return False
+    return observations(store, getattr(ctx, 'rec_worker', None)).observe('live', msg, now)

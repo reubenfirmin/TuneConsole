@@ -5,9 +5,9 @@ import zipfile
 import pytest
 
 from tests.conftest import FakeClient, _track
+from tests.playlist_support import playlist_videos
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core.store import Store
-from yt_playlist.util.matching import identity_key
+from yt_playlist.composition.store import Store
 from yt_playlist.library.spotify_library import (SpotifyLibraryFormatError,
                                                   find_album_candidates,
                                                   import_spotify_library,
@@ -15,43 +15,16 @@ from yt_playlist.library.spotify_library import (SpotifyLibraryFormatError,
                                                   prepare_spotify_library)
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    # Playlist transfer does not depend on the shipped genre taxonomy.
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
+def disable_periodic_library_sync(monkeypatch):
     """Library import checks do not construct an HTTP application."""
-
-
-@pytest.fixture
-def observed_catalog(store, monkeypatch):
-    # These transfer owners check SQL publication after catalog observation,
-    # including observations preceding a failed batch. Metadata ingestion and
-    # provenance have real owners in test_catalog_ingestion_storage and the
-    # tracks controller tests. Materialize each completed observation on demand
-    # so an unpublished suffix still has no library/playlist membership.
-    entries = {}
-
-    def observe(video, title, artist, album=None, duration_s=None, *, library=True, **fields):
-        assert not library
-        if video not in entries:
-            key = identity_key(title, artist)
-            with store.conn:
-                recording = store.conn.execute(
-                    'INSERT INTO recordings(identity_key,title,artist,created_at) VALUES (?,?,?,NULL)',
-                    (key, title, artist)).lastrowid
-                entry = store.conn.execute(
-                    'INSERT INTO track_sources(video_id,recording_id,title,artist,orig_title,orig_artist,album,duration_s) '
-                    'VALUES (?,?,?,?,?,?,?,?)', (video, recording, title, artist, title, artist, album, duration_s)).lastrowid
-                store.conn.execute("INSERT INTO recording_aliases VALUES (?,?,'fixture')", (key, recording))
-            entries[video] = entry
-        return entries[video]
-
-    monkeypatch.setattr(store.tracks, 'upsert_track', observe)
+    from yt_playlist.providers import spotify
+    monkeypatch.setattr(spotify, 'track_metadata', lambda uri: None)
 
 
 def _zip(files):
@@ -87,7 +60,7 @@ class LibraryClient(FakeClient):
             "thumbnails": []}})
         self.album_ratings = []
 
-    def search(self, query, filter="songs"):
+    def search(self, query, filter="songs", **options):
         if filter == "songs" and query == "Song Artist":
             track = {**_track("yt1", "Song", "Artist", album="Record"),
                      "thumbnails": [{"url": "https://example.com/song.jpg"}]}
@@ -112,7 +85,8 @@ def test_album_import_membership_and_markers_are_scoped_to_destination(store):
     assert import_spotify_library(store,raw,b,main,2)['albums_imported']==1
     assert a.album_ratings==b.album_ratings==[('OLAK1','LIKE')]
     assert import_spotify_library(store,raw,b,main,3)['albums_skipped']==1
-    assert {r[0] for r in store.conn.execute('SELECT account_id FROM saved_album_memberships')}=={first,main}
+    owners = store.collection.saved_album_owners('MPRE1')['MPRE1']
+    assert {owner['account_id'] for owner in owners} == {first, main}
 
 
 def test_account_data_parser_reads_playlists_and_albums_and_ignores_episodes():
@@ -139,10 +113,10 @@ def test_library_import_creates_matches_and_is_idempotent(store):
         "playlists_found": 1, "playlists_imported": 1, "playlists_skipped": 0, "playlists_failed": 0,
         "tracks_imported": 1, "tracks_unmatched": 1,
         "albums_found": 2, "albums_imported": 1, "albums_skipped": 0,
-        "albums_unmatched": 1, "albums_as_playlists": 0,
+        "albums_unmatched": 1,
     }
     assert report["details"]["playlists"] == [{
-        "name": "Road songs", "status": "imported", "reason": "created",
+        "name": "Road songs", "status": "partial", "reason": "unresolved_tracks",
         "tracks_found": 2, "tracks_added": 1, "tracks_unmatched": 1,
         "ytm_playlist_id": client.created[0][0],
     }]
@@ -169,12 +143,127 @@ def test_library_import_creates_matches_and_is_idempotent(store):
     assert store.collection.get_saved_albums()[0]["browse"] == "MPRE1"
 
     again = import_spotify_library(store, _account_zip(), client, identity, 1001.0)
-    assert again["playlists_imported"] == 0 and again["playlists_skipped"] == 1
+    assert again["playlists_imported"] == 1 and again["playlists_skipped"] == 0
     assert again["albums_imported"] == 0 and again["albums_skipped"] == 1
     assert again["albums_unmatched"] == 1
-    assert again["details"]["playlists"][0]["reason"] == "previously_imported"
+    assert again["details"]["playlists"][0]["reason"] == "unresolved_tracks"
+    assert again['tracks_imported'] == 0 and again['tracks_unmatched'] == 1
     assert again["details"]["albums"][0]["reason"] == "previously_imported"
     assert len(client.created) == 1 and len(client.album_ratings) == 1
+
+
+def test_spotify_import_preserves_repeated_song_occurrences(store):
+    from tests.test_playlist_mirroring import settle_mirror
+
+    identity = store.accounts.upsert_account('main', None, True)
+    client = SongClient()
+    report = import_spotify_library(
+        store, _playlists_zip(('Repeats', ['One', 'One', 'Two'])), client, identity, 100)
+
+    assert report['playlists_imported'] == 1
+    playlist, = store.playlists.get_playlists()
+    expected = ['yt-One', 'yt-One', 'yt-Two']
+    assert playlist_videos(store, playlist.id) == expected
+    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+    assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
+
+
+def test_import_saves_the_performer_instead_of_a_user_upload_channel(store, monkeypatch):
+    from yt_playlist.providers import spotify
+
+    raw = _zip({'Playlist.json': {'playlists': [{'name': 'Current activity', 'items': [
+        {'track': {'trackName': 'Psychic Attack', 'artistName': 'Rod Modell',
+                   'albumName': 'Captagon', 'trackUri': 'spotify:track:psychic'}}]}]}})
+    monkeypatch.setattr(spotify, 'track_metadata', lambda uri: {
+        'title': 'Psychic Attack', 'artists': [{'name': 'Rod Modell'}], 'duration_s': 366.106})
+    upload = {'videoId': 'nTPowpLULsw', 'title': 'ROD MODELL - Psychic Attack',
+              'artists': [{'name': 'AIXELENT', 'id': 'UC-uploader',
+                           'pageType': 'MUSIC_PAGE_TYPE_USER_CHANNEL'}],
+              'duration_seconds': 373, 'videoType': 'MUSIC_VIDEO_TYPE_UGC'}
+
+    class VideoClient(FakeClient):
+        def search(self, query, filter='songs', **options):
+            self._catalog[upload['videoId']] = upload
+            return [upload] if filter == 'videos' else []
+
+    account = store.accounts.upsert_account('main', None, True)
+    client = VideoClient()
+    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    result = import_spotify_library(store, raw, YouTubeMusicAccess(client), account, 100)
+    assert result['tracks_imported'] == 1 and result['tracks_unmatched'] == 0
+    playlist, = store.playlists.get_playlists()
+    assert playlist_videos(store, playlist.id) == ['nTPowpLULsw']
+    saved = store.tracks.track_detail('nTPowpLULsw')
+    assert saved['title'] == 'Psychic Attack'
+    assert saved['artist'] == 'ROD MODELL'
+    assert saved['mb_recording_id'] is None
+    transfer, = store.settings.spotify_transfer_receipts(account).values()
+    comparison, = [row for row in transfer['decisions'][0]['comparisons']
+                    if row['video_id'] == upload['videoId']]
+    assert comparison['provider_title'] == upload['title']
+    assert comparison['provider_artists'] == upload['artists']
+    assert comparison['metadata_basis'] == 'video_title'
+    again = import_spotify_library(store, raw, client, account, 101)
+    assert again['tracks_imported'] == 0
+    assert len(client.created) == 1
+    retained, = store.settings.spotify_transfer_receipts(account).values()
+    assert retained['decisions'][0]['comparisons'] == transfer['decisions'][0]['comparisons']
+
+
+@pytest.mark.parametrize('same_export', [False, True])
+def test_playlist_duplicate_detection_preserves_song_counts(store, same_export):
+    identity = store.accounts.upsert_account('main', None, True)
+    client = SongClient()
+    first = ('Repeats', ['One', 'Two'])
+    repeated = ('Repeats', ['One', 'One', 'Two'])
+    if same_export:
+        raw = _playlists_zip(first, repeated)
+    else:
+        initial = import_spotify_library(store, _playlists_zip(first), client, identity, 100)
+        assert initial['playlists_imported'] == 1
+        raw = _playlists_zip(repeated)
+
+    report = import_spotify_library(store, raw, client, identity, 101)
+
+    assert report['playlists_imported'] == (2 if same_export else 1)
+    assert report['playlists_skipped'] == 0
+    playlists = store.playlists.get_playlists()
+    assert len(playlists) == len(client.created) == 2
+    expected = [['yt-One', 'yt-One', 'yt-Two'], ['yt-One', 'yt-Two']]
+    assert sorted(playlist_videos(store, playlist.id)
+                  for playlist in playlists) == expected
+    from tests.test_playlist_mirroring import settle_mirror
+    for playlist in playlists:
+        assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+    assert sorted([track['videoId'] for track in client._tracks[playlist.provider_playlist_id]]
+                  for playlist in playlists) == expected
+
+
+@pytest.mark.parametrize('same_export', [False, True])
+def test_playlist_duplicate_detection_ignores_order_with_equal_song_counts(store, same_export):
+    identity = store.accounts.upsert_account('main', None, True)
+    client = SongClient()
+    first = ('Repeats', ['One', 'One', 'Two'])
+    reordered = ('Repeats', ['Two', 'One', 'One'])
+    if same_export:
+        raw = _playlists_zip(first, reordered)
+    else:
+        initial = import_spotify_library(store, _playlists_zip(first), client, identity, 100)
+        assert initial['playlists_imported'] == 1
+        raw = _playlists_zip(reordered)
+
+    report = import_spotify_library(store, raw, client, identity, 101)
+
+    assert report['playlists_imported'] == int(same_export)
+    assert report['playlists_skipped'] == 1
+    assert report['details']['playlists'][-1]['reason'] == 'already_exists'
+    playlist, = store.playlists.get_playlists()
+    expected = ['yt-One', 'yt-One', 'yt-Two']
+    assert len(client.created) == 1
+    assert playlist_videos(store, playlist.id) == expected
+    from tests.test_playlist_mirroring import settle_mirror
+    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+    assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
 
 
 def test_same_name_with_different_contents_is_imported(store):
@@ -184,10 +273,58 @@ def test_same_name_with_different_contents_is_imported(store):
     store.playlists.set_playlist_tracks(playlist, [track])
     client = LibraryClient()
 
+    client._catalog['existing'] = _track('existing', 'Song', 'Artist', album='Record')
+
     report = import_spotify_library(store, _account_zip(), client, identity, 1000.0)
 
     assert report["playlists_imported"] == 1 and report["playlists_skipped"] == 0
     assert len(client.created) == 1
+
+
+def test_deleted_destination_occurrence_does_not_create_a_second_same_named_playlist(store):
+    identity = store.accounts.upsert_account('main', None, True)
+    song = store.tracks.upsert_track('existing', 'Song', 'Artist', 'Record', 200)
+    deleted = store.tracks.upsert_track('deleted', '[Deleted video]', '')
+    playlist = store.playlists.upsert_playlist(identity, 'PL_EXISTING', 'Road songs', 2, 'hash', 1)
+    store.playlists.set_playlist_tracks(playlist, [song, deleted])
+    client = LibraryClient()
+    report = import_spotify_library(store, _account_zip(), client, identity, 1000)
+    assert report['playlists_failed'] == 1 and report['playlists_imported'] == 0
+    assert report['details']['playlists'][0]['reason'] == 'lookup_failed'
+    assert client.created == [] and client.added == []
+    assert len(store.playlists.get_playlists()) == 1
+
+
+def test_import_skips_unplayable_catalog_source_and_saves_playable_replacement(store):
+    identity = store.accounts.upsert_account('main', None, True)
+    store.tracks.upsert_track('gone', 'Song', 'Artist', 'Record', 200, available=True)
+
+    class MissingSource(LibraryClient):
+        def get_song(self, video):
+            if video == 'gone':
+                return {'playabilityStatus': {'status': 'UNPLAYABLE'}}
+            return super().get_song(video)
+
+    client = MissingSource()
+    report = import_spotify_library(store, _account_zip(), client, identity, 1000)
+    assert report['tracks_imported'] == 1
+    assert client.added == [(client.created[0][0], ['yt1'])]
+    playlist, = store.playlists.get_playlists()
+    assert playlist_videos(store, playlist.id) == ['yt1']
+
+
+def test_spotify_import_can_scan_existing_local_playlist_without_a_mirror(store):
+    identity = store.accounts.upsert_account('main', None, True)
+    local = store.playlists.create_video_playlist('Local songs', [
+        _track('local-only', 'Local song', 'Artist')], account_id=identity)
+    client = LibraryClient()
+
+    report = import_spotify_library(store, _account_zip(), client, identity, 1000.0)
+
+    assert report['playlists_imported'] == 1
+    assert store.playlists.get_playlist(local).provider_playlist_id is None
+    assert [item['primary_video_id'] for item in store.playlists.device_playlist(local)['entries']] == [
+        'local-only']
 
 
 def _playlists_zip(*playlists):
@@ -197,7 +334,17 @@ def _playlists_zip(*playlists):
 
 
 class SongClient(FakeClient):
-    def search(self, query, filter="songs"):
+    def add_playlist_items(self, playlist_id, videos, *, duplicates=False):
+        result = super().add_playlist_items(playlist_id, videos, duplicates=duplicates)
+        # A complete YouTube read has a distinct occurrence handle for every
+        # saved entry, including repeated songs.
+        tracks = self._tracks[playlist_id]
+        for index, track in enumerate(tracks):
+            if not track.get('setVideoId'):
+                tracks[index] = {**track, 'setVideoId': f'{playlist_id}:{index}'}
+        return result
+
+    def search(self, query, filter="songs", **options):
         title = query.removesuffix(" Artist")
         track = _track("yt-" + title, title, "Artist")
         self._catalog[track["videoId"]] = track
@@ -247,14 +394,23 @@ def test_creation_interruption_retains_marker_and_never_recreates_after_restart(
             patch.setattr(store.settings, "save_spotify_transfer", fail_id_publication)
         first = import_spotify_library(store, raw, client, identity, 100)
     assert first["playlists_failed"] == 1
-    assert "ytm_playlist_id" not in first["details"]["playlists"][0]
-    assert not client.added
+    if interruption == 'local_publication':
+        assert first['details']['playlists'][0]['ytm_playlist_id'] == client.created[0][0]
+        assert first['details']['unmatched_tracks'] == []
+    else:
+        assert 'ytm_playlist_id' not in first['details']['playlists'][0]
+    playlist, = store.playlists.get_playlists()
+    assert playlist.track_count == 2
+    assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist.id)['entries']] == [
+        'yt-One', 'yt-Two']
+    if interruption == 'reply_loss':
+        assert not client.added
     store.conn.close()
     store = Store(path)
     try:
         store.init_schema()
         retry = import_spotify_library(store, raw, client, identity, 101)
-        if discovery != "visible":
+        if discovery != "visible" and interruption == 'reply_loss':
             assert retry["playlists_failed"] == 1
             assert not client.added
             client.visible = client.readable = True
@@ -264,6 +420,8 @@ def test_creation_interruption_retains_marker_and_never_recreates_after_restart(
                 return
             retry = import_spotify_library(store, raw, client, identity, 102)
         assert retry["playlists_imported"] == 1
+        assert store.playlists.get_playlist(playlist.id).track_count == 2
+        assert len(client.added) == 1
         assert [t["videoId"] for t in client._tracks["PL_NEW_0"]] == ["yt-One", "yt-Two"]
     finally:
         store.conn.close()
@@ -282,12 +440,36 @@ def test_identical_contents_in_destination_are_skipped_even_in_a_different_order
     assert client.created == []
 
 
+def test_incomplete_duplicate_evidence_defers_the_playlist_and_can_retry_without_a_copy(store, monkeypatch):
+    from yt_playlist.controllers.recording_matching import RecordingMatcher
+
+    identity = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.upsert_playlist(identity, 'PL_EXISTING', 'Road songs', 1, 'hash', 1)
+    track = store.tracks.upsert_track('known', 'Song', 'Artist', '', 200)
+    store.playlists.set_playlist_tracks(playlist, [track])
+    client = SongClient()
+    raw = _playlists_zip(('Road songs', ['Song']))
+    original = RecordingMatcher.same_playlist
+    def unavailable(*args):
+        raise TimeoutError('provider unavailable')
+    monkeypatch.setattr(RecordingMatcher, 'same_playlist', unavailable)
+    report = import_spotify_library(store, raw, client, identity, 100)
+    assert report['playlists_failed'] == 1 and report['playlists_imported'] == 0
+    assert report['details']['playlists'][0]['reason'] == 'lookup_failed'
+    assert client.created == client.added == []
+    monkeypatch.setattr(RecordingMatcher, 'same_playlist', original)
+    report = import_spotify_library(store, raw, client, identity, 101)
+    assert report['details']['playlists'][0]['reason'] == 'already_exists'
+    assert client.created == client.added == []
+
+
 def test_import_fingerprints_are_scoped_to_destination(store):
     first = store.accounts.upsert_account("first", None, True)
     second = store.accounts.upsert_account("second", None, False)
     raw = _playlists_zip(("Road songs", ["Song"]))
+    client = SongClient()
     for identity in (first, second):
-        report = import_spotify_library(store, raw, SongClient(), identity, 100)
+        report = import_spotify_library(store, raw, client, identity, 100)
         assert report["playlists_imported"] == 1
     assert {p.account_id for p in store.playlists.get_playlists()} == {first, second}
 
@@ -301,7 +483,7 @@ def test_legacy_global_marker_requires_corresponding_destination_contents(store)
     assert import_spotify_library(store, raw, SongClient(), identity, 100)["playlists_imported"] == 1
 
 
-def test_resume_reconciles_lost_batch_response_after_restart(file_backed_store):
+def test_lost_batch_response_is_confirmed_by_readback_without_replay(file_backed_store):
     class LostResponse(SongClient):
         fail = True
 
@@ -317,15 +499,19 @@ def test_resume_reconciles_lost_batch_response_after_restart(file_backed_store):
     identity = store.accounts.upsert_account("main", None, True)
     client = LostResponse()
     raw = _playlists_zip(("Road songs", ["One", "Two"]))
-    assert import_spotify_library(store, raw, client, identity, 100)["playlists_failed"] == 1
-    assert store.playlists.get_playlists()[0].track_count == 0
+    first = import_spotify_library(store, raw, client, identity, 100)
+    assert first["playlists_failed"] == 1
+    assert store.playlists.get_playlists()[0].track_count == 2
     store.conn.close()
     store = Store(path)
     try:
         store.init_schema()
-        report = import_spotify_library(store, raw, client, identity, 101)
-        assert report["playlists_imported"] == 1 and report["tracks_imported"] == 0
-        assert report["details"]["playlists"][0]["reason"] == "resumed"
+        recovered = import_spotify_library(store, raw, client, identity, 101)
+        assert recovered["playlists_imported"] == 1
+        assert len(client.created) == len(client.added) == 1
+        report = import_spotify_library(store, raw, client, identity, 102)
+        assert report["playlists_skipped"] == 1 and report["tracks_imported"] == 0
+        assert report["details"]["playlists"][0]["reason"] == "previously_imported"
         assert len(client.created) == len(client.added) == 1
         assert store.playlists.get_playlists()[0].track_count == 2
         assert [t["videoId"] for t in client._tracks[client.created[0][0]]] == ["yt-One", "yt-Two"]
@@ -333,77 +519,102 @@ def test_resume_reconciles_lost_batch_response_after_restart(file_backed_store):
         store.conn.close()
 
 
-def test_large_import_publishes_each_confirmed_suffix_once(store, monkeypatch, observed_catalog):
+def test_large_import_saves_full_local_order_before_bounded_remote_batches(store):
     iid = store.accounts.upsert_account('Main', None, True)
-    client = SongClient()
-    titles = [f'Song {i:03}' for i in range(250)]
-    upserts, commits = [], []
-    upsert = store.tracks.upsert_track
-    publish = store.playlists.repository.publish_confirmed
-    store.conn.execute('CREATE TEMP TABLE membership_writes(kind TEXT)')
-    for op in ('INSERT', 'DELETE'):
-        store.conn.execute(f"CREATE TEMP TRIGGER count_import_{op} AFTER {op} ON playlist_items "
-                           f"BEGIN INSERT INTO membership_writes VALUES ('{op}'); END")
-
-    def track(video, *args, **kwargs):
-        upserts.append(video)
-        return upsert(video, *args, **kwargs)
-
-    def atomic(*args, **kwargs):
-        statements = []
-        store.conn.set_trace_callback(statements.append)
-        try:
-            result = publish(*args, **kwargs)
-        finally:
-            store.conn.set_trace_callback(None)
-        commits.append(statements.count('COMMIT'))
-        return result
-
-    monkeypatch.setattr(store.tracks, 'upsert_track', track)
-    monkeypatch.setattr(store.playlists.repository, 'publish_confirmed', atomic)
-    report = import_spotify_library(store, _playlists_zip(('Large', titles)), client, iid, 100)
-    assert report['playlists_imported'] == 1 and report['tracks_imported'] == 250
-    assert upserts == ['yt-' + title for title in titles]
-    assert commits == [1] * 5  # empty destination, three confirmed batches, final order
-    assert [row[0] for row in store.conn.execute('SELECT kind FROM membership_writes')] == ['INSERT'] * 250
-    playlist, = store.playlists.get_playlists()
-    assert playlist.track_count == 250
-    assert [row[0] for row in store.conn.execute(
-        'SELECT s.video_id FROM playlist_items p JOIN track_sources s ON s.id=p.track_source_id '
-        'WHERE p.playlist_id=? ORDER BY p.position', (playlist.id,))] == [
-            'yt-' + title for title in titles]
-
-
-def test_failed_second_batch_rolls_back_locally_and_resumes_same_remote_destination(store, monkeypatch, observed_catalog):
-    iid = store.accounts.upsert_account('Main', None, True)
-    client = SongClient()
     titles = [f'Song {i:03}' for i in range(250)]
     raw = _playlists_zip(('Large', titles))
-    upsert = store.tracks.upsert_track
+    class ObservingClient(SongClient):
+        def create_playlist(self, title, description):
+            saved, = store.playlists.get_playlists()
+            assert saved.title == title and saved.track_count == 250
+            assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(saved.id)['entries']] == [
+                'yt-' + song for song in titles]
+            return super().create_playlist(title, description)
 
-    def failing(video, *args, **kwargs):
-        if video == 'yt-Song 150':
-            raise RuntimeError('injected second-batch failure')
-        return upsert(video, *args, **kwargs)
-
-    monkeypatch.setattr(store.tracks, 'upsert_track', failing)
-    assert import_spotify_library(store, raw, client, iid, 100)['playlists_failed'] == 1
+    client = ObservingClient()
+    report = import_spotify_library(store, raw, client, iid, 100)
+    assert report['playlists_imported'] == 1 and report['tracks_imported'] == 250
+    assert [len(batch) for _, batch in client.added] == [100, 100, 50]
     playlist, = store.playlists.get_playlists()
-    assert playlist.track_count == 100
-    assert len(store.playlists.get_playlist_track_ids(playlist.id)) == 100
-    # Catalog observations survive independently; unconfirmed local membership
-    # must remain hidden until the failed batch is reconciled and published.
-    assert store.tracks.identity_key_for_video('yt-Song 100') is not None
-    assert not store.conn.execute('SELECT 1 FROM track_sources WHERE library_origin IS NOT NULL AND video_id=?',
-                                  ('yt-Song 100',)).fetchone()
-    assert not store.conn.execute('SELECT 1 FROM playlist_items p JOIN track_sources s ON s.id=p.track_source_id '
-                                  'WHERE p.playlist_id=? AND s.video_id=?',
-                                  (playlist.id, 'yt-Song 100')).fetchone()
-    monkeypatch.setattr(store.tracks, 'upsert_track', upsert)
+    assert playlist.track_count == 250
+    assert playlist_videos(store, playlist.id) == [
+        'yt-' + song for song in titles]
+
+
+def test_failed_second_batch_keeps_complete_local_order_and_resumes_same_mirror(store):
+    iid = store.accounts.upsert_account('Main', None, True)
+    titles = [f'Song {i:03}' for i in range(250)]
+    raw = _playlists_zip(('Large', titles))
+    class FailedSecondBatch(SongClient):
+        fail = True
+
+        def add_playlist_items(self, playlist_id, videos, *, duplicates=False):
+            if self.fail and len(self.added) == 1:
+                self.fail = False
+                raise TimeoutError('second batch did not complete')
+            return super().add_playlist_items(playlist_id, videos, duplicates=duplicates)
+
+    client = FailedSecondBatch()
+    first = import_spotify_library(store, raw, client, iid, 100)
+    assert first['playlists_failed'] == 1
+    assert first['tracks_imported'] == first['details']['playlists'][0]['tracks_added'] == 100
+    assert first['details']['playlists'][0]['tracks_unmatched'] == 150
+    assert [row['title'] for row in first['details']['unmatched_tracks']] == titles[100:]
+    playlist, = store.playlists.get_playlists()
+    assert playlist.track_count == 250
+    assert len(store.playlists.get_playlist_track_ids(playlist.id)) == 250
+    assert len(store.rec_evidence.eligible_keys()) == 250
+    assert [item['videoId'] for item in client._tracks['PL_NEW_0']] == [
+        'yt-' + title for title in titles[:100]]
+    client.fail = True
+    still_pending = import_spotify_library(store, raw, client, iid, 150)
+    assert still_pending['tracks_imported'] == still_pending['details']['playlists'][0]['tracks_added'] == 0
+    assert still_pending['details']['playlists'][0]['tracks_unmatched'] == 150
     report = import_spotify_library(store, raw, client, iid, 200)
-    assert report['playlists_imported'] == 1 and report['tracks_imported'] == 50
+    assert report['playlists_imported'] == 1
+    assert report['tracks_imported'] == 150
     assert len(client.created) == 1
     assert store.playlists.get_playlist(playlist.id).track_count == 250
+    assert [item['videoId'] for item in client._tracks['PL_NEW_0']] == [
+        'yt-' + title for title in titles]
+
+
+@pytest.mark.parametrize('published_prefix', [False, True])
+def test_prior_provider_first_import_keeps_remote_and_local_identity(store, published_prefix):
+    from yt_playlist.controllers.spotify_library import _fingerprint, _song_key
+    from yt_playlist.util.matching import normalize
+
+    identity = store.accounts.upsert_account('Main', None, True)
+    client = SongClient()
+    raw = _playlists_zip(('Road songs', ['One', 'Two']))
+    for title in ('One', 'Two'):
+        client.search(f'{title} Artist')
+    remote = client.create_playlist('Road songs', 'old import marker')
+    client.add_playlist_items(remote, ['yt-One'])
+    previous = None
+    if published_prefix:
+        track = store.tracks.upsert_track('yt-One', 'One', 'Artist', '', 200)
+        previous = store.playlists.publish_playlist_snapshot(
+            identity, remote, 'Road songs', [track], 90,
+            expected_revision=store.playlists.playlist_revision(identity, remote),
+            remote_items=[{'video_id': 'yt-One', 'handle': f'{remote}:0'}])
+    fingerprint = _fingerprint('playlist', normalize('Road songs'),
+                               *(str(_song_key(title, 'Artist')) for title in ('One', 'Two')))
+    store.settings.save_spotify_transfer(identity, fingerprint, {
+        'source_video_ids': ['yt-One', 'yt-Two'], 'ytm_playlist_id': remote,
+        'marker': 'old import marker', 'complete': False, 'order_verified': False,
+        'last_run_added': 1, 'updated_at': 90})
+
+    report = import_spotify_library(store, raw, client, identity, 100)
+
+    assert report['playlists_imported'] == 1
+    playlist, = store.playlists.get_playlists()
+    assert previous is None or playlist.id == previous
+    assert playlist.provider_playlist_id == remote
+    assert [item['primary_video_id'] for item in store.playlists.device_playlist(playlist.id)['entries']] == [
+        'yt-One', 'yt-Two']
+    assert [item['videoId'] for item in client._tracks[remote]] == ['yt-One', 'yt-Two']
+    assert len(client.created) == 1
 
 
 def test_one_failed_playlist_does_not_stop_the_others(store):
@@ -420,12 +631,16 @@ def test_one_failed_playlist_does_not_stop_the_others(store):
     assert report["playlists_failed"] == report["playlists_imported"] == 1
     assert [p["status"] for p in report["details"]["playlists"]] == ["failed", "imported"]
     assert client.created[0][1] == "Good"
+    # Both confirmed local selections remain Library evidence while the first
+    # playlist's provider mirror needs a retry.
+    assert len(store.rec_evidence.eligible_keys()) == 2
 
 
-def test_ambiguous_tracks_are_previewed_and_never_substituted(store):
+def test_different_recordings_remain_ambiguous_and_are_never_substituted(store):
     class AmbiguousClient(SongClient):
-        def search(self, query, filter="songs"):
-            return [_track("studio", "Song", "Artist"), _track("alternate", "Song", "Artist")]
+        def search(self, query, filter="songs", **options):
+            return [_track("studio", "Song", "Artist", dur=200),
+                    _track("alternate", "Song", "Artist", dur=320)]
 
     identity = store.accounts.upsert_account("main", None, True)
     raw = _playlists_zip(("Road songs", ["Song"]))
@@ -478,8 +693,8 @@ def test_failed_lookup_can_be_recovered_in_the_same_playlist(store, monkeypatch)
     class LookupFailure(SongClient):
         fail = True
 
-        def search(self, query, filter="songs"):
-            if self.fail and query == "Two Artist":
+        def search(self, query, filter="songs", **options):
+            if self.fail and 'Two' in query:
                 raise RuntimeError("lookup failed")
             return super().search(query, filter)
 
@@ -493,6 +708,39 @@ def test_failed_lookup_can_be_recovered_in_the_same_playlist(store, monkeypatch)
     assert again["playlists_imported"] == 1 and again["tracks_imported"] == 1
     assert len(client.created) == 1
     assert len(client._tracks[client.created[0][0]]) == 2
+
+
+def test_later_import_match_does_not_restore_a_song_the_user_removed(store, monkeypatch):
+    monkeypatch.setattr("yt_playlist.controllers.spotify_library.with_retry", lambda operation: operation())
+
+    class LookupFailure(SongClient):
+        fail = True
+
+        def search(self, query, filter="songs", **options):
+            if self.fail and 'Two' in query:
+                raise RuntimeError('lookup pending')
+            return super().search(query, filter)
+
+    identity = store.accounts.upsert_account('main', None, True)
+    client = LookupFailure()
+    raw = _playlists_zip(('Source', ['One', 'Two']))
+    assert import_spotify_library(store, raw, client, identity, 100)['playlists_failed'] == 1
+    playlist, = store.playlists.get_playlists()
+    saved = store.playlists.device_playlist(playlist.id)
+    store.playlists.edit_device_playlist(playlist.id, saved['content_hash'], 'remove',
+                                         occurrence=saved['entries'][0]['id'])
+
+    client.fail = False
+    assert import_spotify_library(store, raw, client, identity, 101)['playlists_imported'] == 1
+    assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist.id)['entries']] == [
+        'yt-Two']
+    from tests.test_playlist_mirroring import settle_mirror
+    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+    assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == ['yt-Two']
+    saved = store.playlists.device_playlist(playlist.id)
+    store.playlists.edit_device_playlist(playlist.id, saved['content_hash'], 'undo')
+    assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist.id)['entries']] == [
+        'yt-One', 'yt-Two']
 
 
 def test_album_failure_preserves_playlist_results_and_later_albums(store):
@@ -514,13 +762,14 @@ def test_album_failure_preserves_playlist_results_and_later_albums(store):
     assert first["albums_unmatched"] == 2
     assert first["details"]["albums"][0]["reason"] == "lookup_or_save_failed"
     again = import_spotify_library(store, _account_zip(), client, identity, 101)
-    assert again["playlists_skipped"] == again["albums_imported"] == 1
+    assert again["playlists_imported"] == again["albums_imported"] == 1
+    assert again['tracks_imported'] == 0 and again['tracks_unmatched'] == 1
     assert len(client.created) == 1
 
 
 def test_album_match_treats_expanded_edition_as_the_same_release():
     class EditionClient(LibraryClient):
-        def search(self, query, filter="songs"):
+        def search(self, query, filter="songs", **options):
             if filter == "albums":
                 return [{"browseId": "MPRE_FAT", "title": "The Fat of the Land - Expanded Edition",
                          "artists": [{"name": "The Prodigy"}]}]
@@ -551,7 +800,7 @@ def test_second_spotify_edition_is_skipped_after_equivalent_album_is_saved(store
                 "artists": [{"name": "The Prodigy"}], "audioPlaylistId": "OLAK_FAT",
                 "type": "Album", "thumbnails": []}
 
-        def search(self, query, filter="songs"):
+        def search(self, query, filter="songs", **options):
             if filter == "albums":
                 return [{"browseId": "MPRE_FAT", "title": "The Fat of the Land - Expanded Edition",
                          "artists": [{"name": "The Prodigy"}]}]
@@ -564,3 +813,28 @@ def test_second_spotify_edition_is_skipped_after_equivalent_album_is_saved(store
     assert report["albums_skipped"] == 1
     assert report["albums_unmatched"] == 0
     assert report["details"]["albums"][1]["reason"] == "already_in_library"
+
+
+def test_spotify_import_reports_imported_with_async_extension_handoff_and_skips_repeat(store, monkeypatch):
+    identity = store.accounts.upsert_account('main', None, True)
+    client = SongClient()
+    dispatched = []
+    monkeypatch.setattr(client, 'ensure_playlist_items',
+                        lambda pid, reqs, *, exact=False: dispatched.append((pid, [r['videoId'] for r in reqs])))
+    raw = _playlists_zip(('Async mix', ['One', 'Two']))
+
+    report = import_spotify_library(store, raw, client, identity, 100)
+    assert report['playlists_imported'] == 1
+    assert report['playlists_failed'] == 0
+    assert report['tracks_imported'] == 2
+    assert report['tracks_unmatched'] == 0
+    playlist, = store.playlists.get_playlists()
+    assert playlist.provider_playlist_id
+    assert dispatched == [(playlist.provider_playlist_id, ['yt-One', 'yt-Two'])]
+    assert client._tracks[playlist.provider_playlist_id] == []
+
+    again = import_spotify_library(store, raw, client, identity, 101)
+    assert again['playlists_skipped'] == 1
+    assert again['playlists_imported'] == 0
+    assert again['playlists_failed'] == 0
+    assert len(client.created) == 1

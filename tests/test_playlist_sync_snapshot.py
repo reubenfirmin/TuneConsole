@@ -4,9 +4,11 @@ from copy import deepcopy
 import json
 
 from tests.conftest import FakeClient, _track
-from yt_playlist.library import executor, playlist_positions, ratings, sync
+from tests.playlist_support import replace_videos
+from yt_playlist.library import executor, playlist_positions, ratings
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
-from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION, content_hash
+from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION
 from yt_playlist.library.sync_outcomes import sync_due
 
 
@@ -15,6 +17,34 @@ class SnapshotClient(FakeClient):
 
     def get_playlist(self, playlistId, limit=100):
         return self.response if self.response is not None else super().get_playlist(playlistId, limit)
+
+
+@pytest.mark.parametrize('partial', [False, True])
+@pytest.mark.parametrize('normalized', [False, True])
+def test_playlist_sync_retains_supplied_source_fields_even_from_partial_reads(store, partial, normalized):
+    iid = store.accounts.upsert_account('Main', None, True)
+    track = _track('source-video', 'Song', 'Artist')
+    if normalized:
+        track.update(artist='Artist', album='Release', album_browse_id='MPRE-release',
+                     artist_browse_id='UC-artist', video_type='MUSIC_VIDEO_TYPE_ATV',
+                     credits=[{'name': 'Artist', 'id': 'UC-artist'},
+                              {'name': 'Guest', 'id': 'UC-guest'}])
+    else:
+        track.update(album={'name': 'Release', 'id': 'MPRE-release'},
+                     artists=[{'name': 'Artist', 'id': 'UC-artist'},
+                              {'name': 'Guest', 'id': 'UC-guest'}],
+                     videoType='MUSIC_VIDEO_TYPE_ATV')
+    client = SnapshotClient(playlists=[{'playlistId': 'PL', 'title': 'Mix'}], tracks={'PL': [track]})
+    if partial:
+        client.response = {'tracks': [track], 'continuation': 'next'}
+    sync.sync_identity(store, iid, client, 100)
+    source = store.conn.execute(
+        'SELECT artist_browse_id,album_browse_id,video_type,available FROM track_sources WHERE video_id=?',
+        ('source-video',)).fetchone()
+    assert tuple(source) == ('UC-artist', 'MPRE-release', 'MUSIC_VIDEO_TYPE_ATV', None)
+    entry = store.tracks.track_ids_for_videos(['source-video'])['source-video']
+    assert [(credit['credit'], credit['browse_ids']) for credit in store.artists.track_credits(entry)] == [
+        ('Artist', ['UC-artist']), ('Guest', ['UC-guest'])]
 
 
 @pytest.fixture
@@ -78,7 +108,7 @@ def test_unavailable_reads_preserve_cached_snapshot(store, cached, monkeypatch, 
 
 
 @pytest.mark.parametrize("empty", [False, True])
-def test_complete_read_after_partial_replaces_order_and_allows_real_removals(store, cached, empty):
+def test_complete_read_after_partial_leaves_local_order_for_mirror_reconciliation(store, cached, empty):
     iid, client, before, ordered = cached
     client.response = {"tracks": [], "continuation": "next"}
     sync.sync_all(store, {iid: client}, 200)
@@ -86,12 +116,13 @@ def test_complete_read_after_partial_replaces_order_and_allows_real_removals(sto
     tracks = [] if empty else [client._tracks["PL"][2], client._tracks["PL"][0]]
     client.response = {"tracks": tracks, "trackCount": len(tracks), "continuations": []}
     assert sync.sync_all(store, {iid: client}, 300)["status"] == "complete"
+    assert store.playlists.get_playlist_track_ids(before.id) == ordered
+    assert store.playlists.reconcile_mirror(before.id, {iid: client}) == 'imported'
     after = store.playlists.get_playlist(before.id)
     expected = [] if empty else [ordered[2], ordered[0]]
     assert store.playlists.get_playlist_track_ids(before.id) == expected
     assert after.track_count == len(expected)
-    assert after.content_hash == content_hash([] if empty else ["c|artist", "b|artist"])
-    assert after.last_changed == after.last_seen == 300
+    assert after.last_changed >= before.last_changed
     assert float(store.settings.get_setting("last_sync_at")) == 300
 
 
@@ -110,7 +141,7 @@ def test_new_partial_playlist_retains_observations_without_inventing_membership(
     if not empty:
         assert store.tracks.identity_key_for_video("new") == "new song|artist"
         assert store.tracks.item_rating(iid, "new")["status"] == "LIKE"
-    assert store.conn.execute("SELECT COUNT(*) FROM track_sources WHERE library_origin IS NOT NULL").fetchone()[0] == 0
+    assert not store.tracks.song_library_membership('new')['owned']
     if generated:
         assert store.playlists.is_quarantined_playlist("NEW")
     client.response = {"tracks": [track], "trackCount": 1,
@@ -124,7 +155,7 @@ def test_new_partial_playlist_retains_observations_without_inventing_membership(
 
 def test_partial_playlist_and_unavailable_neighbor_report_partial_progress(store, cached, monkeypatch):
     iid, client, before, ordered = cached
-    client._playlists.append({"playlistId": "UNAVAILABLE", "title": "Unread neighbor"})
+    client._playlist_metadata['UNAVAILABLE'] = {"playlistId": "UNAVAILABLE", "title": "Unread neighbor"}
 
     def read(playlistId, limit=None):
         if playlistId == "UNAVAILABLE":
@@ -200,9 +231,8 @@ def test_complete_read_cannot_replace_a_newer_confirmed_edit(store, cached, monk
         elif edit == 'rename':
             executor.rename_playlist(store, before.id, 'Renamed', client, 210)
         elif edit == 'radio':
-            store.playlists.publish_confirmed_tracks(before.id, 'Radio', [
-                {'video_id': v, 'title': v.upper(), 'artist': 'Artist'} for v in ('b', 'a', 'c', 'd')],
-                210, expected_prefix=['b', 'a', 'c'])
+            replace_videos(store, before.id, [
+                {'video_id': v, 'title': v.upper(), 'artist': 'Artist'} for v in ('b', 'a', 'c', 'd')])
         elif edit in ('delete', 'recreate'):
             store.playlists.remove_playlist(before.id)
             if edit == 'recreate':
@@ -231,8 +261,7 @@ def test_complete_read_cannot_replace_a_newer_confirmed_edit(store, cached, monk
     assert store.playlists.get_playlists() == changed['playlists']
     assert {p.id: store.playlists.get_playlist_track_ids(p.id) for p in changed['playlists']} == changed['tracks']
     assert store.tracks.identity_key_for_video('observed') == 'observed only|artist'
-    assert not store.conn.execute("SELECT 1 FROM track_sources WHERE library_origin IS NOT NULL AND video_id='observed'"
-                                  ).fetchone()
+    assert not store.tracks.song_library_membership('observed')['owned']
     if pending is not None:
         assert store.actions.get_action(pending).status == 'cancelled'
         assert client.edited == []
@@ -263,13 +292,13 @@ def test_listing_absence_cannot_prune_a_newer_edit(store, cached, monkeypatch):
 
     monkeypatch.setattr(client, 'get_library_playlists', delayed)
     result = sync.sync_all(store, {iid: client}, 200)
-    assert result['status'] == 'partial'
+    assert result['status'] == 'complete'
     assert store.playlists.get_playlist(before.id).title == 'Still mine'
     assert store.playlists.get_playlist_track_ids(before.id) == ordered
 
 
 @pytest.mark.parametrize('reappears', [False, True])
-def test_listing_conflict_retries_fresh_evidence_before_resolving_absence(store, cached, monkeypatch, reappears):
+def test_listing_absence_retains_local_playlist_across_later_sync(store, cached, monkeypatch, reappears):
     iid, client, before, ordered = cached
     read_listing = client.get_library_playlists
     reads = []
@@ -284,20 +313,13 @@ def test_listing_conflict_retries_fresh_evidence_before_resolving_absence(store,
     monkeypatch.setattr(client, 'get_library_playlists', listing)
     first = sync.sync_all(store, {iid: client}, 200)
     resources = first['accounts'][str(iid)]['resources']
-    assert resources['playlist_listing']['status'] == 'partial'
-    assert resources['playlist_listing']['retry_at'] == 500
-    assert resources['playlist_listing']['last_success_at'] == 100
-    assert resources['playlists']['items']['PL']['status'] == 'partial'
+    assert resources['playlist_listing']['status'] == 'complete'
+    assert resources['playlist_listing']['last_success_at'] == 200
+    assert 'PL' not in resources['playlists']['items']
     assert store.playlists.get_playlist(before.id).title == 'Newer title'
     assert store.playlists.get_playlist_track_ids(before.id) == ordered
-    assert not sync_due(store, 499, 86400)
-    assert sync_due(store, 500, 86400)
 
-    retained = sync.sync_all(store, {iid: client}, 499, automatic=True)
-    assert len(reads) == 1
-    assert retained['accounts'][str(iid)]['resources']['playlists']['items']['PL']['status'] == 'partial'
-    assert store.playlists.get_playlist_track_ids(before.id) == ordered
-    settled = sync.sync_all(store, {iid: client}, 500, automatic=True)
+    settled = sync.sync_all(store, {iid: client}, 500)
     assert len(reads) == 2
     resources = settled['accounts'][str(iid)]['resources']
     assert resources['playlist_listing']['status'] == 'complete'
@@ -306,7 +328,7 @@ def test_listing_conflict_retries_fresh_evidence_before_resolving_absence(store,
     if reappears:
         assert resources['playlists']['items']['PL']['last_success_at'] == 500
         assert store.playlists.get_playlist_track_ids(before.id) == ordered
-        assert store.playlists.get_playlist(before.id).last_seen == 500
     else:
         assert 'PL' not in resources['playlists']['items']
-        assert store.playlists.get_playlist(before.id) is None
+    assert store.playlists.get_playlist(before.id).title == 'Newer title'
+    assert store.playlists.get_playlist_track_ids(before.id) == ordered

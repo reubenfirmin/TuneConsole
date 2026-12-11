@@ -1,6 +1,6 @@
 import pytest
 
-from yt_playlist.core.runtime import Runtime
+from yt_playlist.composition.runtime import Runtime
 
 
 def _configured(store, tmp_path):
@@ -53,7 +53,9 @@ def test_display_label_edits_preserve_ids_history_and_reopening(store, tmp_path)
     reopened.load()
     assert reopened.configured
     assert set(reopened.clients()) == {i.id for i in accounts}
-    assert {r[0] for r in store.conn.execute("SELECT account_id FROM listening_observations")} == {i.id for i in accounts}
+    history = store.history.recent_calendar_evidence('1970-01-01', '1970-01-01', 1, ())
+    assert {(row['account_id'], row['identity_key']) for row in history} == {
+        (account.id, 'song|artist') for account in accounts}
 
 
 def test_clients_use_bridge_wired_after_startup_load(store, tmp_path):
@@ -91,9 +93,12 @@ def test_label_swap_and_reuse_keep_account_history_separate(store,tmp_path):
     rt.apply_setup([dict(label=main.label,brand_account_id='NEW',is_master=True)])
     new = store.accounts.get_master_account()
     assert new.id not in {main.id,brand.id}
-    assert {r[0] for r in store.conn.execute('SELECT account_id FROM listening_observations')}=={main.id,brand.id}
-    assert {r[0] for r in store.conn.execute('SELECT playlist_scope_id FROM playlists')}=={
-        f'@account:{main.id}:LM',f'@account:{brand.id}:LM'}
+    history = store.history.recent_calendar_evidence('1970-01-01', '1970-01-01', 1, ())
+    assert {(row['account_id'], row['identity_key']) for row in history} == {
+        (main.id, 'song|artist'), (brand.id, 'song|artist')}
+    playlists = store.playlists.get_playlists()
+    assert {(playlist.account_id, playlist.playlist_scope_id) for playlist in playlists} == {
+        (main.id, f'@account:{main.id}:LM'), (brand.id, f'@account:{brand.id}:LM')}
 
 
 @pytest.mark.parametrize('submitted_id,brand',[(999,'UC9'),(2,'OTHER')])

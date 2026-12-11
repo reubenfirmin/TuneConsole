@@ -34,14 +34,13 @@ def test_mode_preparation_returns_the_payload_only_after_publication(accepted):
     snapshot = SimpleNamespace(store=object())
     publish = Mock(return_value=object() if accepted else None)
     payload = {'all': {'fresh': []}}
-    policies = SimpleNamespace(rows={'p': 'policy'}, bases={'b': 'base'})
     settings = {'captured-inputs': 'revision'}
-    capture = Mock(return_value=(payload, [], policies, settings))
+    capture = Mock(return_value=(payload, [], settings))
     preparation = ModePreparation(maintain=Mock(), resume=lambda: (False, None),
         snapshot=lambda: nullcontext(snapshot), capture=capture, publish=publish)
     result = preparation.prepare(100)
     capture.assert_called_once_with(snapshot.store, 100)
-    publish.assert_called_once_with(snapshot, payload, [], policies, settings, 100)
+    publish.assert_called_once_with(snapshot, payload, [], settings, 100)
     assert result is (payload if accepted else None)
 
 
@@ -73,15 +72,17 @@ def test_fresh_command_preserves_head_receipt_and_wakes_only_required_workers(wa
     operations.prepare.return_value = None if waiting else {'id': 8}
     command = PoolBuilds(client=operations.client, populate=operations.populate,
         prepare_fresh=operations.prepare, head=operations.head, prepare_library=operations.library,
-        refresh_candidates=operations.candidates, refresh_home=operations.home, now=lambda: 100, logger=Mock())
+        now=lambda: 100, logger=Mock())
     progress = Mock()
     result = command.fresh({'include': ['jazz']}, progress)
     assert result.result == {'generation': 7, 'requested_at': 100}
     assert result.outcome == ('waiting' if waiting else None)
     assert operations.mock_calls[:4] == [call.client(),
         call.populate('client', 100, include=['jazz'], on_progress=progress), call.head('fresh'), call.prepare(100)]
-    assert operations.candidates.call_count == int(waiting)
-    operations.home.assert_called_once_with(force=True)
+    expected_progress = [call('Preparing your fresh mix…')]
+    if waiting:
+        expected_progress.append(call('Your fresh mix is queued for the next music update.'))
+    assert progress.call_args_list == expected_progress
 
 
 @pytest.mark.parametrize('status', ['complete', 'partial', 'failed'])

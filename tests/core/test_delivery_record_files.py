@@ -3,7 +3,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao
-from yt_playlist.core.metadata_delivery_files import MetadataDeliveryFiles
+from yt_playlist.core.migrations.legacy_metadata_delivery_files import MetadataDeliveryFiles
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

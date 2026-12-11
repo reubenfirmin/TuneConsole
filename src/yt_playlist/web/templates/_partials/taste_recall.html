@@ -99,14 +99,14 @@
         <p class="model-health-reading">{{ '{:,}'.format(grad_counts.values()|sum) }}</p>
         <p>Logged changes to lasting genre, era, and artist preferences from listening and feedback. These are preference changes, so one action can produce several updates.</p>
         {% if grad_counts %}
-        {% set source_labels = {'play': 'Listening', 'like': 'Likes', 'dislike': 'Dislikes', 'feedback': 'Recommendation feedback', 'vibe': 'Mood choices', 'mood': 'Mood choices', 'slider': 'Saved slider settings', 'event': 'Other activity'} %}
+        {% set source_labels = {'play': 'Listening', 'like': 'Likes', 'dislike': 'Dislikes', 'feedback': 'Recommendation feedback', 'vibe': 'More/less requests', 'mood': 'More/less requests', 'slider': 'Saved slider settings', 'event': 'Other activity'} %}
         <dl class="model-health-breakdown-list">
           {% for source, count in grad_counts.items() %}
           <div><dt>{{ source_labels.get(source, source|replace('_', ' ')|capitalize) }}</dt><dd>{{ '{:,}'.format(count) }}</dd></div>
           {% endfor %}
         </dl>
         {% else %}<p class="model-health-evidence">No lasting preference changes have been logged yet.</p>{% endif %}
-        <a class="taste-detail-link" href="#learning" @click="select('learning')">Review learning settings</a>
+        <a class="taste-detail-link" href="#settings/learning" @click="selectSettings('learning')">Review learning settings</a>
       </article>
     </div>
   </section>

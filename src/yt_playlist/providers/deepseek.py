@@ -3,8 +3,8 @@ import json
 import re
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.controllers.access_configuration import AccessConfiguration, resolve
-from yt_playlist.controllers.description_access import DescriptionAccess
+from yt_playlist.providers.access_configuration import AccessConfiguration, resolve
+from yt_playlist.providers.description_access import DescriptionAccess
 from yt_playlist.integrations.deepseek import DeepSeekIAO, DescriptionUnavailable, ENDPOINT, RETRY_DELAYS, credential_id, description_response
 
 MODEL = 'deepseek-flash'
@@ -64,8 +64,8 @@ def _parameters():
             'max_tokens': MAX_TOKENS, 'response_format': {'type': 'json_object'}}
 
 
-def description_policy():
-    """Freeze the public generation contract, without album data or credentials."""
+def description_configuration():
+    """Return the public prompt and model configuration used to identify an attempt."""
     return {'kind': 'album-description', 'prompt_version': PROMPT_VERSION,
             'parameters': _parameters(), 'system_prompt': _SYSTEM,
             'public_fields': ['artist', 'title', 'year'], 'max_field_characters': 500,
@@ -115,10 +115,3 @@ def project_description(album, result, usage):
                 'album': album_fields(album)}
     except (KeyError, IndexError, TypeError, ValueError):
         raise DescriptionUnavailable('invalid_response') from None
-
-
-def describe(album, send):
-    """Compatibility composition; application callers sequence acquisition explicitly."""
-    check_cancellable_work()
-    document, usage = description_response(send(description_request(album)), MODEL)
-    return project_description(album, document, usage)

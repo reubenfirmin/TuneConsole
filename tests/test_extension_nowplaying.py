@@ -23,10 +23,17 @@ let playPauseClicks = 0;
 const video = { paused: true, currentTime: 12, duration: 200 };
 let thumbnail = "https://i.ytimg.com/vi/v1/hqdefault.jpg";
 let likeStatus = "";
+let ratingButtons = null;
 const probes = [], timeouts = new Map();
 let timerSerial = 0;
-const window = { addEventListener: (type, fn) => { listeners[type] = fn; },
-  postMessage: msg => probes.push(msg) };
+const playbackId = "0123456789abcdef0123456789abcdef";
+const window = { addEventListener: (type, fn) => {
+    listeners[type] = type === "message"
+      ? ev => fn({origin: "https://music.youtube.com", ...ev}) : fn;
+  },
+  postMessage: msg => probes.push(msg),
+  performance: {getEntriesByType: () => [{name: `https://music.youtube.com/watch?v=v1&tcPlayback=${playbackId}`}]},
+};
 const document = {
   addEventListener() {},
   querySelector(selector) {
@@ -36,8 +43,9 @@ const document = {
     if (selector === ".title.ytmusic-player-bar") return { textContent: "Exoskeleton (Official)" };
     if (selector === ".byline.ytmusic-player-bar") return { textContent: "GAUPA • Album" };
     if (selector === "img.image.ytmusic-player-bar") return { src: thumbnail };
-    if (selector === "ytmusic-player-bar ytmusic-like-button-renderer" && likeStatus) {
-      return {getAttribute: () => likeStatus, querySelector: () => null};
+    if (selector === "ytmusic-player-bar ytmusic-like-button-renderer") {
+      return {getAttribute: () => likeStatus, querySelector: selector => ratingButtons && ({
+        getAttribute: () => ratingButtons[selector.includes('dislike') ? 'dislike' : 'like']})};
     }
     if (selector.startsWith('ytmusic-player-bar a[href*="/browse/MPRE"]')) {
       return { href: "https://music.youtube.com/browse/MPRE_album" };
@@ -50,7 +58,7 @@ const context = {
   location: { href: "https://music.youtube.com/watch?v=v1&list=PL1" },
   chrome: { runtime: {
     onMessage: { addListener: fn => { listeners.runtime = fn; } },
-    sendMessage: msg => messages.push(msg),
+    sendMessage: msg => { messages.push(msg); return Promise.resolve(); },
   } },
   setInterval: fn => intervals.push(fn),
   setTimeout(fn) { const id = ++timerSerial; timeouts.set(id, fn); return id; },
@@ -124,7 +132,7 @@ context.location.href = "https://music.youtube.com/watch?v=v1&list=PL2";
 main(false, "PL2");
 assert.equal(messages.at(-1).type, "now-heartbeat");
 assert.equal(messages.at(-1).playlist, "PL2");
-// A different queue confirmed by the player does get one play for this upload.
+// A different queue confirmed by the player does get one play for this video.
 const verifiedQueue = (playlist, album) => listeners.message({source: window,
   data: {__tcSensorVersion: 4, __tcSensorRevision: 8, __tcNow: {
     title: "Exoskeleton", artist: "GAUPA", videoId: "v1", playlist, paused: false,
@@ -219,6 +227,15 @@ const beforeUnknownEvent = messages.length;
 listeners.message({source: window, data: {__tcSensorVersion: 4,
   __tcPlayer: {kind: "tick", videoId: "v6", brandKnown: false, brandId: ""}}});
 assert.equal(messages.length, beforeUnknownEvent);
+const unknownEnd = outputEnded => listeners.message({source: window, data: {__tcSensorVersion: 4,
+  __tcPlayer: {kind: "ended", videoId: "LK1yhCZmbB8", brandKnown: false, outputEnded}}});
+unknownEnd(false);
+assert.equal(messages.length, beforeUnknownEvent);
+unknownEnd(true);
+assert.equal(messages.length, beforeUnknownEvent + 1);
+assert.equal(messages.at(-1).kind, "mixed-ended");
+assert.equal(messages.at(-1).videoId, "LK1yhCZmbB8");
+assert.equal(messages.at(-1).playbackId, playbackId, "a changed route cannot relabel the departing document");
 accountReport(true, "brand-B");
 assert.equal(messages.at(-1).type, "now-heartbeat");
 const verifiedAccountPlay = brandId => listeners.message({source: window, data: {
@@ -242,7 +259,7 @@ video.muted = false;
 likeStatus = "LIKE";
 const snapshot = (videoId, playerBar, metadataVerified = true) => listeners.message({source: window,
   data: {__tcSensorVersion: 4, __tcSensorRevision: 8, __tcNow: {
-    title: "Next song", artist: metadataVerified ? "Artist" : "Uploader channel",
+    title: "Next song", artist: metadataVerified ? "Artist" : "Video channel",
     videoId, playerBar, metadataVerified,
     paused: false, brandKnown: true, brandId: "brand-A",
   }}});
@@ -260,6 +277,13 @@ thumbnail = "https://i.ytimg.com/vi/v7/hqdefault.jpg";
 likeStatus = "INDIFFERENT";
 snapshot("v7");
 assert.equal(messages.at(-1).likeStatus, "INDIFFERENT");
+likeStatus = '';
+snapshot('v7');
+assert.equal(messages.at(-1).likeStatus, '', 'unloaded buttons cannot establish not-liked playback');
+ratingButtons = {like: 'false', dislike: 'false'};
+snapshot('v7');
+assert.equal(messages.at(-1).likeStatus, 'INDIFFERENT');
+ratingButtons = null;
 assert(!messages.some(m => m.type === "play" && m.videoId === "v7" && m.likeStatus === "LIKE"));
 // MAIN can identify a bar backed by album art; use the rating captured with that ID rather than
 // re-reading the independently changing DOM after the message was posted.
@@ -270,11 +294,11 @@ assert.equal(messages.at(-1).albumBrowseId, "MPRE_v8");
 snapshot("v9", {videoId: "v8", likeStatus: "LIKE", albumBrowseId: "MPRE_v8"});
 assert.equal(messages.at(-1).likeStatus, "");
 assert.equal(messages.at(-1).albumBrowseId, "");
-// Native upload proof is independent of recording credits. The backend can use a known
-// catalog upload, while an unknown upload must be retried once its credits hydrate.
+// Native video proof is independent of recording credits. The backend can use a known
+// catalog video, while an unknown video must be retried once its credits hydrate.
 const nativeSnapshot = (metadataVerified, brandKnown = true, paused = false) =>
   listeners.message({source: window, data: {__tcSensorVersion: 4, __tcSensorRevision: 10,
-    __tcNow: {title: 'Native title', artist: 'Uploader', videoId: 'native-id',
+    __tcNow: {title: 'Native title', artist: 'Channel', videoId: 'native-id',
       videoVerified: true, metadataVerified, brandKnown, brandId: 'brand-A', paused,
       playerBar: {videoId: 'old-id', likeStatus: 'DISLIKE'}}}});
 nativeSnapshot(false, false);
@@ -291,6 +315,35 @@ assert.equal(messages.at(-1).type, 'now-heartbeat');
 nativeSnapshot(true);
 assert.equal(messages.at(-1).type, 'play');
 assert.equal(messages.at(-1).metadataVerified, true);
+const replaySnapshot = (paused, outputReady = true) => listeners.message({source: window, data: {
+  __tcSensorVersion: 4, __tcSensorRevision: 10, __tcNow: {
+    title: 'Replay song', artist: 'Artist', videoId: 'replay-id', playlist: 'PL_REPLAY',
+    videoVerified: true, metadataVerified: true, brandKnown: true, brandId: 'brand-A', paused, outputReady,
+  }}});
+replaySnapshot(false);
+assert.equal(messages.at(-1).type, 'play');
+const replayPlays = () => messages.filter(m => m.type === 'play' && m.videoId === 'replay-id');
+const initialReplays = replayPlays().length;
+const playerFrame = p => listeners.message({source: window,
+  data: {__tcSensorVersion: 4, __tcPlayer: {
+    videoId: 'replay-id', playlist: 'PL_REPLAY', brandKnown: true, brandId: 'brand-A', ...p,
+  }}});
+replaySnapshot(false);
+assert.equal(replayPlays().length, initialReplays, 'a continuous report is only presence');
+playerFrame({kind: 'ended', outputEnded: false});
+playerFrame({kind: 'native-playing', playingSource: 'media-event'});
+replaySnapshot(false);
+assert.equal(replayPlays().length, initialReplays, 'an unconfirmed end cannot open a replay');
+playerFrame({kind: 'ended', outputEnded: true});
+replaySnapshot(true);
+assert.equal(replayPlays().length, initialReplays, 'a stopped song is not another listen');
+playerFrame({kind: 'native-playing', playingSource: 'media-event'});
+replaySnapshot(false, false);
+assert.equal(replayPlays().length, initialReplays, 'a start without ready output remains presence');
+replaySnapshot(false);
+assert.equal(replayPlays().length, initialReplays + 1, 'a trusted same-song restart reaches the bridge');
+replaySnapshot(false);
+assert.equal(replayPlays().length, initialReplays + 1, 'later samples remain presence');
 // Health pings ask MAIN for an immediate sample. An incomplete reply still proves MAIN liveness;
 // a legacy sensor cannot satisfy the versioned handshake.
 let health;
@@ -384,9 +437,12 @@ const messages = [], handlers = new Map(), timers = new Map();
 let serial = 0, now = 30000, available = true, playlist = 'PL_playing';
 let data = {video_id: 'playing', title: 'Song', author: 'Artist'};
 let playerResponse = null;
+let playerState = 1;
 let queueState = null;
+let showingAd = false;
 let config = {LOGGED_IN: true, DELEGATED_SESSION_ID: 'brand-A'};
 let bar = null;
+let ratingAttribute = 'LIKE', ratingButtons = null;
 let nextControl = null;
 const windowHandlers = new Map();
 const video = {
@@ -396,6 +452,7 @@ const video = {
 };
 const player = {getVideoData: () => data, getPlaylistId: () => playlist,
   getCurrentTime: () => video.currentTime, getDuration: () => video.duration,
+  getPlayerState: () => playerState,
   getPlayerResponse: () => playerResponse};
 const window = {__tcNowPoller: true, postMessage: msg => messages.push(msg),
   addEventListener: (type, fn) => {
@@ -413,6 +470,7 @@ const context = {
   document: {querySelector(selector) {
     if (selector === 'video') return video;
     if (selector === '#movie_player' && available) return player;
+    if (selector === '#movie_player.ad-showing, #movie_player.ad-interrupting' && showingAd) return player;
     if (selector === 'ytmusic-player-queue') return {queue: {store: {store: {
       getState: () => ({queue: queueState})}}}};
     if (selector === 'ytmusic-player-bar .next-button') return nextControl;
@@ -422,7 +480,8 @@ const context = {
     if (selector === 'img.image.ytmusic-player-bar' && bar) return {src: bar.thumbnail};
     if (selector === 'ytmusic-player-bar ytmusic-like-button-renderer' && bar) {
       return {data: {target: {videoId: bar.ratingVideoId || bar.data.videoId}},
-        getAttribute: () => 'LIKE', querySelector: () => null};
+        getAttribute: () => ratingAttribute, querySelector: selector => ratingButtons && ({
+          getAttribute: () => ratingButtons[selector.includes('dislike') ? 'dislike' : 'like']})};
     }
     if (selector.startsWith('ytmusic-player-bar a[href*="/browse/MPRE"]') && bar) {
       return {href: 'https://music.youtube.com/browse/MPRE_album'};
@@ -436,7 +495,7 @@ const context = {
 const source = fs.readFileSync('extension/nowplaying_main.js', 'utf8');
 vm.runInNewContext(source, context);
 const checkWindowListeners = () =>
-  assert.deepEqual([...windowHandlers.keys()].sort(), ['click', 'message', 'playing']);
+  assert.deepEqual([...windowHandlers.keys()].sort(), ['click', 'message', 'playing', 'tc-player-next']);
 checkWindowListeners();
 const sensorRevision = window.__tcNowPoller.revision;
 const tick = () => [...timers.values()].forEach(fn => fn());
@@ -488,25 +547,123 @@ queueState.items[0].playlistPanelVideoWrapperRenderer.primaryRenderer
   .playlistPanelVideoRenderer.navigationEndpoint.watchEndpoint.playlistId = 'PL_other';
 tick();
 assert.equal(latest().queueItem, undefined, 'a stale queue cannot supply another playlist position');
+video.readyState = 4;
+tick();
+assert.equal(latest().outputReady, true, 'a stale queue must not reject identified, playing audio');
+assert.equal(latest().bindingConflict, false);
+queueState.items[0].playlistPanelVideoWrapperRenderer.counterpart = [];
+tick();
+assert.equal(latest().outputReady, true, 'a lagging selected song must not reject the actual player');
+assert.equal(latest().queueItem, undefined);
+video.readyState = 0;
+tick();
+assert.equal(latest().playbackFailure, undefined, 'buffering alone cannot prove a song unplayable');
+video.error = {code: 4};
+tick();
+assert.equal(latest().playbackFailure, 'media_unsupported');
+video.error = {code: 2};
+tick();
+assert.equal(latest().playbackFailure, undefined, 'a transient network failure cannot skip the song');
+video.error = null;
+video.readyState = 4;
+playerResponse = {videoDetails: {videoId: 'playing'}, playabilityStatus: {status: 'UNPLAYABLE'}};
+tick();
+assert.equal(latest().playbackFailure, 'youtube_unplayable');
+assert.equal(latest().outputReady, false);
+playerResponse.videoDetails.videoId = 'previous-song';
+tick();
+assert.equal(latest().playbackFailure, undefined, 'another song failure cannot skip this song');
+playerResponse = null;
 queueState = null;
 assert.equal(latest().duration, undefined, 'missing full-song metadata must leave length unknown');
 location.href = 'https://music.youtube.com/browse/VLPL_other';
 video.currentTime = 30;
+video.readyState = 4;
 now += 2000;
 tick();
 assert.equal(exits().length, 0, 'browsing must not synthesize a track exit');
 assert.equal(latest().videoId, 'playing');
 assert.equal(latest().playlist, 'PL_playing');
 assert.equal(latest().position, 30, 'each heartbeat samples the player clock');
+assert.equal(latest().outputReady, true);
+const nativeQueueStarts = () => messages.map(m => m.__tcPlayer).filter(p => p?.kind === 'native-playing');
+playlist = 'PL_metadata';
+tick();
+assert.equal(nativeQueueStarts().at(-1).newQueueStart, false,
+  'a new queue label in a continuous sample is not a new occurrence');
+playlist = 'PL_playing';
+tick();
+playlist = 'PL_new';
+video.currentTime = 0;
+windowHandlers.get('playing')({isTrusted: true, target: video});
+assert.equal(nativeQueueStarts().at(-1).newQueueStart, true,
+  'a trusted start after the same song clock resets identifies another queue occurrence');
+playlist = 'PL_playing';
+video.currentTime = 30;
+tick();
+showingAd = true;
+video.ended = true;
+tick();
+assert.equal(latest().outputReady, false);
+assert.equal(latest().ended, false);
+handlers.get('ended')({isTrusted: true});
+assert.equal(messages.at(-1).__tcPlayer.outputEnded, false);
+assert.equal(messages.at(-1).__tcPlayer.ended, false, 'an ad ending is not the song ending');
+showingAd = false;
+video.ended = false;
+tick();
+handlers.get('ended')({isTrusted: false});
+assert.equal(messages.at(-1).__tcPlayer.outputEnded, false);
 video.currentTime = 42;
 handlers.get('pause')();
 assert.equal(messages.at(-1).__tcPlayer.position, 42, 'events sample position between polls');
+// Music can finish one song without ending its underlying media stream.
+video.paused = true;
+video.currentTime = 199;
+playerState = 2;
+tick();
+assert.equal(latest().ended, false, 'a listener pause near the end is not completion');
+playerState = 0;
+tick();
+assert.equal(latest().ended, true, 'the native song end does not require video.ended');
+assert.equal(latest().outputReady, false);
+playerResponse = {videoDetails: {videoId: 'other-song'}};
+tick();
+assert.equal(latest().ended, false, 'conflicting song identity cannot complete this entry');
+playerResponse = null;
+handlers.get('pause')();
+assert.equal(messages.at(-1).__tcPlayer.ended, true, 'state events retain song completion');
+showingAd = true;
+tick();
+assert.equal(latest().ended, false, 'an advertisement player state cannot complete the song');
+showingAd = false;
+playerState = 1;
+video.paused = false;
+video.currentTime = 200;
+video.ended = true;
+tick();
+assert.equal(latest().outputReady, false);
+assert.equal(latest().ended, true);
 data = {video_id: 'next', title: 'Next', author: 'Artist'};
 playlist = 'PL_next';
 video.currentTime = 200;
-handlers.get('ended')();
+handlers.get('ended')({isTrusted: true});
 assert.equal(messages.at(-1).__tcPlayer.kind, 'ended');
 assert.equal(messages.at(-1).__tcPlayer.videoId, 'playing', 'ended belongs to the observed track');
+assert.equal(messages.at(-1).__tcPlayer.ended, true);
+assert.equal(messages.at(-1).__tcPlayer.outputEnded, true,
+  'sampling the ended element before its native event must not lose completion');
+const beforeReplay = messages.filter(m => m.__tcPlayer?.kind === 'native-playing').length;
+data = {video_id: 'playing', title: 'Song', author: 'Artist'};
+playlist = 'PL_playing';
+video.currentTime = 0;
+video.ended = false;
+windowHandlers.get('playing')({isTrusted: true, target: video});
+assert.equal(messages.filter(m => m.__tcPlayer?.kind === 'native-playing').length, beforeReplay + 1,
+  'a trusted completed end releases the same-song native-start guard');
+data = {video_id: 'next', title: 'Next', author: 'Artist'};
+playlist = 'PL_next';
+delete video.readyState;
 video.currentTime = 3;
 tick();
 assert.equal(exits().length, 1);
@@ -529,8 +686,8 @@ tick();
 assert.equal(latest().title, 'Next (Audio)');
 assert.equal(latest().artist, 'Recording artist', 'verified MediaSession preserves richer credits');
 // Official album art has no video ID. A matching MAIN-world player-bar identity authorizes its
-// artwork and artist credit even when the player reports an uploader and MediaSession is stale.
-data.author = 'Uploader channel';
+// artwork and artist credit even when the player reports a channel and MediaSession is stale.
+data.author = 'Video channel';
 navigator.mediaSession.metadata = {title: 'Old song', artist: 'Old artist',
   artwork: [{src: 'https://lh3.googleusercontent.com/old-album=w544'}]};
 bar = {data: {videoId: 'next'}, title: 'Next (Album)', artist: 'Recording artist',
@@ -542,10 +699,24 @@ assert.equal(latest().thumbnail, bar.thumbnail);
 assert.equal(latest().metadataVerified, true);
 assert.equal(latest().playerBar.likeStatus, 'LIKE');
 assert.equal(latest().playerBar.albumBrowseId, 'MPRE_album');
+ratingAttribute = '';
+tick();
+assert.equal(latest().playerBar.likeStatus, '', 'unloaded controls do not establish a neutral rating');
+ratingButtons = {like: 'false', dislike: 'false'};
+tick();
+assert.equal(latest().playerBar.likeStatus, 'INDIFFERENT');
+ratingButtons.like = 'true';
+tick();
+assert.equal(latest().playerBar.likeStatus, 'LIKE');
+ratingButtons = {like: 'false', dislike: 'true'};
+tick();
+assert.equal(latest().playerBar.likeStatus, 'DISLIKE');
+ratingAttribute = 'LIKE';
+ratingButtons = null;
 bar.data.videoId = 'playing'; // The bar itself has not caught up to the playing ID.
 tick();
 assert.equal(latest().title, 'Next');
-assert.equal(latest().artist, 'Uploader channel');
+assert.equal(latest().artist, 'Video channel');
 assert.equal(latest().thumbnail, '');
 assert.equal(latest().metadataVerified, false);
 bar.data.videoId = 'next';
@@ -560,7 +731,7 @@ assert.equal(latest().playerBar.likeStatus, '', 'a stale rating target must not 
 bar = null;
 data.author = 'Artist';
 // Official album artwork has no embedded video ID, but a matching player response
-// can provide it without authorizing stale MediaSession titles or uploader credits.
+// can provide it without authorizing stale MediaSession titles or channel credits.
 playerResponse = {videoDetails: {videoId: 'next', thumbnail: {thumbnails: [
   {url: 'https://yt3.googleusercontent.com/album=w120'},
   {url: 'https://yt3.googleusercontent.com/album=w544'},
@@ -570,7 +741,7 @@ assert.equal(latest().thumbnail, 'https://yt3.googleusercontent.com/album=w544')
 assert.equal(latest().title, 'Next');
 assert.equal(latest().artist, 'Artist');
 assert.equal(latest().metadataVerified, false, 'artwork alone must not validate recording credits');
-assert.equal(latest().videoVerified, true, 'native upload proof does not authorize uploader credits');
+assert.equal(latest().videoVerified, true, 'native video proof does not authorize channel credits');
 playerResponse.videoDetails.videoId = 'playing';
 tick();
 assert.equal(latest().thumbnail, '', 'a stale player response must not supply the previous artwork');
@@ -651,23 +822,23 @@ assert.equal(latest().duration, undefined);
 player.getCurrentTime = originalPosition;
 player.getDuration = originalDuration;
 now += 60000; // A background timer may have been throttled; an explicit probe samples immediately.
-windowHandlers.get('message')({source: window,
+windowHandlers.get('message')({source: window, origin: 'https://music.youtube.com',
   data: {__tcSensorProbe: {version: 4, id: 7}}});
 assert.equal(messages.at(-1).__tcSensorProbeId, 7);
 assert.equal(window.__tcNowPoller.lastSampleAt, now);
 vm.runInNewContext(source, context);
 assert.equal(timers.size, 1, 'reinjection must not add another interval');
-assert.equal(handlers.size, 4);
+assert.equal(handlers.size, 9);
 delete window.__tcNowPoller.revision; // An implementation upgrade keeps the wire protocol.
 vm.runInNewContext(source, context);
 assert.equal(timers.size, 1, 'the revised sensor replaces a healthy predecessor without duplicate timers');
-assert.equal(handlers.size, 4);
+assert.equal(handlers.size, 9);
 assert.equal(window.__tcNowPoller.revision, sensorRevision);
 window.__tcNowPoller.version = 1; // a future version replaces the existing sensor in place
 vm.runInNewContext(source, context);
 tick();
 assert.equal(timers.size, 1);
-assert.equal(handlers.size, 4);
+assert.equal(handlers.size, 9);
 const stoppedPlaying = windowHandlers.get('playing');
 window.__tcNowPoller.stop();
 assert.equal(timers.size, 0);
@@ -749,9 +920,10 @@ const context = {window, navigator:{}, URL, Date:{now:() => 30000},
 const source = fs.readFileSync('extension/nowplaying_main.js', 'utf8');
 const inject = () => vm.runInNewContext(source, context);
 const poll = () => [...timers.values()].forEach(fn => fn());
-const events = () => messages.filter(msg => msg.__tcPlayer).map(msg => msg.__tcPlayer);
+const events = () => messages.filter(msg => msg.__tcPlayer && msg.__tcPlayer.kind !== 'listening')
+  .map(msg => msg.__tcPlayer);
 inject();
-assert.equal(video.handlers.size, 4);
+assert.equal(video.handlers.size, 9);
 assert.equal(events().length, 0, 'binding a paused element must not manufacture a play');
 for (let i = 0; i < 200; i++) {
   const old = video, stale = [...old.handlers.values()];
@@ -760,7 +932,7 @@ for (let i = 0; i < 200; i++) {
   assert.equal(events().length, 0);
   poll();
   assert.equal(old.handlers.size, 0);
-  assert.equal(video.handlers.size, 4);
+  assert.equal(video.handlers.size, 9);
   stale.forEach(fn => fn());
   video = null;
   poll();
@@ -789,21 +961,21 @@ assert.equal(events().at(-1).videoId, 'second');
 assert.equal(events().at(-1).playlist, 'new-queue');
 poll(); // A normal heartbeat still works.
 assert.equal(events().at(-1).kind, 'tick');
-windowHandlers.get('message')({source:window, data:{__tcSensorProbe:{version:4,id:'repair'}}});
+windowHandlers.get('message')({source:window, origin:'https://music.youtube.com', data:{__tcSensorProbe:{version:4,id:'repair'}}});
 assert.equal(messages.at(-1).__tcSensorProbeId, 'repair');
 const timer = [...timers.values()][0];
 const firstController = window.__tcNowPoller;
 inject();
 assert.equal(firstController, window.__tcNowPoller);
 assert.equal(timers.size, 1);
-assert.equal(video.handlers.size, 4);
+assert.equal(video.handlers.size, 9);
 // Replacing a compatible older implementation releases its listeners too.
 const replacedCallbacks = [...video.handlers.values()];
 window.__tcNowPoller.revision--;
 inject();
 assert(firstController.stopped);
 assert.equal(timers.size, 1);
-assert.equal(video.handlers.size, 4);
+assert.equal(video.handlers.size, 9);
 const afterReplacement = events().length;
 replacedCallbacks.forEach(fn => fn()); timer();
 assert.equal(events().length, afterReplacement, 'queued callbacks from a stopped sensor are inert');
@@ -817,7 +989,88 @@ stoppedCallbacks.forEach(fn => fn()); stoppedTimer();
 assert.equal(events().length, afterReplacement);
 inject();
 assert.equal(timers.size, 1);
-assert.equal(video.handlers.size, 4);
+assert.equal(video.handlers.size, 9);
+window.__tcNowPoller.stop();
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_playback_ended_emits_from_dom_ended_and_background_player_state_zero_once():
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is required to exercise the extension main-world sensor')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const source = fs.readFileSync('extension/nowplaying_main.js', 'utf8');
+const messages = [], timers = new Map();
+let nextTimer = 1, playerState = 1, currentVideo = '7PQRWVqrST8', currentPlaylist = 'PLCnjxPSV_j8A';
+const handlers = new Map();
+const video = {
+  paused: false, ended: false, muted: false, volume: 1, currentTime: 40, duration: 200,
+  readyState: 4, seeking: false, error: null,
+  addEventListener(name, fn) { handlers.set(name, fn); },
+  removeEventListener(name) { handlers.delete(name); },
+};
+const player = {
+  getVideoData: () => ({video_id: currentVideo, title: 'Song', author: 'Artist'}),
+  getPlaylistId: () => currentPlaylist,
+  getPlayerState: () => playerState,
+  getCurrentTime: () => video.currentTime,
+  getDuration: () => video.duration,
+  getPlayerResponse: () => ({videoDetails: {videoId: currentVideo, lengthSeconds: '200'}}),
+};
+const doc = {
+  hidden: false,
+  title: 'Song - YouTube Music',
+  querySelector: sel => sel === '#movie_player' ? player : sel.includes('video') ? video : null,
+  addEventListener() {}, removeEventListener() {},
+};
+const window = {
+  location: {origin: 'https://music.youtube.com'},
+  ytcfg: {get: key => key === 'LOGGED_IN' ? true : ''},
+  postMessage: msg => messages.push(msg),
+  addEventListener() {}, removeEventListener() {},
+};
+const context = vm.createContext({
+  window, document: doc, location: window.location, navigator: {},
+  setInterval(fn) { const id = nextTimer++; timers.set(id, fn); return id; },
+  clearInterval(id) { timers.delete(id); },
+  Date, Math, Number, String, Array, Object,
+});
+vm.runInContext(source, context);
+const poll = () => { for (const fn of timers.values()) fn(); };
+const endedFrames = () => messages.map(m => m.__tcPlayer).filter(e => e?.kind === 'playback_ended');
+
+// 1) Active playback -> DOM ended emits playback_ended once; subsequent polls do not duplicate.
+poll();
+video.ended = true;
+video.paused = true;
+handlers.get('ended')({isTrusted: true, target: video});
+assert.equal(endedFrames().length, 1);
+assert.deepEqual(
+  {videoId: endedFrames()[0].videoId, playlist: endedFrames()[0].playlist, outputEnded: endedFrames()[0].outputEnded},
+  {videoId: '7PQRWVqrST8', playlist: 'PLCnjxPSV_j8A', outputEnded: true}
+);
+poll();
+assert.equal(endedFrames().length, 1, 'polling an already-ended song must not duplicate playback_ended');
+
+// 2) Next song ends in a HIDDEN background tab via playerState === 0 without DOM ended firing.
+currentVideo = 'NextSong123';
+video.ended = false;
+video.paused = false;
+playerState = 1;
+poll();
+doc.hidden = true;
+video.paused = true;
+playerState = 0;
+poll();
+assert.equal(endedFrames().length, 2, 'hidden background tab must still emit playback_ended on playerState === 0');
+assert.equal(endedFrames()[1].videoId, 'NextSong123');
+assert.equal(endedFrames()[1].playlist, 'PLCnjxPSV_j8A');
+poll();
+assert.equal(endedFrames().length, 2, 'state === 0 polling must emit playback_ended only once per song');
 window.__tcNowPoller.stop();
 """
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],

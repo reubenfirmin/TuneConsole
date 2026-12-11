@@ -4,16 +4,20 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 import requests
+from ytmusicapi import YTMusic
+from ytmusicapi.exceptions import YTMusicGatedError, YTMusicServerError
 
 from yt_playlist.core.activity import WorkClosing, cancellable_work
 from yt_playlist.core.bridge import BridgeError, BridgeReply
-from yt_playlist.core.bridge_session import BridgeSession
-from yt_playlist.core.identities import build_client
+from yt_playlist.integrations.youtube_music_session import BridgeSession
+from yt_playlist.integrations.identities import build_client
 from yt_playlist.integrations import youtube_music as yt
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError
 from yt_playlist.rec import onboarding
 
 BASE = 'https://music.youtube.com/youtubei/v1/'
@@ -37,6 +41,71 @@ class Browser:
 def access(browser):
     clock = [1000.0]
     return yt.YouTubeMusicIAO(browser, now_fn=lambda: clock[0], min_interval=0), clock
+
+
+def test_composition_credits_use_the_exact_video_browse_key():
+    calls = []
+    client = YouTubeMusicAccess(SimpleNamespace(
+        get_song_credits=lambda reference: calls.append(reference) or {'written_by': {'data': ['Writer']}}))
+    assert client.get_song_credits('exact-video')['written_by']['data'] == ['Writer']
+    assert calls == ['MPTCexact-video']
+
+
+@pytest.mark.parametrize('method,args', [
+    ('get_song', ('exact-video',)),
+    ('get_song_credits', ('exact-video',)),
+    ('get_artist', ('artist-id',)),
+    ('get_album', ('album-id',)),
+    ('get_playlist', ('playlist-id',)),
+    ('search', ('song artist',)),
+    ('create_playlist', ('Playlist', '')),
+    ('edit_playlist', ('playlist-id',)),
+    ('delete_playlist', ('playlist-id',)),
+    ('add_playlist_items', ('playlist-id', ['exact-video'])),
+    ('remove_playlist_items', ('playlist-id', [{'videoId': 'exact-video'}])),
+    ('rate_song', ('exact-video', 'LIKE')),
+    ('rate_playlist', ('playlist-id', 'LIKE')),
+    ('subscribe_artist', ('artist-id',)),
+    ('edit_song_library_status', (['feedback-token'],)),
+])
+@pytest.mark.parametrize('status', [401, 403, 404, 429, 503])
+def test_operations_preserve_actual_sdk_http_status_without_retrying(method, args, status):
+    response = SimpleNamespace(status_code=status, reason='Error',
+        text=json.dumps({'error': {'message': 'Provider error details'}}))
+    dispatches = []
+
+    def dispatch(*args, **options):
+        dispatches.append((args, options))
+        return response
+
+    sdk = SimpleNamespace(context={}, params='', headers={}, proxies=None, cookies=None,
+        _session=SimpleNamespace(post=dispatch))
+    client = YouTubeMusicAccess(SimpleNamespace(**{
+        method: lambda *_, **__: YTMusic._send_request(sdk, 'browse', {})}))
+    with pytest.raises(HTTPError) as caught:
+        getattr(client, method)(*args)
+    assert len(dispatches) == 1
+    assert caught.value.code == status
+    assert caught.value.__cause__ is None
+    assert 'Provider error details' not in str(caught.value)
+
+
+@pytest.mark.parametrize('error,expected', [
+    (YTMusicServerError('No content returned by the server.'), YouTubeMusicResponseError),
+    (YTMusicServerError('No content returned by the server.\nEnsure you have access to PRIVATE_ID'),
+     YouTubeMusicResponseError),
+    (YTMusicServerError('An unrelated message mentions HTTP 404'), YouTubeMusicError),
+    (YTMusicGatedError('Server returned HTTP 404: Requires interaction'), YouTubeMusicError),
+    (ValueError('Server returned HTTP 404: Invalid renderer'), YouTubeMusicResponseError)])
+def test_song_read_does_not_invent_http_status_for_other_failures(error, expected):
+    def failed(_):
+        raise error
+
+    client = YouTubeMusicAccess(SimpleNamespace(get_song_credits=failed))
+    with pytest.raises(expected) as caught:
+        client.get_song_credits('exact-video')
+    assert not isinstance(caught.value, HTTPError)
+    assert caught.value.__cause__ is None
 
 
 def test_fresh_clients_share_policy_and_keep_brand_context_and_credentials_in_browser():

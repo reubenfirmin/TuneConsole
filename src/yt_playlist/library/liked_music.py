@@ -9,6 +9,9 @@ class and get translated into the right rate_song + local-membership update.
 """
 import json
 
+from yt_playlist.util.matching import track_artist
+from yt_playlist.util.music_catalog import source_fields
+
 from yt_playlist.util.action_kinds import ADD_TRACKS, REMOVE_TRACK
 from yt_playlist.library import ratings
 
@@ -46,9 +49,9 @@ class LikedMusic:
         for t in items:
             # Seed the catalog row FIRST: set_song_liked (inside set_rating) looks the song up by
             # video_id, so a brand-new alternate version must exist in `tracks` before we can like it.
-            self.store.tracks.upsert_track(t["videoId"], t.get("title", ""), t.get("artist"),
-                                    t.get("album"), t.get("duration"), 1,
-                                    None, None, t.get("album_browse"), t.get("thumbnail"))
+            self.store.tracks.upsert_track(
+                t["videoId"], t.get("title", ""), t.get("artist") or track_artist(t),
+                **source_fields(t), thumbnail=t.get("thumbnail"))
             self.set_rating(pl.account_id, t["videoId"], True, client, now)
             titles.append(t.get("title", ""))
         self.store.actions.record_action(ADD_TRACKS,
@@ -62,7 +65,6 @@ class LikedMusic:
         pl = self._require_lm(playlist_id)
         self.set_rating(pl.account_id, video_id, False, client, now)
         count = len(self.store.playlists.get_playlist_track_ids(playlist_id))
-        self.store.playlists.set_playlist_track_count(playlist_id, count, now)
         self.store.actions.record_action(REMOVE_TRACK,
                                  json.dumps({"playlist": pl.title, "video_id": video_id, "unliked": True}),
                                  "{}", "executed", "{}", now)

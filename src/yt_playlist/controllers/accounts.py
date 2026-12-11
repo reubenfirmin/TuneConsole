@@ -2,6 +2,7 @@
 from threading import RLock
 
 from yt_playlist.core.config import account_flag, validate_accounts
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 def select_accounts(configs, existing, *, importing=False):
@@ -41,6 +42,7 @@ class Accounts:
     def auth_expirations(self):
         return self.repository.auth_expirations()
 
+    @finalizer
     def update_auth_expiration(self, *, account_id=None, label=None, clear_all=False):
         if self.paused():
             return None

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from yt_playlist.rec import artist_variety, journeys, mode_rules
+from yt_playlist.rec import artist_variety, journeys, mode_rules, stored_groups
 
 
 def song(key, artist_ids, *, year=2020):
@@ -33,6 +33,7 @@ def test_soft_caps_fill_a_scarce_pool_without_duplicating_recordings(available):
 
 def test_artist_labels_are_never_split_and_homonyms_with_ids_remain_distinct():
     assert artist_variety.members({'artist': 'Earth, Wind & Fire'}) == {'credit:earth, wind & fire'}
+    assert artist_variety.members({'artist': '  EARTH,  WIND & FIRE  '}) == {'credit:earth, wind & fire'}
     tracks = [{**song(i, [str(i)]), 'artist': 'Same name'} for i in range(12)]
     assert len(artist_variety.select(tracks, 1, 1, limit=12)) == 12
 
@@ -42,6 +43,39 @@ def test_second_credit_counts_even_when_primary_artists_differ():
     pool += [song(i, [str(i)]) for i in range(4, 20)]
     selected = artist_variety.select(pool, 2, 2, limit=12)
     assert sum('shared' in row['artist_ids'] for row in selected) == 2
+
+
+def test_group_mixtape_selection_uses_current_collaborator_credits_before_capping():
+    rows = [dict(key=f'k{i}', recording_id=i + 1, artist=f'Artist {i}',
+                 album=f'Album {i}', serving_context={}) for i in range(5)]
+    identities = {row['key']: ['shared'] if i < 2 else [f'other-{i}']
+                  for i, row in enumerate(rows)}
+    for row in rows:
+        row['artist_ids'] = identities[row['key']]
+
+    def credited_rows(candidates):
+        return ({**row, 'artist_ids': identities[row['key']]} for row in candidates)
+
+    selected = stored_groups.Selection.__new__(stored_groups.Selection)
+    selected.reader = SimpleNamespace(
+        artists=SimpleNamespace(credited_rows=credited_rows),
+        recommendations=SimpleNamespace(complete_candidates=lambda *args, **kwargs: (None, None),
+                                        explain_candidates=lambda *args: None))
+    selected.preset = False
+    selected.generation = 1
+    selected.lane_tracks = lambda ranks, lane: rows
+    selected.eligible = lambda page, *args, **kwargs: list(page)
+    selected.source = lambda lane: lane
+    selected.sources = lambda lanes: lanes
+
+    groups = selected.lane_groups({}, {row['recording_id']: ['g'] for row in rows},
+                                  'wheelhouse', 0, (), (), set(), {}, eligibility=(set(), {}))
+    assert [row['artist_ids'] for row in groups['g']] == [identities[row['key']] for row in rows]
+    grouped = artist_variety.select(groups['g'], 1, 5, limit=3)
+    assert sum('shared' in row['artist_ids'] for row in grouped) == 1
+
+    fallback = selected.tracks('g', 'wheelhouse', 0, (), (), set(), 1, 5, {})
+    assert sum('shared' in row['artist_ids'] for row in fallback[:3]) == 1
 
 
 @pytest.mark.parametrize('journey', journeys.JOURNEYS)

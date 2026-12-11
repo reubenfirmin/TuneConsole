@@ -17,7 +17,8 @@ policy = importlib.import_module("release_policy")
 def metadata():
     return {"schema": 1, "tag": "v1.2.3", "version": "1.2.3", "revision": "a" * 40,
             "source_run": "123", "repository": "owner/repo",
-            "sha256": dict.fromkeys(provenance.release_payload_names("1.2.3") | provenance.REPOSITORY_ARCHIVES,
+            "sha256": dict.fromkeys(provenance.release_payload_names("1.2.3") | provenance.REPOSITORY_ARCHIVES
+                                    | provenance.NOTARIZATION_RECEIPTS,
                                     "b" * 64),
             "architectures": {"macos": ["arm64", "x86_64"], "flatpak": ["aarch64", "x86_64"],
                               "container": ["amd64", "arm64"]}}
@@ -33,15 +34,22 @@ def test_different_revision_version_run_or_repository_cannot_reuse_candidates(fi
         provenance.check_identity(data, "v1.2.3", "a" * 40, "123", "owner/repo")
 
 
-@pytest.mark.parametrize("name", ["TuneConsole.flatpak", "TuneConsole-macos-x86_64.dmg"])
+@pytest.mark.parametrize("name", ["TuneConsole.flatpak", "TuneConsole-macos-x86_64.dmg",
+                                  "macos-notarization-arm64.json"])
 def test_tampered_payload_cannot_pass_handoff(tmp_path, name):
     data = metadata()
     names = provenance.release_payload_names(data["version"]) | provenance.REPOSITORY_ARCHIVES
     data["sha256"] = {}
-    for name in names:
-        payload = tmp_path / name
+    for payload_name in names:
+        payload = tmp_path / payload_name
         payload.write_bytes(b"recorded build bytes")
-        data["sha256"][name] = provenance.digest(payload)
+        data["sha256"][payload_name] = provenance.digest(payload)
+    for arch in ("arm64", "x86_64"):
+        receipt = tmp_path / f"macos-notarization-{arch}.json"
+        receipt.write_text(json.dumps({"architecture": arch, "team_id": "ABCDEF1234", "status": "Accepted",
+                                       "submission_id": "35e5054f-8e74-4a64-8533-6069198f4034",
+                                       "sha256": data["sha256"][f"TuneConsole-macos-{arch}.dmg"]}))
+        data["sha256"][receipt.name] = provenance.digest(receipt)
     (tmp_path / "release-provenance.json").write_text(json.dumps(data))
     assert provenance.verify(tmp_path, "v1.2.3", "a" * 40, "123", "owner/repo") == data
     (tmp_path / name).write_bytes(b"modified build bytes")
@@ -49,7 +57,8 @@ def test_tampered_payload_cannot_pass_handoff(tmp_path, name):
         provenance.verify(tmp_path, "v1.2.3", "a" * 40, "123", "owner/repo")
     del data["sha256"][name]
     (tmp_path / "release-provenance.json").write_text(json.dumps(data))
-    with pytest.raises(ValueError, match=f"missing payload hashes: {name}"):
+    missing = "missing macOS notarization receipts" if name in provenance.NOTARIZATION_RECEIPTS else f"missing payload hashes: {name}"
+    with pytest.raises(ValueError, match=missing):
         provenance.verify(tmp_path, "v1.2.3", "a" * 40, "123", "owner/repo")
 
 
@@ -64,39 +73,37 @@ def test_next_patch_ignores_prereleases_and_uses_numeric_version_order():
     assert policy.next_patch(["v1.2.2", "v1.2.10", "v2.0.0rc1", "old-tag"]) == "v1.2.11"
 
 
-@pytest.mark.parametrize("changed", [None, "tree", "head", "owner"])
-def test_tag_discovers_the_maintainer_pr_candidate_only_for_the_same_merge_tree(tmp_path, changed):
-    revision, preview, head, tree = (letter * 40 for letter in "abcd")
+@pytest.mark.parametrize("changed", [None, "branch", "pr_workflow", "unnotarized"])
+def test_tag_discovers_only_main_prepare_release_candidates(tmp_path, changed):
+    revision = "a" * 40
 
     class Release:
         repository = "owner/repo"
 
         def api(self, path):
-            if "/commits/" in path and "/pulls?" in path:
-                return [{"merged_at": "time", "merge_commit_sha": revision,
-                         "user": {"login": "another" if changed == "owner" else "owner"},
-                         "head": {"sha": head, "repo": {"full_name": self.repository}},
-                         "base": {"ref": "main", "repo": {"full_name": self.repository}}}]
-            if "/workflows/ci.yml/runs?" in path:
-                assert f"head_sha={head}" in path
-                return {"workflow_runs": [{"id": 123}]}
             if "/workflows/prepare-release.yml/runs?" in path:
-                return {"workflow_runs": []}
+                assert "branch=main" in path and "event=workflow_dispatch" in path
+                assert f"head_sha={revision}" in path
+                return {"workflow_runs": [{"id": 123}]}
             if "/artifacts?" in path:
                 return {"artifacts": [{"name": name, "id": n + 1, "expired": False, "size_in_bytes": 1}
                                       for n, name in enumerate(candidates.EXPECTED)]}
-            if path.endswith(f"/git/commits/{preview}"):
-                return {"tree": {"sha": "e" * 40 if changed == "tree" else tree},
-                        "parents": [{"sha": "f" * 40 if changed == "head" else head}]}
-            if path.endswith(f"/git/commits/{revision}"):
-                return {"tree": {"sha": tree}}
             assert path == "repos/owner/repo/actions/runs/123"
-            return {"path": candidates.PR_WORKFLOW, "head_sha": head, "event": "pull_request",
-                    "head_repository": {"full_name": self.repository}, "status": "completed"}
+            return {
+                "path": ".github/workflows/ci.yml" if changed == "pr_workflow" else candidates.BUILD_WORKFLOW,
+                "head_sha": revision,
+                "event": "pull_request" if changed == "pr_workflow" else "workflow_dispatch",
+                "head_branch": "worker_refactor" if changed == "branch" else "main",
+                "status": "completed",
+            }
 
         def run(self, *args):
             directory = Path(args[args.index("--dir") + 1])
-            (directory / "release-provenance.json").write_text(json.dumps(dict(metadata(), revision=preview, tree=tree)))
+            data = dict(metadata(), revision=revision)
+            if changed == "unnotarized":
+                for name in provenance.NOTARIZATION_RECEIPTS:
+                    data["sha256"].pop(name)
+            (directory / "release-provenance.json").write_text(json.dumps(data))
 
     status = tmp_path / "status.json"
     if changed:
@@ -104,7 +111,7 @@ def test_tag_discovers_the_maintainer_pr_candidate_only_for_the_same_merge_tree(
             candidates.discover(Release(), revision, "v1.2.3", status_file=status)
     else:
         assert candidates.discover(Release(), revision, "v1.2.3", status_file=status) == ("123", "1,2,3,4,5,6,7,8,9")
-        assert json.loads(status.read_text())["build_revision"] == preview
+        assert json.loads(status.read_text())["build_revision"] == revision
 
 
 @pytest.mark.parametrize("alias_first", [False, True])
@@ -130,7 +137,6 @@ def test_registry_receipt_uses_the_pushed_manifest_independent_of_local_alias_or
     monkeypatch.setattr(receipt, "inspect", inspect)
     expected = {"arch": "amd64", "version": "1.2.3", "digest": remote}
     assert receipt.capture(image, "candidate", "amd64", "1.2.3", revision) == expected
-    assert receipt.repair(image, dict(expected, digest=f"repo@{digest}"), "amd64", "1.2.3", revision) == expected
     with pytest.raises(ValueError, match="does not match"):
         receipt.capture(image, "candidate", "arm64", "1.2.3", revision)
     registry[f"{image}:candidate"] = "missing"
@@ -138,9 +144,9 @@ def test_registry_receipt_uses_the_pushed_manifest_independent_of_local_alias_or
         receipt.capture(image, "candidate", "amd64", "1.2.3", revision)
 
 
-@pytest.mark.parametrize("event,branch,head", [("push", "v1.2.3", "a" * 40),
-                                             ("workflow_dispatch", "main", "b" * 40)])
-def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_path, event, branch, head):
+@pytest.mark.parametrize("workflow_path", [".github/workflows/prepare-release.yml",
+                                           ".github/workflows/release.yml"])
+def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_path, workflow_path):
     class Release:
         repository = "owner/repo"
 
@@ -149,8 +155,8 @@ def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_pa
                 return {"artifacts": [{"name": name, "id": n + 1, "expired": False, "size_in_bytes": 1}
                                       for n, name in enumerate(candidates.EXPECTED)]}
             assert path == "repos/owner/repo/actions/runs/123"
-            return {"path": ".github/workflows/release.yml", "head_sha": head, "event": event,
-                    "head_branch": branch, "status": "completed", "conclusion": "failure"}
+            return {"path": workflow_path, "head_sha": "b" * 40, "event": "workflow_dispatch",
+                    "head_branch": "main", "status": "completed", "conclusion": "success"}
 
         def run(self, *args):
             directory = Path(args[args.index("--dir") + 1])
@@ -158,8 +164,7 @@ def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_pa
 
     assert candidates.inspect(Release(), "123", "a" * 40, "v1.2.3", status_file=tmp_path / "status.json") == "1,2,3,4,5,6,7,8,9"
     with pytest.raises(ValueError, match="exact (tag|version)"):
-        candidates.inspect(Release(), "123", "b" * 40 if event == "workflow_dispatch" else "a" * 40,
-                           "v1.2.3" if event == "workflow_dispatch" else "v1.2.4", status_file=tmp_path / "status.json")
+        candidates.inspect(Release(), "123", "b" * 40, "v1.2.3", status_file=tmp_path / "status.json")
 
 
 def jobs(completed="2026-10-23T12:11:00Z", conclusion="success"):

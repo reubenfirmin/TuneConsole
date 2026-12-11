@@ -2,7 +2,11 @@
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from typing import Literal
-
+from uuid import UUID, uuid4
+from yt_playlist.core.music_api_contract import PlayMusic
+from yt_playlist.composition.search_composition import library_search
+from yt_playlist.rec import search_choices
+from yt_playlist.web.routes.music_api import play_music
 
 class SongSave(BaseModel):
     video_id: str = Field(min_length=3, max_length=150)
@@ -10,6 +14,13 @@ class SongSave(BaseModel):
     onboarding: bool = False
     check: bool = False
     saved: bool = True
+    action_id: UUID | None = None
+
+
+class SongPlay(BaseModel):
+    video_id: str = Field(min_length=3, max_length=150)
+    query: str = Field(min_length=2, max_length=80)
+    action_id: UUID
 
 
 class EntitySave(BaseModel):
@@ -24,8 +35,8 @@ def build(ctx) -> APIRouter:
     catalog = ctx.music_search()
 
     @router.get("/search/omni")
-    def omni(request: Request, q: str = ""):
-        result = store.search.omni_search(q)
+    def omni(request: Request, q: str = '', song_source: Literal['all', 'local', 'youtube'] = 'all'):
+        result = library_search(ctx, q)
         return templates.TemplateResponse(request, "_partials/omni_results.html", result)
 
     @router.get('/search/catalog')
@@ -39,13 +50,39 @@ def build(ctx) -> APIRouter:
     @router.post('/search/songs/save')
     def save(selection: SongSave):
         try:
-            return catalog.save(selection.video_id, selection.query,
-                                onboarding=selection.onboarding, check=selection.check, saved=selection.saved)
+            result = catalog.save(selection.video_id, selection.query,
+                                onboarding=selection.onboarding, check=selection.check, saved=selection.saved,
+                                choice_id=str(selection.action_id or uuid4()))
+            choice_id = result.pop('choice_id', None)
+            if result.get('library_saved') is True and result.get('state') == 'saved' and choice_id:
+                recording = store.tracks.recording_for_source(selection.video_id)
+                if recording is not None:
+                    search_choices.choose(store, recording, choice_id, ctx.now_fn())
+            return result
         except ValueError as exc:
             raise HTTPException(422) from exc
         except Exception as exc:
             ctx.logger.warning('Song save response unavailable', exc_info=True)
             raise HTTPException(503) from exc
+
+    @router.post('/search/songs/play')
+    async def play(selection: SongPlay):
+        intent = ctx.bridge.begin_playback_intent()
+        def resolve():
+            item = next((item for item in catalog.search(selection.query)
+                         if item['video_id'] == selection.video_id), None)
+            if item is None:
+                raise ValueError('Song is no longer in these search results')
+            store.tracks.observe_track(item['video_id'], item['title'], item['artist'], now=ctx.now_fn(),
+                year=item.get('year'), year_source='search.year', album_browse_id=item.get('album_browse_id'))
+            return store.tracks.recording_for_source(item['video_id'])
+
+        try:
+            recording = await ctx.work.to_thread(resolve)
+            return await play_music(ctx, PlayMusic(kind='track', id=recording,
+                origin='search', action_id=str(selection.action_id)), intent=intent)
+        except ValueError as exc:
+            raise HTTPException(422) from exc
 
     @router.get('/search/catalog/sections')
     def sections(q: str = ''):

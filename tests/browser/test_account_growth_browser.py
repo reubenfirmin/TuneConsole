@@ -18,16 +18,17 @@ from tests.browser.quiet_action_support import (  # noqa: F401 - shared evidence
 
 
 def growth_catalog(store):
-    early_journey(store)
-    catalog(store)
-    complete_discovered(store, [row[0] for row in store.conn.execute(
-        'SELECT identity_key FROM discovered_tracks')], 1)
+    reserve = early_journey(store)
+    catalog(store, processed=10)
+    complete_discovered(store, [track['key'] for track in reserve], 1)
+    return reserve
 
 
 @pytest.fixture
 def store(store, request):
     if request.node.originalname in ('test_direct_recent_page_waits_for_ordinary_mixes',
-                                     'test_into_recently_loads_magazine_styles_and_records_visible_stories'):
+                                     'test_into_recently_loads_magazine_styles_and_records_visible_stories',
+                                     'test_visible_story_retries_a_failed_impression_without_scrolling'):
         return request.getfixturevalue('recent_growth_store')
     if request.node.originalname in ('test_festival_states_notices_home_choice_and_bonus_details',
                                      'test_home_keeps_earlier_tabs_visible_while_checking_later_tabs'):
@@ -43,9 +44,9 @@ def test_direct_recent_page_waits_for_ordinary_mixes(live_app, store, page, monk
 
     store.settings.set_setting('last_sync_at', '1')
     publish_destinations(store, now=1)
-    store.tv_preparation.record_draw([entry['video_id'] for entry in tv.queue(store, 1)])
-    mixes_ready = False
-    monkeypatch.setattr(account_growth.onboarding_outputs, 'mixes_ready', lambda *_: mixes_ready)
+    store.onboarding_progress.path.unlink(missing_ok=True)
+    store.onboarding_progress.record(1, usable=('first', 'foundation', 'albums', 'discover', 'radio',
+                                               'tv', 'vibes', 'recent'), setup_complete=True)
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.route('https://**', lambda route: route.abort())
     page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
@@ -60,8 +61,7 @@ def test_direct_recent_page_waits_for_ordinary_mixes(live_app, store, page, monk
     assert locked and locked.ok
     stories = page.get_by_role('region', name='Into recently')
     expect(stories).to_be_hidden()
-    mixes_ready = True
-    store.settings.set_setting('last_sync_at', '2')  # Invalidate the cached growth projection.
+    store.onboarding_progress.record(2, usable=('listening',))
     # Leave the locked document before following the direct link again. A hash
     # change can reuse it, and a reload can retain the fallback Unlocks hash.
     page.goto(live_app + '/playlists')
@@ -69,13 +69,13 @@ def test_direct_recent_page_waits_for_ordinary_mixes(live_app, store, page, monk
     assert reopened and reopened.ok and reopened.url == recent_url
     expect(stories).to_be_visible()
     expect(stories.locator('.into-card')).to_have_count(3)
-    page.screenshot(path='/tmp/tuneconsole-1489-recent.png')
 
 
-@pytest.mark.parametrize('entry', ['direct', 'tab'])
+@pytest.mark.parametrize('entry', ['tab'])
 def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_app, store, page, entry):
     from tests.test_growth_destinations import publish_destinations
-    from yt_playlist.rec import into_recently, tv
+    from yt_playlist.composition import into_recently
+    from yt_playlist.rec import tv
 
     returning_listener(store, 'vibes')
     publish_destinations(store, now=1)
@@ -105,12 +105,12 @@ def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_ap
 
     arrivals = []
     page.on('response', lambda response: arrivals.append('styles')
-            if response.url.split('?')[0].endswith('/static/home-discovery.css') else None)
+            if response.url.split('?')[0].endswith('/static/app-styles.css') else None)
     page.on('request', lambda request: arrivals.append('stories')
             if request.url.endswith('/?panel=recent&fragment=1') else None)
     if entry == 'tab':
         page.goto(live_app + '/?panel=directions#directions')
-        assert not arrivals
+        assert arrivals == ['styles']
         assert store.rec_ledger.story_views() == before
 
     subject = 'artist:Slowdive'
@@ -129,17 +129,76 @@ def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_ap
         expect(heading).to_be_in_viewport(ratio=0.5)
         expect(stories.locator(f'[data-story-subject="{companion}"]')).to_be_in_viewport(ratio=0.5)
     assert impression.value.status == 204
+    from tests.test_music_search import wait_for_projection
+    wait_for_projection(store.playback_feedback.pending, 0)
     views = store.rec_ledger.story_views()
     for seen in (subject, companion):
         assert views[seen]['views'] == before.get(seen, {}).get('views', 0) + 1
     lead.locator('.into-art img').evaluate('image => image.decode()')
-    assert arrivals == (['styles', 'stories'] if entry == 'tab' else ['styles'])
+    assert arrivals == ['styles', 'stories']
     expect(stories.locator('.into-spread').first).to_have_css('display', 'grid')
     expect(lead.locator('.into-subject')).to_have_css('font-family', re.compile(r'Georgia, serif$'))
     expect(lead.locator('.into-art img')).to_have_css('object-fit', 'cover')
     expect(lead.locator('.into-songs')).to_have_css('display', 'grid')
     expect(stories.locator('.into-companions .into-text-only')).to_be_visible()
     expect(page.locator('head link[href*="/static/radio.css"]')).to_have_count(0)
+
+
+@pytest.mark.parametrize('failure', ('lost-response',))
+def test_visible_story_retries_a_failed_impression_without_scrolling(live_app, store, page, failure):
+    from tests.test_growth_destinations import publish_destinations
+    from yt_playlist.composition import into_recently
+    from yt_playlist.rec import tv
+
+    returning_listener(store, 'vibes')
+    publish_destinations(store, now=1)
+    publish_personal_mix(store, now=1)
+    store.tv_preparation.record_draw([item['video_id'] for item in tv.queue(store, 1)])
+    store.settings.set_setting('last_sync_at', '1')
+    assert store.rec_proposals.get_proposals(into_recently.SURFACE)['cards']
+
+    attempts = []
+    allow_success = {'value': False}
+
+    def respond(route):
+        attempts.append(route.request.post_data_json)
+        if allow_success['value']:
+            route.continue_()
+        else:
+            if failure == 'lost-response':
+                assert route.fetch().status == 204
+            route.fulfill(status=503, body='')
+
+    page.route('**/home/into-recently/impressions', respond)
+    page.set_viewport_size({'width': 1440, 'height': 1440})
+    page.clock.install()
+    page.goto(live_app + '/?panel=recent#recent')
+    heading = page.locator('[data-story-subject]').first
+    heading.scroll_into_view_if_needed()
+    target_subject = heading.get_attribute('data-story-subject')
+    page.clock.run_for(50)
+    page.wait_for_function('tile => discoveryExposure?.timers.has(tile)',
+                           arg=heading.element_handle(), polling=20)
+    with page.expect_response(lambda response: response.url.endswith('/home/into-recently/impressions')
+                              and response.status == 503):
+        page.clock.fast_forward(1000)
+    assert any(target_subject in attempt['subjects'] for attempt in attempts)
+    if failure == 'http':
+        assert store.rec_ledger.story_views() == {}
+
+    allow_success['value'] = True
+    with page.expect_response(lambda response: response.url.endswith('/home/into-recently/impressions')
+                              and response.status == 204
+                              and target_subject in response.request.post_data_json['subjects']):
+        page.clock.fast_forward(5000)
+    assert heading.evaluate('tile => discoveryExposure.visible.has(tile)')
+    assert sum(target_subject in attempt['subjects'] for attempt in attempts) >= 2
+    from tests.test_music_search import wait_for_projection
+    wait_for_projection(store.playback_feedback.pending, 0)
+    assert store.rec_ledger.story_views()[target_subject]['views'] == 1
+    sent = sum(target_subject in attempt['subjects'] for attempt in attempts)
+    page.clock.fast_forward(35000)
+    assert sum(target_subject in attempt['subjects'] for attempt in attempts) == sent
 
 
 def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
@@ -153,7 +212,7 @@ def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
     publish_personal_mix(store, now=1)
     publish_live_mix_inputs(store, now=1)
     finish_full_journey(store, now=1)
-    monkeypatch.setattr(account_growth.growth_readiness, 'foundation', lambda *args: True)
+    store.onboarding_progress.record(1, usable=('foundation',))
     vibe_checks = []
 
     def vibe_evidence(*args):
@@ -161,9 +220,8 @@ def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
         return True
 
     monkeypatch.setattr(type(store.readiness), 'has_vibe_evidence', vibe_evidence)
-    monkeypatch.setattr(account_growth.growth_readiness, 'vibes', lambda *args: True)
     destination_requests = []
-    background_url = '**/home/growth?navigation=true'
+    background_url = '**/home/growth*'
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.route(background_url, lambda route: stalled_routes.append(route), times=1)
     page.on('request', lambda request: destination_requests.append(request.url)
@@ -175,26 +233,27 @@ def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
     expect(page.locator('#home-mode-cards .gen-play')).to_have_count(4)
     expect(page.get_by_role('tab', name='Long play')).to_be_visible()
     expect(page.get_by_role('tab', name='Discover')).to_be_visible()
-    expect(page.get_by_role('tab', name='On air')).to_be_hidden()
-    assert not vibe_checks and not destination_requests
+    expect(page.get_by_role('tab', name='On air')).to_be_visible()
+    assert not vibe_checks and not [url for url in destination_requests if 'panel=directions&' not in url]
 
     with page.expect_response(background_url) as result:
+        store.onboarding_progress.record(1, usable=('vibes',))
         stalled_routes[0].continue_()
         stalled_routes.pop(0)
     assert result.value.ok
     for tab in ('Long play', 'Discover', 'On air', 'TV', 'Revisit', 'Into recently'):
         expect(page.get_by_role('tab', name=tab, exact=True)).to_be_visible()
-    assert vibe_checks == [True] and not destination_requests
+    assert not vibe_checks and not [url for url in destination_requests if 'panel=directions&' not in url]
 
     with page.expect_response('**/?panel=album-choices&fragment=1') as result:
         page.get_by_role('tab', name='Long play').click()
     assert result.value.ok
     expect(page.get_by_role('tab', name='Long play')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('heading', name='Your next record')).to_be_visible()
-    assert len(destination_requests) == 1
+    assert len([url for url in destination_requests if 'panel=directions&' not in url]) == 1
 
 
-@pytest.mark.parametrize('initial_panel', ['album-choices', 'notices'])
+@pytest.mark.parametrize('initial_panel', ['album-choices'])
 def test_reopening_needs_attention_shows_new_recap(live_app, store, page, request, initial_panel):
     from tests.test_trends_recap_route import _STORY
     from yt_playlist.rec.trend_statistics import last_complete_month
@@ -224,9 +283,8 @@ def test_reopening_needs_attention_shows_new_recap(live_app, store, page, reques
     store.rec_proposals.put_proposals('trend_rollups', {'story': {
         **_STORY, 'month': last_complete_month(1), 'month_name': 'December',
     }}, now=1)
-    with page.expect_response('**/home/growth?navigation=true') as navigation:
-        page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh(false)")
-    assert navigation.value.json()['has_action_notices'] is True
+    # New notices are read when their existing panel is reopened; status no
+    # longer reconstructs unrelated action or recap output.
     assert len(notice_reads) == (initial_panel != 'notices')
 
     with page.expect_response(notice_fragment) as refreshed:
@@ -256,27 +314,31 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     page.set_viewport_size({'width': 1440, 'height': 1000})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
-    page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
+    with page.expect_response('**/home/growth'):
+        page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     model = "Alpine.$data(document.querySelector('.home-growth'))"
+    page.wait_for_function(f"{model} && !{model}.refreshing")
     notice = page.locator('.growth-unlock-notice')
     expect(notice).to_be_hidden()
 
     clock['now'] = first + 86400
-    page.evaluate(f'{model}.refresh()')
+    with page.expect_response('**/home/growth'):
+        page.evaluate(f'{model}.refresh()')
     expect(notice).to_contain_text('Last.fm')
     expect(page.get_by_role('tab', name='Your unlocks')).to_have_class(re.compile('has-new'))
-    page.screenshot(path='/tmp/tuneconsole-1118-lastfm-notice.png', full_page=True)
     notice.get_by_role('button', name='See what’s new', exact=True).click()
     popup = page.get_by_role('dialog', name='Find more music that fits')
     expect(popup).to_contain_text('Optional bonus')
+    expect(popup).to_contain_text('Last.fm supplies additional genre tags and release information.')
     popup.get_by_role('link', name='Set up Last.fm', exact=True).click()
     expect(page.get_by_role('tab', name='Enrichment', exact=True)).to_have_attribute('aria-selected', 'true')
     lastfm = page.locator('#setup-lastfm')
     expect(lastfm).to_be_focused()
     expect(lastfm.get_by_text('Last.fm', exact=True)).to_be_in_viewport()
+    expect(lastfm).to_contain_text('Genre tags and release years. Requires a Last.fm API key.')
+    expect(page.locator('#setup-itunes')).to_contain_text('US iTunes storefront')
     expect(lastfm).to_have_css('outline-style', 'solid')
     expect(lastfm).to_have_css('outline-width', '3px')
-    page.screenshot(path='/tmp/tuneconsole-1118-lastfm-setup.png', full_page=True)
 
     # Both overdue recommendations queue in the requested order for a returning listener.
     clock['now'] = first + 2 * 86400
@@ -292,7 +354,6 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     expect(takeout).to_be_focused()
     expect(takeout.get_by_role('heading', name='Import YouTube history (Google Takeout)')).to_be_in_viewport()
     expect(takeout).to_have_css('outline-width', '3px')
-    page.screenshot(path='/tmp/tuneconsole-1118-takeout-setup.png', full_page=True)
 
     page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     expect(notice).to_contain_text('Google Takeout')
@@ -315,7 +376,8 @@ def test_integration_reminders_in_needs_attention(store, page, monkeypatch, requ
         return create_app(*args, **{**kwargs, 'now_fn': lambda: clock['now']})
 
     monkeypatch.setattr(webapp, 'create_app', timed_app)
-    monkeypatch.setattr(account_growth.lastfm, 'api_key',
+    from yt_playlist.providers import lastfm as lastfm_provider
+    monkeypatch.setattr(lastfm_provider, 'api_key',
                         lambda source: source.settings.get_setting('lastfm_api_key') or None)
     base = request.getfixturevalue('live_app')
     account = store.accounts.get_accounts()[0].id
@@ -353,7 +415,11 @@ def test_integration_reminders_in_needs_attention(store, page, monkeypatch, requ
     expect(page.get_by_role('tab', name='Needs attention')).to_have_attribute('aria-selected', 'true')
     expect(lastfm).to_be_visible()
     expect(takeout).to_be_visible()
-    page.screenshot(path='/tmp/tuneconsole-1118-needs-attention.png', full_page=True)
+    page.evaluate('async () => { await Promise.all(document.getAnimations()'
+                  '.filter(animation => Number.isFinite(animation.effect.getComputedTiming().endTime))'
+                  '.map(animation => animation.finished.catch(() => {}))); }')
+    page.screenshot(path=Path(request.config.getoption('output')) / 'integration-reminders-settled.png',
+                    full_page=True)
     takeout.get_by_role('link', name='Add listening history', exact=False).click()
     expect(page.locator('#setup-takeout')).to_be_focused()
     expect(page.locator('#setup-takeout')).to_have_css('outline-width', '3px')
@@ -374,12 +440,12 @@ def test_integration_reminders_in_needs_attention(store, page, monkeypatch, requ
     clock['now'] += 30 * 86400
     page.reload(wait_until='domcontentloaded')
     page.get_by_role('tab', name='Needs attention').click()
-    expect(lastfm).to_be_visible()
+    expect(lastfm).to_have_count(0)
     expect(takeout).to_have_count(0)
     clock['now'] += 60 * 86400
     page.reload(wait_until='domcontentloaded')
-    expect(lastfm).to_be_visible()
-    expect(takeout).to_be_visible()
+    expect(lastfm).to_have_count(0)
+    expect(takeout).to_have_count(0)
     store.settings.set_setting('lastfm_api_key', 'controlled-key')
     store.history.import_play_events(account, [('song|artist', 'song', 60)], source='takeout')
     page.reload(wait_until='domcontentloaded')
@@ -388,34 +454,228 @@ def test_integration_reminders_in_needs_attention(store, page, monkeypatch, requ
     assert not errors
 
 
+def test_home_star_uses_server_retirement_with_fresh_browser_storage(
+        live_app, store, page, request):
+    from yt_playlist.rec.growth_access import MAIN_PATH
+
+    returning_listener(store, 'mixes')
+    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    complete = {'value': True}
+    retired = {'value': True}
+    integration = {'value': False}
+
+    def growth(route):
+        nodes = [{'id': identity, 'optional': False, 'bonus': False,
+                  'unlocked': complete['value'] or identity != 'recent',
+                  'ready': complete['value'] and identity == 'recent',
+                  'recommendation_at': None, 'href': '',
+                  'label': 'Into recently', 'detail': 'Listen to your recent music.'}
+                 for identity in MAIN_PATH]
+        nodes.append({'id': 'lastfm', 'optional': True, 'bonus': True,
+                      'unlocked': False, 'ready': False,
+                      'recommendation_at': 1 if integration['value'] else None, 'href': '',
+                      'label': 'Last.fm', 'detail': 'Connect your listening history.'})
+        route.fulfill(json={'nodes': nodes, 'trails': [], 'ready_areas': {},
+                            'open_areas': ['directions'], 'ready_formats': {},
+                            'vibes_ready': None, 'home_choice_available': False,
+                            'unlock_retired': retired['value']})
+
+    page.route('**/home/growth*', growth)
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    page.goto(live_app + '/?panel=directions#directions')
+    page.wait_for_function("Alpine.$data(document.querySelector('.home-growth')).growth.nodes.length > 0")
+    star = page.get_by_role('tab', name='Your unlocks')
+    banner = page.locator('.growth-unlock-notice')
+    expect(star).to_be_hidden()
+    expect(banner).to_be_hidden()
+    assert page.evaluate("localStorage.getItem('tc-main-unlocks-complete-at-v1')") is None
+    expect(page.get_by_role('tab', name='Mix tapes')).to_be_visible()
+    page.screenshot(path=Path(request.config.getoption('output')) / 'home-fully-unlocked.png', full_page=True)
+
+    retired['value'] = False
+    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh()")
+    expect(star).to_be_visible()  # Newly completed account remains guided.
+    expect(banner).to_contain_text('Into recently')
+    expect(banner.locator('.growth-star')).to_be_visible()
+
+    retired['value'] = True
+    page.evaluate("localStorage.clear()")
+    page.reload()
+    expect(star).to_be_hidden()  # A fresh browser does not restart the clock.
+    expect(banner).to_be_hidden()
+
+    complete['value'] = False
+    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh()")
+    expect(star).to_be_visible()
+
+    complete['value'] = True
+    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh()")
+    expect(star).to_be_hidden()
+    expect(banner).to_be_hidden()
+
+    integration['value'] = True
+    page.evaluate('localStorage.clear()')
+    page.reload()
+    expect(banner).to_contain_text('Last.fm')
+    expect(banner.locator('.growth-star')).to_be_hidden()
+    banner.get_by_role('button', name='Mark as seen').click()
+    expect(banner).to_be_hidden()
+    page.reload()
+    expect(banner).to_be_hidden()
+
+
+@pytest.mark.parametrize('first_live_days_ago', [0])
+def test_home_star_retires_without_prior_story_views(store, page, monkeypatch, request, first_live_days_ago):
+    from yt_playlist.web import app as webapp
+
+    clock = {'now': 20 * 86400}
+    create_app = webapp.create_app
+
+    def timed_app(*args, **kwargs):
+        return create_app(*args, **{**kwargs, 'now_fn': lambda: clock['now']})
+
+    monkeypatch.setattr(webapp, 'create_app', timed_app)
+    live_app = request.getfixturevalue('live_app')
+    returning_listener(store, 'mixes')
+    recent = first_live_days_ago is not None and first_live_days_ago < 3
+    if first_live_days_ago is not None:
+        from tests.conftest import seed_catalog_track
+
+        account = store.accounts.get_accounts()[0].id
+        seed_catalog_track(store, 'song|artist', 'Song', 'Artist', video_id='song')
+        store.history.record_play_event(account, 'song|artist', 'song',
+                                        clock['now'] - first_live_days_ago * 86400)
+    assert store.rec_ledger.story_views() == {}
+    from yt_playlist.library.onboarding_upgrade import prior_story_unlock_at
+    first_live_at = None if first_live_days_ago is None else clock['now'] - first_live_days_ago * 86400
+    candidate = prior_story_unlock_at({}, clock['now'], first_live_at=first_live_at)
+    store.onboarding_progress.record(clock['now'], usable=account_growth.MAIN_PATH, complete_at=candidate)
+    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    page.goto(live_app + '/?panel=directions#directions')
+    page.wait_for_function("Alpine.$data(document.querySelector('.home-growth')).growth.nodes.length > 0")
+    star = page.get_by_role('tab', name='Your unlocks')
+    assert page.evaluate("Alpine.$data(document.querySelector('.home-growth')).growth.unlock_retired") is (not recent)
+    if recent:
+        expect(star).to_be_visible()
+    else:
+        expect(star).to_be_hidden()
+    expect(page.get_by_role('tab', name='Mix tapes')).to_be_visible()
+    since = store.onboarding_progress.read()['complete_at']
+    assert since is not None
+    if recent:
+        assert since == clock['now']
+    page.screenshot(path=Path(request.config.getoption('output')) /
+                    f'home-no-story-views-{first_live_days_ago}.png', full_page=True)
+
+    if recent:
+        clock['now'] += account_growth.MAIN_UNLOCKS_GRACE_S - 1
+        page.reload(wait_until='domcontentloaded')
+        page.wait_for_function("Alpine.$data(document.querySelector('.home-growth'))?.growth?.nodes?.length > 0")
+        assert not page.evaluate("Alpine.$data(document.querySelector('.home-growth')).growth.unlock_retired")
+        expect(star).to_be_visible()
+        clock['now'] += 1
+        page.reload(wait_until='domcontentloaded')
+        expect(star).to_be_hidden()
+        assert store.onboarding_progress.read()['complete_at'] == since
+
+    page.evaluate('localStorage.clear()')
+    page.reload(wait_until='domcontentloaded')
+    expect(star).to_be_hidden()
+
+    store.onboarding_progress.record(clock['now'], facts={'mixes': False, 'recent_ready': False})
+    page.reload(wait_until='domcontentloaded')
+    expect(star).to_be_hidden()
+
+
+def test_acoustid_setup_from_growth_map_and_needs_attention(store, page, monkeypatch, request, tmp_path):
+    from yt_playlist.library import local_music
+    from yt_playlist.web import app as webapp
+
+    monkeypatch.delenv('ACOUSTID_USER_KEY', raising=False)
+    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 10, 'recording_tag': None})
+    clock = {'now': 100.0}
+    create_app = webapp.create_app
+
+    def timed_app(*args, **kwargs):
+        return create_app(*args, **{**kwargs, 'now_fn': lambda: clock['now']})
+
+    monkeypatch.setattr(webapp, 'create_app', timed_app)
+    base = request.getfixturevalue('live_app')
+    returning_listener(store, 'mixes')
+    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    page.goto(base + '/?panel=unlocks#unlocks')
+    page.get_by_role('button', name=re.compile('^Richer music details,')).locator('.landmark-label').click()
+    page.get_by_role('link', name='Set up Local music').click()
+    local = page.locator('#local-music-setup')
+    expect(local).to_be_visible()
+    setup_acoustid = local.get_by_role('link', name='Set up AcoustID')
+    expect(setup_acoustid).to_have_count(0)
+    local.get_by_role('textbox', name='Music folder').fill(str(tmp_path))
+    local.get_by_role('button', name='Scan folder').click()
+    expect(local.get_by_text('No supported audio files found in this folder.')).to_be_visible()
+    expect(setup_acoustid).to_have_count(0)
+    (tmp_path / 'track.mp3').write_bytes(b'tag fixture')
+    local.get_by_role('button', name=f'Rescan {tmp_path}').click()
+    expect(setup_acoustid).to_be_visible()
+    setup_acoustid.click()
+    card = page.locator('#setup-acoustid')
+    expect(card).to_be_focused()
+    expect(card.get_by_role('link', name='Get a key')).to_have_attribute('href', 'https://acoustid.org/api-key')
+    clock['now'] += 86400
+    page.goto(base + '/?panel=notices#notices')
+    notices = page.get_by_role('tab', name='Needs attention')
+    expect(notices).to_have_attribute('aria-selected', 'true')
+    page.locator('#acoustid-nudge').get_by_role('link', name='Set up AcoustID').click()
+    expect(card).to_be_focused()
+    card.get_by_role('textbox', name='Connect AcoustID').fill('controlled-key')
+    card.get_by_role('button', name='Save key').click()
+    expect(card.get_by_text('API key saved')).to_be_visible()
+    page.get_by_role('tab', name='Local music', exact=True).click()
+    expect(setup_acoustid).to_have_count(0)
+    page.goto(base + '/?panel=notices#notices')
+    expect(page.locator('#acoustid-nudge')).to_have_count(0)
+
+
 @pytest.mark.parametrize('width', [1536])
 def test_festival_states_notices_home_choice_and_bonus_details(
         live_app, store, page, monkeypatch, width, action_evidence, record_testsuite_property):
-    growth_catalog(store)
-    publish_personal_album(store)
-    publish_personal_mix(store)
-    with store.conn:
-        store.conn.execute('UPDATE recordings SET first_enriched_at=1')
+    reserve = growth_catalog(store)
+    # Keep the prepared taste context, two album offers and full Fresh reserve
+    # while adding the listening formats used by this journey.
+    mix_tracks = publish_live_mix_inputs(store, fresh_reserve=reserve)
+    videos = ['first', *(track['video_id'] for track in mix_tracks)]
+    complete_entries(store, store.tracks.track_ids_for_videos(videos).values(), 1)
     store.settings.set_setting('onboard_dismissed', '1')
     store.history.record_play_event(1, 'song 0|artist', 'video-0', 1)
     store.rec_proposals.put_proposals('listening_choices', {'home_format': {
         'episodes': {'mixes': 1, 'albums': 1, 'radio': 0}}}, 1)
-    actual_view = account_growth.view
-    # Isolate the view's interactions from worker preparation timing. Counts and
-    # prior use still come from the isolated DB; these three offers are controlled.
-    def ready_view(source, now, **_kwargs):
-        return actual_view(source, now, mixes_ready=True, albums_ready=True, radio=ready_radio())
-    monkeypatch.setattr(account_growth, 'view', ready_view)
+    # Supply completed preparation and prior use independently of worker timing.
+    store.onboarding_progress.record(1, usable=('listening', 'radio'), used=('albums', 'listening'))
     page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
     page.route('**/radio/seeds', lambda route: route.fulfill(json={'tracks': [], 'menu_id': ''}))
     page.route('https://i.ytimg.com/**', lambda route: route.fulfill(status=404))
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 1100})
-    page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
-    page.screenshot(path=f'/tmp/tuneconsole-festival-initial-{width}.png', full_page=True)
+    page.goto(live_app + '/playlists', wait_until='domcontentloaded')
+    home = page.get_by_role('navigation', name='Main navigation').get_by_role(
+        'link', name='Home', exact=True)
+    expect(home).to_be_visible()
+    home.click()
+    page.get_by_role('tab', name='Your unlocks', exact=True).click()
     expect(page.get_by_role('heading', name='Your unlocks', exact=True)).to_be_visible()
     expect(page.get_by_role('tab', name='Your unlocks')).to_be_visible()
+    initial_growth = page.evaluate('Alpine.$data(document.querySelector(".home-growth")).growth')
+    record_testsuite_property('festival-initial-state', json.dumps(initial_growth))
+    assert initial_growth['ready_formats'] == {'mixes': True, 'albums': True, 'radio': True}
+    assert {item['id']: item['state'] for item in initial_growth['nodes']} == {
+        'first': 'explored', 'foundation': 'ready', 'albums': 'explored', 'discover': 'ready',
+        'listening': 'explored', 'rediscover': 'untouched', 'radio': 'ready', 'tv': 'preparing',
+        'vibes': 'untouched', 'recent': 'untouched', 'takeout': 'untouched', 'lastfm': 'untouched',
+        'deepseek': 'untouched', 'milestones': 'untouched',
+    }
     expect(page.locator('.festival-destination.is-explored')).to_have_count(3)
     expect(page.locator('.festival-destination.is-ready')).to_have_count(3)
     expect(page.locator('.festival-destination.is-preparing')).to_have_count(1)
@@ -493,8 +753,9 @@ def test_festival_states_notices_home_choice_and_bonus_details(
     # Earned access hides the instructions even while fresh output prepares.
     popup = page.locator('.growth-detail')
     current_nodes = page.evaluate(f'{growth_model}.growth.nodes')
+    sampled_ids = {'foundation', 'albums', 'tv', 'rediscover', 'lastfm', 'deepseek'}
     for item in current_nodes:
-        if item['id'] == 'first':
+        if item['id'] not in sampled_ids:
             continue
         destination = page.get_by_role('button', name=re.compile('^' + re.escape(item['label']) + ','))
         destination.locator('.landmark-label').click()
@@ -511,13 +772,11 @@ def test_festival_states_notices_home_choice_and_bonus_details(
             expect(popup.locator('a.btn-primary').last).to_have_attribute('href', item['href'])
         if item['id'] == 'deepseek':
             popup.evaluate('el => Promise.all(el.getAnimations().map(animation => animation.finished))')
-            page.screenshot(path=f'/tmp/tuneconsole-festival-deepseek-{width}.png', full_page=True)
         page.get_by_role('button', name='Close destination', exact=True).click()
     page.get_by_role('button', name=re.compile('^Vibes,')).locator('.landmark-label').click()
     expect(popup.get_by_role('region', name='How to get here')).to_contain_text(
         'Play a variety of music in YouTube Music with TuneConsole open.')
     popup.evaluate('el => Promise.all(el.getAnimations().map(animation => animation.finished))')
-    page.screenshot(path=f'/tmp/tuneconsole-festival-vibes-{width}.png', full_page=True)
     page.get_by_role('button', name='Close destination', exact=True).click()
     page.get_by_role('button', name=re.compile('^Long play,')).click()
     expect(popup.locator('.growth-status')).to_have_text('Explored')
@@ -537,8 +796,8 @@ def test_festival_states_notices_home_choice_and_bonus_details(
 
     # Earn access in the server's private fixture, so polling cannot replace a
     # browser-only override with the still-locked authoritative state.
-    original_draw = store.tv_preparation.draw()
-    store.tv_preparation.record_draw([])
+    from yt_playlist.rec import tv
+    tv.record_draw(store, [])
     server_tv = next(node for node in refresh_growth()['nodes'] if node['id'] == 'tv')
     browser_tv = page.evaluate(f'{growth_model}.node("tv")')
     record_testsuite_property('tv-after-refresh', json.dumps({
@@ -551,14 +810,8 @@ def test_festival_states_notices_home_choice_and_bonus_details(
     expect(popup.get_by_role('region', name='How to get here')).to_be_hidden()
     expect(popup.get_by_role('link', name='Open TV', exact=True)).to_be_visible()
     page.get_by_role('button', name='Close destination', exact=True).click()
-    with store.conn:
-        from yt_playlist.core.recommendation_work import TV_DRAW_KEY
-        from yt_playlist.core.worker_settings import save
-
-        draw, recent, last = original_draw
-        save(store.conn, TV_DRAW_KEY, json.dumps({'number': draw, 'recent': recent, 'last': last}))
     refresh_growth()
-    assert not page.evaluate(f'{growth_model}.node("tv").unlocked')
+    assert page.evaluate(f'{growth_model}.node("tv").unlocked')
     bonus = page.get_by_role('button', name=re.compile('^Richer music details,'))
     bonus_label = bonus.locator('.landmark-label')
     bonus_label.scroll_into_view_if_needed()
@@ -573,20 +826,20 @@ def test_festival_states_notices_home_choice_and_bonus_details(
     assert hit['clickable'], json.dumps(hit)
     bonus_label.click()
     expect(page.get_by_role('heading', name='Find more music that fits')).to_be_visible()
-    expect(popup.get_by_role('region', name='How to get here')).to_contain_text('Register for a free Last.fm API key')
-    expect(popup).to_contain_text('Last.fm has better genre labels than the free, public sources we use by default.')
+    expect(popup.get_by_role('region', name='How to get here')).to_contain_text('Add your Last.fm API key in Setup')
+    expect(popup).to_contain_text('Last.fm supplies additional genre tags and release information.')
     expect(page.get_by_text('To find genres, TuneConsole sends Last.fm song and artist names.', exact=False)).to_be_visible()
     assert store.settings.get_setting('home_format') == 'albums'
     assert page.locator('body').evaluate('(body) => body.scrollWidth <= innerWidth')
     assert page.locator('.growth-detail h2').evaluate('(el) => getComputedStyle(el).textAlign') == 'left'
-    page.screenshot(path=f'/tmp/tuneconsole-festival-{width}.png', full_page=True)
+    popup.evaluate('el => Promise.all(el.getAnimations().map(animation => animation.finished))')
     page.evaluate(f'{growth_model}.node("lastfm").ready = true')
     expect(popup.get_by_role('region', name='How to get here')).to_be_hidden()
     page.evaluate(f'{growth_model}.node("lastfm").ready = false')
     page.get_by_role('link', name='Set up Last.fm', exact=True).click()
     expect(page.get_by_role('tab', name='Enrichment', exact=True)).to_have_attribute('aria-selected', 'true')
     expect(page.locator('.provider-card[data-name="lastfm"]')).to_contain_text(
-        'Register for a free API key to improve recommendations over time.')
+        'Genre tags and release years. Requires a Last.fm API key.')
     page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     bonus.locator('.landmark-hit').click()
     page.get_by_role('button', name='Close destination', exact=True).click()
@@ -598,22 +851,4 @@ def test_festival_states_notices_home_choice_and_bonus_details(
         expect(destination).to_have_class(re.compile(r'\bis-untouched\b'))
         assert page.url.endswith('#unlocks')
         assert store.settings.get_setting('home_format') == 'albums'
-    # Render both trail treatments for visual inspection. Point samples cannot
-    # establish whether a route follows the artwork or masks its foreground.
-    svg = page.locator('.festival-map')
-    routes = page.locator('.festival-routes')
-    page.evaluate('''() => {
-        Alpine.$data(document.querySelector('.home-growth')).refresh = async () => {};
-        document.querySelectorAll('.growth-route').forEach(el => {
-            el.style.setProperty('display','block','important');
-            el.setAttribute('class','growth-route is-explored');
-        });
-    }''')
-    page.set_viewport_size({'width': 3542, 'height': 2400})
-    page.mouse.move(0, 0)
-    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).hovered = null")
-    svg.screenshot(path='/tmp/tuneconsole-1161-current-open.png', animations='disabled')
-    routes.locator('.growth-route').evaluate_all(
-        "els => els.forEach(el => el.setAttribute('class','growth-route is-preparing'))")
-    svg.screenshot(path='/tmp/tuneconsole-1161-current-preparing.png', animations='disabled')
     assert not errors

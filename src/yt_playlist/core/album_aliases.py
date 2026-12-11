@@ -1,8 +1,31 @@
 """Reconcile exact provider representations, never releases inferred from a title."""
 import hashlib
 import json
-from yt_playlist.library.album_fetch import shareable_album_tracks
+from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.util.duration import parse_duration
+
+
+def shareable_album_tracks(album):
+    """A complete ordered response, with a shareable video for every advertised track.
+
+    Neither album endpoint has a supported generic continuation API here. Decline unfinished
+    responses rather than exporting a prefix or silently dropping unsupported/unavailable items.
+    """
+    tracks = album.get("tracks") if isinstance(album, dict) else None
+    if not isinstance(tracks, list) or not tracks or album.get("continuation") or album.get("continuations"):
+        raise ActionInputError('album_tracklist_unavailable')
+    count = album.get("trackCount")
+    if count is not None:
+        try:
+            complete = int(str(count).replace(",", "")) == len(tracks)
+        except (TypeError, ValueError):
+            complete = False
+        if not complete:
+            raise ActionInputError('album_tracklist_incomplete')
+    if any(not isinstance(track, dict) or not isinstance(track.get("videoId"), str)
+           or not track["videoId"].strip() for track in tracks):
+        raise ActionInputError('album_unshareable')
+    return tracks
 
 
 def _text(value):
@@ -33,16 +56,6 @@ def fingerprint(album):
     encoded = json.dumps(['youtube-album-v1', title, credits, year, _text(album.get('type')), ordered],
                          ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(encoded.encode()).hexdigest(), [t['videoId'] for t in tracks]
-
-
-def primary_id(conn, browse_id):
-    row = conn.execute("SELECT preferred.provider_id FROM album_provider_ids p "
-        "JOIN album_provider_ids preferred ON preferred.album_id=p.album_id "
-        "AND preferred.provider=p.provider AND preferred.is_primary=1 "
-        "WHERE p.provider='youtube' AND p.provider_id=?",
-        (browse_id,)).fetchone()
-    return row[0] if row else browse_id
-
 
 
 def compatible(inputs, videos):

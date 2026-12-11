@@ -14,8 +14,9 @@ import threading
 from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence, home_prepared
+from yt_playlist.repos.research_benchmarks import clear_prepared_home_proposals
 
 SNAPSHOT = Path('/tmp/tuneconsole-ready-snapshot.db')
 
@@ -96,7 +97,7 @@ def test_actual_home_cold_preparation():
 
     store = snapshot_store()
     with store.conn:
-        store.conn.execute("DELETE FROM rec_proposals WHERE surface IN ('home_prepared','home_tuned')")
+        clear_prepared_home_proposals(store.conn)
     attempts = []
     now = time.time()
     for index in range(5):

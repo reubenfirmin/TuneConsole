@@ -18,9 +18,9 @@ from urllib.request import Request, urlopen
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.core.catalog_query import PLAYABLE_LIBRARY_SQL
 from yt_playlist.integrations.acousticbrainz import USER_AGENT
 from yt_playlist.providers.acousticbrainz import _prob
+from yt_playlist.repos.research_audio import focus_library_rows
 
 from ..studies import individual_protocol as protocol
 from ..support.external_experiment import LAB, digest, save, stamp
@@ -49,21 +49,6 @@ RIDGE_PENALTY = 10
 # lengths and require a unique candidate across them.
 DURATION_OFFSETS = (0, 60)
 DURATION_TOLERANCE = 3
-LIBRARY = f"""
-SELECT t.recording_id, t.mb_year, t.mb_recording_id,
-       t.instrumental, t.mood_relaxed,
-       EXISTS(SELECT 1 FROM recording_identifiers i
-              WHERE i.recording_id = t.recording_id AND i.value = t.mb_recording_id
-                AND i.scheme = 'musicbrainz' AND i.entity_type = 'recording'
-                AND i.source = 'acousticbrainz') AS confirmed_provider_mbid,
-       CASE WHEN v.source = 'audio_measurement' AND instr(u.value, ?) > 0
-                 THEN v.score END AS specialist
-FROM ({PLAYABLE_LIBRARY_SQL}) t
-LEFT JOIN recording_vibes v ON v.recording_id = t.recording_id AND v.vibe = 'concentrate'
-LEFT JOIN measurements m ON m.id = v.measurement_id
-LEFT JOIN vibe_versions u ON u.id = m.model_version_id
-ORDER BY t.recording_id
-"""
 
 
 def normalized(text):
@@ -230,7 +215,7 @@ def library_snapshot(database, output):
     uri = Path(database).resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.row_factory = sqlite3.Row
-        rows = connection.execute(LIBRARY, (FOCUS_VERSION,)).fetchall()
+        rows = focus_library_rows(connection)
     counts = {}
     scores = []
     for row in rows:

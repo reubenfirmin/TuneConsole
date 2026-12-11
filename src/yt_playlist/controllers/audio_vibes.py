@@ -1,10 +1,8 @@
 """Audio collection policy over immutable evidence and SQL receipts."""
 from threading import RLock
-import json
 
 from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
-from yt_playlist.core import audio_annotation_contract as annotations
-from yt_playlist.core import audio_vibe_metadata
+from yt_playlist.repos import audio_vibe_metadata
 
 
 class AudioVibes:
@@ -79,33 +77,13 @@ class AudioVibes:
     @staticmethod
     def _feedback(row):
         document = row['archive']
-        legacy = (document.get('legacy') or {}).get('sample_ids')
-        samples = json.loads(legacy) if legacy is not None else row['sample_ids']
         return dict(taxonomy_version=row['taxonomy_version'], vibes=row['vibes'],
-                    prediction=document.get('prediction'), updated_at=row['created_at'], sample_ids=samples)
+                    prediction=document.get('prediction'), updated_at=row['created_at'], sample_ids=row['sample_ids'])
 
     def latest_feedback(self, video_id, *, exclude_run_id):
         run = self.repository.latest_feedback_run(video_id, exclude_run_id=exclude_run_id,
                                                   taxonomy_version=TAXONOMY_VERSION)
         return {'run_id': run, **self.feedback(run)} if run else None
-
-    def legacy_feedback(self, run_id):
-        row = self.repository.annotation(run_id, kind='feedback',
-                                         taxonomy_version=annotations.LEGACY_FEEDBACK_TAXONOMY)
-        if row is None:
-            return None
-        value = self._feedback(row)
-        return {'vibe': value['vibes'][0] if value['vibes'] else '',
-                **{key: value[key] for key in ('sample_ids', 'prediction', 'updated_at')}}
-
-    def earlier_feedback(self, run_id):
-        result = [self._feedback(row) for row in self.repository.annotation_heads(run_id)
-                  if row['kind'] == 'development' or
-                  (row['kind'] == 'session' and row['taxonomy_version'] != TAXONOMY_VERSION)]
-        legacy = self.legacy_feedback(run_id)
-        if legacy:
-            result.append(legacy)
-        return result
 
     def save_feedback(self, run_id, sample_ids, vibes, taxonomy_version, prediction, now):
         self.repository.save_annotation(run_id, sample_ids, vibes, taxonomy_version, prediction, now)

@@ -1,18 +1,16 @@
 """Complete analytics queries and commands, independent of HTTP and templates."""
-from zoneinfo import ZoneInfo
-
 from yt_playlist.rec.ticker import periods as ticker_periods
 
 DIMENSIONS = ('genre', 'year', 'album', 'playlist', 'artist')
 
 
 class AnalyticsQueries:
-    def __init__(self, *, reader, listening, artists, collection, provider, settings,
-                 capture, now, refresh_analytics):
+    def __init__(self, *, reader, listening, artists, collection, provider,
+                 capture, now, album_links=lambda songs, albums: (songs, albums)):
         self.reader, self.listening = reader, listening
         self.artists, self.collection, self.provider = artists, collection, provider
-        self.settings, self.capture, self.now = settings, capture, now
-        self.refresh_analytics = refresh_analytics
+        self.capture, self.now = capture, now
+        self.album_links = album_links
 
     def prepared(self):
         return {'analytics': self.listening.prepared() or {},
@@ -20,14 +18,6 @@ class AnalyticsQueries:
 
     def encoded(self, key=None):
         return self.listening.encoded('listening_chunk:' + key if key else 'listening_analytics')
-
-    def timezone(self, name):
-        if not isinstance(name, str) or len(name) > 100:
-            raise ValueError('Invalid timezone')
-        ZoneInfo(name)
-        self.settings.set_setting('listening_timezone', name)
-        self.refresh_analytics()
-        return name
 
     def impressions(self, edition_id, ids):
         edition = self.listening.prepared('listening_edition') or {}
@@ -43,15 +33,26 @@ class AnalyticsQueries:
             signatures.add('hero:' + stories[0]['id'])
         capture = self.capture()
         if signatures and capture is not None:
-            capture.enqueue('listening editorial exposure', self.listening.record_impressions,
-                            signatures, self.now())
+            capture.record('editorial', {'signatures': sorted(signatures)}, self.now())
         return True
 
     @staticmethod
-    def ticker(reader, dim, periods):
+    def ticker(reader, dim, periods, playlist_sessions=None):
+        if dim == 'playlist':
+            sessions = playlist_sessions if playlist_sessions is not None else reader.charts.playlist_session_starts()
+            windows = {}
+            for label, (lo, hi) in periods:
+                counts = {}
+                for pid, at in sessions:
+                    if (lo is None or at >= lo) and (hi is None or at < hi):
+                        key = f'@playlist:{pid}'
+                        counts[key] = counts.get(key, 0) + 1
+                windows[label] = counts
+        else:
+            windows = {label: reader.charts.listen_distribution(dim, since=lo, until=hi)
+                       for label, (lo, hi) in periods}
         return {'corpus': reader.charts.corpus_distribution(dim),
-            'windows': {label: reader.charts.listen_distribution(dim, since=lo, until=hi)
-                        for label, (lo, hi) in periods},
+            'windows': windows,
             'browse': reader.charts.album_browse_ids() if dim == 'album' else {},
             'playlists': {f'@playlist:{p.id}': p.id for p in reader.playlists.get_playlists()}
                          if dim == 'playlist' else {},
@@ -64,8 +65,11 @@ class AnalyticsQueries:
         now = self.now()
         with self.reader() as reader:
             earliest, _ = reader.charts.history_bounds()
+            playlist_sessions = reader.charts.playlist_session_starts()
+            if playlist_sessions:
+                earliest = min(earliest, playlist_sessions[0][1]) if earliest is not None else playlist_sessions[0][1]
             periods, close_days, span_days = ticker_periods(earliest, now, days)
-            tickers = {dim: self.ticker(reader, dim, periods) for dim in DIMENSIONS}
+            tickers = {dim: self.ticker(reader, dim, periods, playlist_sessions) for dim in DIMENSIONS}
             songs = reader.charts.top_tracks(100, since=None if days is None else now - days * 86400.)
         return {'tickers': tickers, 'songs': songs, 'close_days': close_days, 'span_days': span_days}
 
@@ -100,13 +104,15 @@ class AnalyticsQueries:
             identities = reader.collection.canonical_album_ids(
                 [a.get('browse') for a in collection] +
                 [a.get('browse_id') for a in ((info or {}).get('albums') or [])])
+        songs, collection = self.album_links(songs, collection)
         return {'artist': name, 'info': info, 'songs': songs, 'collection': collection,
                 'saved_ids': saved_ids, 'saved_owners': owners, 'identities': identities}
 
 class StoryQueries:
-    def __init__(self, *, proposals, settings, refresh, paused):
+    def __init__(self, *, proposals, settings, refresh, paused, mark_viewed=None):
         self.proposals, self.settings = proposals, settings
         self.refresh, self.paused = refresh, paused
+        self.mark_viewed = mark_viewed
 
     def story(self, month):
         story = (self.proposals.get_proposals('trend_rollups') or {}).get('story')
@@ -119,4 +125,7 @@ class StoryQueries:
 
     def viewed(self, month):
         if not self.paused():
-            self.settings.set_setting('recap_viewed_month', month)
+            if self.mark_viewed is not None:
+                self.mark_viewed(month)
+            else:
+                self.settings.set_setting('recap_viewed_month', month)

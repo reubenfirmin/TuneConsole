@@ -1,0 +1,25 @@
+<div id="taste-experiment-selection" hx-get="/taste/experiment-profiles/selection"
+     hx-trigger="taste-profiles-changed from:body" hx-swap="outerHTML">
+  <div class="taste-preview-form-card">
+  <h2 id="taste-preview-title">Preview &amp; compare</h2>
+  <p class="section-note">Compare the top picks for Home’s familiar-music mix using the same library, listening history, and model.</p>
+  {% if selection_message %}<p class="section-note" role="status">{{ selection_message }}</p>{% endif %}
+  {% if profiles %}
+  <form class="taste-experiment-form" hx-post="/taste/experiment-profiles/compare" hx-target="#taste-experiment-results" hx-swap="innerHTML"
+        hx-indicator="#taste-compare-working" hx-disabled-elt="find button">
+    <fieldset>
+      <legend>Choose one or more saved starting points</legend>
+      {% for profile in profiles %}
+      <label><input type="checkbox" name="profile" value="{{ profile.id }}" {% if loop.first %}checked{% endif %}> {{ profile.name }}</label>
+      {% endfor %}
+    </fieldset>
+    <p class="section-note">Current settings are included once, even when they match a saved starting point.</p>
+    <button type="submit" class="btn-primary btn-sm">Compare profiles</button>
+    <span class="htmx-indicator" id="taste-compare-working" role="status">Ranking songs…</span>
+  </form>
+  {% else %}
+  <p class="section-note">Save a <a href="#experiment" @click.prevent="selectExperiment('starting')">starting point</a> to compare it with current settings.</p>
+  {% endif %}
+  </div>
+  <div id="taste-experiment-results"></div>
+</div>

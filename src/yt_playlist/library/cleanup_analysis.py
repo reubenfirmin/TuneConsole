@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from collections import Counter, defaultdict
 from itertools import combinations
-from yt_playlist.library.models import Playlist, PlaylistMemberships, CleanupPreferences
+from yt_playlist.repos.models import Playlist, PlaylistMemberships, CleanupPreferences
 
 @dataclass
 class OverlapFinding:

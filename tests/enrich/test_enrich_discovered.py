@@ -10,14 +10,23 @@ from yt_playlist.providers.base import EnrichmentResult
 from yt_playlist.providers.waterfall import run_waterfall
 
 
+pytestmark = pytest.mark.usefixtures('canonical_genre_matcher')
+
+
 def test_drain_processes_discovered(store):
     store.discovery.upsert_discovered_track("a|x", "v1", "A", "X", None, None, None, None, "radio:s", 100.0)
     seen = {}
 
     def fake_waterfall(s, batch, cfg, on_progress, should_stop=None, sink_for=None, **kwargs):
         seen["keys"] = [t["identity_key"] for t in batch]
-        for t in batch:                                  # simulate a provider writing genre via the sink
-            sink_for(t).apply_fields("musicbrainz", {"genre": "techno", "year": "2020"})
+        for t in batch:
+            sink = sink_for(t)
+            fields = {"genre": "techno", "year": "2020"}
+            run_id = kwargs.get('run_id') or 'fixture'
+            sink.capture_result(run_id, 'musicbrainz', fields, 500.0, genre_tags=('techno',))
+            sink.apply_fields("musicbrainz", fields)
+            s.enrichment.refresh_genre(t['recording_id'], {'musicbrainz': 'techno'},
+                                       ('musicbrainz',), now=500.0, source_tag='techno', source_run_id=run_id)
 
     ctx = SimpleNamespace(store=store, now_fn=lambda: 500.0,
                           logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None))
@@ -29,7 +38,7 @@ def test_drain_processes_discovered(store):
     assert w.drain_once(limit=10) == 0
 
 
-def test_mixed_batch_follows_shared_order_and_refreshes_fresh(monkeypatch, store):
+def test_mixed_batch_follows_shared_order_without_triggering_recommendations(monkeypatch, store):
     store.enrichment_queue.save_caught_up_at(50)
     store.tracks.upsert_track("older", "Older library song", "Artist", None, 200, created_at=1.0)
     newest = store.tracks.upsert_track("newest", "Newest library song", "Artist", None, 200, created_at=200.0)
@@ -43,7 +52,13 @@ def test_mixed_batch_follows_shared_order_and_refreshes_fresh(monkeypatch, store
     def waterfall(s, batch, cfg, on_progress, should_stop=None, sink_for=None, **kwargs):
         seen.append([track["title"] for track in batch])
         for track in batch:
-            sink_for(track).apply_fields("musicbrainz", {"genre": "techno", "year": "2024"})
+            sink = sink_for(track)
+            fields = {"genre": "techno", "year": "2024"}
+            run_id = kwargs.get('run_id') or 'fixture'
+            sink.capture_result(run_id, 'musicbrainz', fields, 500.0, genre_tags=('techno',))
+            sink.apply_fields("musicbrainz", fields)
+            s.enrichment.refresh_genre(track['recording_id'], {'musicbrainz': 'techno'},
+                                       ('musicbrainz',), now=500.0, source_tag='techno', source_run_id=run_id)
             sink_for(track).apply_fields("acousticbrainz", {"bpm": 128.0, "danceability": .7})
 
     ctx = SimpleNamespace(store=store, now_fn=lambda: 500.0,
@@ -54,22 +69,23 @@ def test_mixed_batch_follows_shared_order_and_refreshes_fresh(monkeypatch, store
     assert seen == [["Newest library song", "New"]]
     assert store.enrichment_reports.queue_remaining() == 1
     assert store.tracks.get_track_enrichment(newest) == ("Techno", "2024")
-    keys, now, discovery = prepared[0]
-    assert keys == {"newest library song|artist", "new|artist"} and now == 500.0
+    assert prepared == []
+    discovery = store.discovery.discovered_tracks_by_keys(["new|artist"])["new|artist"]
     assert discovery["genre"] == "Techno" and discovery["year"] == "2024"
     assert discovery["audio"] == {"bpm": 128.0, "danceability": .7}
     assert worker.drain_once(limit=1) == 1
     assert seen[-1] == ["Older library song"]
-    assert prepared[1][0] == {"older library song|artist"}
+    assert prepared == []
     assert store.enrichment_reports.queue_remaining() == 0
 
 
 @pytest.mark.parametrize("interrupt", [None, "pause", "error", "breaker"])
 def test_mixed_waterfall_commits_each_track_and_keeps_unfinished_work(store, monkeypatch, interrupt):
-    from yt_playlist.rec import embedding_vectors as embed, fresh_pool
+    from yt_playlist.composition import pool_composition
+    from yt_playlist.rec import embedding_vectors as embed
 
     monkeypatch.setattr(embed, "build_discovered_content_vectors", lambda s: None)
-    monkeypatch.setattr(fresh_pool, "prepare", lambda s, now: None)
+    monkeypatch.setattr(pool_composition, "prepare_fresh", lambda s, now: None)
     store.enrichment_queue.save_caught_up_at(1)
     library = store.tracks.upsert_track("lib", "Library", "Artist", None, 200, created_at=200.0)
     store.discovery.upsert_discovered_track("new|artist", "new", "New", "Artist", None, None,
@@ -103,7 +119,8 @@ def test_mixed_waterfall_commits_each_track_and_keeps_unfinished_work(store, mon
     else:
         assert worker.drain_once() == (0 if interrupt == "breaker" else (1 if interrupt else 2))
     assert store.enrichment_reports.queue_remaining() == (2 if interrupt == "breaker" else (1 if interrupt else 0))
-    assert store.discovery.discovered_tracks_by_keys(["new|artist"])["new|artist"]["genre"] == "Techno"
+    assert store.discovery.discovered_tracks_by_keys(["new|artist"])["new|artist"]["genre"] == (
+        None if interrupt == 'breaker' else "Techno")
     pending = store.enrichment_queue.next_enrich_batch(10)
     if interrupt == "breaker":
         assert {track["title"] for track in pending} == {"New", "Library"}

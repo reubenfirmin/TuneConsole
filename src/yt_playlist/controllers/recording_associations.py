@@ -1,4 +1,4 @@
-"""Coordinate verified upload corrections across independently committed owners."""
+"""Coordinate verified YouTube source corrections across independently committed owners."""
 import json
 
 from yt_playlist.core.rating_feedback import Rating, correction_feedback
@@ -22,6 +22,7 @@ class RecordingAssociations:
             return
         if same_recording:
             self.metadata.reuse_recording_selections(previous, target)
+            self.repository.copy_provider_answers(previous, target)
         old_key, new_key = inputs['previous_key'], inputs['target_key']
         rating_keys = {old_key, new_key}
         ratings_before = self.repository.rating_rows(rating_keys)
@@ -60,14 +61,14 @@ class RecordingAssociations:
         self.calendar.reconcile_recordings({previous, target})
         if not completed.get('model'):
             combined, feedback = {}, {old_key: [], new_key: []}
-            if merge_recordings or self.repository.has_upload_rating(video):
+            if merge_recordings or self.repository.has_youtube_rating(video):
                 rows = self.repository.rating_rows({old_key, new_key})
                 combined = combined_ratings(rows)
                 for key in set(plan['rating_keys']) - combined.keys():
                     combined[key] = Rating('INDIFFERENT', plan['now'])
                 feedback = plan.get('feedback_by_recording')
                 if feedback is None:
-                    # Older checkpoints saved undivided feedback before the upload was assigned.
+                    # Older checkpoints saved undivided feedback before the source was assigned.
                     original_rows = [dict(row, identity_key=old_key) if row['video_id'] == video else row
                                      for row in rows]
                     feedback = correction_feedback(plan['feedback'], original_rows, video, old_key, new_key,

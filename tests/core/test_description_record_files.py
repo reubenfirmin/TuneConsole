@@ -36,6 +36,9 @@ def test_invalid_paid_copy_does_not_create_a_file(tmp_path):
 
 def test_installed_hash_paths_remain_readable_beside_reserved_files(tmp_path):
     raw = '{"status":"unknown"}'
-    reference = files.publish(tmp_path, raw)
-    assert files.read(*reference[:2]) == raw
+    encoded = files.document(raw)
+    digest = sha256(encoded).hexdigest()
+    legacy = tmp_path / digest[:2] / f'{digest}.json'
+    fao.write(legacy, encoded)
+    assert files.read(str(legacy), digest) == raw
     assert files.read(*files.publish_reserved(tmp_path, 1, raw)[:2]) == raw

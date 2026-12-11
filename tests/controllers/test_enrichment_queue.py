@@ -6,7 +6,6 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.enrichment_queue import EnrichmentQueue
-from yt_playlist.enrich import queue_policy
 from yt_playlist.repos.enrichment_queue import EnrichmentQueueRepo
 from yt_playlist.controllers.enrichment_state import EnrichmentState
 
@@ -66,7 +65,7 @@ def test_ranking_receives_caught_up_boundary_and_respects_pagination():
     service.repository.priority_order.return_value = '[8,2,5]'
     service.repository.select_candidates.return_value = [candidate(2)]
     assert service.next_enrich_batch(1, 1, now=1000)[0]['recording_id'] == 2
-    service.repository.priority_order.assert_called_once_with(caught_up=100., ordering=queue_policy.PRIORITY_ORDER)
+    service.repository.priority_order.assert_called_once_with(caught_up=100.)
     selection = service.repository.select_candidates.call_args
     assert selection.args == (1, 1)
     assert selection.kwargs['priorities'] == '[8,2,5]'

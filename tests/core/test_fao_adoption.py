@@ -4,12 +4,7 @@ import pytest
 
 from experiments.retained_copy.fao_audit import audit, inventory, boundary
 from yt_playlist.core import fao
-from yt_playlist.core.store import Store
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """File inventory and recovery do not construct an HTTP application."""
+from yt_playlist.composition.store import Store
 
 
 def test_inventory_finds_file_calls_inside_unrelated_calls_and_nested_receivers(tmp_path):
@@ -34,7 +29,9 @@ def test_inventory_finds_file_calls_inside_unrelated_calls_and_nested_receivers(
 
 
 def test_production_file_body_operations_have_an_explicit_boundary(tmp_path):
-    assert not [row for row in audit() if row['boundary'] is None]
+    missing = [row for row in audit() if row['boundary'] is None]
+    assert not missing, '\n'.join(
+        f"{row['path']}:{row['line']} {row['owner']}: {row['operation']}" for row in missing)
     source = tmp_path/'new_owner.py'
     source.write_text("from pathlib import Path\ndef read(path):\n    return Path(path).read_text()\n")
     assert boundary(inventory(tmp_path)[0]) is None
@@ -50,7 +47,7 @@ def test_production_file_body_operations_have_an_explicit_boundary(tmp_path):
 
 def test_crash_left_pending_collection_keeps_an_active_staged_lease(tmp_path):
     import time
-    from yt_playlist.core.managed_file_candidates import Pending
+    from yt_playlist.repos.managed_file_candidates import Pending
     target = tmp_path/'asset.json'
     stage = fao.prepare(target, b'{"exact":true}')
     leftover = tmp_path/'.fao-pending-abandoned'

@@ -193,11 +193,12 @@ def test_existing_unknown_author_is_retained_without_choosing_a_new_account(trip
     assert trips.repository.save_draft.call_args.args[2] is None
 
 
-def test_new_draft_needs_an_active_master_before_any_file_write(trips):
+def test_new_draft_can_be_saved_without_a_connected_account(trips):
     trips.repository.master_account.return_value = None
-    with pytest.raises(ValueError, match='Choose an active account'):
-        trips.save_road_trip_draft(2, {'revision':'next'}, 100)
-    trips.recovery.publish_reserved.assert_not_called()
+    trips.save_road_trip_draft(2, {'revision':'next'}, 100)
+    assert trips.repository.save_draft.call_args.args[2] is None
+    assert trips.repository.save_draft.call_args.args[3:6] == ('next', 'ready', ('file', 'digest', 50))
+    trips.recovery.publish_reserved.assert_called_once()
 
 
 def test_sql_choices_and_revision_override_recovery_contents(trips):

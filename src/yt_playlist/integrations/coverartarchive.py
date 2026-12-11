@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
 
 API = 'https://coverartarchive.org'
@@ -27,35 +27,10 @@ MAX_ERROR_RETRY = 900
 _LOG = logging.getLogger(__name__)
 
 
-class CoverArtArchiveIAO:
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic,
-                 open_fn=None, pacer=None):
-        self.now, self.monotonic = now_fn, monotonic_fn
-        self.open = open_fn
-        self.pacer = pacer or RateLimiter(MIN_INTERVAL)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('coverartarchive_access_scope', default=None)
-        self._availability = Availability()
-        self._failures = 0
-        self._cache, self._waits = OrderedDict(), OrderedDict()
-
-    @contextmanager
-    def context(self, state=None):
-        # `state` is a narrow AccessState (see integrations/base.py), never a Store.
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
-
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('coverartarchive') if state else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
+class CoverArtArchiveIAO(BaseIAO):
+    provider_name = 'coverartarchive'
+    min_interval = MIN_INTERVAL
+    cache_size = CACHE_SIZE
 
     @staticmethod
     def _validate(data):
@@ -90,20 +65,33 @@ class CoverArtArchiveIAO:
             if cached and self.monotonic() < cached[1]:
                 self._cache.move_to_end(identity)
                 return deepcopy(cached[0])
+        with self._inflight.key(identity):
+            with self._lock:
+                check_cancellable_work()
+                cached = self._cache.get(identity)
+                if cached and self.monotonic() < cached[1]:
+                    self._cache.move_to_end(identity)
+                    return deepcopy(cached[0])
+                request_wait = self._waits.get(identity, (Availability(), False, 0))
+                failures = self._failures
             admitted = self.availability()
-            request_wait = self._waits.get(identity, (Availability(), False, 0))
-            wait, outage, _ = max(((admitted, True, self._failures), request_wait),
-                                 key=lambda value: value[0].retry_at)
+            wait, outage, _ = max(((admitted, True, failures), request_wait),
+                                  key=lambda value: value[0].retry_at)
             if wait.ready(self.now()):
                 self.pacer.wait()
                 check_cancellable_work()
                 admitted = self.availability()
-                if admitted.retry_at > wait.retry_at:
-                    wait, outage = admitted, True
+                with self._lock:
+                    request_wait = self._waits.get(identity, (Availability(), False, 0))
+                    failures = self._failures
+                wait, outage, _ = max(((admitted, True, failures), request_wait),
+                                      key=lambda value: value[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._error(wait, outage=outage)
                 if cached and cached[2]:
-                    self._cache.move_to_end(identity)
+                    with self._lock:
+                        if identity in self._cache:
+                            self._cache.move_to_end(identity)
                     return deepcopy(cached[0])
                 raise error
             request = urllib.request.Request(f'{API}/release/{identity}',
@@ -126,41 +114,40 @@ class CoverArtArchiveIAO:
                     _LOG.info('Cover Art Archive outcome=retry retry_at=%.3f elapsed=%.3f',
                               error.retry_at, self.monotonic() - started)
                     if cached and cached[2]:
-                        self._cache.move_to_end(identity)
+                        with self._lock:
+                            if identity in self._cache:
+                                self._cache.move_to_end(identity)
                         return deepcopy(cached[0])
                     raise error from exc
-            self._failures = 0
-            self._availability = Availability()
             state = self._scope.get()
             if state:
                 state.clear_integration_cooldown('coverartarchive', admitted.retry_at)
-            self._waits.pop(identity, None)
             useful = any(image['front'] for image in data['images'])
-            self._cache[identity] = (deepcopy(data), self.monotonic() +
-                                     (COVER_TTL if useful else MISS_TTL), useful)
-            self._cache.move_to_end(identity)
-            while len(self._cache) > CACHE_SIZE:
-                self._cache.popitem(last=False)
+            cached_value = deepcopy(data)
+            with self._lock:
+                self._failures = 0
+                self._availability = Availability()
+                self._waits.pop(identity, None)
+                self._cache[identity] = (cached_value, self.monotonic() +
+                                         (COVER_TTL if useful else MISS_TTL), useful)
+                self._cache.move_to_end(identity)
+                while len(self._cache) > CACHE_SIZE:
+                    self._cache.popitem(last=False)
             return data
 
     def _failed(self, exc, identity, previous_failures):
         now = self.now()
         outage = net.provider_outage(exc)
-        failures = min((self._failures if outage else previous_failures) + 1, 5)
-        message = (f'Cover Art Archive HTTP {exc.code}' if isinstance(exc, urllib.error.HTTPError)
-                   else f'Cover Art Archive {type(exc).__name__}')
-        retry_at = max(now + min(ERROR_RETRY * 2 ** (failures - 1), MAX_ERROR_RETRY),
-                       net.retry_after(exc, now))
+        with self._lock:
+            failures = min((self._failures if outage else previous_failures) + 1, 5)
+            if outage:
+                self._failures = failures
+        message = self._http_message('Cover Art Archive', exc)
+        retry_at = self._backoff_deadline(
+            net.retry_after(exc, now), now, base_delay=ERROR_RETRY, max_delay=MAX_ERROR_RETRY,
+            max_exp=4, failures=failures)
         if outage:
-            self._failures = failures
-            state = self._scope.get()
-            if state:
-                retry_at = state.defer_integration('coverartarchive', now=now,
-                    retry_after=retry_at, error=message)['retry_at']
-            self._availability = Availability(retry_at, message)
+            retry_at = self._record_outage(retry_at, message, now=now)
         wait = Availability(retry_at, message)
-        self._waits[identity] = (wait, outage, failures)
-        self._waits.move_to_end(identity)
-        while len(self._waits) > CACHE_SIZE:
-            self._waits.popitem(last=False)
+        self._record_wait(identity, (wait, outage, failures), limit=CACHE_SIZE)
         return self._error(wait, outage=outage)

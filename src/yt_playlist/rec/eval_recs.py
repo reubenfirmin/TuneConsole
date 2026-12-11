@@ -86,7 +86,7 @@ def _causal_window(store, cutoff, end, k, dim, method, memory_bytes=None) -> dic
                                                    session_memberships=sessions)
     check_cancellable_work()
     if memory_bytes is not None:
-        from yt_playlist.rec.model_refresh import _check_fit_memory
+        from yt_playlist.rec.model_calculations import _check_fit_memory
         _check_fit_memory(baskets, dim, memory_bytes)
     counts = Counter(key for _, key in sessions)
     weights = None
@@ -104,7 +104,7 @@ def causal_recall(*, baskets, coverage, weights, before, after, generated,
     """Fit and evaluate one causal window using only captured historical facts."""
     check_cancellable_work()
     if memory_bytes is not None:
-        from yt_playlist.rec.model_refresh import _check_fit_memory
+        from yt_playlist.rec.model_calculations import _check_fit_memory
         _check_fit_memory(baskets, dim, memory_bytes)
     keys, V = training.build_vectors_from_baskets(
         baskets, dim=dim, method=method, weights=weights)

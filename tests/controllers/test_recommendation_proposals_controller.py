@@ -58,7 +58,7 @@ def test_report_files_are_durable_before_sql_publication(proposals):
     calls = []
     proposals.files.publish_reserved.side_effect = lambda identity, encoded, **kwargs: (calls.append('file') or ('report', *kwargs['expected']))
     proposals.report_repository.publish.side_effect = lambda *args, **kwargs: calls.append('sql')
-    proposals.put_proposals('listening_choices', {'at': 10, 'detail': 'é' * 70000}, 11)
+    proposals.put_proposals('listening_choices', {'at': 10, 'detail': 'é' * 600000}, 11)
     assert len(calls) > 2
     assert calls[-1] == 'sql' and set(calls[:-1]) == {'file'}
     assert proposals.report_repository.publish.call_args.kwargs['file_ids'] == list(range(1, len(calls)))
@@ -136,11 +136,12 @@ def test_missing_report_has_no_document_or_serving_fields(proposals):
 
 def test_unknown_report_checkpoint_is_rejected_before_sql(proposals):
     with pytest.raises(ValueError):
-        proposals.report_checkpoint('home_prepared')
+        proposals.report_checkpoint('album_prepared')
     proposals.report_repository.checkpoint.assert_not_called()
 
 
-@pytest.mark.parametrize('surface', ['model_pair:2:incumbent:mixes', 'model_live_report', 'model_album_assignment'])
+@pytest.mark.parametrize('surface', ['model_pair:2:incumbent:mixes', 'model_live_report', 'model_album_assignment',
+                                     'home_prepared', 'home_tuned', 'home_choice'])
 def test_retired_surfaces_do_not_read_or_write_any_owner(proposals, surface):
     assert proposals.get_proposals(surface) is None
     assert not proposals.has_proposals(surface)
@@ -172,10 +173,10 @@ def test_listening_documents_use_the_listening_workflow(proposals):
 def test_home_documents_use_the_home_workflow(proposals):
     proposals.home.encoded.return_value = '{"title":"Ready"}'
     proposals.home.present.return_value = True
-    proposals.put_encoded('home_prepared', '{"title":"Ready"}', 10)
-    proposals.home.put.assert_called_once_with('home_prepared', '{"title":"Ready"}', 10)
-    assert proposals.get_proposals('home_prepared') == {'title': 'Ready'}
-    assert proposals.has_proposals('home_prepared')
+    proposals.put_encoded('album_prepared', '{"title":"Ready"}', 10)
+    proposals.home.put.assert_called_once_with('album_prepared', '{"title":"Ready"}', 10)
+    assert proposals.get_proposals('album_prepared') == {'title': 'Ready'}
+    assert proposals.has_proposals('album_prepared')
     proposals.repository.put_encoded.assert_not_called()
     proposals.repository.document.assert_not_called()
     proposals.repository.has_proposals.assert_not_called()

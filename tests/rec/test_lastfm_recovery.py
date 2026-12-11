@@ -96,7 +96,7 @@ def test_genre_fallback_remains_usable_without_caching_failure_for_a_day(provide
 def discovery_context(store, clock, monkeypatch):
     # Exercise the real similarity repository without fitting unrelated models
     # or making image/YouTube requests. No ranked candidates are needed here.
-    from yt_playlist.library import discovery_composition
+    from yt_playlist.composition import discovery_composition
     monkeypatch.setattr(discovery_composition, 'playlist_taste', Mock(return_value=SimpleNamespace()))
     monkeypatch.setattr(discovery_composition.embedding_vectors, 'load_vectors',
                         Mock(return_value=(['core'], np.ones((1, 1)), {'core': 0})))

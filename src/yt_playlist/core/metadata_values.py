@@ -69,15 +69,6 @@ def scope(field):
     return 'recording' if field in RECORDING_FIELDS else 'release' if field in ('mb_year', 'label') else 'item'
 
 
-def prepare(conn, field, value, *, unit=None):
-    prepared = prepare_value(field, value, unit=unit)
-    if field == 'genre' and prepared.kind == 'value':
-        from .genre_identity import resolve
-        genre, reason = resolve(conn, value)
-        return Value(prepared.kind, text=value, genre_key=genre, resolution_reason=reason)
-    return prepared
-
-
 def prepare_value(field, value, *, unit=None, genre=None, resolution_reason=None):
     """Validate new evidence without coercing strings, booleans or missing units."""
     scope(field)

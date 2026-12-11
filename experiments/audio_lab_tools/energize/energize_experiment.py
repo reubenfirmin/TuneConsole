@@ -333,7 +333,8 @@ def temporal(directory, data):
 
 
 def local_resources(directory, plan):
-    from yt_playlist.core import audio_embedding, sample_files
+    from yt_playlist.core import audio_embedding
+    from yt_playlist.repos import sample_files
     path, local = directory / 'models/full.json', Path(plan['local'])
     model, records, all_chunks = load(path), [], []
     for row in load(local / 'labels.json')['rows']:

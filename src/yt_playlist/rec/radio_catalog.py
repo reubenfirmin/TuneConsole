@@ -14,7 +14,7 @@ def fallback_pool(store, allowed, *, limit):
 
 
 def cluster_pool(store, keys, excluded, excluded_keys, allowed, *, limit):
-    """Hydrate eligible recordings, scanning past stale/removed uploads in pages.
+    """Hydrate eligible recordings, scanning past stale/removed YouTube sources in pages.
 
     Each SQL read and admitted vector batch is bounded by limit. No ranking,
     fitting, or full-library vector read occurs on this path.
@@ -24,6 +24,6 @@ def cluster_pool(store, keys, excluded, excluded_keys, allowed, *, limit):
 
 
 def themed_pool(store, genres: GenrePolicy, excluded, excluded_keys, allowed, *, limit):
-    """Read another eligible genre batch, including aliases and upload overrides."""
+    """Read another eligible genre batch, including aliases and YouTube source overrides."""
     from yt_playlist.controllers.radio_inputs import RadioCatalog
     return RadioCatalog(store.radio_catalog).themed(genres, excluded, excluded_keys, allowed, limit=limit)

@@ -3,20 +3,14 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from contextvars import ContextVar
 from functools import lru_cache
-from pathlib import Path
-import re
 import sqlite3
 
-from .. import prepared_input_schema
-from ..file_receipts import has_native_annotation_constraint
+from .. import destination_schema
 from ..schema_contract import MigrationError, table_clauses, tokens as _tokens
 
 
-CONTRACT_FLOOR = 107
 VERSION = 107
-CURRENT_DEFINITION = Path(__file__).resolve().parents[1] / 'schema' / f'layout-{VERSION}.sql'
-CURRENT_SEEDS = CURRENT_DEFINITION.with_name(f'seeds-{VERSION}.sql')
-DEFINITIONS = (CURRENT_DEFINITION, CURRENT_SEEDS, CURRENT_DEFINITION.with_name('current.json'))
+DEFINITIONS = (destination_schema.RELEASE_DEFINITION, destination_schema.DEFINITION)
 SEED_SETTINGS = {
     'catalog_identity_version': '2',
     'discovery_enrichment_audit_requeued': '1',
@@ -26,34 +20,6 @@ SEED_SETTINGS = {
                             'sync-provenance; 0 once-ever graduation stamp(s) backfilled',
     'playlist_created_at_backfilled': '1',
 }
-INITIAL_STATE = (
-    "INSERT INTO rec_change_queue(kind,item,revision) VALUES ('refresh','',1)",
-    'INSERT INTO rec_preparation VALUES (1,0,0)',
-    'INSERT INTO rec_group_clock VALUES (1,0)',
-    'INSERT INTO group_retention_state VALUES (1,0)',
-    "INSERT INTO rec_vibe_pending(position,group_key,revision,cursor) VALUES (1,'*',2,'')",
-)
-def statements(*, version=None):
-    if version not in (None, VERSION):
-        raise MigrationError('Historical schema definitions have been retired')
-    yield from _read_statements(CURRENT_DEFINITION)
-
-
-def seed_statements():
-    yield from _read_statements(CURRENT_SEEDS)
-
-
-def _read_statements(path):
-    pending = ''
-    for line in path.read_text(encoding='utf-8').splitlines(keepends=True):
-        if not pending and (not line.strip() or line.lstrip().startswith('--')):
-            continue
-        pending += line
-        if sqlite3.complete_statement(pending):
-            yield pending.strip()
-            pending = ''
-    if pending.strip():
-        raise MigrationError('Incomplete current schema definition: ' + path.name)
 
 
 def _checks(sql):
@@ -108,7 +74,7 @@ def _foreign_key_deferrals(tokens):
 
 
 def _table(conn, name, sql):
-    from .. import schema_inspection
+    from yt_playlist.repos import schema_inspection
     return schema_inspection.table(conn, name, sql, lambda: _inspect_table(conn, name, sql))
 
 
@@ -167,7 +133,7 @@ def _schema_contract(statements):
 
 
 def _copy_contract(observations):
-    from ..schema_inspection import _copy_table
+    from yt_playlist.repos.schema_inspection import _copy_table
 
     # Only reference DDL is cached. Every caller receives its own mappings;
     # adjusting a predecessor's accepted owners cannot change another contract.
@@ -222,910 +188,433 @@ def _reference_table(name, sql):
         return _inspect_table(reference, name, sql)
 
 
-@lru_cache(maxsize=1)
-def contract():
-    return _schema_contract(statements())
-
-
-@lru_cache(maxsize=8)
-def _vibe_score_contract(normalized, has_definitions, retained_measurements=False, inline_provenance=False):
-    from .. import destination_schema, vibe_definitions, vibe_versions
-    from . import measurement_storage
-
-    measurements = next(sql for sql in destination_schema.statements(normalized=False)
-                        if re.match(r'CREATE TABLE "?measurements"?(?=\s|\()', sql, re.I))
-    if normalized:
-        measurements = vibe_versions.transform(measurements, 'measurements')
-    tables = r'TABLE "?(?:predictions|recording_vibes)"?'
-    relations = r'(?:VIEW|TRIGGER) vibe_(?:predictions|recording_fits)(?:_insert)?'
-    definitions = [measurements, *(sql for sql in destination_schema.statements(normalized=normalized)
-                   if re.match(rf'\s*CREATE (?:{tables}|{relations})(?=\s|\()', sql, re.I))]
-    if normalized and not inline_provenance:
-        prior = destination_schema.definition().get('prediction_predecessor_statements', ())
-        if prediction := next((sql for sql in prior if _tokens(sql)[:3] ==
-                               ('create', 'table', 'predictions')), None):
-            definitions = [prediction if _tokens(sql)[:3] == ('create', 'table', 'predictions') else sql
-                           for sql in definitions]
-    if not has_definitions:
-        definitions = [sql.replace(', ' + vibe_definitions.REFERENCE, '') for sql in definitions]
-    if retained_measurements:
-        definitions.extend(('ALTER TABLE measurements ADD COLUMN ' + measurement_storage.ROOT_COLUMN,
-                            measurement_storage.UPDATE_GUARD, measurement_storage.DELETE_GUARD))
-    return _schema_contract(definitions)
-
-
-@lru_cache(maxsize=2)
-def _annotation_file_contract(native):
-    from .. import destination_schema
-    from ..file_receipts import native_annotation_definition
-
-    sql = next(sql for sql in destination_schema.statements(normalized=False)
-               if re.match(r'\s*CREATE TABLE "?audio_annotations"?(?=\s|\()', sql, re.I))
-    return _schema_contract((native_annotation_definition(sql) if native else sql,))
+def _applied_changes(conn):
+    """Read installed change names after checking the shipped history prefix."""
+    if not conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='schema_changes'").fetchone():
+        return set()
+    rows = [list(row) for row in conn.execute('SELECT version,name FROM schema_changes ORDER BY version')]
+    expected = destination_schema.definition()['regular_history']
+    if rows != expected[:len(rows)]:
+        raise MigrationError('Regular schema history is not the supported contiguous prefix')
+    return {name for _, name in rows}
 
 
 @lru_cache(maxsize=1)
-def _audio_archive_predecessor():
-    from .. import acousticbrainz_vibe_schema, destination_schema
-    from . import annotation_storage
+def _metadata_predecessor_statements():
+    """Reconstruct the installed pre-retirement contract from its upgrade path.
 
-    owners = {annotation_storage.TABLE, *annotation_storage.RETIRED, acousticbrainz_vibe_schema.INPUTS}
-    names = owners | set(annotation_storage.REMOVED_GUARDS) | {
-        'rec_musical_links', acousticbrainz_vibe_schema.ESTIMATES, acousticbrainz_vibe_schema.SERVED}
-    earlier = _schema_contract(destination_schema.statements(normalized=False))
-    return {name: definition for name, definition in earlier.items()
-            if name in names or (definition[0] in ('index', 'trigger') and 'on' in definition[1]
-                                 and definition[1][definition[1].index('on') + 1] in owners)}
+    The shipped destination contains only current storage. Older installations
+    are admitted against the actual predecessor generated by migrations 229-275.
+    """
+    from . import regular, schema_bootstrap
+    from .runner import Context
 
-
-@lru_cache(maxsize=3)
-def _retired_metadata_contract(unified=False, has_originals=True):
-    from .. import metadata_locator_contract as locators
-    from ..track_sources import folded_foreign_keys
-    table = folded_foreign_keys(locators.TABLE) if unified else locators.TABLE
-    if has_originals:
-        objects = _schema_contract([table, 'CREATE TABLE metadata_legacy_records(id INTEGER)', *locators.GUARDS.values()])
-        return {name: value for name, value in objects.items() if name != 'metadata_legacy_records'}
-    from .retired_catalog import ORIGINAL_COLUMNS
-    # Match the compact delivery layout with the nullable provenance columns.
-    columns = ''.join(f', {name} {declaration}' for name, declaration in ORIGINAL_COLUMNS.items())
-    table = table.replace(',\n CHECK(provider_entity_id', columns + ',\n CHECK(provider_entity_id', 1)
-    return _schema_contract([table, locators.GUARDS['immutable_metadata_delivery'], locators.GUARDS[locators.MARKER]])
-
-
-@lru_cache(maxsize=1)
-def _metadata_predecessor_contract():
-    from .retired_catalog import predecessor_definitions
-    prior = predecessor_definitions()
-    expected = _schema_contract(sql for sql in prior if sql.startswith('CREATE TABLE '))
-    for sql in prior:
-        _, kind, name, _ = sql.split(maxsplit=3)
-        if kind != 'TABLE':
-            expected[name] = (kind.lower(), _tokens(sql))
-    return expected
-
-
-def _album_predecessor_contract():
-    from .. import destination_schema
-
-    return _predecessor_contract(destination_schema.definition().get('album_predecessor_statements', ()))
-
-
-def _predecessor_contract(prior):
-    return _copy_contract(_reference_predecessor(tuple(prior)))
-
-
-@lru_cache(maxsize=128)
-def _reference_predecessor(prior):
-    # Many historical fragments are checked together. Cache them separately so
-    # they cannot evict the complete layouts used at every migration step.
-    tables = [sql for sql in prior if sql.startswith('CREATE TABLE ')]
-    expected = _build_reference_contract(tables)
-    for sql in prior:
-        match = re.match(r'CREATE (?:UNIQUE )?(INDEX|VIEW|TRIGGER) "?([a-z_0-9]+)"?', sql)
-        if match:
-            kind, name = match.groups()
-            expected[name] = kind.lower(), _tokens(sql)
-    return expected
-
-
-def bootstrap(conn, registry, now, *, validation=None):
-    """Initialize the complete current state in the runner's single transaction."""
-    if len(registry) < VERSION:
-        raise MigrationError('Current bootstrap is ahead of the migration registry')
-    for sql in statements():
-        conn.execute(sql)
-    from yt_playlist.core import genre_identity
-    genre_identity.seed_catalog(conn)
-    for sql in seed_statements():
-        conn.execute(sql)
-    conn.executemany('INSERT INTO schema_migrations(version,name,applied_at) VALUES (?,?,?)',
-                     [(m.version, m.name, now) for m in registry[:VERSION]])
-    from yt_playlist.core import group_progress
-    group_progress.install(conn)
-    (validation or validate)(conn)
-
-
-def _legacy_track_view():
-    sql = next(sql for sql in statements() if sql.startswith('CREATE VIEW catalog_tracks ')).rstrip(';')
-    choice = "FROM entry_field_choices ch WHERE ch.entry_id=e.id AND ch.field='energy'"
-    return sql.replace(f"CASE WHEN EXISTS(SELECT 1 {choice}) THEN (SELECT json_extract(ch.value_json,'$') {choice}) "
-                       "ELSE r.energy END AS energy,", '')
+    with closing(sqlite3.connect(':memory:')) as reference:
+        reference.row_factory = sqlite3.Row
+        reference.execute('PRAGMA foreign_keys=ON')
+        reference.execute('BEGIN IMMEDIATE')
+        schema_bootstrap.install_release(reference, 0.)
+        # The reference describes the shipped predecessor, independent of the
+        # selected upgrade target. A shortened runner registry must not cache
+        # an incomplete contract for later admissions in the same process.
+        for change in regular.POST_RELEASE_CHANGES:
+            if change.version >= 276:
+                break
+            change.apply(reference, Context(0.))
+            reference.execute('INSERT INTO schema_changes VALUES (?,?,?)',
+                              (change.version, change.name, 0.))
+        return tuple(sql for sql, in reference.execute(
+            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
+            "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 "
+            "WHEN 'index' THEN 2 ELSE 3 END,name"))
 
 
 def validate(conn, *, foreign_keys=True, data=True):
-    from .. import acousticbrainz_vibe_schema, catalog_metadata, destination_schema, evidence_maintenance, recording_library, recording_metadata
-    from .. import content_work, publication_files, recommendation_custody as custody, recording_selection, taste_axes, track_sources, vibe_versions
-    from . import (account_binding_receipt, account_bindings, account_storage, action_collection_storage,
-                             album_feedback_effects, album_playback_storage, album_storage,
-                             annotation_storage, artist_credit_replay_storage, artist_details, audio_playback_storage, choice_evidence_storage, choice_learned_settings, choice_learning_storage,
-                             content_work_settings, control_settings_storage, discovery_artists,
-                             discovery_checkpoints, discovery_impression_storage, discovery_tracks, embedding_storage, experiment_decision_storage,
-                             genre_storage,
-                             group_context_owners, group_generation_storage, group_input_retention_storage, group_preview_evidence_storage,
-                             group_publication_storage,
-                             held_recommendation_state, history_worker_storage, home_storage, home_taste_settings, import_and_fit_receipts,
-                             listener_output_storage, maintenance_clocks,
-                             metadata_capture_storage, metadata_choice_storage, metadata_conflict_storage, metadata_delivery_storage, metadata_hint_storage, metadata_history_owners, metadata_observation_storage, metadata_selection_owners,
-                             legacy_mode_storage, mix_menu_storage, mix_worker_storage,
-                             model_artifacts_storage, model_selection_storage, musical_observation_storage, musical_source_profile_storage, musical_source_queue_storage,
-                             paid_access_owner, paid_access_settings, paid_description_storage, paid_usage, playback_binding_storage, playback_response_receipts,
-                             play_event_storage, playlist_bookkeeping, playlist_document_storage,
-                             playlist_items_storage, policy_archive_storage, policy_body_settings, policy_history_settings, policy_worker_storage,
-                             playlist_merge_preferences, playlist_scope_cleanup, prepared_input_storage,
-                             mood_taste_storage, preparation_checkpoint_storage, prepared_display_settings,
-                             provider_field_storage, publication_manifests, shared_file_receipts,
-                             radio_discovery_details, radio_launch_storage, radio_policy_storage, radio_session_storage, rating_action_events,
-                             group_evidence_references, group_evidence_settings, group_input_digests, group_versions_by_generation,
-                             recommendation_build_state, recommendation_candidate_storage, recommendation_chunk_receipts, recommendation_custody, recommendation_membership, recommendation_receipt_storage,
-                             radio_tv_settings, recommendation_refresh_storage, recommendation_storage, report_part_storage, road_trip_storage,
-                             recording_association_storage, recording_content_work, recording_profile_storage, recording_redirect_storage, retired_catalog,
-                             runtime_choice_owners, served_impression_storage, spotify_records_storage, startup_worker_storage, sync_cursor_storage, sync_settings, taste_axis_storage, track_association_history, tv_draw_storage, tv_playlist_recovery, tv_preparation_details, vibe_preparation_storage,
-                             vibe_model_receipts, vibe_worker_storage,
-                             work_sequences, worker_checkpoints)
+    from . import radio_command_retirement, source_metadata_checked, vibe_source_priority, vibe_version_removal
+    from . import query_index_cleanup, slow_sql_indexes
+    from . import artist_provider_reconciliation
+    from . import provider_outcomes
+    from . import radio_recording_queues, vibe_accuracy_revision, vibe_heuristic_cutover, vibe_prediction_intervals
+    from . import album_description_attempts, app_playlist_scopes, current_playlists, enrichment_run_history, explicit_local_source_locator, recording_neighbor_edges, source_locators, vibe_score_storage
+    from . import device_listening_storage, device_rating_storage, mix_recording_index, mixed_playlist_storage
+    from . import recording_relationship_storage, rebuild_history, steering_event_storage, upload_recording_review_storage
+    from . import live_taste_groups, playlist_version_option_retirement, recommendation_policy_retirement
+    from . import retire_archive_evidence_view, retire_generic_proposals, source_pin_retirement
+    from . import playlist_mirror_storage
+    from . import enrichment_history_consolidation
+    from . import action_app_mirror_target, action_history_retention, browser_listening_duration, takeout_artist_origins
+    from . import local_source_cutover, playlist_occurrence_uniqueness
+    from . import local_listening_playlist
+    from . import consolidate_schema_triggers, drop_dead_schema_columns, optimize_schema_views
+    from . import simplify_recommendation_publication, retire_legacy_modes_and_mood_events, storage_retention_and_trigger_fixes
 
-    applied = destination_schema.applied_changes(conn)
-    complete = len(applied) == len(destination_schema.definition()['regular_history'])
-    unified = track_sources.folded(conn)
-    if unified:
-        track_sources.validate(conn)
-        expected = _schema_contract(destination_schema.statements())
-        from ..schema_inspection import catalog_rows
-        installed = {name for name, _, _ in catalog_rows(conn)}
-        if not complete:
-            # Later regular changes can still be pending on a unified install.
-            # Validate the baseline and every installed object before applying
-            # them. At the complete history the full compiled contract applies.
-            required = contract().keys() | {'track_sources', 'write_unresolved_items'}
-            expected = {name: definition for name, definition in expected.items() if name in required | installed}
-            if legacy_mode_storage.RETIRED in installed:
-                prior = destination_schema.definition().get(legacy_mode_storage.PREDECESSOR_KEY, ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if rating_action_events.RETIRED in installed:
-                prior = destination_schema.definition().get('rating_action_event_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if policy_history_settings.RETIRED in installed:
-                prior = destination_schema.definition().get('policy_history_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if group_evidence_settings.RETIRED in installed:
-                prior = destination_schema.definition().get('group_evidence_settings_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if policy_body_settings.RETIRED in installed:
-                prior = destination_schema.definition().get('policy_body_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if playback_response_receipts.POINT not in installed:
-                prior = destination_schema.definition().get('playback_response_receipt_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recommendation_chunk_receipts.RETIRED in installed:
-                prior = destination_schema.definition().get('recommendation_chunk_receipt_predecessor_statements', ())
-                predecessor = _predecessor_contract(prior)
-                if recommendation_chunk_receipts.BY_ID in installed:
-                    predecessor.pop(recommendation_chunk_receipts.RECEIPTS)
-                expected.update((name, definition) for name, definition in predecessor.items() if name in installed)
-            if metadata_history_owners.RETIRED in installed:
-                prior = destination_schema.definition().get('metadata_history_owner_predecessor_statements', ())
-                predecessor = _predecessor_contract(prior)
-                if metadata_history_owners.preparing(conn):
-                    for owner in metadata_history_owners.OWNERS:
-                        predecessor.pop(owner)
-                expected.update((name, definition) for name, definition in predecessor.items() if name in installed)
-            if runtime_choice_owners.RETIRED in installed:
-                prior = destination_schema.definition().get('runtime_choice_owner_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if metadata_selection_owners.RETIRED in installed:
-                prior = destination_schema.definition().get('metadata_selection_owner_predecessor_statements', ())
-                predecessor = _predecessor_contract(prior)
-                if metadata_selection_owners.preparing(conn):
-                    for owner in metadata_selection_owners.OWNERS.values():
-                        predecessor.pop(owner)
-                expected.update((name, definition) for name, definition in predecessor.items() if name in installed)
-            if group_context_owners.RETIRED in installed:
-                prior = destination_schema.definition().get('group_context_owner_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if custody.HOME_RETIREMENT_GUARD not in installed:
-                prior = destination_schema.definition().get('home_recommendation_root_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if publication_files.INDEX not in installed:
-                prior = destination_schema.definition().get('prepared_display_file_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if content_work.RECORDING_INDEX not in installed:
-                prior = destination_schema.definition().get('recording_content_work_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if discovery_impression_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('discovery_impression_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if experiment_decision_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('experiment_decision_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and not name.startswith('collection_recovery_changed_'))
-            if playback_binding_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('playback_binding_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if track_association_history.RETIRED in installed:
-                prior = destination_schema.definition().get('track_association_history_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if metadata_choice_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('metadata_choice_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if artist_credit_replay_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('artist_credit_replay_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if metadata_hint_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('metadata_hint_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recommendation_custody.RETIRED in installed:
-                prior = destination_schema.definition().get('recommendation_custody_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recommendation_build_state.RETIRED in installed:
-                prior = destination_schema.definition().get('recommendation_build_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if content_work_settings.RETIRED in installed:
-                prior = destination_schema.definition().get('content_work_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if prepared_display_settings.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('prepared_display_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if choice_learned_settings.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('choice_learned_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if spotify_records_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('spotify_records_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if sync_settings.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('sync_settings_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and not name.startswith('collection_recovery_changed_'))
-            if tv_playlist_recovery.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('tv_playlist_recovery_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and not name.startswith('collection_recovery_changed_'))
-            if radio_tv_settings.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('radio_tv_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if home_taste_settings.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('home_taste_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and not name.startswith('collection_recovery_changed_'))
-            if 'youtube_playback_alternates' in installed:
-                prior = destination_schema.definition().get('playback_preference_predecessor_statements', ())
-                expected.update(_predecessor_contract(prior))
-            if action_collection_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('action_collection_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if model_artifacts_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('model_artifact_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if musical_observation_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('musical_observation_predecessor_statements', ())
-                predecessor = _predecessor_contract(prior)
-                if musical_observation_storage.PREPARATION in installed:
-                    source = musical_observation_storage.SOURCE
-                    predecessor.pop(source, None)
-                expected.update((name, definition) for name, definition in predecessor.items() if name in installed)
-            if tv_preparation_details.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('tv_preparation_detail_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if radio_discovery_details.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('radio_discovery_detail_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if mood_taste_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('mood_taste_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if provider_field_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('provider_field_predecessor_statements', ())
-                predecessor = _predecessor_contract(prior)
-                if provider_field_storage.PREPARATION in installed:
-                    for owner in provider_field_storage.OWNERS:
-                        predecessor.pop(owner)
-                    expected.update(_predecessor_contract(provider_field_storage.preparation_indexes()))
-                expected.update((name, definition) for name, definition in predecessor.items() if name in installed)
-            if shared_file_receipts.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('shared_file_receipt_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            elif shared_file_receipts.STATE_CHANGE not in applied:
-                expected[shared_file_receipts.TABLE][1][0].pop(evidence_maintenance.COLUMN, None)
-            if choice_evidence_storage.RETIRED[-1] in installed:
-                prior = destination_schema.definition().get('choice_evidence_predecessor_statements', ())
-                predecessor = _predecessor_contract(prior)
-                if choice_evidence_storage.PENDING_INDEX in installed:
-                    predecessor.pop(choice_evidence_storage.IMPRESSIONS)
-                    expected.update(_predecessor_contract((choice_evidence_storage.PENDING_INDEX_SQL,)))
-                expected.update((name, definition) for name, definition in predecessor.items() if name in installed)
-            if publication_manifests.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('publication_manifest_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if playlist_document_storage.RETIRED[1] in installed:
-                prior = destination_schema.definition().get('playlist_document_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and not name.startswith('collection_recovery_changed_'))
-            if preparation_checkpoint_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('preparation_checkpoint_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if listener_output_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('listener_output_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if control_settings_storage.RETIRED[1] in installed:
-                prior = destination_schema.definition().get('control_settings_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if group_versions_by_generation.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('group_versions_by_generation_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            for owner, key in ((group_input_digests, 'group_input_digest'),
-                               (group_evidence_references, 'group_evidence_reference'), (report_part_storage, 'report_part'),
-                               (recommendation_receipt_storage, 'recommendation_receipt')):
-                if owner.RETIRED in installed:
-                    prior = destination_schema.definition().get(key + '_predecessor_statements', ())
-                    expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                    if name in installed)
-            if prepared_input_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('prepared_input_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recommendation_membership.RETIRED in installed:
-                prior = destination_schema.definition().get('recommendation_membership_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if metadata_conflict_storage.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('metadata_conflict_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if playlist_bookkeeping.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('playlist_bookkeeping_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if playlist_merge_preferences.RETIRED in installed:
-                expected[playlist_merge_preferences.RETIRED] = contract()[playlist_merge_preferences.RETIRED]
-            if audio_playback_storage.RETIRED in installed:
-                expected[audio_playback_storage.RETIRED] = contract()[audio_playback_storage.RETIRED]
-                expected.update(_schema_contract((annotation_storage.SQL[annotation_storage.TABLE],)))
-            if album_playback_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('album_playback_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if paid_description_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('paid_description_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if vibe_model_receipts.RETIRED in installed:
-                prior = destination_schema.definition().get('vibe_model_receipt_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if 'sync_attempts' in installed:
-                prior = destination_schema.definition().get('sync_recovery_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if 'tv_pool_state' in installed:
-                prior = destination_schema.definition().get('tv_storage_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and not name.startswith('collection_recovery_changed_'))
-            if 'spotify_import_job_head' in installed:
-                prior = destination_schema.definition().get('spotify_storage_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if radio_policy_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('radio_policy_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and not name.startswith('collection_recovery_changed_'))
-            if metadata_capture_storage.RETIRED in installed:
-                prior = destination_schema.definition().get('metadata_capture_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            for change, owner in ((import_and_fit_receipts, 'import_and_fit'),
-                                  (startup_worker_storage, 'startup_worker'), (policy_worker_storage, 'policy_worker'),
-                                  (tv_draw_storage, 'tv_draw'), (history_worker_storage, 'history_worker')):
-                if change.NAME not in applied:
-                    prior = destination_schema.definition().get(owner + '_predecessor_statements', ())
-                    expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                    if name in installed)
-            if vibe_worker_storage.NAME not in applied:
-                prior = destination_schema.definition().get('vibe_worker_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if maintenance_clocks.NAME not in applied:
-                prior = destination_schema.definition().get('maintenance_clock_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if 'group_preview_work' in installed:
-                prior = destination_schema.definition().get('group_preview_evidence_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if held_recommendation_state.NAME not in applied:
-                prior = destination_schema.definition().get('held_recommendation_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if mix_worker_storage.NAME not in applied:
-                prior = destination_schema.definition().get('mix_worker_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if work_sequences.NAME not in applied:
-                prior = destination_schema.definition().get('work_sequences_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if sync_cursor_storage.RETIRED in installed:
-                expected[sync_cursor_storage.TABLE] = contract()[sync_cursor_storage.TABLE]
-            if vibe_preparation_storage.TABLE in installed:
-                expected[vibe_preparation_storage.TABLE] = contract()[vibe_preparation_storage.TABLE]
-            if musical_source_profile_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('musical_source_profile_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            # Generation-owned versions also remove the old manifest index.
-            if group_input_retention_storage.MARKER not in installed and group_versions_by_generation.NAME not in applied:
-                prior = destination_schema.definition().get('group_input_retention_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if taste_axes.GRADUATIONS not in installed:
-                prior = destination_schema.definition().get('taste_axis_graduation_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if not taste_axis_storage.installed(conn):
-                prior = destination_schema.definition().get('taste_axis_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recording_redirect_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('recording_redirect_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recording_profile_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('recording_profile_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if musical_source_queue_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('musical_source_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if embedding_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('embedding_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recording_association_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('recording_association_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if policy_archive_storage.MARKER not in installed and policy_history_settings.RETIRED in installed:
-                prior = destination_schema.definition().get('policy_archive_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if road_trip_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('road_trip_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if served_impression_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('served_impression_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            compact_selection = model_selection_storage.NAME in applied
-            if not compact_selection:
-                prior = destination_schema.definition().get('model_selection_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if worker_checkpoints.NAME not in applied:
-                prior = destination_schema.definition().get('worker_checkpoint_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed and (compact_selection or name != worker_checkpoints.MODELS))
-            if mix_menu_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('mix_menu_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recommendation_refresh_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('recommendation_refresh_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if paid_access_owner.NAME not in applied:
-                prior = destination_schema.definition().get('paid_access_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if metadata_observation_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('metadata_observation_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            elif metadata_observation_storage.GUARD_REPAIR not in applied:
-                expected.update(metadata_observation_storage.previous_selection_guards(conn))
-            if recommendation_candidate_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('recommendation_candidate_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if group_generation_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('group_generation_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            # Shared receipts replace the delivery storage index.
-            if (metadata_delivery_storage.MARKER not in installed
-                    and shared_file_receipts.MARKER not in installed):
-                prior = destination_schema.definition().get('metadata_delivery_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if recommendation_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('recommendation_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            elif recommendation_storage.PREVIEW_REVISION not in applied:
-                expected[recommendation_storage.PREVIEW_UPDATE] = (
-                    'trigger', _tokens(recommendation_storage.preview_guard(conn, selection=False)))
-            if radio_session_storage.MARKER not in installed:
-                earlier = _schema_contract(destination_schema.statements(normalized=False))
-                for name, (kind, definition) in earlier.items():
-                    if name in {'radio_sessions', *radio_session_storage.RETIRED} or (
-                        kind == 'trigger' and 'on' in definition
-                        and definition[definition.index('on') + 1] in radio_session_storage.RETIRED
-                    ):
-                        expected[name] = kind, definition
-            elif radio_launch_storage.INDEX not in installed:
-                prior = destination_schema.definition().get('radio_launch_predecessor_statements', ())
-                expected.update(_predecessor_contract(prior))
-            if not album_storage.installed(conn):
-                expected.update((name, definition) for name, definition in _album_predecessor_contract().items()
-                                if name in required | installed)
-            if playlist_items_storage.MARKER not in installed:
-                prior = destination_schema.definition().get('playlist_item_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if account_binding_receipt.NAME not in applied:
-                prior = destination_schema.definition().get('account_binding_receipt_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if not account_storage.applied(conn):
-                expected.update(account_storage.predecessor_contract(conn, contract()))
-            elif account_bindings.CURRENT_INDEX not in installed:
-                prior = destination_schema.definition()['account_binding_predecessor_statements']
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if playlist_scope_cleanup.DECISIONS not in installed:
-                baseline = contract()
-                expected['playlist_scopes'] = baseline['playlist_scopes']
-                expected.update((name, baseline[name]) for name in playlist_scope_cleanup.RETIRED if name in installed)
-            if choice_learned_settings.MARKER not in installed and not choice_learning_storage.installed(conn):
-                owners = set(choice_learning_storage.FOREIGN_KEY_OWNERS)
-                preview_guards = {f'group_preview_changed_{table}_{event}' for table in owners
-                                  for event in ('insert', 'update', 'delete')}
-                earlier = _schema_contract(destination_schema.statements(normalized=False))
-                expected.update((name, (kind, definition)) for name, (kind, definition) in earlier.items()
-                                if name in owners | preview_guards
-                                or (kind in ('index', 'trigger') and 'on' in definition
-                                    and definition[definition.index('on') + 1] in owners))
-            if album_feedback_effects.MARKER not in installed:
-                sql = next(sql for sql in destination_schema.statements()
-                           if _tokens(sql)[:3] == ('create', 'table', 'album_feedback'))
-                for column, declaration in album_feedback_effects.COLUMNS:
-                    sql = sql.replace(f', {column} {declaration}', '', 1)
-                expected.update(_predecessor_contract((sql, album_feedback_effects.SQL, album_feedback_effects.INDEX)))
-            if paid_access_settings.NAME not in applied:
-                expected.update(_schema_contract((paid_usage.ACCESS,)))
-            if 'rec_group_clock' in installed:
-                prior = destination_schema.definition().get('group_checkpoint_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if home_storage.MARKER not in installed and prepared_display_settings.RETIRED[0] in installed:
-                prior = destination_schema.definition().get('home_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if discovery_artists.ARTIST_INDEX not in installed:
-                prior = destination_schema.definition().get('discovery_artist_predecessor_statements', ())
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if discovery_checkpoints.MARKER not in installed:
-                prior = destination_schema.definition()['discovery_checkpoint_predecessor_statements']
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if discovery_tracks.TRACK_INDEX not in installed:
-                prior = destination_schema.definition()['discovery_track_predecessor_statements']
-                expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                if name in installed)
-            if 'genre_redirects' in installed:
-                expected.update(genre_storage.predecessor_contract(conn, contract()))
-                expected['catalog_tracks'] = ('view', _tokens(catalog_metadata.track_view(conn, canonical=True)))
-            if 'metadata_legacy_records' in installed:
-                expected.update(_metadata_predecessor_contract())
-                if retired_catalog.ORIGINAL_INDEX in installed:
-                    expected[retired_catalog.ORIGINAL_INDEX] = ('index', _tokens(
-                        'CREATE UNIQUE INDEX ' + retired_catalog.STAGED_INDEX_TARGET))
-            if 'group_build_versions' in installed:
-                earlier = _schema_contract(destination_schema.statements(normalized=False))
-                expected.update((name, earlier[name]) for name in group_publication_storage.PREDECESSOR_OBJECTS)
-            if play_event_storage.PROJECTION_NAME not in applied:
-                earlier = _schema_contract(destination_schema.statements(normalized=False))
-                expected.update((name, earlier[name]) for name in play_event_storage.EVIDENCE_VIEWS)
-            if 'listening_capture_receipts' in installed:
-                earlier = _predecessor_contract(destination_schema.definition()['play_event_predecessor_statements'])
-                if not account_storage.applied(conn):
-                    earlier = {name: definition for name, definition in earlier.items()
-                               if name not in {'play_events', *account_storage.RETIRED_GUARDS}}
-                expected.update((name, definition) for name, definition in earlier.items() if name in installed)
-            if 'audio_taxonomies' in installed:
-                expected.update(_audio_archive_predecessor())
-            elif (acousticbrainz_vibe_schema.CLASSIFIER_INDEX in installed
-                  and acousticbrainz_vibe_schema.INDEXED_VIEW_CHANGE not in applied):
-                expected[acousticbrainz_vibe_schema.SERVED] = (
-                    'view', _tokens(acousticbrainz_vibe_schema.LINKED_CLASSIFIER_VIEW))
-            if recording_library.LISTENING_PROBES_NAME not in applied:
-                earlier = _predecessor_contract(recording_library.listening_probe_predecessors(conn))
-                expected.update((name, definition) for name, definition in earlier.items() if name in installed)
-        if musical_observation_storage.PREPARATION in installed:
-            # Compilation can prepare against the previous shipped definition.
-            source = musical_observation_storage.SOURCE
-            columns, _, _, checks, *_ = expected[source][1]
-            if 'selected_observations' not in columns:
-                _, (extra_columns, _, _, extra_checks, *_) = _predecessor_contract(
-                    (f'CREATE TABLE {source} ({musical_observation_storage.COLUMN})',))[source]
-                columns.update(extra_columns)
-                checks.update(extra_checks)
-            expected.update(_predecessor_contract(musical_observation_storage.preparation_indexes()))
-        if not complete and artist_details.MARKER not in installed:
-            expected.pop(artist_details.MARKER, None)
-            expected.pop('retained_artist_credit_identity', None)
-            prior = destination_schema.definition().get('artist_predecessor_statements', ())
-            expected.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                            if name in installed)
-        if not complete and group_publication_storage.installed_with_build_reference(conn):
-            # An installed C95 briefly used a foreign key and retained the old
-            # publication guard. Admit that exact layout so C98 can repair it.
-            statements = destination_schema.definition()['group_generation_predecessor_statements']
-            prior = next(sql for sql in destination_schema.statements()
-                         if sql.startswith('CREATE TABLE group_versions '))
-            prior = prior.replace(group_publication_storage.BUILD_COLUMN, group_publication_storage.BUILD_REFERENCE)
-            expected.update(_schema_contract((prior,)))
-            definition = next(sql for sql in statements
-                              if sql.startswith('CREATE TRIGGER complete_group_publication '))
-            expected['complete_group_publication'] = ('trigger', _tokens(definition.replace(
-                group_publication_storage.STAGED_VERSIONS, group_publication_storage.RETIRED_STAGED_VERSIONS)))
-            for name in group_publication_storage.BUILD_GUARDS:
-                expected.pop(name, None)
+    applied = _applied_changes(conn)
+    if len(applied) < destination_schema.RELEASE_CHANGE:
+        raise MigrationError('This database predates the v0.1.21 schema baseline')
+    statements = (tuple(destination_schema.statements()) if 'retire_metadata_evidence' in applied
+                  else _metadata_predecessor_statements())
+    if 'retire_metadata_evidence' in applied:
+        if storage_retention_and_trigger_fixes.NAME not in applied:
+            statements = storage_retention_and_trigger_fixes.predecessor(statements)
+        if retire_legacy_modes_and_mood_events.NAME not in applied:
+            statements = retire_legacy_modes_and_mood_events.predecessor(statements)
+        if simplify_recommendation_publication.NAME not in applied:
+            statements = simplify_recommendation_publication.predecessor(statements)
+        if drop_dead_schema_columns.NAME not in applied:
+            statements = drop_dead_schema_columns.predecessor(statements)
+        if optimize_schema_views.NAME not in applied:
+            statements = optimize_schema_views.predecessor(statements)
+        if consolidate_schema_triggers.NAME not in applied:
+            statements = consolidate_schema_triggers.predecessor(statements)
+    if vibe_version_removal.NAME not in applied:
+        statements = vibe_version_removal.predecessor(statements)
+    elif conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='vibe_versions'").fetchone():
+        statements = vibe_version_removal.grooming(statements)
     else:
-        expected = (_schema_contract(destination_schema.statements(normalized=False)) if complete
-                    else dict(contract()))
-        if vibe_versions.normalized(conn) and not catalog_metadata._has_energy(conn):
-            expected['catalog_tracks'] = ('view', _tokens(_legacy_track_view()))
-            compiled = _schema_contract(destination_schema.statements())
-            compiled.update(_predecessor_contract(destination_schema.definition().get(
-                'prepared_input_predecessor_statements', ())))
-            for name in ('recordings', 'prepared_recording_inputs', 'unresolved_preparation_inputs',
-                         'rec_capture_recordings_update', 'rec_content_recordings_update',
-                         'group_preview_changed_recordings_update',
-                         *(name for name, _sql in prepared_input_schema.definitions())):
-                if name in expected:
-                    expected[name] = compiled[name]
-            kind, (columns, *constraints) = expected['recordings']
-            if recording_metadata.installed(conn):
-                columns = {**columns, **{name: definition for name, definition in
-                          _schema_contract(destination_schema.statements(normalized=False))['recordings'][1][0].items()
-                          if name in recording_metadata.COLUMNS}}
+        statements = vibe_version_removal.without_labels(statements)
+    if radio_command_retirement.NAME not in applied:
+        statements = radio_command_retirement.predecessor(statements)
+    if source_metadata_checked.NAME not in applied:
+        statements = source_metadata_checked.predecessor(statements)
+    expected = _schema_contract(statements)
+    if local_listening_playlist.NAME not in applied:
+        sql = next(sql for sql in statements if sql.startswith('CREATE TABLE "collection_file_writes" ('))
+        sql = sql.replace(local_listening_playlist.BACKUP_OWNER, local_listening_playlist.PREVIOUS_BACKUP_OWNER, 1)
+        expected['collection_file_writes'] = ('table', _reference_table('collection_file_writes', sql))
+        for name in local_listening_playlist.TRIGGERS:
+            sql = next(sql for sql in statements if sql.startswith(f'CREATE TRIGGER {name} '))
+            expected[name] = ('trigger', _tokens(sql.replace(local_listening_playlist.MEMBERSHIP,
+                                                            local_listening_playlist.PREVIOUS_MEMBERSHIP, 1)))
+    if artist_provider_reconciliation.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in artist_provider_reconciliation.TRIGGERS:
+            expected[name] = baseline[name]
+    if provider_outcomes.NAME not in applied:
+        sql = next(sql for sql in statements
+                   if sql.startswith('CREATE TABLE enrichment_provider_state ('))
+        expected['enrichment_provider_state'] = ('table', _reference_table('enrichment_provider_state',
+            sql.replace(', ' + provider_outcomes.COLUMN, '', 1)))
+    if takeout_artist_origins.NAME not in applied:
+        sql = next(sql for sql in statements
+                   if sql.startswith('CREATE TABLE discovery_origins ('))
+        expected['discovery_origins'] = ('table', _reference_table('discovery_origins',
+            sql.replace(takeout_artist_origins.KINDS, takeout_artist_origins.OLD_KINDS, 1)
+               .replace(', ' + takeout_artist_origins.COLUMN, '', 1)))
+        expected.pop(takeout_artist_origins.INDEX)
+    if vibe_prediction_intervals.NAME not in applied:
+        sql = next(sql for sql in statements
+                   if sql.startswith('CREATE TABLE "predictions" ('))
+        expected['predictions'] = ('table', _reference_table('predictions',
+            sql.replace(', ' + vibe_prediction_intervals.COLUMN, '', 1)))
+    if action_app_mirror_target.NAME not in applied:
+        for name in action_app_mirror_target.TRIGGERS:
+            sql = next(sql for sql in statements
+                       if sql.startswith(f'CREATE TRIGGER {name} '))
+            expected[name] = ('trigger', _tokens(sql.replace(
+                action_app_mirror_target.SCOPE_RULE,
+                action_app_mirror_target.OLD_SCOPE_RULE, 1)))
+    if action_history_retention.NAME not in applied:
+        sql = next(sql for sql in statements
+                   if sql.startswith(f'CREATE TRIGGER {action_history_retention.TRIGGER} '))
+        expected[action_history_retention.TRIGGER] = ('trigger', _tokens(sql.replace(
+            action_history_retention.NEW_WHEN,
+            action_history_retention.OLD_WHEN, 1)))
+    if playlist_mirror_storage.NAME not in applied:
+        for table, columns in (('playlist_items', playlist_mirror_storage.ITEM_COLUMNS),
+                               ('playlists', playlist_mirror_storage.PLAYLIST_COLUMNS)):
+            sql = next(sql for sql in statements
+                       if sql.startswith(f'CREATE TABLE {table} (') or
+                       (table == 'playlist_items' and sql.startswith('CREATE TABLE "playlist_items" (')) or
+                       (table == 'playlists' and sql.startswith('CREATE TABLE "playlists" (')))
+            if table == 'playlist_items':
+                sql = playlist_mirror_storage.before_item_columns(sql)
             else:
-                columns = {name: column for name, column in columns.items() if name not in recording_metadata.COLUMNS}
-            expected['recordings'] = (kind, (columns, *constraints))
-    pending_columns = set()
-    if not recording_library.installed(conn):
-        pending_columns.update(recording_library.COLUMNS)
-    if not recording_library.discovery_installed(conn):
-        pending_columns.add(recording_library.DISCOVERY_COLUMN)
-    if unified and not recording_selection.installed(conn):
-        pending_columns.update(recording_selection.COLUMNS)
-    if pending_columns:
-        kind, (columns, *constraints) = expected['recordings']
-        columns = {name: column for name, column in columns.items() if name not in pending_columns}
-        expected['recordings'] = (kind, (columns, *constraints))
-    _validate(conn, expected, VERSION, foreign_keys=foreign_keys, data=data)
-
-
-def _validate(conn, expected_contract, version, *, replaced=frozenset(), foreign_keys=True, data=True):
-    from .. import metadata_runtime, metadata_selections, runtime_metadata_choices
-    from .. import catalog_metadata, recording_metadata
-    from .. import destination_schema, legacy_journals
-    from .. import track_sources, vibe_definitions, vibe_versions
-    from .. import metadata_locator_contract as metadata_locators
-    from .. import library_scope_changes
-    from . import (action_cleanup, annotation_storage, artist_storage, control_settings_storage,
-                             measurement_storage, prediction_storage)
-    from ..schema_inspection import catalog_rows
-    # Preserve the full-contract check's last matching object, including a
-    # trigger that reuses a table name. Named legacy lookups use the first row.
-    objects = {name: (kind, sql) for name, kind, sql in catalog_rows(conn)}
-    runtime_metadata_active = False
-    if 'metadata_runtime_choices' in objects or runtime_metadata_choices.VIEW in objects:
-        runtime_metadata_active = (control_settings_storage.predecessor_metadata_active(conn)
-                                   if 'metadata_runtime_state' in objects else metadata_runtime.active(conn))
-    compact_actions = 'uq_actions_draft_signature' in objects
-    action_shape = 'uq_actions_draft_signature' if compact_actions else 'action_drafts'
-    if action_shape not in expected_contract:
-        expected_contract = {**expected_contract, **action_cleanup.contract(
-            compact=compact_actions, memberships_folded=track_sources.folded(conn) and
-            'playlist_membership_refs' not in objects)}
-    if compact_actions:
-        replaced = replaced | action_cleanup.REMOVED
-    compact_artists = artist_storage.MARKER in objects
-    artist_shape = artist_storage.MARKER if compact_artists else 'artist_scans'
-    if artist_shape not in expected_contract:
-        unified = track_sources.folded(conn)
-        artist_contract = artist_storage.contract(compact=compact_artists, unified=unified)
-        if unified and not compact_artists and 'discovery_legacy_offers' not in objects:
-            from ..discovery_provenance import EARLIER_OFFERS
-            from ..domain_contracts import EARLIER_DISCOVERY_OFFERS
-
-            prior = [sql for sql in statements() if sql.startswith('CREATE TABLE artists ')]
-            prior.extend(f'ALTER TABLE artists ADD COLUMN {column} {declaration} '
-                         f'CHECK({EARLIER_DISCOVERY_OFFERS[column]})'
-                         for column, _, declaration in EARLIER_OFFERS)
-            artist_contract = {**artist_contract, **_schema_contract(prior)}
-        expected_contract = {**expected_contract, **artist_contract}
-    if compact_artists:
-        replaced = replaced | artist_storage.TABLES
-    if metadata_locators.retired(conn):
-        from .. import group_preview_work
-        metadata_locators.validate(conn, active=runtime_metadata_active)
-        preview_guards = {name: ('trigger', _tokens(sql)) for name, sql
-                          in group_preview_work.guards(conn, sources={'metadata_deliveries'})
-                          if name in expected_contract}
-        retired = _retired_metadata_contract(track_sources.folded(conn), 'metadata_legacy_records' in objects)
-        expected_contract = {**expected_contract, **retired, **preview_guards}
-        if 'metadata_delivery_locations' in expected_contract:
-            expected_contract.update(_schema_contract(metadata_locators._application_relations(conn).values()))
-        replaced = replaced | metadata_locators.REMOVED
-    if 'album_feedback_legacy_dismissals' in objects and 'album_feedback' in expected_contract:
-        expected_contract = {**expected_contract, 'album_feedback': contract()['album_feedback']}
-    from . import paid_usage
-    if paid_usage.OLD in objects:
-        expected_contract = {**expected_contract, **{name: contract()[name] for name in (
-            *paid_usage.OWNERS, 'provider_usage_update', paid_usage.RETIRED_INDEX)
-            if name in expected_contract}}
-    if 'legacy_archive_cutovers' in objects and 'legacy_archive_heads' in expected_contract:
-        expected_contract = {**expected_contract, **_schema_contract((legacy_journals.SQL, legacy_journals.CUTOVER_SQL))}
-    if legacy_journals.FILE_REFERENCES in expected_contract:
-        expected_contract = {**expected_contract, legacy_journals.FILE_REFERENCES: (
-            'view', _tokens(legacy_journals.file_references_sql(objects)))}
-    if 'recording_embedding_legacy_order' in objects:
-        from .. import embedding_files
-        prior_embeddings = {name: ('trigger', _tokens(sql)) for name, sql in embedding_files.legacy_order_guards()}
-        prior_embeddings.update({name: contract()[name] for name in ('artist_embeddings', 'recording_embeddings')})
-        expected_contract = {**expected_contract, **{name: definition for name, definition in prior_embeddings.items()
-                                                     if name in expected_contract}}
-    if 'discovery_legacy_offers' in objects and track_sources.folded(conn):
-        from ..discovery_provenance import OFFER_OWNERS
-        from ..domain_contracts import EARLIER_DISCOVERY_OFFERS
-
-        original = contract()
-        for name in ('album_discovery_memberships', 'discovered_artists', 'discovered_albums', 'discovered_albums_update'):
-            expected_contract[name] = original[name]
-        for name in OFFER_OWNERS.values():
-            kind, (columns, foreign_keys_expected, unique, checks, flags, annotations, deferrals) = expected_contract[name]
-            for column, check in EARLIER_DISCOVERY_OFFERS.items():
-                columns.pop(column, None)
-                checks.pop(_tokens(check), None)
-            expected_contract[name] = (kind, (columns, foreign_keys_expected, unique, checks, flags, annotations, deferrals))
-    if 'schema_changes' in objects and library_scope_changes.applied(conn):
-        library_scope_changes.validate(conn)
-        replaced = replaced | set(library_scope_changes.RETIRED_VIEWS)
-        if not track_sources.folded(conn):
-            # The scope change replaces this view during the installed upgrade.
-            # Its definition was checked above even if later changes are pending.
-            replaced = replaced | {'track_sources'}
-    normalized_vibes = vibe_versions.normalized(conn)
-    has_vibe_definitions = vibe_definitions.TABLE in objects
-    retained_measurements = 'measurements_model_input_delete' in objects
-    prediction_provenance_folded = prediction_storage.MARKER in objects
-    if normalized_vibes or has_vibe_definitions:
-        score_contract = _vibe_score_contract(normalized_vibes, has_vibe_definitions, retained_measurements,
-                                             prediction_provenance_folded)
-        expected_contract = {**expected_contract, **{name: definition for name, definition in score_contract.items()
-            if name in expected_contract and not (name == 'predictions' and prediction_provenance_folded)}}
-    if not prediction_provenance_folded and track_sources.folded(conn):
-        prior = destination_schema.definition().get('prediction_predecessor_statements', ())
-        expected_contract = {name: definition for name, definition in expected_contract.items()
-                             if name not in prediction_storage.INDEXES}
-        expected_contract.update((name, definition) for name, definition in _predecessor_contract(prior).items()
-                                 if name in objects)
-    if retained_measurements:
-        replaced = replaced | measurement_storage.RETIRED
-    elif 'measurements_immutable' in expected_contract:
-        expected_contract = {**expected_contract, 'measurements_immutable': contract()['measurements_immutable']}
-    if annotation_storage.TABLE in expected_contract and 'audio_taxonomies' in objects:
-        # Both the release input and the migrated ID-file constraint are known.
-        expected_contract = {**expected_contract, **_annotation_file_contract(has_native_annotation_constraint(conn))}
-    if 'legacy_archive_heads' in objects:
-        replaced = replaced | legacy_journals.retired_relations(conn)
-    from . import metadata_observation_storage
-    runtime_views = (metadata_runtime.views(compact=metadata_observation_storage.MARKER in objects,
-                         selection_relation=metadata_selections.VIEW if metadata_selections.VIEW in objects
-                         else 'recording_metadata_selections')
-                     if runtime_metadata_active else {})
-    if track_sources.folded(conn):
-        runtime_views = {name: track_sources.folded_sql(sql) for name, sql in runtime_views.items()}
-    if 'catalog_metadata_state' in objects:
-        from .. import listening_summaries
-        expected_contract = {**expected_contract, 'listening_summary_catalog_entries_update': (
-            'trigger', _tokens(listening_summaries.CATALOG_LINK_UPDATE))}
-    if 'recording_metadata_state' in objects and not track_sources.folded(conn):
-        from .. import listening_summaries
-        expected_contract = {**expected_contract, 'listening_summary_recordings_update': (
-            'trigger', _tokens(listening_summaries.RECORDING_IDENTITY_UPDATE))}
-    if 'catalog_metadata_state' in objects and catalog_metadata.ready(conn):
-        replaced = replaced | {'entry_field_choices'}
-        runtime_views['catalog_tracks'] = catalog_metadata.track_view(
-            conn, canonical=recording_metadata.uses_canonical_view(conn))
-    elif 'catalog_metadata_state' in objects:
-        # The compiled empty destination has already cut over. A populated
-        # installation continues to use the release view during preparation.
-        original = contract()
-        expected_contract = {**expected_contract, **{name: original[name] for name in ('catalog_tracks', 'entry_field_choices')}}
-        if not catalog_metadata._has_energy(conn):
-            expected_contract['catalog_tracks'] = ('view', _tokens(_legacy_track_view()))
-    file_vibe_guards = {}
-    from .. import recommendation_revalidations
-    if recommendation_revalidations.available(conn):
-        recommendation_revalidations.validate(conn)
-        file_vibe_guards.update(recommendation_revalidations.guards(
-            group_scoped='group_version_id' in objects['recommendation_pools'][1],
-            retirement_inline='retiring INTEGER' in objects['recommendation_pools'][1]))
-    if not prediction_provenance_folded and 'schema_changes' in objects and conn.execute(
-            "SELECT 1 FROM schema_changes WHERE version=16 AND name='file_owned_vibe_guards'").fetchone():
-        from .. import vibe_provenance
-        file_vibe_guards.update(vibe_provenance.guards())
-    if 'historical_impression_policies' in objects and 'schema_changes' in objects and conn.execute(
-            "SELECT 1 FROM schema_changes WHERE name='continuing_historical_policy_attribution'").fetchone():
-        from .. import policy_history
-        file_vibe_guards.update(policy_history.capture_guards())
-    for name, (kind, expected) in expected_contract.items():
-        if name in replaced:
-            continue
-        if kind in ('index', 'trigger') and 'on' in expected:
-            owner = expected[expected.index('on') + 1]
-            # DROP TABLE retires its indexes and triggers with the owner. A
-            # replaced but still present table keeps its ordinary dependencies.
-            if owner in replaced and owner not in objects:
+                for column in columns:
+                    sql = sql.replace(', ' + column, '', 1)
+            expected[table] = ('table', _reference_table(table, sql))
+        sql = next(sql for sql in statements if sql.startswith('CREATE TABLE playlist_scopes ('))
+        expected['playlist_scopes'] = ('table', _reference_table('playlist_scopes',
+            sql.replace(playlist_mirror_storage.SCOPE_CHECK, playlist_mirror_storage.OLD_SCOPE_CHECK, 1)))
+        for name in ('playlists_scope_insert', 'playlists_scope_update', 'playlists_membership_update',
+                     'playlist_items_active_owner_insert', 'playlist_items_active_owner_update',
+                     'immutable_playlist_scope_identity'):
+            sql = next(sql for sql in statements if sql.startswith(f'CREATE TRIGGER {name} '))
+            if name == 'playlists_membership_update':
+                sql = sql.replace(playlist_mirror_storage.MEMBERSHIP_GUARD,
+                                  playlist_mirror_storage.OLD_MEMBERSHIP_GUARD, 1)
+            elif name == 'immutable_playlist_scope_identity':
+                sql = sql.replace(playlist_mirror_storage.SCOPE_IDENTITY_GUARD,
+                                  playlist_mirror_storage.OLD_SCOPE_IDENTITY_GUARD, 1)
+            elif name.startswith('playlist_items_active_owner'):
+                sql = sql.replace(playlist_mirror_storage.OWNER_GUARD,
+                                  playlist_mirror_storage.OLD_OWNER_GUARD, 1)
+            else:
+                sql = sql.replace(playlist_mirror_storage.APP_GUARD,
+                                  playlist_mirror_storage.OLD_APP_GUARD, 1)
+            expected[name] = ('trigger', _tokens(sql))
+    if playlist_occurrence_uniqueness.NAME not in applied:
+        expected[playlist_occurrence_uniqueness.INDEX] = (
+            'index', _tokens(playlist_occurrence_uniqueness.PREDECESSOR_SQL))
+    if retire_archive_evidence_view.NAME not in applied:
+        expected.update(_schema_contract([retire_archive_evidence_view.VIEW_SQL]))
+    if retire_generic_proposals.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        expected['rec_proposals'] = ('table', _reference_table('rec_proposals', retire_generic_proposals.TABLE_SQL))
+        # These triggers still belong to the old table until C255 drops it.
+        expected.update((name, definition) for name, definition in baseline.items()
+                        if definition[0] == 'trigger' and 'rec_proposals' in definition[1]
+                        and definition[1][definition[1].index('on') + 1] == 'rec_proposals')
+    if source_pin_retirement.NAME not in applied:
+        sql = next(sql for sql in statements if sql.startswith('CREATE TABLE "playlist_items" ('))
+        if playlist_mirror_storage.NAME not in applied:
+            sql = playlist_mirror_storage.before_item_columns(sql)
+        expected['playlist_items'] = ('table', _reference_table('playlist_items', source_pin_retirement.predecessor_sql(sql)))
+    if radio_recording_queues.NAME not in applied:
+        for table, (old, new) in radio_recording_queues.REPLACEMENTS.items():
+            sql = next(sql for sql in statements
+                       if sql.startswith(f'CREATE TABLE {table} ('))
+            expected[table] = ('table', _reference_table(table, sql.replace(new, old, 1)))
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in (*radio_recording_queues.GUARDS, *radio_recording_queues.QUEUE_GUARDS):
+            expected[name] = baseline[name]
+    if vibe_source_priority.NAME not in applied:
+        sql = next(sql for sql in statements if sql.startswith('CREATE VIEW served_vibe_fits AS'))
+        expected['served_vibe_fits'] = ('view', _tokens(vibe_source_priority.predecessor(sql)))
+    if vibe_score_storage.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        expected['rec_vibe_pending'] = baseline['rec_vibe_pending']
+        expected['served_vibe_fits'] = baseline['served_vibe_fits']
+    if vibe_accuracy_revision.NAME not in applied:
+        if vibe_score_storage.NAME in applied:
+            sql = next(sql for sql in statements
+                       if sql.startswith('CREATE TABLE rec_vibe_pending ('))
+            expected['rec_vibe_pending'] = ('table', _reference_table(
+                'rec_vibe_pending', sql.replace(', ' + vibe_accuracy_revision.COLUMN, '', 1)))
+        for name in vibe_accuracy_revision.TRIGGERS:
+            expected.pop(name)
+    elif vibe_heuristic_cutover.NAME not in applied:
+        # The two forecast triggers change at cutover. Validate the installed
+        # predecessor definitions before running the migration.
+        for name in vibe_heuristic_cutover.TRIGGERS:
+            expected[name] = ('trigger', _tokens(vibe_accuracy_revision.statement(
+                name, vibe_accuracy_revision.TRIGGERS[name])))
+    if app_playlist_scopes.NAME not in applied:
+        sql = next(sql for sql in statements if sql.startswith('CREATE TABLE playlist_scopes ('))
+        sql = sql.replace(playlist_mirror_storage.SCOPE_CHECK, playlist_mirror_storage.OLD_SCOPE_CHECK, 1)
+        for old, new in app_playlist_scopes.REPLACEMENTS:
+            sql = sql.replace(new, old, 1)
+        sql = sql.replace(',' + app_playlist_scopes.CONSTRAINT, '')
+        if playlist_version_option_retirement.NAME not in applied:
+            sql = playlist_version_option_retirement.predecessor_sql('playlist_scopes', sql)
+        expected['playlist_scopes'] = ('table', _reference_table('playlist_scopes', sql))
+        sql = next(sql for sql in statements if 'CREATE TABLE "playlists" (' in sql)
+        if playlist_mirror_storage.NAME not in applied:
+            for column in playlist_mirror_storage.PLAYLIST_COLUMNS:
+                sql = sql.replace(', ' + column, '', 1)
+        sql = sql.replace(app_playlist_scopes.PLAYLIST_CONSTRAINT, app_playlist_scopes.OLD_PLAYLIST_CONSTRAINT)
+        if playlist_version_option_retirement.NAME not in applied:
+            sql = playlist_version_option_retirement.predecessor_sql('playlists', sql)
+        expected['playlists'] = ('table', _reference_table('playlists', sql))
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in (*app_playlist_scopes.GUARDS, *app_playlist_scopes.REVISION_TRIGGERS):
+            expected[name] = baseline[name]
+    if playlist_version_option_retirement.NAME not in applied:
+        for table in playlist_version_option_retirement.TABLES:
+            if table in ('playlist_scopes', 'playlists') and app_playlist_scopes.NAME not in applied:
                 continue
+            sql = next(sql for sql in statements
+                       if sql.startswith(f'CREATE TABLE {table} (') or
+                       (table == 'playlists' and 'CREATE TABLE "playlists" (' in sql))
+            if playlist_mirror_storage.NAME not in applied:
+                for column in (playlist_mirror_storage.PLAYLIST_COLUMNS if table == 'playlists' else ()):
+                    sql = sql.replace(', ' + column, '', 1)
+                if table == 'playlist_scopes':
+                    sql = sql.replace(playlist_mirror_storage.SCOPE_CHECK,
+                                      playlist_mirror_storage.OLD_SCOPE_CHECK, 1)
+            expected[table] = ('table', _reference_table(table,
+                playlist_version_option_retirement.predecessor_sql(table, sql)))
+    if current_playlists.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        expected['active_playlists'] = baseline['active_playlists']
+    if local_source_cutover.NAME not in applied and source_locators.NAME in applied:
+        for name in (*source_locators.GUARDS, *source_locators.ALBUM_GUARDS):
+            sql = next(sql for sql in statements
+                       if sql.startswith(f'CREATE TRIGGER {name} '))
+            expected[name] = ('trigger', _tokens(local_source_cutover.predecessor_trigger(sql, name)))
+    if source_locators.NAME not in applied:
+        table = 'track_sources'
+        sql = next(sql for sql in statements if sql.startswith(f'CREATE TABLE {table} ('))
+        if explicit_local_source_locator.NAME not in applied:
+            sql = sql.replace(explicit_local_source_locator.CONSTRAINT,
+                              explicit_local_source_locator.OLD_CONSTRAINT, 1)
+        for column in source_locators.COLUMNS:
+            sql = sql.replace(', ' + column, '')
+        expected[table] = ('table', _reference_table(table, sql))
+        for name in (source_locators.INDEX, *source_locators.GUARDS):
+            expected.pop(name)
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in source_locators.ALBUM_GUARDS:
+            expected[name] = baseline[name]
+    if explicit_local_source_locator.NAME not in applied and source_locators.NAME in applied:
+        table = 'track_sources'
+        sql = next(sql for sql in statements if sql.startswith(f'CREATE TABLE {table} ('))
+        expected[table] = ('table', _reference_table(table, sql.replace(
+            explicit_local_source_locator.CONSTRAINT, explicit_local_source_locator.OLD_CONSTRAINT, 1)))
+    if recording_neighbor_edges.NAME not in applied:
+        for name in recording_neighbor_edges.OWNERS:
+            expected.pop(name)
+    if enrichment_history_consolidation.NAME not in applied:
+        for name, kind in (('recordings', 'TABLE'), ('catalog_tracks', 'VIEW')):
+            sql = next(sql for sql in statements if sql.startswith(f'CREATE {kind} {name} '))
+            sql = enrichment_history_consolidation.predecessor_sql(name, sql)
+            if name == 'recordings':
+                if enrichment_run_history.NAME not in applied:
+                    sql = sql.replace(', ' + enrichment_run_history.COLUMN, '')
+                expected[name] = ('table', _reference_table(name, sql))
+            else:
+                expected[name] = ('view', _tokens(sql))
+    if album_description_attempts.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in (album_description_attempts.TABLE, album_description_attempts.ALBUM_INDEX,
+                     album_description_attempts.OWNER_TRIGGER, album_description_attempts.OLD_POLICY_INDEX):
+            expected[name] = baseline[name]
+    if mix_recording_index.NAME not in applied:
+        for name in mix_recording_index.INDEXES:
+            expected.pop(name)
+    if query_index_cleanup.NAME not in applied:
+        for name in query_index_cleanup.ADDED_INDEXES:
+            expected.pop(name, None)
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in query_index_cleanup.DROPPED_INDEXES:
+            expected[name] = baseline[name]
+    if slow_sql_indexes.NAME not in applied:
+        for name in slow_sql_indexes.ADDED_INDEXES:
+            expected.pop(name, None)
+    if upload_recording_review_storage.NAME not in applied:
+        table = 'recording_identifiers'
+        sql = next(sql for sql in statements if sql.startswith(f'CREATE TABLE {table} ('))
+        expected[table] = ('table', _reference_table(table, sql.replace(', ' + upload_recording_review_storage.COLUMN, '')))
+        expected.pop(upload_recording_review_storage.INDEX)
+    play_events_sql = next(sql for sql in statements if sql.startswith('CREATE TABLE "play_events" ('))
+    if local_listening_playlist.NAME not in applied:
+        play_events_sql = play_events_sql.replace(local_listening_playlist.OWNER, local_listening_playlist.PREVIOUS_OWNER, 1)
+        expected['play_events'] = ('table', _reference_table('play_events', play_events_sql))
+    if browser_listening_duration.NAME not in applied:
+        expected.pop(browser_listening_duration.INDEX)
+        sql = play_events_sql
+        for column in browser_listening_duration.COLUMNS:
+            sql = sql.replace(', ' + column, '', 1)
+        sql = sql.replace(browser_listening_duration.OWNER, browser_listening_duration.PREVIOUS_OWNER, 1)
+        expected['play_events'] = ('table', _reference_table('play_events', sql))
+    if device_listening_storage.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in ('play_events', *device_listening_storage.VIEWS):
+            expected[name] = baseline[name]
+        expected.pop(device_listening_storage.INDEX)
+        expected.pop(device_listening_storage.RECORDING_INDEX)
+    if device_rating_storage.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        expected['item_ratings'] = baseline['item_ratings']
+        expected.pop(device_rating_storage.INDEX)
+    if mixed_playlist_storage.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in (*mixed_playlist_storage.TABLES, *mixed_playlist_storage.OWNER_TRIGGERS):
+            expected[name] = baseline[name]
+            expected.pop(playlist_occurrence_uniqueness.INDEX, None)
+    if steering_event_storage.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        expected['player_events'] = baseline['player_events']
+        if rebuild_history.NUMBERED_RETIREMENT not in applied:
+            expected[rebuild_history.NUMBERED_TABLE] = baseline[rebuild_history.NUMBERED_TABLE]
+        if recording_relationship_storage.NAME not in applied:
+            for name in recording_relationship_storage.COLUMNS:
+                expected[name] = baseline[name]
+            owners = set(recording_relationship_storage.OWNERS)
+            expected = {name: definition for name, definition in expected.items()
+                        if name not in owners and not (
+                            definition[0] in ('index', 'trigger') and 'on' in definition[1]
+                            and definition[1][definition[1].index('on') + 1] in owners)}
+
+    if live_taste_groups.NAME not in applied or recommendation_policy_retirement.NAME not in applied:
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        # The two cutovers follow all earlier structural migrations. Restore
+        # their predecessor owners for admission before either change runs.
+        if live_taste_groups.NAME not in applied:
+            for name in ('taste_groups', 'group_members'):
+                expected[name] = baseline[name]
+            expected.pop('ix_group_members_group', None)
+        if recommendation_policy_retirement.NAME not in applied:
+            for name in ('recommendation_policies', 'rec_served_impressions',
+                         'recommendation_pools', 'recommendation_surface_pools'):
+                expected[name] = baseline[name]
+            if radio_recording_queues.NAME not in applied:
+                expected['radio_sessions'] = baseline['radio_sessions']
+            else:
+                sql = next(sql for sql in statements
+                           if sql.startswith('CREATE TABLE radio_sessions ('))
+                sql = sql.replace(
+                    ',\n CHECK (',
+                    ", policy_roots TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(policy_roots) "
+                    "AND json_type(policy_roots)='object'),\n CHECK (", 1)
+                expected['radio_sessions'] = ('table', _reference_table('radio_sessions', sql))
+            generation_sql = next(sql for sql in statements
+                                  if 'CREATE TABLE "recommendation_generations" (' in sql)
+            generation_sql = generation_sql.replace(
+                'external_key TEXT NOT NULL UNIQUE CHECK(length(external_key)>0),',
+                'external_key TEXT NOT NULL UNIQUE CHECK(length(external_key)>0),'
+                'policy_version TEXT NOT NULL REFERENCES recommendation_policies(version),', 1)
+            if live_taste_groups.NAME not in applied:
+                generation_sql = generation_sql.replace(
+                    'policy_version TEXT NOT NULL REFERENCES recommendation_policies(version),',
+                    'policy_version TEXT NOT NULL REFERENCES recommendation_policies(version),'
+                    'group_generation_id INTEGER REFERENCES group_generations(id),', 1)
+            expected['recommendation_generations'] = (
+                'table', _reference_table('recommendation_generations', generation_sql))
+            expected['immutable_recommendation_pool'] = baseline['immutable_recommendation_pool']
+            expected['complete_recommendation_pool_selection'] = baseline['complete_recommendation_pool_selection']
+        if live_taste_groups.NAME not in applied:
+            expected['immutable_recommendation_generation'] = baseline['immutable_recommendation_generation']
+        elif recommendation_policy_retirement.NAME not in applied:
+            expected['immutable_recommendation_generation'] = (
+                'trigger', _tokens(live_taste_groups.IMMUTABLE_RECOMMENDATION))
+        # The release baseline contains all owners retired by these cutovers.
+        # Earlier retirements of the migration ledger and album policy index
+        # are handled by their own branches above.
+        for name in baseline.keys() - expected.keys():
+            if name in ('schema_migrations', 'ix_album_description_policy'):
+                continue
+            if 'group' in name:
+                if live_taste_groups.NAME not in applied:
+                    expected[name] = baseline[name]
+            elif recommendation_policy_retirement.NAME not in applied:
+                expected[name] = baseline[name]
+
+    _validate(conn, expected, foreign_keys=foreign_keys, data=data)
+
+
+def _validate(conn, expected_contract, *, foreign_keys=True, data=True):
+    from yt_playlist.repos import metadata_runtime, metadata_selections
+    from yt_playlist.repos.schema_inspection import catalog_rows
+
+    objects = {name: (kind, sql) for name, kind, sql in catalog_rows(conn)}
+    retired_track_sources = ('catalog_entries', 'catalog_metadata_state', 'youtube_items',
+                             'library_memberships', 'tracks', 'playable_library_tracks',
+                             'catalog_enrichment_tracks')
+    if any(name in objects for name in retired_track_sources) or objects.get('unresolved_items', (None,))[0] == 'table':
+        raise MigrationError('Retired track source storage remains')
+    if 'taste_modes' in objects:
+        raise MigrationError('Retired taste mode storage remains')
+    has_predecessor_evidence = 'metadata_deliveries' in objects
+    runtime_views = (metadata_runtime.views(entry_owner='track_sources',
+                                           selection_relation=metadata_selections.VIEW)
+                     if metadata_runtime.active(conn) and has_predecessor_evidence else {})
+    if not runtime_views and has_predecessor_evidence:
+        # The frozen release snapshot is the exact installed predecessor. Keep
+        # its view definitions in the upgrade validator, not in serving code.
+        previous = destination_schema.release_definition()['statements']
+        runtime_views = {name: next(sql for sql in previous if sql.startswith('CREATE VIEW ' + name + ' '))
+                         for name in ('enrichment_conflict', 'item_field_sources', 'recording_field_sources')}
+    for name, (kind, expected) in expected_contract.items():
         actual = objects.get(name)
         if actual is None or actual[0] != kind:
             raise MigrationError(f'Missing current {kind}: {name}')
@@ -1134,14 +623,8 @@ def _validate(conn, expected_contract, version, *, replaced=frozenset(), foreign
             if not expected[0].items() <= observed[0].items() or observed[1:] != expected[1:]:
                 raise MigrationError(f'Incompatible current table/constraint: {name}')
         else:
-            if name in file_vibe_guards:
-                expected = _tokens(file_vibe_guards[name])
             if kind == 'view' and name in runtime_views:
                 expected = _tokens(runtime_views[name])
-            if name == 'retained_group_publication_delete':
-                from yt_playlist.core import group_retention_progress
-                if group_retention_progress.available(conn):
-                    expected = _tokens(group_retention_progress.publication_guard())
             if _tokens(actual[1]) != expected:
                 raise MigrationError(f'Incompatible current {kind}: {name}')
     if foreign_keys and conn.execute('PRAGMA foreign_key_check').fetchone():
@@ -1155,18 +638,14 @@ def _validate(conn, expected_contract, version, *, replaced=frozenset(), foreign
     if initialized['catalog_identity_version'] != '2':
         raise MigrationError('Incompatible initialized catalog identity version')
     if data:
-        _validate_data(conn, version, compact_artists=compact_artists)
-    if version >= 80:
-        for table, column in (('rec_musical_sources', 'payload'), ('provider_attempts', 'fields_json'),
-                              ('enrichment_provider_state', 'fields_json')):
-            if any(row[1] == column for row in conn.execute(f'PRAGMA main.table_xinfo({table})')):
-                raise MigrationError(f'Superseded metadata value store remains: {table}.{column}')
-        if data and conn.execute('SELECT 1 FROM album_provider_ids GROUP BY album_id,provider '
-                        'HAVING SUM(is_primary)<>1 LIMIT 1').fetchone():
-            raise MigrationError('Album representations require exactly one preferred provider ID')
-        if any(name in objects for name in ('audio_vibe_samples', 'rec_vibe_tracks', 'rec_vibe_groups')):
-            raise MigrationError('Superseded vibe stores remain')
-        for name in ('rec_mood', 'audio_vibe_feedback', 'audio_vibe_labels', 'audio_session_labels',
+        _validate_data(conn)
+    for table, column in (('rec_musical_sources', 'payload'),
+                          ('enrichment_provider_state', 'fields_json')):
+        if any(row[1] == column for row in conn.execute(f'PRAGMA main.table_xinfo({table})')):
+            raise MigrationError(f'Superseded metadata value store remains: {table}.{column}')
+    if any(name in objects for name in ('audio_vibe_samples', 'rec_vibe_tracks', 'rec_vibe_groups')):
+        raise MigrationError('Superseded vibe stores remain')
+    for name in ('rec_mood', 'audio_vibe_feedback', 'audio_vibe_labels', 'audio_session_labels',
                      'rec_vectors', 'rec_content_vectors', 'rec_discovered_content_vectors',
                      'rec_artist_vectors', 'rec_artist_content_vectors', 'rec_prepared_content',
                      'rec_serving_policies', 'rec_policy_bases', 'rec_policy_variants',
@@ -1177,84 +656,20 @@ def _validate(conn, expected_contract, version, *, replaced=frozenset(), foreign
                      'track_artists', 'metadata_findings', 'identity_state_archive', 'legacy_track_evidence', 'legacy_enrichment_attempts',
                      'playlist_group', 'hidden_playlists', 'overlap_ignored', 'playlist_provenance',
                      'album_library_memberships', 'album_library_revisions', 'album_library_snapshots',
-                     'album_library_legacy_cohort'):
-            if name in objects:
-                raise MigrationError(f'Superseded current owner remains: {name}')
-    if version >= 82 and conn.execute(
-            "SELECT 1 FROM rec_proposals WHERE surface IN ('daily_model_schedule','tv_preparation') LIMIT 1").fetchone():
-        raise MigrationError('Retired recommendation work state remains in rec_proposals')
-    if version >= 83 and conn.execute("SELECT 1 FROM rec_proposals WHERE surface='home_shown'").fetchone():
-        raise MigrationError('Retired Home offer deduplication remains in rec_proposals')
-    if version >= 84 and conn.execute("SELECT 1 FROM rec_proposals WHERE surface IN ('album_note_requests','album_notes')").fetchone():
-        raise MigrationError('Retired album note demand remains in rec_proposals')
-    if version >= 87 and conn.execute("SELECT 1 FROM rec_proposals WHERE surface IN "
-            "('album_menu_refresh','home_genre_request','choice_window:albums','choice_window:mixes','choice_window:radio')").fetchone():
-        raise MigrationError('Retired recommendation demand remains in rec_proposals')
-    if version >= 90 and conn.execute("SELECT 1 FROM rec_proposals WHERE surface IN "
-            "('listening_analytics','listening_edition') OR substr(surface,1,16)='listening_chunk:'").fetchone():
-        raise MigrationError('Retired listening display output remains in rec_proposals')
-    if version >= 91 and conn.execute("SELECT 1 FROM rec_proposals WHERE surface IN "
-            "('home_prepared','home_tuned','home_choice','album_prepared','adaptive_group_preview',"
-            "'home_discovery','home_revisit','into_recently','trend_rollups','cleanup')").fetchone():
-        raise MigrationError('Retired Home display output remains in rec_proposals')
-    if version >= 93 and conn.execute("SELECT 1 FROM rec_proposals WHERE surface IN "
-            "('choice_bandit','group_choice_bandit','choice_interests','listening_choices',"
-            "'choice_daily','model_health','model_live_report')").fetchone():
-        raise MigrationError('Retired recommendation findings remain in rec_proposals')
-    if version >= 95 and conn.execute('SELECT 1 FROM rec_proposals LIMIT 1').fetchone():
+                     'album_library_legacy_cohort', 'history_items', 'history_snapshots', 'legacy_listening_observations'):
+        if name in objects:
+            raise MigrationError(f'Superseded current owner remains: {name}')
+    if 'rec_proposals' not in expected_contract and 'rec_proposals' in objects:
+        raise MigrationError('Retired generic recommendation table remains')
+    if 'rec_proposals' in expected_contract and conn.execute('SELECT 1 FROM rec_proposals LIMIT 1').fetchone():
         raise MigrationError('Retired generic recommendation state remains')
-    if version >= 95 and conn.execute("SELECT 1 FROM settings WHERE key IN ('radio_seed_offer','rec_autotune_result') LIMIT 1").fetchone():
-        raise MigrationError('Retired saved recommendation output remains in settings')
-    if version >= 96 and conn.execute("SELECT 1 FROM settings WHERE key IN "
-            "('taste_settings_checkpoint_v1','taste_comparison_baseline_v2','ppr_experiment_decisions') LIMIT 1").fetchone():
-        raise MigrationError('Retired taste control remains in settings')
-    if version >= 97 and conn.execute("SELECT 1 FROM settings WHERE key='spotify_library_import_job' LIMIT 1").fetchone():
-        raise MigrationError('Retired Spotify import job remains in settings')
-    if version >= 33:
-        for name in ('history_items', 'history_snapshots', 'legacy_listening_observations'):
-            if name in objects:
-                raise MigrationError(f'Retired capture structure remains: {name}')
-        account = 'account_id' if version >= 103 else 'identity_id'
-        if 'listening_capture_receipts' in objects:
-            capture_check = ('SELECT 1 FROM listening_observations o JOIN listening_capture_receipts c '
-                            f'ON c.id=o.capture_id WHERE o.{account}<>c.{account} '
-                            'OR o.first_observed_at IS NOT c.captured_at OR o.last_observed_at IS NOT c.captured_at '
-                            "OR o.source_day IS NOT date(c.captured_at,'unixepoch') "
-                            "OR o.day IS NOT date(c.captured_at,'unixepoch') LIMIT 1")
-        else:
-            capture_check = ("SELECT 1 FROM listening_observations WHERE capture_id IS NOT NULL AND "
-                             "(last_observed_at IS NOT first_observed_at OR source_day IS NOT date(first_observed_at,'unixepoch') "
-                             "OR day IS NOT source_day) LIMIT 1")
-        if data and conn.execute(capture_check).fetchone():
-            raise MigrationError('Historical capture receipt does not match its observation')
+    if conn.execute("SELECT 1 FROM settings WHERE key IN ('radio_seed_offer','rec_autotune_result',"
+                    "'taste_settings_checkpoint_v1','taste_comparison_baseline_v2','ppr_experiment_decisions',"
+                    "'spotify_library_import_job') LIMIT 1").fetchone():
+        raise MigrationError('Retired saved state remains in settings')
 
 
-def _validate_data(conn, version=VERSION, *, compact_artists=False):
-    from .. import discovery_candidates, track_sources
-    from . import account_bindings, account_storage
-
-    unified = track_sources.folded(conn)
-    source = 'track_sources' if unified else 'catalog_entries'
-    representative_check = (
-        'SELECT 1 FROM recordings r JOIN track_sources e ON e.id=r.discovery_entry_id '
-        'WHERE r.id<>e.recording_id LIMIT 1' if discovery_candidates.tracks_folded(conn) else
-        f'SELECT 1 FROM discovery_memberships d JOIN {source} e ON e.id=d.entry_id '
-        'WHERE d.recording_id<>e.recording_id LIMIT 1')
-    account = 'account_id' if version >= 103 else 'identity_id'
-    scope = 'playlist_scope_id' if version >= 103 else 'scope_ref'
-    scope_key = 'id' if version >= 103 else 'ref'
-    provider = 'provider_playlist_id' if version >= 103 else 'provider_id'
-    playlist_provider = 'provider_playlist_id' if version >= 103 else 'ytm_playlist_id'
-    canonical_scope = unified and conn.execute('SELECT 1 FROM schema_changes WHERE name=?',
-                                              (account_bindings.NAME,)).fetchone() is not None
-    provider_match = '' if canonical_scope else f'AND s.{provider}=p.{playlist_provider} '
-    folded_memberships = unified and account_storage.applied(conn)
-    if not folded_memberships and conn.execute(
-            'SELECT 1 FROM playlists p LEFT JOIN playlist_membership_refs m ON m.id=p.id '
-            f'WHERE m.id IS NULL OR m.{scope} IS NOT p.{scope} OR m.{account} IS NOT p.{account} LIMIT 1').fetchone():
-        raise MigrationError('Invalid retained playlist membership')
-    scope_filter = 'p.account_id IS NOT NULL AND ' if folded_memberships else ''
-    retained_scope = "OR (p.is_current=0 AND (s.kind<>'account' OR s.account_id=p.account_id)) " if folded_memberships else ''
+def _validate_data(conn):
     checks = (
         ('Invalid generated-play policy',
          'SELECT 1 FROM play_events WHERE is_generated IS NOT NULL AND is_generated NOT IN (0,1) LIMIT 1'),
@@ -1263,30 +678,37 @@ def _validate_data(conn, version=VERSION, *, compact_artists=False):
         ('Missing exact-event source contribution',
          'SELECT 1 FROM play_events pe WHERE NOT EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=pe.id) LIMIT 1'),
         ('Invalid playlist scope ownership',
-         f'SELECT 1 FROM playlists p WHERE {scope_filter}'
-         f'NOT EXISTS (SELECT 1 FROM playlist_scopes s WHERE s.{scope_key}=p.{scope} '
-         f"{provider_match}AND ((s.kind='account' AND s.{account}=p.{account} "
-         f"AND s.{provider} IN ('LM','SE')) OR (s.kind='shared' AND s.{account} IS NULL "
-         f"AND s.{provider} NOT IN ('LM','SE')) {retained_scope})) LIMIT 1"),
+         'SELECT 1 FROM playlists p WHERE p.account_id IS NOT NULL AND NOT EXISTS '
+         '(SELECT 1 FROM playlist_scopes s WHERE s.id=p.playlist_scope_id '
+         "AND ((s.kind='account' AND s.account_id=p.account_id AND s.provider_playlist_id IN ('LM','SE')) "
+         "OR (s.kind='shared' AND s.account_id IS NULL AND s.provider_playlist_id NOT IN ('LM','SE')) "
+         "OR (s.kind='app' AND s.account_id IS NULL) "
+         "OR (p.is_current=0 AND (s.kind<>'account' OR s.account_id=p.account_id)))) LIMIT 1"),
         ('Colliding playlist positions',
          'SELECT 1 FROM playlist_tracks GROUP BY playlist_id,position HAVING COUNT(*)>1 LIMIT 1'),
         ('Invalid playlist position',
          "SELECT 1 FROM playlist_tracks WHERE typeof(position)<>'integer' OR position<0 LIMIT 1"),
-        ('Discovery representative belongs to another recording', representative_check),
+        ('Discovery representative belongs to another recording',
+         'SELECT 1 FROM recordings r JOIN track_sources e ON e.id=r.discovery_entry_id '
+         'WHERE r.id<>e.recording_id LIMIT 1'),
+        ('Album representations require exactly one preferred provider ID',
+         'SELECT 1 FROM album_provider_ids GROUP BY album_id,provider HAVING SUM(is_primary)<>1 LIMIT 1'),
+        ('Historical capture receipt does not match its observation',
+         'SELECT 1 FROM listening_observations WHERE capture_id IS NOT NULL AND '
+         "(last_observed_at IS NOT first_observed_at OR source_day IS NOT date(first_observed_at,'unixepoch') "
+         'OR day IS NOT source_day) LIMIT 1'),
     )
     for message, sql in checks:
         if conn.execute(sql).fetchone():
             raise MigrationError(message)
-    redirects = ('SELECT id AS retired_id,redirect_artist_id AS artist_id FROM artists WHERE redirect_artist_id IS NOT NULL'
-                 if compact_artists else 'SELECT retired_id,artist_id FROM artist_redirects')
+    from .artist_provider_reconciliation import PROOF
     if conn.execute(
-            f'WITH redirects AS ({redirects}) SELECT 1 FROM redirects r '
-            'JOIN artists old ON old.id=r.retired_id JOIN artists target ON target.id=r.artist_id '
-            'WHERE old.provisional<>1 OR target.provisional<>0 '
-            'OR EXISTS(SELECT 1 FROM redirects WHERE retired_id=r.artist_id) '
-            'OR EXISTS(SELECT 1 FROM artist_provider_ids WHERE artist_id=r.retired_id) '
-            'OR NOT EXISTS(SELECT 1 FROM artist_provider_ids WHERE artist_id=r.artist_id) LIMIT 1').fetchone():
-        raise MigrationError('Artist redirect requires a provisional source and canonical target')
-    for table in (('discovered_artists',) if compact_artists else ('artist_scans', 'discovered_artists', 'rec_artist_similar')):
-        if conn.execute(f'SELECT 1 FROM {table} WHERE artist_id IS NULL LIMIT 1').fetchone():
-            raise MigrationError(f'Unresolved artist state: {table}')
+            'SELECT 1 FROM artists old JOIN artists target ON target.id=old.redirect_artist_id '
+        f'WHERE (old.provisional<>1 AND NOT COALESCE(({PROOF.replace("NEW.", "old.")}),0)) '
+        'OR target.provisional<>0 '
+            'OR target.redirect_artist_id IS NOT NULL '
+            'OR EXISTS(SELECT 1 FROM artist_provider_ids WHERE artist_id=old.id) '
+            'OR NOT EXISTS(SELECT 1 FROM artist_provider_ids WHERE artist_id=target.id) LIMIT 1').fetchone():
+        raise MigrationError('Artist redirect requires identity evidence and canonical target')
+    if conn.execute('SELECT 1 FROM discovered_artists WHERE artist_id IS NULL LIMIT 1').fetchone():
+        raise MigrationError('Unresolved artist state: discovered_artists')

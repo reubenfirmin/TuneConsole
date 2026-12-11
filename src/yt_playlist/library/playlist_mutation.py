@@ -26,9 +26,16 @@ class PlaylistResult:
         return {"status": self.status, "skipped": list(self.skipped), "error": self.error}
 
 
-def _read(client, playlist_id):
+def _read(client, playlist_id, *, saved_membership=False):
     detail = with_retry(lambda: client.get_playlist(playlist_id, limit=None))
-    return validate_playlist(detail)["tracks"]
+    tracks = validate_playlist(detail)["tracks"]
+    if saved_membership:
+        # YouTube Music may offer a different playable source for a saved
+        # occurrence. Mirror writes compare the saved membership, not that
+        # temporary playback substitution.
+        return [{**track, 'videoId': track.get('playlistVideoId') or track['videoId']}
+                for track in tracks]
+    return tracks
 
 
 def mutation_status(result):
@@ -74,7 +81,8 @@ def confirm_playlist_write(write, read, matches, operation):
                          "the write was not retried.") from error
 
 
-def apply_playlist_permutation(client, playlist_id, tracks, target, *, movable=None):
+def apply_playlist_permutation(client, playlist_id, tracks, target, *, movable=None,
+                               saved_membership=False, validate_target=lambda: None):
     """Execute a caller-built permutation of the current occurrence indices.
 
     Callers own membership and target construction, and verify their final ordering contract.
@@ -104,43 +112,63 @@ def apply_playlist_permutation(client, playlist_id, tracks, target, *, movable=N
             raise ValueError("YouTube has not exposed playlist ordering handles. Retry to continue.")
         expected = [occurrence for occurrence in order if occurrence != item]
         expected.insert(expected.index(successor) if successor is not None else len(expected), item)
+        validate_target()
         confirm_playlist_write(
             lambda: client.edit_playlist(playlist_id, moveItem=(handle, following)
                                          if successor is not None else handle),
-            lambda: _read(client, playlist_id),
+            lambda: _read(client, playlist_id, saved_membership=saved_membership),
             lambda actual: same_playlist_items(actual, [tracks[occurrence] for occurrence in expected]),
             "position change")
         order = expected
 
 
-def restore_playlist_sequence(client, playlist_id, desired_video_ids):
+def restore_playlist_sequence(client, playlist_id, desired_video_ids, *, saved_membership=False,
+                              movable_video_ids=None, restore_missing=True, validate_target=lambda: None):
     """Restore exact playback IDs, order and repeated occurrences from an Undo snapshot.
 
     Unlike the radio queue's unique-song contract, recovery preserves occurrences. Positional
     writes use current setVideoId handles, and success always requires a complete readback.
+    Mirrors delegate missing membership to the extension with ``restore_missing=False``.
     """
     desired = list(desired_video_ids)
     error = None
     try:
-        tracks = _read(client, playlist_id)
+        tracks = _read(client, playlist_id, saved_membership=saved_membership)
+        validate_target()
+        if [track['videoId'] for track in tracks] == desired:
+            return PlaylistResult('complete', tuple(desired))
         additions, duplicates = missing_occurrences(tracks, desired)
-        if additions:
-            # YouTube otherwise rejects the entire batch when adding a repeated occurrence.
+        if additions and not restore_missing:
+            return PlaylistResult('partial', tuple(track['videoId'] for track in tracks))
+        for start in range(0, len(additions), 100):
+            validate_target()
+            batch = additions[start:start + 100]
+            # YouTube otherwise rejects a batch containing a repeated occurrence.
             if duplicates:
-                client.add_playlist_items(playlist_id, additions, duplicates=True)
+                client.add_playlist_items(playlist_id, batch, duplicates=True)
             else:
-                client.add_playlist_items(playlist_id, additions)
-        tracks = _read(client, playlist_id)
+                client.add_playlist_items(playlist_id, batch)
+        tracks = _read(client, playlist_id, saved_membership=saved_membership)
+        validate_target()
+        if [track['videoId'] for track in tracks] == desired:
+            return PlaylistResult('complete', tuple(desired))
         extras = excess_occurrences(tracks, desired)
         if extras:
+            validate_target()
             client.remove_playlist_items(playlist_id, extras)
-        tracks = _read(client, playlist_id)
+        tracks = _read(client, playlist_id, saved_membership=saved_membership)
+        validate_target()
         target = occurrence_order(tracks, desired)
-        apply_playlist_permutation(client, playlist_id, tracks, target)
+        movable = (None if movable_video_ids is None else
+                   {index for index, track in enumerate(tracks)
+                    if track['videoId'] in movable_video_ids})
+        apply_playlist_permutation(client, playlist_id, tracks, target, movable=movable,
+                                   saved_membership=saved_membership, validate_target=validate_target)
     except Exception as exc:
         error = str(exc) or type(exc).__name__
     try:
-        confirmed = tuple(t["videoId"] for t in _read(client, playlist_id))
+        confirmed = tuple(t["videoId"] for t in _read(client, playlist_id,
+                                                     saved_membership=saved_membership))
     except Exception as exc:
         return PlaylistResult("failed", None, error=str(exc) or type(exc).__name__)
     if list(confirmed) == desired:

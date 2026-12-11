@@ -20,12 +20,6 @@
         </dd>
       </div>{% endfor %}
     </dl>
-    {% if musical.vibe_version or musical.vibe_inputs_version %}
-    <details><summary>Estimate versions</summary>
-      {% if musical.vibe_version %}<p>Prediction policy: {{ musical.vibe_version }}</p>{% endif %}
-      {% if musical.vibe_inputs_version %}<p style="overflow-wrap:anywhere">Model inputs: {{ musical.vibe_inputs_version }}</p>{% endif %}
-    </details>
-    {% endif %}
   </details>
   {% if musical.sources %}
   <details class="track-musical-sources"><summary>Source observations</summary>

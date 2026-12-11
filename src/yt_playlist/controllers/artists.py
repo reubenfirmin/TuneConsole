@@ -2,6 +2,7 @@
 import json
 from yt_playlist.core import artist_credits, artist_policy
 from yt_playlist.core.metadata_contract import clock
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class Artists:
@@ -9,6 +10,16 @@ class Artists:
         self.repository = repository
         self.state, self.reconcile_discovery = state, reconcile_discovery
 
+    def next_groom_subject(self, now, *, independent_only=False):
+        return self.repository.next_groom_subject(now, independent_only=independent_only)
+
+    @finalizer
+    def finish_groom_subject(self, subject, *, independent_only=False):
+        with self.repository.transaction():
+            if self.repository.groom_subject_unchanged(subject):
+                self.repository.finish_groom_subject(subject, independent_only=independent_only)
+
+    @finalizer
     def ensure_artist(self, name, *, provider=None, provider_id=None, previous=None):
         verified = bool(provider and provider_id)
         context = self.repository.identity_inputs(previous) if previous is not None else None
@@ -36,6 +47,7 @@ class Artists:
                     self.repository.add_alias(identity, name, provider)
         return identity
 
+    @finalizer
     def reconcile_provisional(self, previous, target, *, source, now=None):
         before = self.repository.identity_inputs(previous)
         after = self.repository.identity_inputs(target)
@@ -50,6 +62,59 @@ class Artists:
         self.repository.reconcile_identity(previous, target, source, clock(now))
         return target
 
+    @finalizer
+    def reconcile_provider_identities(self, subject, first, second, lookups, *, now, independent_only=False):
+        """Reconcile explicit provider cross-links, retaining their lookup evidence.
+
+        This does not relax provisional/name reconciliation. Distinct attributed
+        artists require direct provider evidence, and contradictory independent
+        identifiers or an earlier ambiguity decision prevent automatic merging.
+        """
+        with self.repository.transaction():
+            if not self.repository.groom_subject_unchanged(subject):
+                return False
+            artists = {artist['id']: artist for artist in subject['artists']}
+            if first not in artists or second not in artists or first == second:
+                return False
+            left, right = artists[first], artists[second]
+            if left['ambiguous'] or right['ambiguous']:
+                return False
+            for provider in ('musicbrainz', 'discogs', 'deezer'):
+                a = {identity for name, identity in left['providers'] if name == provider}
+                b = {identity for name, identity in right['providers'] if name == provider}
+                if a and b and not a.intersection(b):
+                    return False
+            references, evidence = [], []
+            for artist in (left, right):
+                bound = set(map(tuple, artist['providers']))
+                proofs = lookups.get(artist['id'], [])
+                linked = set(bound)
+                for proof in proofs:
+                    if (proof.get('provider'), proof.get('identity')) not in bound:
+                        return False
+                    for reference in proof.get('links', []):
+                        if (not isinstance(reference, (tuple, list)) or len(reference) != 2
+                                or reference[0] not in ('youtube', 'youtube_channel', 'musicbrainz', 'discogs')
+                                or not isinstance(reference[1], str) or not reference[1]):
+                            return False
+                        linked.add(tuple(reference))
+                references.append(linked)
+                evidence.append({'artist_id': artist['id'], 'lookups': proofs})
+            shared = references[0] & references[1]
+            if not shared:
+                return False
+            previous, target = max(first, second), min(first, second)
+            source = 'catalog_artist_identity'
+            proof = json.dumps({'source': source,
+                'shared_references': sorted(shared), 'artists': evidence}, sort_keys=True)
+            self.reconcile_discovery(previous, target, source=source)
+            self.state.reconcile_artist(previous, target, source=source)
+            self.repository.move_provider_ids(previous, target)
+            self.repository.reconcile_identity(previous, target, source, now, redirect_source=proof)
+            self.repository.queue_version_groom(target)
+            self.repository.finish_groom_subject(subject, independent_only=independent_only)
+            return True
+
     def credit_subject(self, existing, name):
         candidates = self.repository.credit_subject_candidates(existing, name)
         return next(iter(candidates)) if len(candidates) == 1 else None
@@ -57,6 +122,7 @@ class Artists:
     def has_alias(self, identity, name):
         return self.repository.has_alias(identity, name)
 
+    @finalizer
     def release_subject(self, album_id, previous):
         if previous is None:
             return None
@@ -81,8 +147,9 @@ class Artists:
             credit = artist_credits.bind_credit(credit, [identity])
             self.repository.store_credit(current['entry_id'], credit, 'user_correction', clock(now))
 
+    @finalizer
     def observe(self, entry_id, credit, credits=None, *, browse_id=None, source='youtube', now=None,
-                delivery_key=None, metadata_delivery_id=None):
+                delivery_key=None):
         inputs = self.repository.credit_observation_inputs(entry_id)
         existing = inputs['credits']
         structured = [value for value in (credits or []) if isinstance(value, dict) and value.get('name')]
@@ -99,13 +166,29 @@ class Artists:
             previous=self.credit_subject(existing, member['name'])) for member in structured]
         value = artist_credits.bind_credit(value, identities)
         self.repository.store_credit(inputs['entry_id'], value, source, clock(now),
-            delivery_key=delivery_key, metadata_delivery_id=metadata_delivery_id)
+            delivery_key=delivery_key)
 
     def resolve(self, value):
         return self.resolve_many([value])[value]
 
-    def enrich_credit(self, entry_id, structured, source, *, now=None, delivery_key=None,
-                      metadata_delivery_id=None):
+    @finalizer
+    def recover_recording_credit(self, entry, proof, *, now):
+        """Bind this source's credit to attributed performers of its exact recording.
+
+        A contextual historical label stays unresolved on other recordings.
+        This is not permission to merge that artist identity globally.
+        """
+        source = 'confirmed_recording_credit:' + json.dumps(proof, sort_keys=True)
+        display = ' & '.join(member['name'] for member in proof['members'])
+        credit = artist_credits.normalize_credit(display, proof['members'], source)
+        identities = [self.repository.provider_id(member.provider, member.raw_id) for member in credit.members]
+        if any(identity is None for identity in identities):
+            return False
+        self.repository.store_credit(entry, artist_credits.bind_credit(credit, identities), source, now)
+        return True
+
+    @finalizer
+    def enrich_credit(self, entry_id, structured, source, *, now=None, delivery_key=None):
         """Refine a matched recording using explicit provider entities, never split its label.
 
         Existing collaborators must all survive. A name identifies a cross-provider
@@ -113,10 +196,9 @@ class Artists:
         identities are retained separately rather than merged by name.
         """
         with self.repository.transaction():
-            self._enrich_credit(entry_id, structured, source, now=now, delivery_key=delivery_key,
-                                metadata_delivery_id=metadata_delivery_id)
+            self._enrich_credit(entry_id, structured, source, now=now, delivery_key=delivery_key)
 
-    def _enrich_credit(self, entry_id, structured, source, *, now, delivery_key, metadata_delivery_id):
+    def _enrich_credit(self, entry_id, structured, source, *, now, delivery_key):
         value = artist_credits.normalize_credit('', structured, source)
         if any(not member.provider or not (member.raw_id or member.raw_browse_id) for member in value.members):
             return
@@ -158,7 +240,7 @@ class Artists:
         display = ' & '.join(member.credit_text for member in value.members)
         value = artist_credits.bind_credit(artist_credits.Credit(display, value.members), identities)
         self.repository.store_credit(inputs['entry_id'], value, source, clock(now),
-            delivery_key=delivery_key, metadata_delivery_id=metadata_delivery_id)
+            delivery_key=delivery_key)
 
     def resolve_exact(self, value):
         return self.resolve_many([value], exact=True)[value]
@@ -196,9 +278,6 @@ class Artists:
         identity = self.resolve(value)
         return artist_policy.token(identity) if identity is not None else None
 
-    def public_key(self, value):
-        return self.public_keys([value])[value]
-
     def public_keys(self, values):
         resolved = self.resolve_many(values)
         identities = {identity for identity in resolved.values() if identity is not None}
@@ -207,25 +286,40 @@ class Artists:
         return {value: keys.get(identity, artist_policy.token(identity)) if identity is not None else value
                 for value, identity in resolved.items()}
 
-    def name_keys(self):
-        return self.public_keys(self.repository.names())
-
     def album_credits(self, browse_id):
         return self.repository.album_credits(browse_id)
+
+    def album_navigation_credits(self, browse_ids):
+        return self.repository.album_navigation_credits(browse_ids)
 
     def track_credits(self, entry_id):
         return self.repository.track_credits(entry_id)
 
+    def enrichment_artist(self, entry_id, recording_mbid):
+        """Reuse an identified current credit; ambiguous or unrelated credits supply nothing."""
+        rows = self.repository.enrichment_artist_inputs(entry_id, recording_mbid)
+        if not rows or any(row['contextual_credit'] for row in rows):
+            return None
+        identities = {row['provider_id'] for row in rows if row['provider'] == 'musicbrainz'}
+        if len(identities) != 1:
+            return None
+        return dict(id=next(iter(identities)), name=rows[0]['name'], relations=[
+            {'url': {'resource': row['provider_id']}} for row in rows if row['provider'] == 'wikidata'])
+
     def provider_identity(self, browse):
         return self.repository.provider_id('youtube', browse)
 
-    def navigation(self, *, name='', identity=None, browse=None, video=None, album=None, credits=()):
+    def video_credits_many(self, video_ids):
+        return self.repository.video_credits_many(video_ids)
+
+    def navigation(self, *, name='', identity=None, browse=None, video=None, album=None, credits=(), stored=None):
         """Use the credited subject, never a provider search for a display name."""
         if identity is not None:
             artist = self.get_artist(f'@artist:{identity}')
             return [{'name': name or artist['name'], 'artist_id': artist['id']}] if artist else []
-        stored = (self.album_credits(album) if album else
-                  self.repository.video_credits(video) if video else [])
+        if stored is None:
+            stored = (self.album_credits(album) if album else
+                      self.repository.video_credits(video) if video else [])
         if stored:
             return [{'name': name if len(stored) == 1 and name else row['credit'] or row['name'],
                      'artist_id': row['artist_id']} for row in stored]
@@ -244,6 +338,7 @@ class Artists:
     def credited_rows(self, rows):
         """Attach artist identities in one read while keeping candidate order."""
         rows = list(rows)
-        identities = self.track_keys(keys=[row['key'] for row in rows])
+        keys = list(dict.fromkeys(row['key'] for row in rows))
+        identities = self.track_keys(keys=keys)
         for row in rows:
             yield {**row, 'artist_ids': sorted(identities.get(row['key'], ()))}

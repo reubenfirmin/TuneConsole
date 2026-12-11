@@ -3,6 +3,8 @@ from tests.conftest import seed_catalog_track
 from tests.enrichment_support import complete_entries, complete_discovered
 from tests.test_artist_start import Catalog, client_for
 from yt_playlist.rec import account_growth, home_preferences
+from yt_playlist.library import onboarding_evidence
+from yt_playlist.providers import deepseek, enrichment, lastfm
 
 
 def catalog(store, processed=9, total=10):
@@ -12,6 +14,7 @@ def catalog(store, processed=9, total=10):
                                    video_id=f'video-{index}')
         if index < processed:
             complete_entries(store, [entry], 1)
+    onboarding_evidence.metadata(store, 1000)
 
 
 def ready_radio():
@@ -24,14 +27,17 @@ def nodes(state):
 
 
 def test_integration_recommendations_start_one_and_two_days_after_live_listening(store, monkeypatch):
-    monkeypatch.setattr(account_growth.lastfm, 'api_key', lambda _store: None)
+    monkeypatch.setattr(lastfm, 'api_key', lambda _store: None)
     account = store.accounts.upsert_account('main', None, True)
     seed_catalog_track(store, 'song|artist', 'Song', 'Artist', video_id='song')
     store.settings.set_setting('last_sync_at', '-1000000')
     store.history.import_play_events(account, [('song|artist', 'song', -100000)], source='spotify')
 
     def read(now):
-        return nodes(account_growth.view(store, now, mixes_ready=False, albums_ready=False, radio={}))
+        state = nodes(account_growth.view(store, now))
+        assert account_growth.integration_recommendations(store, now) == {
+            identity: state[identity]['recommendation_at'] for identity in ('lastfm', 'takeout')}
+        return state
 
     before = read(3 * 86400)
     assert before['lastfm']['recommendation_at'] is None
@@ -51,7 +57,7 @@ def test_integration_recommendations_start_one_and_two_days_after_live_listening
 
 
 def test_integrations_stop_recommending_after_connection_or_import(store, monkeypatch):
-    monkeypatch.setattr(account_growth.lastfm, 'api_key',
+    monkeypatch.setattr(lastfm, 'api_key',
                         lambda source: source.settings.get_setting('lastfm_api_key') or None)
     account = store.accounts.upsert_account('main', None, True)
     seed_catalog_track(store, 'song|artist', 'Song', 'Artist', video_id='song')
@@ -59,15 +65,18 @@ def test_integrations_stop_recommending_after_connection_or_import(store, monkey
     now = 120 + 2 * 86400
 
     def read():
-        return nodes(account_growth.view(store, now, mixes_ready=False, albums_ready=False, radio={}))
+        state = nodes(account_growth.view(store, now))
+        assert account_growth.integration_recommendations(store, now) == {
+            identity: state[identity]['recommendation_at'] for identity in ('lastfm', 'takeout')}
+        return state
 
     assert all(read()[name]['recommendation_at'] is not None for name in ('lastfm', 'takeout'))
     store.settings.set_setting('lastfm_api_key', 'controlled-key')
     state = read()
     assert state['lastfm']['connected'] and not state['lastfm']['ready']
     assert state['lastfm']['recommendation_at'] is None
-    # An empty upload remains actionable; actual imported history retires the recommendation.
-    store.history.record_takeout_import('empty-upload', account, now, [], 0)
+    # An empty Takeout import remains actionable; actual imported history retires the recommendation.
+    store.history.record_takeout_import('empty-import', account, now, [], 0)
     assert read()['takeout']['recommendation_at'] is not None
     # Existing successful-import state also works without the qualifying map evidence.
     store.settings.set_setting('takeout_imported_at', str(now))
@@ -79,11 +88,11 @@ def test_integrations_stop_recommending_after_connection_or_import(store, monkey
 
 
 def test_guidance_follows_artist_picks_then_owned_music_without_demanding_more_listens(store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
     from yt_playlist.rec import artist_start
 
     def guidance():
-        return nodes(account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={}))
+        return nodes(account_growth.view(store, 1000))
 
     assert 'Choose 3 artists' in guidance()['albums']['how_to']
     fake = Catalog()
@@ -104,6 +113,7 @@ def test_guidance_follows_artist_picks_then_owned_music_without_demanding_more_l
     assert 'saved playlists and albums' not in picked['albums']['how_to']
 
     seed_catalog_track(store, 'owned|artist', 'Owned song', 'Artist', video_id='owned')
+    onboarding_evidence.library_changed(store, 1000)
     owned = guidance()
     for identity in ('foundation', 'albums', 'discover', 'listening', 'radio'):
         assert ('saved playlists and albums' in owned[identity]['how_to'] or
@@ -111,7 +121,7 @@ def test_guidance_follows_artist_picks_then_owned_music_without_demanding_more_l
         assert 'Play your first set' not in owned[identity]['how_to']
         assert 'Choose 3 artists' not in owned[identity]['how_to']
     assert 'Keep TuneConsole open' in owned['albums']['how_to']
-    assert store.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0] == 0
+    assert store.history.play_events_since(0) == []
     for state in (picked, owned):
         for node in state.values():
             copy = ' '.join(node[field] for field in ('detail', 'how_to', 'status')).lower()
@@ -121,58 +131,39 @@ def test_guidance_follows_artist_picks_then_owned_music_without_demanding_more_l
 
 def test_guidance_uses_saved_albums_even_before_their_songs_arrive(store):
     store.collection.add_saved_album({'browse': 'MPREready', 'title': 'My record', 'artist': 'Artist'})
-    state = nodes(account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={}))
+    state = nodes(account_growth.view(store, 1000))
     assert 'saved playlists and albums' in state['albums']['how_to']
     assert 'Choose 3 artists' not in state['foundation']['how_to']
 
 
-def test_home_inputs_reuse_journey_and_invalidate_on_supplied_or_committed_changes(file_backed_store, monkeypatch):
+def test_status_observes_published_progress_without_response_caches(file_backed_store):
     store = file_backed_store
     catalog(store, processed=10, total=10)
-    collections = {field: [] for field in ('discovery_tracks', 'discovery_albums',
-        'rediscover', 'rediscover_albums', 'rediscover_tracks')}
-    original = account_growth._view
-    calls = []
-
-    def observe(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(account_growth, '_view', observe)
-
-    def read(**overrides):
-        supplied = {'mixes_ready': False, 'albums_ready': False, 'radio': {},
-                    'collections': collections, **overrides}
-        with store.read_view(tracked=True) as reader:
-            return account_growth.view(reader, 1000, **supplied)
+    def read():
+        with store.read_view(pinned=True) as reader:
+            reader.conn.set_authorizer(lambda *_args: 1)
+            result = account_growth.view(reader, 1000)
+            assert account_growth.view(reader, 1000) == result
+            return result
 
     first = read()
     assert read() == first
-    assert len(calls) == 1
-    deferred = read(defer_vibes=True)
-    assert deferred['vibes_ready'] is None
-    assert read(defer_vibes=True) == deferred
-    assert read() == first
-    assert len(calls) == 2
     assert not nodes(first)['listening']['usable']
-    assert nodes(read(mixes_ready=True))['listening']['usable']
-    assert len(calls) == 3
-    discovered = {**collections, 'discovery_tracks': [{}] * 10}
-    assert nodes(read(collections=discovered))['discover']['usable']
-    assert len(calls) == 4
-    assert nodes(read(radio={'state': {'active': True}}))['radio']['usable']
-    assert len(calls) == 5
-    # A committed library change must invalidate a result with identical supplied
-    # inputs, and a caller cannot mutate the detached cached journey.
+    store.onboarding_progress.record(1000, facts={'mixes': True, 'radio_ready': True})
+    assert nodes(read())['listening']['usable']
+    onboarding_evidence.discovery(store, 1000, {'discovery_tracks': [{}] * 10})
+    assert nodes(read())['discover']['usable']
+    assert nodes(read())['radio']['usable']
     first['health']['total'] = -1
     store.tracks.upsert_track('new-owned', 'New song', 'Artist', None, 200)
+    onboarding_evidence.metadata(store, 1000)
     assert read()['health']['total'] == 11
-    assert len(calls) == 6
 
 
 def test_health_counts_distinct_scoped_recordings_from_empty_through_new_additions(store):
     def health():
-        value = account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={})['health']
+        onboarding_evidence.metadata(store, 1000)
+        value = account_growth.view(store, 1000)['health']
         return tuple(value[name] for name in ('total', 'processed', 'percent', 'label'))
 
     assert health() == (0, 0, 0, 'Waiting for music')
@@ -187,8 +178,9 @@ def test_health_counts_distinct_scoped_recordings_from_empty_through_new_additio
     # Cached catalog entries outside both memberships must not enter the count.
     cached = store.tracks.observe_track_entry('cached', 'Cached', 'Artist', now=20)
     complete_entries(store, [cached], 21)
-    assert store.conn.execute('SELECT COUNT(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 1
-    assert store.conn.execute('SELECT COUNT(*) FROM recordings WHERE discovery_entry_id IS NOT NULL').fetchone()[0] == 2
+    for video in ('owned', 'discovered', 'cached'):
+        assert store.tracks.song_library_membership(video)['owned'] == (video == 'owned')
+    assert store.discovery.discovered_track_keys() == {owned_key, discovered_key}
     assert health() == (2, 1, 50, 'Getting to know your music')
 
     complete_discovered(store, [discovered_key], 30)
@@ -200,7 +192,8 @@ def test_health_counts_distinct_scoped_recordings_from_empty_through_new_additio
 
 def test_health_excludes_available_provider_refresh_jobs_until_they_finish(store):
     def health():
-        value = account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={})['health']
+        onboarding_evidence.metadata(store, 1000)
+        value = account_growth.view(store, 1000)['health']
         return tuple(value[name] for name in ('total', 'processed', 'percent'))
 
     state = store.enrichment_state
@@ -216,9 +209,8 @@ def test_health_excludes_available_provider_refresh_jobs_until_they_finish(store
     assert state.enrichment_provider_jobs(recording) == ['deezer']
     assert health() == (1, 0, 0)
     state.reconcile_provider_configuration({'deezer': {'fingerprint': 'new', 'status': 'disabled'}})
-    assert store.conn.execute(
-        "SELECT 1 FROM enrichment_provider_state WHERE recording_id=? AND provider='deezer' AND queued=1",
-        (recording,)).fetchone()
+    coverage = {row['provider']: row for row in state.repository.coverage_inputs(recording)}
+    assert coverage['deezer']['pending']
     assert health() == (1, 1, 100)
 
     state.reconcile_provider_configuration({'deezer': {'fingerprint': 'new', 'status': 'available'}})
@@ -233,33 +225,34 @@ def test_health_excludes_available_provider_refresh_jobs_until_they_finish(store
 
 def test_readiness_requires_usable_outputs_and_defers_home_choice(store):
     catalog(store)
-    state = account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={})
+    state = account_growth.view(store, 1000)
     assert state['health']['processed'] == 9
     assert nodes(state)['radio']['state'] == 'untouched'
     assert not state['home_choice_available']
     from tests.test_growth_journey import early_journey
     early_journey(store)
-    complete_entries(store, [row[0] for row in store.conn.execute('SELECT id FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL)')], 1)
-    complete_discovered(store, [row[0] for row in store.conn.execute(
-        'SELECT identity_key FROM discovered_tracks')], 1)
-    state = account_growth.view(store, 1000, mixes_ready=True, albums_ready=True, radio=ready_radio())
+    complete_entries(store, [store.tracks.track_ids_for_videos(['first'])['first']], 1)
+    complete_discovered(store, store.discovery.discovered_track_keys(), 1)
+    onboarding_evidence.metadata(store, 1000)
+    store.onboarding_progress.record(1000, facts={'mixes': True, 'radio_candidates': 4})
+    state = account_growth.view(store, 1000)
     assert nodes(state)['radio']['state'] == 'ready', state['health']
     assert nodes(state)['listening']['state'] == 'ready'
     assert nodes(state)['albums']['state'] == 'ready'
     assert state['home_choice_available']
     store.settings.set_setting('home_format', 'albums')
-    assert not account_growth.view(store, 1000, mixes_ready=True, albums_ready=True,
-                                   radio=ready_radio())['home_choice_available']
+    assert not account_growth.view(store, 1000)['home_choice_available']
 
 
 def test_soundcheck_uses_arriving_catalog_and_actual_play_without_waiting_for_full_sync(store):
     def first():
-        return nodes(account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={}))['first']
+        return nodes(account_growth.view(store, 1000))['first']
 
     assert first()['state'] == 'untouched'
     store.tracks.observe_track_entry('unverified', 'Unverified', 'Artist', now=1)
     assert first()['state'] == 'untouched'
     seed_catalog_track(store, 'first|artist', 'First song', 'Artist', video_id='first')
+    onboarding_evidence.first_sounds(store, 1000)
     assert first()['state'] == 'ready'
     identity = store.accounts.upsert_account('main', None, True)
     store.history.import_play_events(identity, [('first|artist', 'first', 1)])
@@ -280,7 +273,7 @@ def test_incidental_live_play_without_a_playable_first_set_does_not_light_soundc
         'videoId': 'incidental', 'brandId': '', 'likeStatus': 'INDIFFERENT',
     }, 1.)
     assert not store.readiness.playable_owned()
-    state = account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={})
+    state = account_growth.view(store, 1000)
     assert nodes(state)['first']['state'] == 'untouched'
 
 
@@ -288,37 +281,42 @@ def test_deliberate_use_is_distinct_and_continuing_growth_does_not_reset_it(stor
     catalog(store)
     store.rec_proposals.put_proposals('listening_choices', {'home_format': {
         'episodes': {'mixes': 1, 'albums': 0, 'radio': 1}}}, 1000)
-    state = account_growth.view(store, 1000, mixes_ready=True, albums_ready=True, radio=ready_radio())
+    onboarding_evidence.choices(store, 1000)
+    store.onboarding_progress.record(1000, usable=('listening', 'albums', 'radio'))
+    state = account_growth.view(store, 1000)
     assert nodes(state)['radio']['state'] == 'explored'
     assert nodes(state)['listening']['state'] == 'explored'
     assert nodes(state)['albums']['state'] == 'ready'
     seed_catalog_track(store, 'new|artist', 'New song', 'Artist', video_id='new')
-    state = account_growth.view(store, 1001, mixes_ready=True, albums_ready=True, radio=ready_radio())
+    onboarding_evidence.metadata(store, 1001)
+    state = account_growth.view(store, 1001)
     assert state['health']['processed'] == 9 and state['health']['total'] == 11
     assert nodes(state)['radio']['state'] == 'explored'
 
 
 def test_albums_precede_mixes_even_when_mixes_finish_preparing_first(store):
     catalog(store)
-    from tests.test_growth_journey import early_journey
-    early_journey(store)
-    state = account_growth.view(store, 1000, mixes_ready=True, albums_ready=False, radio={})
+    store.onboarding_progress.record(1000, usable=('first', 'foundation', 'discover', 'listening'))
+    state = account_growth.view(store, 1000)
     assert not nodes(state)['listening']['ready']
     assert not nodes(state)['albums']['ready']
     assert nodes(state)['listening']['href'] == ''
     assert nodes(state)['first']['href'] == ''
-    state = account_growth.view(store, 1000, mixes_ready=False, albums_ready=True, radio={})
-    assert not nodes(state)['listening']['ready']
+    store.onboarding_progress.record(1001, usable=('albums',))
+    state = account_growth.view(store, 1001)
+    assert nodes(state)['listening']['ready']
     assert nodes(state)['albums']['ready']
     assert nodes(state)['albums']['href'] == '/#album-choices'
 
 
 def test_keys_and_empty_imports_are_not_completed_bonuses(store, monkeypatch):
     catalog(store)
-    monkeypatch.setattr(account_growth.lastfm, 'available', lambda _store: True)
-    monkeypatch.setattr(account_growth.deepseek, 'settings', lambda _store, _now:
+    monkeypatch.setattr(enrichment, 'provider_configuration', lambda *_args:
+                        {'lastfm': {'status': 'available', 'fingerprint': 'current'}})
+    monkeypatch.setattr(deepseek, 'settings', lambda _store, _now:
                         {'configured': True, 'enabled': True, 'status': None})
-    state = account_growth.view(store, 1000, mixes_ready=True, albums_ready=True, radio=ready_radio())
+    onboarding_evidence.metadata(store, 1000)
+    state = account_growth.view(store, 1000)
     assert nodes(state)['lastfm']['state'] == 'preparing'
     assert nodes(state)['lastfm']['connected']
     assert not nodes(state)['lastfm']['ready']
@@ -328,11 +326,11 @@ def test_keys_and_empty_imports_are_not_completed_bonuses(store, monkeypatch):
 
 
 def test_lastfm_connection_tracks_configuration_without_waiting_for_coverage(store, monkeypatch):
-    monkeypatch.setattr(account_growth.lastfm, 'api_key',
+    monkeypatch.setattr(lastfm, 'api_key',
                         lambda source: source.settings.get_setting('lastfm_api_key') or None)
 
     def music_details():
-        return nodes(account_growth.view(store, 1000, mixes_ready=False, albums_ready=False, radio={}))['lastfm']
+        return nodes(account_growth.view(store, 1000))['lastfm']
 
     assert not music_details()['connected']
     store.settings.set_setting('lastfm_api_key', 'controlled-key')
@@ -348,26 +346,30 @@ def test_lastfm_connection_tracks_configuration_without_waiting_for_coverage(sto
 
 def test_lastfm_bonus_requires_current_refresh_and_real_coverage(store, monkeypatch):
     catalog(store)
-    monkeypatch.setattr(account_growth.enrichment, 'provider_configuration', lambda *_args:
+    monkeypatch.setattr(enrichment, 'provider_configuration', lambda *_args:
                         {'lastfm': {'status': 'available', 'fingerprint': 'current'}})
-    with store.conn:
-        store.conn.execute("INSERT INTO enrichment_provider_config(provider,fingerprint,status) VALUES ('lastfm','current','available')")
+    store.enrichment_state.reconcile_provider_configuration(
+        {'lastfm': {'fingerprint': 'current', 'status': 'available'}})
+    completed = []
     for index in range(9):
         store.enrichment_state.record_enrichment_attempt(f'song {index}|artist', 'lastfm', {}, now=1000)
+        completed.append(store.tracks.track_detail(f'video-{index}')['recording_id'])
     # Completing the enclosing pass advances its scheduling timestamp after
     # provider answers were recorded. It doesn't erase successful coverage.
-    with store.conn:
-        store.conn.execute('UPDATE recordings SET last_enriched_at=1001 WHERE first_enriched_at IS NOT NULL')
-    state = account_growth.view(store, 1000, mixes_ready=True, albums_ready=True, radio=ready_radio())
+    store.enrichment_queue.mark_recordings_enriched(completed, 1001)
+    onboarding_evidence.metadata(store, 1000)
+    state = account_growth.view(store, 1000)
     assert nodes(state)['lastfm']['state'] == 'explored'
-    from yt_playlist.core import provider_frontiers
+    from yt_playlist.repos import provider_frontiers
     with store.conn:
         provider_frontiers.start(store.conn, 'lastfm', 0, 'current')
+    onboarding_evidence.metadata(store, 1000)
     assert nodes(account_growth.view(store, 1000))['lastfm']['state'] == 'preparing'
     with store.conn:
         provider_frontiers.clear(store.conn, 'lastfm')
-    with store.conn:
-        store.conn.execute("UPDATE enrichment_provider_config SET fingerprint='previous' WHERE provider='lastfm'")
+    store.enrichment_state.reconcile_provider_configuration(
+        {'lastfm': {'fingerprint': 'previous', 'status': 'available'}})
+    onboarding_evidence.metadata(store, 1000)
     assert nodes(account_growth.view(store, 1000))['lastfm']['state'] == 'preparing'
 
 
@@ -401,64 +403,21 @@ def test_vibe_use_requires_a_choice_and_confirmed_start_of_the_actual_vibe_offer
     assert home_preferences.compile_usage(offers, [choice, start], 10, 30)['vibe_episodes'] == 1
 
 
-def test_vibe_readiness_combines_current_sound_evidence_with_pool_readiness(store, monkeypatch):
-    from yt_playlist.core import vibe_versions
-    from tests.musical_support import publish_intensities
-    from tests.test_tv_stream import video
-    from yt_playlist.rec import tv
+def test_vibe_evidence_is_accumulated_without_read_time_feature_work(store, monkeypatch):
+    from yt_playlist.core.onboarding_progress import MAIN_PATH
+    from yt_playlist.rec import home_cards
 
-    # Account growth coordinates the current SQL evidence with the lower
-    # readiness owner's output. Actual four-card pool selection is covered by
-    # test_growth_readiness.test_vibe_gate_checks_real_menus_for_every_preset_and_current_exclusions.
-    available, requests = False, []
-
-    def pools(reader, now):
-        requests.append(now)
-        return available
-
-    monkeypatch.setattr(account_growth.growth_readiness, 'vibes', pools)
-    store.rec_proposals.put_proposals('listening_choices', {'home_format': {'episodes': {'radio': 1}}}, 1000)
-    store.rec_proposals.put_proposals(tv.SURFACE, {'schema': tv.SCHEMA, 'key': 'ready',
-        'at': 1000, 'attempted': [], 'items': [video(i) for i in range(tv.QUEUE_SIZE)]}, 1000)
-
-    def growth(now=1000, *, mixes=True, defer_vibes=False):
-        return account_growth.view(store, now, mixes_ready=mixes, albums_ready=False, radio={},
-                                   defer_vibes=defer_vibes)
-
-    assert not growth()['vibes_ready']
-    assert not requests
-    seed_catalog_track(store, 'measured|artist', 'Measured', 'Artist', video_id='measured', genre='Jazz')
-    publish_intensities(store, {'measured|artist': .1})
-    assert not growth()['vibes_ready']
-    assert requests == [1000]
-    available = True
-    with monkeypatch.context() as patch:
-        def unexpected_evidence(*args, **kwargs):
-            raise AssertionError('Home loaded Vibe evidence before the controls opened')
-
-        patch.setattr(type(store.readiness), 'vibe_evidence', unexpected_evidence)
-        deferred = growth(1060, defer_vibes=True)
-        assert deferred['vibes_ready'] is None
-        assert deferred['health']['measured'] is None
-        assert not nodes(deferred)['vibes']['unlocked']
-        assert requests == [1000]
-    state = growth(1060)
-    assert requests == [1000, 1060]
-    assert state['health']['measured'] > 0
-    assert state['vibes_ready'] and nodes(state)['vibes']['state'] == 'ready'
-    assert not growth(1060, mixes=False)['vibes_ready']
-    assert requests == [1000, 1060]
-    with store.conn:
-        column = vibe_versions.column(store.conn, 'recording_vibes')
-        store.conn.execute(f"UPDATE recording_vibes SET {column}=?",
-                           (vibe_versions.stored(store.conn, 'outdated'),))
-    state = growth(1060)
-    assert state['health']['measured'] == 0
-    assert not state['vibes_ready']
-    assert nodes(state)['vibes']['state'] == 'preparing'
-    assert requests == [1000, 1060]
-    store.rec_proposals.put_proposals('listening_choices', {'home_format': {'vibe_episodes': 1}}, 1060)
-    deferred = growth(1060, defer_vibes=True)
-    assert deferred['vibes_ready'] is None
-    assert nodes(deferred)['vibes']['unlocked']
-    assert requests == [1000, 1060]
+    store.onboarding_progress.record(1000, used=('tv',))
+    assert not account_growth.view(store, 1000)['vibes_ready']
+    store.onboarding_progress.record(1001, facts={'vibes_ready': True})
+    assert nodes(account_growth.view(store, 1001))['vibes']['ready']
+    # Refreshes cannot revoke an earned stop or make reads select new menus.
+    store.onboarding_progress.record(1002, facts={'vibes_ready': False, 'mixes': False})
+    def unexpected(*args, **kwargs):
+        raise AssertionError('Status rebuilt music outputs')
+    monkeypatch.setattr(home_cards.HomeCards, 'cards', unexpected)
+    monkeypatch.setattr(type(store.readiness), 'vibe_evidence', unexpected)
+    state = account_growth.view(store, 1002)
+    assert state['vibes_ready']
+    assert nodes(state)['vibes']['ready']
+    assert set(MAIN_PATH[:-1]) <= set(store.onboarding_progress.read()['unlocked'])

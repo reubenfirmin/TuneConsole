@@ -1,16 +1,27 @@
 """Prepared recommendation documents and their serving projections."""
+from collections import OrderedDict
 from contextlib import contextmanager
 import hashlib
 import json
+import os
+import threading
 
-from yt_playlist.core import album_note_outputs, clicked_pool_policy, home_outputs, json_cache, listening_outputs, recommendation_reports as reports
+from yt_playlist.core import clicked_pool_policy, json_cache
+from yt_playlist.repos import home_outputs, listening_outputs, recommendation_reports as reports
+from yt_playlist.repos import album_note_outputs
 from yt_playlist.core.proposal_codec import encode_proposals
-from yt_playlist.core.recommendation_work import finite
+from yt_playlist.core.worker_coordinator import finalize
+from yt_playlist.repos.recommendation_work import finite
+
+_REPORT_CACHE_LOCK = threading.Lock()
+_REPORT_CACHE = OrderedDict()
+_REPORT_CACHE_MAX = 16
 
 
 def _retired_surface(surface):
     return surface.startswith('model_pair:') or surface in {
-        'model_live_comparison', 'model_listening_monitor', 'model_album_assignment', 'model_live_report'}
+        'model_live_comparison', 'model_listening_monitor', 'model_album_assignment', 'model_live_report',
+        'home_prepared', 'home_tuned', 'home_choice'}
 
 
 class RecommendationProposals:
@@ -48,14 +59,25 @@ class RecommendationProposals:
             prepared = reports.prepare(surface, encoded, now)
             with self.files.retained():
                 durable, file_ids = [], []
-                for position, part in enumerate(prepared.parts):
-                    key = str(position)
-                    integrity = self.files.describe(part)
-                    identity = self.report_repository.reserve_file(surface, key, integrity)
-                    reference = self.files.publish_reserved(identity, part, expected=integrity)
-                    durable.append((surface, key, *reference))
-                    file_ids.append(identity)
-                self.report_repository.publish(prepared, durable, file_ids=file_ids)
+                try:
+                    for position, part in enumerate(prepared.parts):
+                        key = str(position)
+                        integrity = self.files.describe(part)
+                        identity = finalize(self.report_repository.reserve_file, surface, key, integrity)
+                        file_ids.append(identity)
+                        reference = self.files.publish_reserved(identity, part, expected=integrity)
+                        durable.append((surface, key, *reference))
+                    finalize(self.report_repository.publish, prepared, durable, file_ids=file_ids)
+                except BaseException:
+                    if hasattr(self.files, 'delete_file'):
+                        for entry in durable:
+                            self.files.delete_file(entry[2])
+                    if file_ids and hasattr(self.report_repository, 'discard_pending_files'):
+                        try:
+                            finalize(self.report_repository.discard_pending_files, file_ids)
+                        except Exception:
+                            pass
+                    raise
             return
         self.repository.put_encoded(surface, encoded, now)
 
@@ -82,13 +104,35 @@ class RecommendationProposals:
             parts = manifest['parts']
             if [part['chunk_key'] for part in parts] != list(map(str, range(manifest['part_count']))):
                 raise ValueError('Incomplete recommendation report')
+            cache_key = None
+            try:
+                stat_key = tuple(
+                    (part['chunk_key'], part['filename'], st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                    for part in parts for st in (os.stat(part['filename']),)
+                )
+                cache_key = (surface, manifest['content_digest'], manifest['total_bytes'], stat_key)
+            except OSError:
+                cache_key = None
+            if cache_key is not None:
+                with _REPORT_CACHE_LOCK:
+                    cached = _REPORT_CACHE.get(cache_key)
+                    if cached is not None:
+                        _REPORT_CACHE.move_to_end(cache_key)
+                        return cached
             try:
                 raw = ''.join(self.files.read(part, surface=surface, chunk_key=part['chunk_key']) for part in parts)
             except (OSError, ValueError):
                 return None
-            if (len(raw.encode()) != manifest['total_bytes'] or
-                    hashlib.sha256(raw.encode()).hexdigest() != manifest['content_digest']):
+            encoded_raw = raw.encode()
+            if (len(encoded_raw) != manifest['total_bytes'] or
+                    hashlib.sha256(encoded_raw).hexdigest() != manifest['content_digest']):
                 raise ValueError('Report differs from its publication digest')
+            if cache_key is not None:
+                with _REPORT_CACHE_LOCK:
+                    _REPORT_CACHE[cache_key] = raw
+                    _REPORT_CACHE.move_to_end(cache_key)
+                    while len(_REPORT_CACHE) > _REPORT_CACHE_MAX:
+                        _REPORT_CACHE.popitem(last=False)
             return raw
 
     def get_proposals(self, surface):
@@ -104,7 +148,7 @@ class RecommendationProposals:
         return self.repository.library_taste_summary()
 
     def publish_library_taste_summary(self, summary, now):
-        self.repository.publish_library_taste_summary(summary, now)
+        finalize(self.repository.publish_library_taste_summary, summary, now)
 
     def revisit_remaining(self):
         return self.repository.revisit_remaining()
@@ -151,6 +195,12 @@ class RecommendationProposals:
     def choice_refresh_inputs(self):
         return self.repository.choice_refresh_inputs()
 
+    def recurring_choice_publication(self):
+        return self.repository.recurring_choice_publication()
+
+    def display_publication_id(self, surface):
+        return self.repository.display_publication_id(surface)
+
     def group_checkpoint(self):
         return self.repository.group_checkpoint()
 
@@ -166,7 +216,7 @@ class RecommendationProposals:
     def discard_learned_outputs(self):
         return self.repository.discard_learned_outputs()
 
-    def publish_prepared_home(self, payload, now, *, surface='home_prepared', input_revision=None):
+    def publish_prepared_home(self, payload, now, *, surface, input_revision=None):
         if _retired_surface(surface):
             raise ValueError('Retired recommendation surface')
         if surface in clicked_pool_policy.SURFACES:
@@ -178,7 +228,7 @@ class RecommendationProposals:
         return self.repository.publish_prepared_home(payload, now, surface=surface, input_revision=input_revision)
 
     @contextmanager
-    def prepare_home(self, payload, now, *, surface='home_prepared'):
+    def prepare_home(self, payload, now, *, surface):
         """Reserve and write display files before a guarded SQL publication."""
         with self.files.retained():
             yield self.home.prepare(surface, payload, now)

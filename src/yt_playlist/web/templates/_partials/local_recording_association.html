@@ -1,0 +1,140 @@
+{% macro decision(action, label, recording='', video='', primary=false) %}
+<form hx-post="/track/{{ review.id }}/recording-review/{{ action }}"
+      hx-target="#local-recording-association" hx-swap="outerHTML"
+      hx-sync="#local-recording-association:replace" hx-request='{"timeout": 8000}'>
+  <input type="hidden" name="token" value="{{ review.token }}">
+  {% if recording %}<input type="hidden" name="recording" value="{{ recording }}">{% endif %}
+  {% if video %}<input type="hidden" name="video" value="{{ video }}">{% endif %}
+  <button class="btn {{ 'btn-primary' if primary else 'btn-ghost' }}" type="submit">{{ label }}</button>
+</form>
+{% endmacro %}
+<section id="local-recording-association" class="track-detail-section"
+         aria-labelledby="local-recording-association-title"
+         data-identified-recording="{{ review.match.recording_id if review.match else '' }}"
+         hx-get="/track/{{ review.id }}/recording-review?revision={{ review_revision }}"
+         hx-trigger="every 4s" hx-swap="outerHTML" hx-sync="this:drop" hx-request='{"timeout": 5000}'>
+  <h2 id="local-recording-association-title">{{ 'Which recording is this?' if review.review_candidates and not review.match and not review.source_match else 'Recording match' }}</h2>
+  <p>{% if not review.match and not review.source_match %}Unidentified · {% endif %}{{ 'One recording to review' if review.reason == 'ambiguous' and review.review_candidates|length == 1 else identification_labels[review.reason] }}</p>
+  {% if action_message %}<p class="section-note" role="status">{{ action_message }}</p>{% endif %}
+  {% if review.reason == 'key_needed' %}<p><a href="/setup?tab=enrichment#setup-acoustid">Set up AcoustID</a></p>{% endif %}
+  {% if review.reason == 'fingerprint_unavailable' %}<p class="section-note">Check that the file plays and scan the folder again.</p>{% endif %}
+  {% if review.reason in ('acoustid_deferred', 'musicbrainz_deferred') %}
+  <p>Identification will resume automatically when the lookup service is available.</p>
+  {% elif review.reason in ('fingerprint_pending', 'metadata_pending') %}
+  <p>The recording is being checked in the background.</p>
+  {% endif %}
+  {% if review.match %}
+  <p><a href="https://musicbrainz.org/recording/{{ review.match.recording_id }}" target="_blank" rel="noopener">{{ review.match.title }} · {{ review.match.artist }}</a></p>
+  {% if review.match.disambiguation %}<p>{{ review.match.disambiguation }}</p>{% endif %}
+  {{ decision('unlink', 'Unlink recording', review.match.recording_id) }}
+  {% elif review.source_match %}
+  <p><a href="/track/{{ review.source_match.video_id }}">{{ review.source_match.title }}{% if review.source_match.artist %} · {{ review.source_match.artist }}{% endif %}</a></p>
+  <p class="section-note">This file and the YouTube video are now linked as the same track.</p>
+  {{ decision('unlink_source', 'Unlink recording', video=review.source_match.video_id) }}
+  {% elif review.review_candidates %}
+  <div class="recording-comparison-file" {% if review.file_playback %}data-mixed-tracks='{{ [review.file_playback]|tojson }}'{% endif %}>
+    <div>
+      <h3>This file</h3>
+      <strong>{{ review.file.title }}</strong>
+      <p class="section-note">{{ [review.file.artist, review.file.album, review.file.year]|select|join(' · ') }}{% if review.file.duration %}{{ ' · ' if review.file.artist or review.file.album or review.file.year else '' }}{{ '%d:%02d'|format(review.file.duration // 60, review.file.duration % 60) }}{% endif %}</p>
+    </div>
+    {% if review.file_playback %}<button type="button" class="pl-play recording-preview" data-mixed-index="0" aria-label="Play this file" title="Play this file">
+      <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M6 3.5 16 10 6 16.5z"/></svg>
+    </button>{% endif %}
+    <span class="section-note" data-mixed-action-status></span>
+  </div>
+  <ul class="track-recording-candidates" aria-label="Possible recordings">
+    {% for candidate in review.review_candidates %}
+    <li class="recording-choice" {% if candidate.known.video_id %}data-mixed-tracks='{{ [{"source": "youtube", "videoId": candidate.known.video_id, "title": candidate.title, "artist": candidate.artist, "thumbnail": candidate.known.thumbnail}]|tojson }}'{% elif review.file_playback %}data-mixed-tracks='{{ [review.file_playback]|tojson }}'{% endif %}>
+      <div class="recording-candidate-heading">
+        {% from '_partials/thumbnails.html' import track_thumbnail %}
+        {% call track_thumbnail(candidate.thumbnail or candidate.known.thumbnail, candidate.title, css='recording-candidate-art') %}
+          {% if candidate.known.video_id %}<button type="button" class="pl-play recording-preview" data-mixed-index="0" aria-label="Play {{ candidate.title }}" title="Play this catalog track">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M6 3.5 16 10 6 16.5z"/></svg>
+          </button>{% elif review.file_playback %}<button type="button" class="pl-play recording-preview recording-preview--file" data-mixed-index="0" aria-label="Play this file to compare with {{ candidate.title }}" title="Play this file for comparison; candidate audio is unavailable">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M6 3.5 16 10 6 16.5z"/></svg><span>File</span>
+          </button>{% endif %}
+        {% endcall %}
+        <div>
+          <a href="https://musicbrainz.org/recording/{{ candidate.recording_id }}" target="_blank" rel="noopener">{{ candidate.title or 'Recording on MusicBrainz' }}</a>
+          <p>{{ candidate.artist or 'Artist unavailable' }}</p>
+          {% if candidate.disambiguation %}<p class="recording-candidate-version">{{ candidate.disambiguation }}</p>{% endif %}
+          <dl class="recording-comparison-details">
+            <div><dt>Album</dt><dd title="{{ candidate.releases|join(', ') if candidate.releases else candidate.known.album or 'Not supplied' }}">{{ candidate.releases|first if candidate.releases else candidate.known.album or 'Not supplied' }}</dd></div>
+            <div><dt>Year</dt><dd>{{ candidate.year or candidate.known.year or 'Not supplied' }}</dd></div>
+            <div><dt>Length</dt><dd>{% set length = candidate.musicbrainz_duration or candidate.duration %}{% if length %}{{ '%d:%02d'|format(length // 60, length % 60) }}{% else %}Not supplied{% endif %}</dd></div>
+          </dl>
+          {% if candidate.differences %}<p class="recording-comparison-difference">{{ candidate.differences|join(' · ') }}</p>{% endif %}
+        </div>
+      </div>
+      {% if candidate.recording_id not in review.rejected %}
+      <div class="btn-row">
+        {% if candidate.reviewable and not (review.evidence.selected == candidate.recording_id and review.evidence.reason == 'metadata_pending') %}
+        {% if candidate.artist_conflict %}
+        {{ decision('confirm_conflict', 'Confirm despite artist difference', candidate.recording_id, primary=true) }}
+        {% else %}
+        {{ decision('confirm', 'Confirm recording', candidate.recording_id, primary=true) }}
+        {% endif %}
+        {% endif %}
+        {{ decision('reject', 'Reject', candidate.recording_id) }}
+      </div>
+      {% endif %}
+      <details class="recording-fingerprint-evidence">
+        <summary>How this match was found</summary>
+        <p>Audio fingerprint similarity: {{ '%d%%'|format((candidate.score * 100)|round) }}.</p>
+      </details>
+    </li>
+    {% endfor %}
+  </ul>
+  {% if review.review_candidates|length == review.evidence.candidates|length and review.evidence.candidate_count|default(0) > review.evidence.candidates|length %}
+  <p class="section-note">Showing {{ review.evidence.candidates|length }} of {{ review.evidence.candidate_count }} candidates.</p>
+  {% endif %}
+  {% elif review.reason == 'ambiguous' %}
+  <p>No recording to confirm yet.</p>
+  {% elif review.reason == 'weak_match' %}
+  <p>The fingerprint match is not strong enough to identify this file.</p>
+  {% elif review.reason == 'no_match' %}
+  <p>AcoustID did not find a recording for this file's fingerprint.</p>
+  {% elif review.reason == 'tag_conflict' %}
+  <p>The fingerprint result disagrees with the file's title, artist or recording tag.</p>
+  {% elif review.reason in ('missing_metadata', 'metadata_duration') %}
+  <p>MusicBrainz did not provide enough matching information to identify this recording.</p>
+  {% elif review.reason in ('rejected', 'unverified') %}
+  <p>The previous recording association is not used to identify this file.</p>
+  {% endif %}
+  {% if review.catalog_candidates %}
+  <section class="catalog-review-versions" aria-labelledby="catalog-review-versions-title">
+    <h3 id="catalog-review-versions-title">Compare YouTube videos ({{ review.catalog_candidates|length }})</h3>
+    <ul class="track-recording-candidates" aria-label="Possible catalog versions">
+      {% set suggested_references = review.evidence.candidates|default([])|map(attribute='recording_id')|list %}
+      {% for candidate in review.catalog_candidates %}
+      <li class="recording-choice catalog-review-version"
+          data-mixed-tracks='{{ [{"source": "youtube", "videoId": candidate.video_id, "title": candidate.title, "artist": candidate.artist, "thumbnail": candidate.thumbnail, "duration": candidate.duration}]|tojson }}'>
+        <div class="recording-candidate-heading">
+          {% from '_partials/thumbnails.html' import track_thumbnail %}
+          {% call track_thumbnail(candidate.thumbnail, candidate.title, css='recording-candidate-art') %}
+            <button type="button" class="pl-play recording-preview" data-mixed-index="0" aria-label="Play {{ candidate.title }}" title="Play this catalog track">
+              <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M6 3.5 16 10 6 16.5z"/></svg>
+            </button>
+          {% endcall %}
+          <div>
+            <a href="{{ '/track/' + candidate.video_id if candidate.recording_id else 'https://music.youtube.com/watch?v=' + candidate.video_id }}" target="_blank" rel="noopener">{{ candidate.title }}</a>
+            <p>{{ candidate.artist }}</p>
+            <dl class="recording-comparison-details">
+              <div><dt>Album</dt><dd title="{{ candidate.album or 'Not supplied' }}">{{ candidate.album or 'Not supplied' }}</dd></div>
+              <div><dt>Year</dt><dd>{{ candidate.year or 'Not supplied' }}</dd></div>
+              <div><dt>Length</dt><dd>{% if candidate.duration %}{{ '%d:%02d'|format(candidate.duration // 60, candidate.duration % 60) }}{% else %}Not supplied{% endif %}</dd></div>
+            </dl>
+            {% if candidate.duration and review.file.duration and (candidate.duration - review.file.duration)|abs > 3 %}
+            <p class="recording-comparison-difference">This YouTube video is {{ ((candidate.duration - review.file.duration)|abs) // 60 }}:{{ '%02d'|format(((candidate.duration - review.file.duration)|abs) % 60) }} {{ 'longer' if candidate.duration > review.file.duration else 'shorter' }} than the file.</p>
+            {% endif %}
+            {% if candidate.reviewed_reference and suggested_references and candidate.reviewed_reference not in suggested_references %}<p class="section-note">Identified as a different recording.</p>{% endif %}
+          </div>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+  {% if review.can_undo %}{{ decision('undo', 'Undo last review') }}{% endif %}
+</section>

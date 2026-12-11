@@ -1,5 +1,6 @@
 """Listening trend reads from exact plays and dated observations."""
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
+from yt_playlist.core.sql import in_placeholders
 
 
 class TrendsRepo(Repo):
@@ -166,7 +167,7 @@ class TrendsRepo(Repo):
         keys = list(keys)
         if not keys:
             return {}
-        ph = ",".join("?" * len(keys))
+        ph = in_placeholders(keys)
         rows = self.conn.execute(
             f"SELECT identity_key k, MIN(title) title, MIN(artist) artist, "
             f"MIN(NULLIF(thumbnail,'')) thumb, MIN(NULLIF(album_browse_id,'')) abid "
@@ -181,7 +182,7 @@ class TrendsRepo(Repo):
         COUNT(*) here is snapshot appearances, NOT plays, and it has no day grouping (unlike
         play_day_counts right above). A track lingering in the recently-played window is counted once
         per sync, so this over-reports: on the reference database it turned 2 real plays into 14.
-        Prefer ledger_track_plays(). trend_payload.month_review only reaches here when
+        Prefer ledger_track_plays(). trend_preparation.review only reaches here when
         has_play_ledger() is False.
         """
         rows = self.conn.execute(

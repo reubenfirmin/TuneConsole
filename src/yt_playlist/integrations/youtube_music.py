@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import requests
 
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.worker_coordinator import checkpoint, require_handoff_safe
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.integrations.base import Availability, IntegrationUnavailable
 from yt_playlist.util.net import retry_after
@@ -101,9 +102,10 @@ class YouTubeMusicIAO:
         return response
 
     def _admit(self, identity, mutation, url):
+        require_handoff_safe()
         deadline = self.monotonic() + ADMISSION_TIMEOUT
         while True:
-            # Retain the application's foreground priority and cancellation scopes.
+            # Cancellation remains local to the paused operation.
             check_cancellable_work()
             with self._lock:
                 now = self.now()
@@ -131,6 +133,7 @@ class YouTubeMusicIAO:
                                                    mutation=mutation)
                 delay = min(.05, deadline - tick)
             # No state/database lock spans pacing or a browser request.
+            checkpoint()
             self.sleep(delay)
 
     def _session_failure(self, connection, identity, status):
@@ -234,6 +237,8 @@ class YouTubeStoryboardIAO:
             return self._wait
 
     def read(self, url, deadline):
+        from yt_playlist.core.worker_coordinator import require_compute_phase
+        require_compute_phase()
         from yt_playlist.egress import storyboard_url_allowed
         if not storyboard_url_allowed(url):
             raise ValueError('Invalid YouTube storyboard URL')

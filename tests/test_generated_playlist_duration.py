@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from yt_playlist.library.playlist_generated import create_generated_playlist
+from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.rec import rec_params
 from tests.conftest import FakeClient
 
@@ -16,15 +16,20 @@ def test_generated_playlist_retains_acknowledged_occurrence_handles(store):
     class ReceiptClient(FakeClient):
         def add_playlist_items(self, playlist, video_ids, **kwargs):
             super().add_playlist_items(playlist, video_ids, **kwargs)
+            for row in self._tracks[playlist]:
+                row['setVideoId'] = 'owned-' + row['videoId']
             return {'status': 'STATUS_SUCCEEDED', 'playlistEditResults': [
                 {'videoId': video, 'setVideoId': 'owned-' + video} for video in video_ids]}
 
+    from tests.test_playlist_mirroring import settle_mirror
+
+    client = ReceiptClient(catalog={'original': {'videoId': 'original'}})
     result = create_generated_playlist(store, 'Gen', [
         {'video_id': 'original', 'title': 'Song', 'artist': 'Artist', 'duration': 200}],
-        ReceiptClient(catalog={'original': {'videoId': 'original'}}), 1, account_id=identity)
-    assert result['added_handles'] == {'original': 'owned-original'}
-    action = store.actions.get_actions()[0]
-    assert json.loads(action.params_json)['added_handles'] == result['added_handles']
+        client, 1, account_id=identity)
+    assert settle_mirror(store.playlists, result['pid'], {identity: client}) == 'confirmed'
+    state = store.playlists.repository.mirror_state(result['pid'])
+    assert json.loads(state['mirror_baseline'])['items'][0]['handle'] == 'owned-original'
 
 
 @pytest.mark.parametrize("minutes,source,materialize", [
@@ -59,16 +64,16 @@ def test_duration_limit_filters_before_remote_writes(store, minutes, source, mat
                            song_durations=lengths)
     result = create_generated_playlist(store, "Gen", tracks, client, 100,
                                        account_id=iid if materialize else None)
-    assert client.added == [(result["new_ytm"], ["short", "boundary", "unknown"])]
+    assert client.added == ([(result["new_ytm"], ["short", "boundary", "unknown"])]
+                            if materialize else [])
     assert result["added"] == 3 and result["skipped"] == 1
     assert lookups == (list(lengths) if source == "fetched" else ["unknown"])
     assert tracks == original
-    if materialize:
-        rows = store.charts.playlist_tracks_detail(result["pid"])
-        assert [(r["video_id"], r["duration"]) for r in rows] == [
-            ("short", 200), ("boundary", minutes * 60), ("unknown", None)]
-    else:
-        assert result["pid"] is None
+    rows = store.charts.playlist_tracks_detail(result["pid"])
+    assert [(r["video_id"], r["duration"]) for r in rows] == [
+        ("short", 200), ("boundary", minutes * 60), ("unknown", None)]
+    if not materialize:
+        assert result['new_ytm'] is None and not client.created
 
 
 def test_all_overlong_tracks_do_not_create_an_empty_remote_playlist(store):
@@ -83,7 +88,7 @@ def test_all_overlong_tracks_do_not_create_an_empty_remote_playlist(store):
     assert store.rec_query.tracks_total() == 0
 
 
-def test_exact_upload_duration_takes_precedence_over_an_alternate_version(store):
+def test_exact_video_duration_takes_precedence_over_an_alternate_version(store):
     iid = store.accounts.upsert_account('main', None, True)
     store.tracks.observe_track_entry('live-version', 'Song', 'Artist', duration_s=9000)
     store.tracks.observe_track_entry('single', 'Song', 'Artist', duration_s=200)
@@ -136,9 +141,10 @@ def test_learned_duration_during_pause_filters_without_writing(store, duration, 
                 create_generated_playlist(store, 'Paused', [{'video_id': 'unknown'}], client, 1, account)
             assert not client.created and not client.added
         else:
-            result = create_generated_playlist(store, 'Paused', [{'video_id': 'unknown'}], client, 1, account)
-            assert result['added'] == 1 and result['pid'] is None
-            assert result['tracks'][0]['duration'] == duration
+            from yt_playlist.core.activity import WorkClosing
+            with pytest.raises(WorkClosing):
+                create_generated_playlist(store, 'Paused', [{'video_id': 'unknown'}], client, 1, account)
+            assert not client.created and not client.added
         assert store.tracks.duration_for_video('unknown') is None
         assert store.playlists.get_playlists() == []
         assert store.actions.get_actions() == []

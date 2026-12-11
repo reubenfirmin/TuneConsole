@@ -1,6 +1,6 @@
 """A worker-prepared video pool, ranked by the same candidates as Mix tapes.
 
-Videos retain their taste connection separately from their playable upload. The
+Videos retain their taste connection separately from their playable source. The
 first resolver uses recordings; artist-connected long-form videos can share the
 same pool without pretending that a concert or set is a single recording.
 """
@@ -12,7 +12,7 @@ import re
 from yt_playlist.controllers.tv_preparation import TVPoolPreparation
 
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.recommendation_work import TV_POOL_LIMIT, TV_QUEUE_LIMIT
+from yt_playlist.repos.recommendation_work import TV_POOL_LIMIT, TV_QUEUE_LIMIT
 from yt_playlist.rec import fresh_pool, mix_tuning, tv_visual
 from yt_playlist.rec.eligibility import home_exclusions
 from yt_playlist.util.duration import parse_duration
@@ -98,14 +98,14 @@ def eligible(store, items, maximum, now):
     if not isinstance(items, list) or len(items) > MAX_POOL:
         return []
     items = valid_items(items)
-    uploads = store.tracks.video_identity_and_availability(t['video_id'] for t in items)
-    unavailable = {video for video, (_key, available) in uploads.items() if available == 0}
+    sources = store.tracks.video_identity_and_availability(t['video_id'] for t in items)
+    unavailable = {video for video, (_key, available) in sources.items() if available == 0}
     items = [t for t in items if t['video_id'] not in unavailable]
-    upload_keys = {t['video_id']: (uploads.get(t['video_id'], (None, None))[0]
+    source_keys = {t['video_id']: (sources.get(t['video_id'], (None, None))[0]
                                   or identity_key(t['title'], t['artist'])) for t in items}
     blocked = home_exclusions(store, [t['source_key'] for t in items], now)
-    blocked |= store.rec_model.suppressed_keys('for_you', now, keys=list(upload_keys.values()))
-    return eligible_items(items, maximum, upload_keys=upload_keys, blocked=blocked,
+    blocked |= store.rec_model.suppressed_keys('for_you', now, keys=list(source_keys.values()))
+    return eligible_items(items, maximum, source_keys=source_keys, blocked=blocked,
                           muted=store.rec_model.muted_artists(), static=tv_visual.static_ids(store))
 
 
@@ -118,11 +118,11 @@ def valid_items(items):
              and _VIDEO.fullmatch(t['video_id']) and type(t.get('duration')) is int]
 
 
-def eligible_items(items, maximum, *, upload_keys, blocked, muted, static):
+def eligible_items(items, maximum, *, source_keys, blocked, muted, static):
     """Video and source-recording constraints remain separate, supplied facts."""
     return [t for t in items if t['source_key'] not in blocked
             and t['video_id'] not in static
-            and upload_keys[t['video_id']] not in blocked
+            and source_keys[t['video_id']] not in blocked
             and t['artist'] not in muted and t['source_artist'] not in muted
             and t.get('group') in GROUPS and t['duration'] > 0
             and (maximum is None or t['duration'] <= maximum * 60)]
@@ -147,6 +147,8 @@ def draw_number(store):
 def record_draw(store, items):
     """Remember confirmed sessions, so a fresh draw favors other prepared videos."""
     store.tv_preparation.record_draw(item['video_id'] for item in items)
+    import time
+    store.onboarding_progress.record(time.time(), used=('tv',))
 
 
 def queue(store, now, *, exclude=(), recent=(), current=None, limit=QUEUE_SIZE):
@@ -200,11 +202,9 @@ def preparation_message(store, now):
     return None
 
 
-def status(store, now, *, trigger_refresh=None):
+def status(store, now):
     """No search, ranking, playlist creation or preview on a read."""
     ready = bool(queue(store, now))
-    if not ready and trigger_refresh:
-        trigger_refresh()
     result = {'ready': ready, 'max_minutes': max_minutes(store)}
     account = next((a for a in store.accounts.get_accounts() if a.is_master), None)
     if account and (pending := store.tv.pending_launch(account.id)):
@@ -216,7 +216,10 @@ def status(store, now, *, trigger_refresh=None):
 
 def prepare(store, client, now):
     """One small network slice. Publish progressively and keep the last good pool."""
-    return _preparation(store).step(client, now)
+    more = _preparation(store).step(client, now)
+    from yt_playlist.library.onboarding_evidence import television
+    television(store, now, eligible(store, (cached(store) or {}).get('items', []), max_minutes(store), now))
+    return more
 
 
 def _preparation(store):
@@ -236,19 +239,47 @@ def refresh(store):
         store._tv_refresh_requested = getattr(store, '_tv_refresh_requested', 0) + 1
 
 
+def _filter_publish_payload(store, payload, now):
+    """Revalidate item eligibility and source availability against current live state before write."""
+    items = payload.get('items') or []
+    if not items:
+        return payload
+    allowed = eligible(store, items, None, now)
+    keys = [t['source_key'] for t in allowed if t.get('source_key')]
+    if keys:
+        # Check live catalog availability without re-invoking seed_tracks:
+        # only keys known in the recordings/discovery catalog can be invalidated
+        # by source removal; mocked synthetic seed keys remain governed by eligible().
+        available = (set(store.rec_query.tracks_by_keys(keys))
+                     | set(store.discovery.discovered_tracks_by_keys(keys, available_only=True)))
+        known_recordings = {
+            row[0] for row in store.conn.execute(
+                f"SELECT identity_key FROM recordings WHERE identity_key IN ({','.join('?' for _ in keys)})",
+                keys,
+            )
+        }
+        allowed = [t for t in allowed
+                   if not t.get('source_key')
+                   or t['source_key'] in available
+                   or t['source_key'] not in known_recordings]
+    if len(allowed) == len(items):
+        return payload
+    return {**payload, 'items': allowed}
+
+
 class Preparation(TVPoolPreparation):
     def __init__(self, store):
-        # Session continuity guides tuning and Home menu selection at capture time.
-        # Progress ticks during search cannot change recording eligibility.
-        super().__init__(snapshot=lambda: store.read_snapshot(
-                allow_stale_keys=frozenset({('player_events', 'key:tick')})),
+        super().__init__(snapshot=store.read_snapshot,
             cached=lambda: cached(store),
             requested=lambda: getattr(store, '_tv_refresh_requested', 0),
             publish=lambda payload, now: store.rec_proposals.publish_prepared_home(
                 json.dumps(payload, separators=(',', ':')), now, surface=SURFACE),
             record=store.tv_preparation.record, prepare=_prepare,
             expiry=lambda reader, now: reader.rec_model.next_suppression_change(now),
-            tuning=mix_tuning.remaining, max_age=lambda: MAX_AGE, retry_seconds=lambda: SEARCH_RETRY_S)
+            current_expiry=lambda now: store.rec_model.next_suppression_change(now),
+            tuning=mix_tuning.remaining, max_age=lambda: MAX_AGE, retry_seconds=lambda: SEARCH_RETRY_S,
+            candidate_head=lambda: store.recommendations.head('home'),
+            filter_payload=lambda payload, now: _filter_publish_payload(store, payload, now))
 
 
 def _prepare(reader, client, now, previous, publish):
@@ -310,7 +341,7 @@ def _prepare(reader, client, now, previous, publish):
             fallback = {'schema': SCHEMA, 'key': key, 'at': now,
                 'items': items[-MAX_POOL:], 'attempted': sorted(attempted),
                 'offset': offset, 'state': 'searching', 'retry_at': 0}
-            publish(fallback)
+            publish(fallback, require_items=True)
         raise
     check_cancellable_work()
     seen = {t['video_id'] for t in items}
@@ -369,7 +400,7 @@ def resolve(client, seeds, maximum):
         if not wanted or not title_words:
             continue
         # Search the requested editions separately. A broad music-video query
-        # often ranks an album upload above an actual performance. At most
+        # often ranks an album video above an actual performance. At most
         # twelve searches and six detailed lookups are admitted per slice.
         rows = {}
         for edition in SEARCHES:

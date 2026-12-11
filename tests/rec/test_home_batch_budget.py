@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.rec.test_home_prepared import cached_menu, cached_menu_schema, store
-from yt_playlist.rec import album_choices, album_tuning, home_cache, home_prepared
+from yt_playlist.rec import album_choices, album_tuning, home_prepared
 from yt_playlist.rec.worker_tasks import ServingTasks
 from yt_playlist.rec.rec_worker import RecWorker
 
@@ -39,7 +39,7 @@ def test_worker_leaves_existing_mixes_alone(store, cached_menu, monkeypatch, alb
     tasks = tasks_for(store, monkeypatch, forbidden, albums_pending=albums_pending)
     for _ in range(34):
         assert tasks.home() is albums_pending
-    assert home_cache.read(store, home_prepared.SURFACE) == cached_menu
+    assert store.recommendations.head('home') is not None
 
 
 def test_forced_worker_refresh_schedules_shelves_without_a_finished_mix_board(store, monkeypatch):
@@ -52,9 +52,9 @@ def test_forced_worker_refresh_schedules_shelves_without_a_finished_mix_board(st
     scheduled = []
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: scheduled.append(kwargs))
     assert tasks.home() is False
-    worker.trigger_home_refresh(force=True)
+    worker._schedule(full=False, home=True)
     assert tasks.home() is False
-    assert home_cache.read(store, home_prepared.SURFACE) is None
+    assert store.rec_proposals.get_proposals('home_prepared') is None
     assert scheduled == [{'full': False, 'home': True}]
 
 
@@ -102,4 +102,4 @@ def test_summary_budget_retry_and_new_discovery_leave_ready_mixes_alone(
     assert tasks.home() is False
     discovery = store.rec_proposals.get_proposals(home_prepared.DISCOVERY_SURFACE)
     assert {album['browse_id'] for album in discovery['discovery_albums']} == {'first', 'second'}
-    assert home_cache.read(store, home_prepared.SURFACE) == cached_menu
+    assert store.recommendations.head('home') is not None

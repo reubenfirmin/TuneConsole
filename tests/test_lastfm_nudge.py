@@ -1,9 +1,9 @@
-"""Last.fm reminders follow the unlock notice by a week and retain their durable snooze."""
+"""Last.fm reminders follow the unlock notice once and respect dismissal."""
 import pytest
 from fastapi.testclient import TestClient
 
 from yt_playlist.web.app import create_app
-from yt_playlist.web.routes.home_onboarding import lastfm_nudge_due, LASTFM_NUDGE_SNOOZE_S
+from yt_playlist.web.routes.home_onboarding import lastfm_nudge_due
 from yt_playlist.providers import lastfm
 from tests.conftest import FakeClient, seed_catalog_track
 from tests.home_fixture_support import returning_listener
@@ -38,16 +38,15 @@ def test_not_due_when_connected_even_while_enrichment_is_preparing(listener):
     assert lastfm_nudge_due(listener, now=REMINDER_AT) is False
 
 
-def test_dismiss_snoozes_for_thirty_days_then_returns(listener):
+def test_dismissal_stays_final(listener):
     listener.settings.set_setting('lastfm_nudge_dismissed_at', str(REMINDER_AT))
-    assert lastfm_nudge_due(listener, now=REMINDER_AT + LASTFM_NUDGE_SNOOZE_S - 1) is False
-    assert lastfm_nudge_due(listener, now=REMINDER_AT + LASTFM_NUDGE_SNOOZE_S) is True
+    assert lastfm_nudge_due(listener, now=REMINDER_AT + 365 * 86400) is False
 
 
-def test_unparseable_dismissal_timestamp_still_obeys_initial_delay(listener):
+def test_existing_dismissal_stays_final_even_if_timestamp_is_unparseable(listener):
     listener.settings.set_setting('lastfm_nudge_dismissed_at', 'garbage')
     assert lastfm_nudge_due(listener, now=REMINDER_AT - 1) is False
-    assert lastfm_nudge_due(listener, now=REMINDER_AT) is True
+    assert lastfm_nudge_due(listener, now=REMINDER_AT) is False
 
 
 def test_reminder_and_dismissal_preserve_optional_setup_access(listener):
@@ -71,4 +70,4 @@ def test_reminder_and_dismissal_preserve_optional_setup_access(listener):
     assert growth.status_code == 200
     lastfm_node = next(node for node in growth.json()['nodes'] if node['id'] == 'lastfm')
     assert lastfm_node['href'] == '/setup?tab=enrichment#setup-lastfm'
-    assert 'Register for a free Last.fm API key' in lastfm_node['how_to']
+    assert 'Add your Last.fm API key in Setup' in lastfm_node['how_to']

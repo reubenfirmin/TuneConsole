@@ -2,9 +2,9 @@
 import pytest
 
 from tests.test_saved_album_snapshot import _production_client
-from yt_playlist.core.history_snapshot import HistorySnapshotError
-from yt_playlist.core import sync_state
-from yt_playlist.library import sync
+from yt_playlist.integrations.youtube_music_history import HistorySnapshotError
+from yt_playlist.repos import sync_state
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 
 
@@ -170,7 +170,7 @@ def test_http_error_reports_only_status_without_private_message():
     assert 'status=503' in str(caught.value) and 'PRIVATE_PAYLOAD' not in str(caught.value)
 
 
-def test_unsupported_history_preserves_prior_plays_and_success_freshness(store, monkeypatch):
+def test_unsupported_history_preserves_prior_plays_and_success_freshness(store, monkeypatch, caplog):
     from tests.test_sync_outcomes import Client
 
     iid = store.accounts.upsert_account('Main', None, True)
@@ -184,12 +184,14 @@ def test_unsupported_history_preserves_prior_plays_and_success_freshness(store, 
     assert before
     production, _ = _production_client([response([{'musicHistoryEmptyStateRenderer': {}}])])
     monkeypatch.setattr(client, 'get_history', production.get_history)
-    result = sync.sync_all(store, {iid: client}, 200)
+    with caplog.at_level('WARNING'):
+        result = sync.sync_all(store, {iid: client}, 200)
     history = result['accounts'][str(iid)]['resources']['history']
     assert history['status'] == 'failed' and history['last_success_at'] == 100
     assert history['last_attempt_at'] == 200
     assert [tuple(row) for row in store.conn.execute('SELECT * FROM listening_observations').fetchall()] == before
-    assert 'unsupported or empty history shelf' in history['message']
+    assert history['message'] == 'History unavailable.'
+    assert 'unsupported or empty history shelf' in caplog.text
     assert sync_state.state(store) == result
 
 

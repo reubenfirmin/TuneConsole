@@ -53,11 +53,15 @@ def read(filename, digest, size, *, kind, owner, with_age=False):
         raise ValueError('Invalid collection recovery reference')
     path = Path(filename)
     native = record_id(path) is not None
-    with fao.read(path) as stream:
-        age = stream.info
-        encoded = stream.read(size + 1)
-    if ((not native and path.stem != digest) or len(encoded) != size
-            or hashlib.sha256(encoded).hexdigest() != digest):
+    if not native and path.stem != digest:
+        raise ValueError('Collection recovery does not match its digest')
+    try:
+        with fao.read(path, max_bytes=size, digest=digest) as stream:
+            age = stream.info
+            encoded = stream.read(size + 1)
+    except (fao.CorruptFile, fao.FileBudgetExceeded) as exc:
+        raise ValueError('Collection recovery does not match its digest') from exc
+    if len(encoded) != size:
         raise ValueError('Collection recovery does not match its digest')
     document = json.loads(encoded)
     if (not isinstance(document, dict) or set(document) != {'format', 'kind', 'owner', 'state'}

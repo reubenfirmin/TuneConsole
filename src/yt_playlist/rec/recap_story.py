@@ -7,6 +7,8 @@ Beat builders consume supplied month, acoustic, calendar and taxonomy facts.
 Quiet months omit unsupported beats. Nothing here acquires inputs or renders HTML."""
 from datetime import datetime, timezone
 
+from yt_playlist.rec.vector_math import clamp
+
 # ── personality axes ─────────────────────────────────────────────────────────────────────────
 # Genre-family energy priors (0 calm .. 1 charged), used to fill the energy axis where a played track
 # has no acoustic data. Deliberately coarse; it only has to place a family on the calm<->charged line.
@@ -33,16 +35,8 @@ _ARCHETYPES = {
 
 
 
-def _month_bounds(month):
-    """UTC timestamp labels for a calendar month's inclusive and exclusive dates."""
-    y, m = (int(x) for x in month.split("-"))
-    since = datetime(y, m, 1, tzinfo=timezone.utc).timestamp()
-    until = datetime(y + (m == 12), (m % 12) + 1, 1, tzinfo=timezone.utc).timestamp()
-    return since, until
-
-
 def _clamp01(x):
-    return 0.0 if x < 0 else 1.0 if x > 1 else x
+    return clamp(x, 0.0, 1.0)
 
 
 def energy_axis(track_plays, audio, meta, *, genre_axes):

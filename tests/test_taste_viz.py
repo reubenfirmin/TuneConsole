@@ -3,47 +3,48 @@ the modes axis at the three timescales it exists on (NOW / SESSION / PERMANENT),
 axis at the two it exists on (SESSION / TRANSIENT).
 """
 import numpy as np
+from unittest.mock import MagicMock, Mock
 from tests.derived_rating_support import seed_dislike, seed_like
-from tests.retained_rating_support import observe_rating
 import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
 from tests.repository_mock_support import no_database, repository_store, transient_repository_store
-from yt_playlist.library import listening_composition as layers
-from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, scoring, taste_viz, transient
+from yt_playlist.composition import listening_composition as layers, taste_reading_composition
+from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, scoring, taste_display, transient
+from yt_playlist.rec.layers import LayerPlays
+
+
+class _TasteReadingsProxy:
+    def __getattr__(self, name):
+        return lambda store, *args, **kwargs: taste_reading_composition.read(store, name, *args, **kwargs)
+
+
+taste_viz = _TasteReadingsProxy()
 
 
 @pytest.fixture
 def learning_store(no_database):
     return transient_repository_store(
         rec_signals={'theme_rows': [], 'recent_graduations': []},
-        rec_model={'weight_records': {}},
-        modes={'choice_learning_rows': []},
+        rec_model={'weight_records': {}}, rec_query={'tracks_by_keys': {}},
     )
 
 
 @pytest.fixture
 def transparency_store(no_database):
+    conn = Mock()
+    cursor = MagicMock()
+    cursor.fetchall.return_value = []
+    conn.execute.return_value = cursor
     return transient_repository_store(
         rec_signals={'theme_rows': []},
         rec_model={'weight_records': {}, 'get_rec_vectors': []},
         rec_query={'genre_play_distribution': {}, 'era_play_distribution': {}},
         rec_proposals={'group_checkpoint': None},
-        taste_groups={'head_generation': None},
-        charts={'top_artists': []},
-        modes={'list_modes': []},
+        charts={'top_artist_shares': []},
+        values={'conn': conn},
     )
-
-
-def _install_now_modes(store):
-    """Two orthogonal active taste modes in a 2-D content space (mirrors test_now_layer.py)."""
-    store.modes.replace_modes([
-        {"mode_id": 1, "label": "Warehouse techno", "families": [["techno", 1]],
-         "centroid": np.array([1.0, 0.0], dtype=np.float32), "size": 60, "rep_keys": []},
-        {"mode_id": 2, "label": "Chill acoustic", "families": [["folk", 1]],
-         "centroid": np.array([0.0, 1.0], dtype=np.float32), "size": 20, "rep_keys": []},
-    ], retired_ids=[], now=1.0)
 
 
 def _install_now_content_vectors(store, monkeypatch, keys, V):
@@ -60,8 +61,7 @@ def _install_listening_groups(store, techno=(), folk=()):
         for key in keys:
             seed_catalog_track(store, key, key, key, video_id=f'v-{key}', genre=genre)
     publish_keyed(store, groups)
-    definitions = store.taste_groups.definitions(store.taste_groups.head_generation())
-    return {group['name']: group['group_id'] for group in definitions if group['leaf']}
+    return {group['name']: group['group_id'] for group in store.taste_groups.head()['groups']}
 
 
 def _jazz_inputs(store):
@@ -69,7 +69,7 @@ def _jazz_inputs(store):
     store.rec_query.track_genres.return_value = {'song|band': 'Jazz'}
     store.rec_query.track_artists.return_value = {'song|band': 'Band'}
     store.genres.feature_axes.return_value = {'Jazz': ('jazz', None)}
-    store.history.play_events_since.return_value = [{'identity_key': 'song|band', 'played_at': 1.}]
+    store.history.listening_window_plays.return_value = [{'identity_key': 'song|band', 'played_at': 1.}]
 
 
 def test_learning_progress_groups_all_evidence_without_reinterpreting_genres(learning_store):
@@ -85,13 +85,13 @@ def test_learning_progress_groups_all_evidence_without_reinterpreting_genres(lea
     artists, genres, eras = data["groups"]
     assert len(artists["rows"]) == 16  # pagination must not discard the rest
     assert artists["rows"][0] == {"facet": "artist:AC:DC", "name": "AC:DC",
-                                  "score": -.9, "percent": 75, "direction": "reduction",
-                                  "updated_at": 1.0}
+                                  "score": -.9, "direction": "reduction", "updated_at": 1.0,
+                                  "reason": "Earlier listening and choices leaned toward less of this music (-0.9). At least 1.2 was needed for a saved change."}
     assert genres["rows"][0]["name"] == "alternative metal"
     assert genres["rows"][0]["facet"] == "genre:other:alternative metal"
-    assert genres["rows"][0]["percent"] == 50
+    assert genres["rows"][0]["score"] == .6
     assert eras["rows"][0]["name"] == "1990s"
-    assert eras["rows"][0]["percent"] == 100
+    assert eras["rows"][0]["score"] == 1.8
     # Accumulated learning evidence stays put as recent influence fades.
     assert taste_viz.learning_progress(store, 100_000_000)["groups"] == data["groups"]
 
@@ -119,38 +119,96 @@ def test_learning_progress_orders_by_latest_evidence_not_strength(learning_store
     assert rows()[0]["updated_at"] == 50
 
 
-def test_learning_source_curves_follow_configured_half_lives(learning_store):
+def test_learning_activity_groups_real_inputs_and_uses_configured_half_lives(learning_store):
     store = learning_store
     store.settings.get_setting.side_effect = {
         rec_params.SETTING_PREFIX + 'play_halflife_d': '7'}.get
-    data = taste_viz.learning_progress(store, 1.0)
-    assert [row["title"] for row in data["activity"]] == ["Plays", "Likes", "Mood choices", "Skips"]
+    day = 86400
+    now = 100 * day
+    store.history.listening_window_plays.return_value = [
+        {"identity_key": "old|band", "played_at": now - 21 * day},
+        {"identity_key": "new|band", "played_at": now - 7 * day},
+    ]
+    data = taste_viz.learning_progress(store, now)
+    assert [row["title"] for row in data["activity"]] == ["Plays", "Likes", "More/less requests", "Skips"]
     play = data["activity"][0]
     assert play["half_days"] == 7
-    assert "50.00 34.00" in play["curve"]  # day 7 of 28: half of the 60px influence remains
-    assert play["curve"].endswith("200.00 60.25")  # four half-lives: 1/16 remains
-    assert all(row["count"] == 0 for row in data["activity"])
+    assert play["remaining"] == pytest.approx((.5 + .125) / 2)
+    assert play["trend"][0] == 0
+    assert play["trend"][-8] > play["trend"][-9]  # the newer play enters the history
+    assert play["trend"][-8] == pytest.approx(2 * play["trend"][-1])
+    assert [event["keys"] for event in data["events"]] == [["new|band"], ["old|band"]]
+    assert all(row["count"] == 0 for row in data["activity"][1:])
     assert all(not group["rows"] for group in data["groups"])
 
 
-def test_other_learning_shows_choices_faded_sources_and_completed_steps(store):
-    _install_now_modes(store)
-    store.modes.log_impressions(1, [("a", 1), ("b", 2)], 10)
-    store.modes.log_pick(1, 2, 20)
+def test_retained_support_dial_continues_after_a_saved_weight_qualifies():
+    entries = [dict(facet=f"artist:{name}", score=support, days=days, deliberate_days=1,
+                    last_day="2026-11-24", weight=weight)
+               for name, support, days, weight in (("Early", 1.5, 3, 1.22),
+                                                   ("More evidence", 6., 8, 1.48))]
+    reading = taste_display.learning_progress(threshold=1.2, entries=entries, choices=[],
+        weight_sources={"lanes": []}, changes=[], dated=True)
+    rows = reading["groups"][0]["rows"]
+    assert reading["support_capacity"] == 16
+    assert {row["name"]: row["support_percent"] for row in rows} == {
+        "Early": pytest.approx(9.375), "More evidence": pytest.approx(37.5)}
+
+
+def test_lasting_preference_explains_listening_choices_and_saved_direction():
+    entries = [
+        dict(facet="artist:More", score=1.5, days=3, deliberate_days=1,
+             direction=1, opposing_days=0, last_day="2026-11-23", weight=1.22),
+        dict(facet="artist:Less", score=1.75, days=3, deliberate_days=1,
+             direction=-1, opposing_days=1, last_day="2026-11-22", weight=.78),
+        dict(facet="artist:Pending", score=.5, days=2, deliberate_days=0,
+             direction=1, opposing_days=0, last_day="2026-11-24", weight=1.),
+    ]
+    reading = taste_display.learning_progress(threshold=1.2, entries=entries, choices=[],
+        weight_sources={"lanes": []}, changes=[], dated=True)
+    rows = {row["name"]: row for row in reading["groups"][0]["rows"]}
+
+    assert list(rows) == ["Pending", "More", "Less"]
+    assert [row["direction"] for row in rows.values()] == ["boost", "boost", "reduction"]
+    assert reading["choices"]["total"] == 0
+    assert "2 separate days" in rows["Pending"]["reason"]
+    assert "0 included a like" in rows["Pending"]["reason"]
+    assert "these days add up to 0.5 toward more of this music" in rows["Pending"]["reason"]
+    assert "a play adds 0.25, a first choice adds 0.5" in rows["Pending"]["reason"]
+    assert "another 1 from listening or choices" in rows["Pending"]["reason"]
+    assert "To change recommendations, this activity still needs" in rows["Pending"]["reason"]
+    assert "1 included a like" in rows["More"]["reason"]
+    assert rows["More"]["reason"].startswith("Recommendations currently favor more of this music at ×1.22")
+    assert "favored less of this music" in rows["Less"]["reason"]
+    assert rows["Less"]["reason"].startswith("Recommendations currently favor less of this music at ×0.78")
+    assert "Conflicting choices offset each other" in rows["Less"]["reason"]
+
+
+def test_saved_preference_remains_clear_when_retained_activity_is_low():
+    entry = dict(facet="artist:Still favored", score=1., days=1, deliberate_days=1,
+                 direction=1, opposing_days=0, last_day="2026-11-24", weight=1.34)
+    reading = taste_display.learning_progress(threshold=1.2, entries=[entry], choices=[],
+        weight_sources={"lanes": []}, changes=[], dated=True)
+    reason = reading["groups"][0]["rows"][0]["reason"]
+    assert reason.startswith("Recommendations currently favor more of this music at ×1.34")
+    assert "still applies even though less of its supporting activity remains" in reason
+    assert "this activity still needs" not in reason
+
+
+def test_other_learning_shows_faded_sources_and_completed_steps(store):
     store.rec_model.set_weight("lane:deep_cut", 2, now=100)
     graduation.graduate_facet(store, "genre:other:alternative metal", 2, 40, source_label="like")
     graduation.graduate_facet(store, "era:1990", -2, 30, source_label="dislike")
     graduation.graduate_facet(store, "artist:Unfinished", .01, 50)
     now = 100 + rec_params.get_param(store, "weight_revert_halflife_d") * 86400
     data = taste_viz.learning_progress(store, now)
-    assert data["choices"]["picked"] == 1 and data["choices"]["offered"] == 2
-    assert [row["mode_id"] for row in data["choices"]["rows"]] == [2, 1]
+    assert data["choices"] == {"rows": [], "total": 0, "offered": 0, "picked": 0}
     source = data["source_weights"]["lanes"][0]
     assert source["name"] == "deep_cut" and source["updated_at"] == 100
     assert source["saved_weight"] == 2 and source["weight"] == pytest.approx(1.5)
     assert [row["updated_at"] for row in data["changes"]] == [40, 30]
     assert [(row["name"], row["direction"], row["source"]) for row in data["changes"]] == [
-        ("alternative metal", "boost", "Likes"), ("1990s", "reduction", "Dislikes")]
+        ("Alternative Metal", "boost", "Likes"), ("1990s", "reduction", "Dislikes")]
     assert data["changes"][0]["new_weight"] == rec_params.get_param(store, "graduate_up")
 
 
@@ -172,11 +230,10 @@ def test_overview_reports_recent_shifts_against_library_not_a_second_library_por
 
 def test_overview_includes_week_old_feedback_without_turning_radio_plays_into_learning(store, monkeypatch):
     now = 20 * 86400.0 + 3600
-    _install_now_modes(store)
     keys = ["radio1|artist", "radio2|artist", "radio3|artist"]
     _install_now_content_vectors(store, monkeypatch, keys, np.ones((3, 2), dtype=np.float32))
     iid = store.accounts.upsert_account("main", None, True)
-    from yt_playlist.core import radio_provenance
+    from yt_playlist.repos import radio_provenance
     with store._lock, store.conn:
         radio_provenance.remember(store.conn, 'radio', iid)
     for i, key in enumerate(keys):
@@ -190,32 +247,17 @@ def test_overview_includes_week_old_feedback_without_turning_radio_plays_into_le
 
     recent = taste_viz.overview(store, now)["recent"]
 
-    assert recent["ratings"] == {"likes": 1, "synced_likes": 1, "dislikes": 1}
+    learning = taste_viz.learning_progress(store, now)
+    assert next(row for row in learning["activity"] if row["key"] == "like")["count"] == 1
+    assert any(event["kind"] == "like" and event["keys"] == [keys[0]] for event in learning["events"])
+    assert store.rec_model.like_provenance(keys[1]) == "sync"
     assert recent["coverage"]["tracks"] == 3
     assert recent["coverage"]["eligible_tracks"] == 0
     assert recent["shifts"] == []
     assert [(r["name"], r["direction"]) for r in recent["changes"]] == [
-        ("alternative metal", "boost")]
+        ("Alternative Metal", "boost")]
     assert layers.session_mode_mix(store, now)[0] is None
-    assert transient.evidence_plays(store, 20) == []
-
-
-def test_recent_rating_inputs_preserve_provenance_bounds_and_sync_idempotence(store):
-    since, now = 10.0, 20.0
-    observe_rating(store, 'old|artist', 'LIKE', since - 1, provenance='action')
-    observe_rating(store, 'future|artist', 'LIKE', now + 1, provenance='action')
-    observe_rating(store, 'action|artist', 'LIKE', since, provenance='action')
-    observe_rating(store, 'synced|artist', 'LIKE', now)
-    observe_rating(store, 'synced|artist', 'LIKE', now + 1)
-    observe_rating(store, 'negative|artist', 'DISLIKE', now)
-    store.rec_model.record_feedback("other", "negative|artist", "dislike", now=now)
-    store.rec_model.mark_graduated_once("action|artist", "like_grad", now)
-
-    assert store.rec_model.recent_rating_inputs(since, now) == {
-        "likes": 1, "synced_likes": 1, "dislikes": 1}
-    # Re-reading an old rating during sync does not make it new feedback this week.
-    observe_rating(store, 'old|artist', 'LIKE', now)
-    assert store.rec_model.recent_rating_inputs(since, now)["likes"] == 1
+    assert transient.evidence_plays(store) == []
 
 
 def test_listening_comparison_counts_observed_tracks_independently_of_mapping(store):
@@ -241,6 +283,93 @@ def test_recent_saved_changes_filters_time_before_limiting(store):
         store.rec_signals.log_graduation(axis, "like", 2, 1.1, 1.1, at)
     rows = store.rec_signals.recent_graduations(limit=3, since=10, until=20)
     assert [r["axis"] for r in rows] == ["artist:Latest", "genre:other:metal", "era:1990"]
+
+
+def test_overview_keeps_decreases_when_newer_changes_are_all_increases(store):
+    now = 20 * 86400.
+    for at, axis, factor in [(now - 8 * 86400, 'artist:Old decrease', .8),
+                             (now - 6 * 86400, 'artist:Less often', .9),
+                             (now + 1, 'artist:Future decrease', .8),
+                             (now - 1, 'artist:Unchanged', 1.)]:
+        store.rec_signals.log_graduation(axis, 'dated-support', 2, factor, factor, at)
+    for index in range(5):
+        store.rec_signals.log_graduation(f'artist:Boost {index}', 'dated-support', 2, 1.1, 1.1, now)
+
+    changes = taste_viz.overview(store, now)['recent']['changes']
+
+    assert [(row['name'], row['direction']) for row in changes] == [
+        ('Boost 4', 'boost'), ('Boost 3', 'boost'), ('Boost 2', 'boost'), ('Less often', 'reduction')]
+    assert changes[-1]['previous_weight'] == pytest.approx(1.)
+    assert changes[-1]['change_percent'] == pytest.approx(-10.)
+
+
+def test_overview_formats_small_group_shares_without_recasing_artists():
+    modes = [{'mode_id': i, 'label': label, 'size': size} for i, (label, size) in enumerate([
+        ('trance (Ritmo)', 1), ('Electronic & Synth (PrototypeRaptor)', 1),
+        ('Instrumental electronic (LTN)', 1), ('Unplayed', 3997)])]
+
+    shifts = taste_display.overview({'families': {}}, modes=modes,
+        shares={0: .5, 1: .25, 2: .25}, n=4, current_modes=modes,
+        coverage={}, changes=[])['recent']['shifts']
+
+    assert [row['label'] for row in shifts] == [
+        'Trance (Ritmo)', 'Electronic & Synth (PrototypeRaptor)', 'Instrumental Electronic (LTN)']
+    assert [row['library_label'] for row in shifts] == ['0.03%'] * 3
+    assert [row['recent_label'] for row in shifts] == ['50%', '25%', '25%']
+    modes[-1]['size'] = 99997
+    shifts = taste_display.overview({'families': {}}, modes=modes,
+        shares={0: 1.}, n=1, current_modes=modes, coverage={}, changes=[])['recent']['shifts']
+    assert shifts[0]['library_label'] == '<0.01%'
+
+
+@pytest.mark.parametrize('stored,displayed', [
+    ('alternative rock (Glass Beams)', 'Alternative Rock (Glass Beams)'),
+    ('trance (Orkidea & LTN)', 'Trance (Orkidea & LTN)'),
+    ('electronic / alternative rock', 'Electronic / Alternative Rock'),
+    ('dance (Jacob Tillberg & R3set)', 'Dance (Jacob Tillberg & R3set)'),
+    ('idm (deadmau5 & LTN)', 'IDM (deadmau5 & LTN)'),
+])
+def test_shared_group_label_preserves_artist_cues_and_genre_acronyms(stored, displayed):
+    assert taste_display.group_label(stored) == displayed
+
+
+@pytest.mark.parametrize('source,factor,weight,before,percent', [
+    ('dated-support', 1.05, 1.575, 1.5, 5.),
+    ('dated-support', .8, 1.2, 1.5, -20.),
+    ('dated-support', 1., 1.5, 1.5, 0.),
+    ('dated-support', 0., 0., None, None),
+    # These older records contain a requested nudge, not its applied size.
+    ('like', 1.1, 2., None, None),
+    ('like', 1.1, 0., None, None),
+])
+def test_saved_preference_change_only_reconstructs_a_recorded_applied_ratio(source, factor, weight, before, percent):
+    from yt_playlist.rec.taste_display import _graduation_change
+
+    change = _graduation_change({'id': 1, 'axis': 'genre:other:house', 'source': source,
+        'factor': factor, 'new_weight': weight, 'score': 3.5, 'created_at': 1000.})
+
+    assert change['previous_weight'] == (None if before is None else pytest.approx(before))
+    assert change['change_percent'] == (None if percent is None else pytest.approx(percent))
+    assert change['new_weight'] == weight
+
+
+@pytest.mark.parametrize('axis,expected', [
+    ('genre:idm', 'IDM'), ('genre:other:edm', 'EDM'),
+    ('genre:r&b', 'R&B'), ('group:1', 'IDM (PrototypeRaptor)')])
+def test_saved_change_uses_canonical_genre_spelling(axis, expected):
+    change = taste_display._graduation_change({'id': 1, 'axis': axis, 'source': 'dated-support',
+        'factor': .997, 'new_weight': 1.57, 'score': 3., 'created_at': 1000.},
+        {'1': 'Idm (PrototypeRaptor)'})
+    assert change['name'] == expected
+
+
+@pytest.mark.parametrize('factor,weight', [(.997, 1.57), (1.0003, 1.57), (.999999, 1.57)])
+def test_small_weight_change_remains_visible_after_formatting(factor, weight):
+    change = taste_display._graduation_change({'id': 1, 'axis': 'genre:indie rock', 'source': 'dated-support',
+        'factor': factor, 'new_weight': weight, 'score': 3., 'created_at': 1000.})
+    before, after = (float(change[key].removesuffix('×'))
+                     for key in ('previous_weight_label', 'new_weight_label'))
+    assert (before > after) if factor < 1 else (before < after)
 
 
 def test_viz_reflects_param_overrides(transparency_store):
@@ -369,12 +498,13 @@ def test_artists_populate_from_play_history(store):
     assert abs(arts["Alice"]["share"] + arts["Bob"]["share"] - 1.0) < 1e-9
 
 
-def test_artist_shares_normalize_over_all_artists(no_database):
+def test_artist_shares_normalize_over_all_artists(store):
     # Shares must be normalized over ALL artists (like genres), not just the displayed top-N, so the
     # Artists card's "what you play" bars are on the same footing as the genre rose's.
-    artists = [{'artist': f'Art{i}', 'plays': 1} for i in range(13)]
-    store = repository_store(charts={'top_artists': []})
-    store.charts.top_artists.side_effect = lambda *, limit: artists[:limit]
+    iid = store.accounts.upsert_account("main", None, True)
+    for i in range(13):
+        store.tracks.upsert_track(f"v{i}", f"Song{i}", f"Art{i}", None, None)
+        store.history.record_history_plays(iid, 86400.0 + i * 60, [f"song{i}|art{i}"], source_timezone="UTC")
     shares = dict(taste_viz._artist_shares(store, top=12))
     assert len(shares) == 12                                  # displays the top 12
     # each is 1/13 (normalized over all 13), so the 12 shown sum to 12/13, NOT 1.0
@@ -437,6 +567,29 @@ def test_group_evidence_reports_unmapped_realtime_plays(store):
     assert evidence["session"]["mapped"] == 1
 
 
+def test_today_preserves_absolute_listening_decay_alongside_relative_group_share(store):
+    keys = ["a1", "a2", "b1", "b2"]
+    _install_listening_groups(store, keys[:2], keys[2:])
+    account = store.accounts.upsert_account("main", None, True)
+    rec_params.set_param(store, "session_halflife_h", 2.5)
+    rec_params.set_param(store, "now_min_events", 2)
+    now = 100_000.
+    for key in keys[:2]:
+        store.history.record_play_event(account, key, f"v-{key}", now - 9000, source_timezone="UTC")
+    for key in keys[2:]:
+        store.history.record_play_event(account, key, f"v-{key}", now, source_timezone="UTC")
+
+    modes = taste_viz.mode_layers(store, now)
+    current, = modes["now"]["segments"]
+    assert current["tracks"] == 2
+    assert current["label"] == "Folk"
+    today = {part["label"]: part for part in modes["session"]["segments"]}
+    assert today["Techno"]["tracks"] == 2
+    assert today["Techno"]["weight"] / today["Techno"]["tracks"] == pytest.approx(.5)
+    assert today["Techno"]["share"] == pytest.approx(1 / 3)
+    assert today["Folk"]["share"] == pytest.approx(2 / 3)
+
+
 def test_group_layers_permanent_stands_alone_when_the_fast_layers_are_quiet(store):
     # Groups exist, but no recent plays means NOW and TODAY are below the confidence gate and report
     # nothing, while PERMANENT still describes the durable shape. Quiet is not the same as absent.
@@ -492,8 +645,7 @@ def test_centroid_tilt_quiet_on_cold_store(transparency_store):
     panel = taste_viz.centroid_tilt_panel(store, now=1000.0)
     assert panel["families"] == []
     assert panel["has_session"] is False and panel["has_transient"] is False
-    # The half-lives ride along even when quiet: the template's copy names them regardless.
-    assert panel["halflife_h"] == rec_params.get_param(store, "session_halflife_h")
+    assert panel["horizon_days"] == rec_params.get_param(store, "recent_horizon_days")
 
 
 def _install_tilt_space(store, monkeypatch, session, transient_dir):
@@ -502,11 +654,13 @@ def _install_tilt_space(store, monkeypatch, session, transient_dir):
     keys = ["t|techno", "j|jazz"]
     V = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
     idx = {k: i for i, k in enumerate(keys)}
-    monkeypatch.setattr(taste_viz.vectors, "load_vectors", lambda s: (keys, V, idx))
+    monkeypatch.setattr(embed, "load_vectors", lambda s: (keys, V, idx))
     store.rec_query.track_genres.return_value = {'t|techno': 'Techno', 'j|jazz': 'Jazz'}
     store.genres.feature_axes.return_value = {'Techno': ('techno', None), 'Jazz': ('jazz', None)}
-    monkeypatch.setattr(taste_viz.layers, "session_tilt", lambda *a: session)
-    monkeypatch.setattr(taste_viz.transient, "centroid_tilt", lambda *a: transient_dir)
+    monkeypatch.setattr(layers, "layer_plays", lambda *a: LayerPlays({}, {keys[0]: 1000.0}))
+    monkeypatch.setattr(transient, "recent_sources", lambda *a: ([], [(keys[1], 1000.0)], [], []))
+    monkeypatch.setattr(layers, "session_tilt", lambda *a: session)
+    monkeypatch.setattr(transient, "centroid_tilt", lambda *a, **kw: transient_dir)
 
 
 def test_centroid_tilt_projects_both_layers_onto_the_same_centroids(transparency_store, monkeypatch):
@@ -518,6 +672,10 @@ def test_centroid_tilt_projects_both_layers_onto_the_same_centroids(transparency
     panel = taste_viz.centroid_tilt_panel(store, now=1000.0)
     assert panel["has_session"] and panel["has_transient"]
     fams = {f["name"]: f for f in panel["families"]}
+    assert fams['techno']['session_activity'] == {'played': 1}
+    assert fams['techno']['transient_activity'] == {}
+    assert fams['jazz']['session_activity'] == {}
+    assert fams['jazz']['transient_activity'] == {'played': 1}
     assert fams["techno"]["session"] == pytest.approx(1.0, abs=1e-6)
     assert fams["techno"]["transient"] == pytest.approx(0.0, abs=1e-6)
     assert fams["jazz"]["session"] == pytest.approx(0.0, abs=1e-6)
@@ -545,6 +703,28 @@ def test_centroid_tilt_display_preserves_fading_magnitude(transparency_store, mo
     assert fams["jazz"]["transient"] == pytest.approx(0.125)
 
 
+@pytest.mark.parametrize('session,recent,extent,positions', [
+    ([-.015, .003], [.003, 0.], .02, [(12.5, 57.5), (57.5, 50.)]),
+    ([0., 0.], [0., 0.], 1., [(50., 50.), (50., 50.)]),
+    (None, [-.000015, .000003], .00002, [(None, 12.5), (None, 57.5)]),
+    ([-1., 1.], None, 1., [(0., None), (100., None)]),
+])
+def test_recent_sound_uses_one_labelled_scale_without_changing_scores(
+        transparency_store, monkeypatch, session, recent, extent, positions):
+    _install_tilt_space(transparency_store, monkeypatch,
+                        session=None if session is None else np.array(session),
+                        transient_dir=None if recent is None else np.array(recent))
+    panel = taste_viz.centroid_tilt_panel(transparency_store, now=1000.)
+    assert panel['scale'] == pytest.approx(extent)
+    rows = {row['name']: row for row in panel['families']}
+    for index, family in enumerate(('techno', 'jazz')):
+        for layer, values, expected_position in zip(
+                ('session', 'transient'), (session, recent), positions[index]):
+            expected_score = values[index] if values is not None else None
+            assert rows[family][layer] == pytest.approx(expected_score)
+            assert rows[family][f'{layer}_position'] == pytest.approx(expected_position, abs=1e-6)
+
+
 def test_now_layer_has_no_embedding_direction(transparency_store, monkeypatch):
     """NOW is categorical over modes by design (layers.py: an hour of plays cannot place a direction
     without whiplash). Pin that the embedding panel never grows a `now` row."""
@@ -557,7 +737,60 @@ def test_now_layer_has_no_embedding_direction(transparency_store, monkeypatch):
     assert not hasattr(layers, "now_tilt")
 
 
+def test_centroid_tilt_uses_tagged_activity_and_keeps_small_comparisons_in_scale(transparency_store, monkeypatch):
+    store = transparency_store
+    keys = ['dance|artist', 'comedy1|artist', 'comedy2|artist', 'turkish|artist']
+    vectors = np.array([[1, 0], [0, 1], [0, 1], [0, -1]])
+    monkeypatch.setattr(embed, 'load_vectors', lambda _: (keys, vectors, dict(zip(keys, range(len(keys))))))
+    store.rec_query.track_genres.return_value = dict(zip(keys, ['Hi-Nrg', 'Comedy', 'Comedy', 'Turkish']))
+    store.genres.feature_axes.return_value = {'Hi-Nrg': ('other:hi nrg', None), 'Comedy': ('other:comedy', None),
+                                              'Turkish': ('other:turkish', None)}
+    monkeypatch.setattr(layers, 'session_tilt', lambda *args: None)
+    monkeypatch.setattr(transient, 'centroid_tilt', lambda *args, **kwargs: np.array([.001, .016]))
+    monkeypatch.setattr(transient, 'recent_sources', lambda *args: ([], [(keys[0], 900)], [], []))
+
+    panel = taste_viz.centroid_tilt_panel(store, now=1000)
+
+    assert [row['label'] for row in panel['families']] == ['Hi-NRG']
+    assert panel['families'][0]['transient'] == pytest.approx(.001)
+    assert panel['families'][0]['examples'] == 1
+    assert panel['families'][0]['transient_activity'] == {'played': 1}
+
+    monkeypatch.setattr(transient, 'recent_sources', lambda *args: (
+        [], [(keys[0], 900), (keys[1], 800)], [(keys[1], 810)], [(keys[3], 870)]))
+    panel = taste_viz.centroid_tilt_panel(store, now=1000)
+    families = {row['label']: row for row in panel['families']}
+    assert families['Comedy']['examples'] == 2
+    assert families['Comedy']['transient_activity'] == {'played': 1, 'liked': 1}
+    assert families['Turkish']['examples'] == 1
+    assert families['Turkish']['transient_activity'] == {'skipped': 1}
+
+
 # ── Misc ───────────────────────────────────────────────────────────────────
+
+def test_centroid_tilt_includes_genres_with_feedback_and_no_plays(store):
+    now = 1000.0
+    vectors = []
+    for i, genre in enumerate(('Turkish', 'Comedy')):
+        video_id = f'feedback-track-{i}'
+        track = store.tracks.upsert_track(video_id, genre, 'Artist', None, 180)
+        store.tracks.set_track_genre(track, genre)
+        key = store.tracks.identity_key_for_video(video_id)
+        vectors.append((key, np.eye(2, dtype=np.float32)[i].tobytes()))
+    store.rec_model.replace_rec_vectors(vectors)
+    turkish, comedy = (key for key, _ in vectors)
+    store.rec_model.record_feedback('for_you', turkish, 'less', now=now - 100)
+    store.rec_model.record_feedback('for_you', turkish, 'more', now=now - 50)
+    store.rec_signals.record_mood([comedy, comedy], -1, now - 30)
+
+    tilt = taste_viz.centroid_tilt_panel(store, now)
+    families = {row['label']: row for row in tilt['families']}
+    assert families['Turkish']['transient_activity'] == {'More feedback': 1}
+    assert families['Turkish']['transient'] > 0
+    assert families['Comedy']['transient_activity'] == {'Less like this request': 1}
+    assert families['Comedy']['transient'] < 0
+    assert not tilt['has_session']
+
 
 def test_playlist_influence_preserves_whole_blend_and_listening_evidence(store):
     iid = store.accounts.upsert_account("main", None, True)
@@ -580,17 +813,19 @@ def test_playlist_influence_preserves_whole_blend_and_listening_evidence(store):
     assert panel["basis"] == "plays"
     assert panel["contexts_total"] == 4 and panel["playlist_total"] == 3
     assert panel["unplayed_total"] == 1
-    assert [c["pid"] for c in panel["contexts"]] == pids[:2]
-    assert [c["listens"] for c in panel["contexts"]] == [6, 3]
+    assert panel["show"] is True
+    assert panel["average_share"] == "33.33%"
+    assert [c["pid"] for c in panel["contexts"]] == pids[:1]
+    assert [c["listens"] for c in panel["contexts"]] == [6]
     assert panel["contexts"][0]["genres"] == ["techno"]
-    assert [c["percent_label"] for c in panel["segments"]] == ["60%", "30%", "10%"]
-    assert [c["offset"] for c in panel["segments"]] == pytest.approx([0, 60, 90])
+    assert [c["percent_label"] for c in panel["segments"]] == ["60%", "40%"]
+    assert [c["offset"] for c in panel["segments"]] == pytest.approx([0, 60])
     assert sum(c["weight"] for c in panel["segments"]) == pytest.approx(1)
-    assert panel["other"]["title"] == "Other playlist"
-    assert panel["other"]["listens"] == 1
+    assert panel["other"]["title"] == "Other 2 sources"
+    assert "listens" not in panel["other"]  # Mixed source support is not a sum of playlist plays.
 
 
-def test_playlist_influence_explains_equal_weights_before_listening(store):
+def test_playlist_influence_hides_equal_weights_before_listening(store):
     iid = store.accounts.upsert_account("main", None, True)
     vectors = []
     for i in range(2):
@@ -604,8 +839,8 @@ def test_playlist_influence_explains_equal_weights_before_listening(store):
     panel = taste_viz.playlist_influence_panel(store)
 
     assert panel["basis"] == "equal"
-    assert [c["percent_label"] for c in panel["contexts"]] == ["50%", "50%"]
-    assert all(c["listens"] == 0 and c["genres"] == [] for c in panel["contexts"])
+    assert panel["show"] is False
+    assert panel["contexts"] == []
     assert panel["other"] is None
 
 
@@ -619,9 +854,8 @@ def test_playlist_influence_identifies_behavior_fallback_as_listening(store):
     panel = taste_viz.playlist_influence_panel(store)
 
     assert panel["basis"] == "listening" and panel["playlist_total"] == 0
-    assert panel["contexts"][0]["title"] == "Your listening"
-    assert panel["contexts"][0]["listens"] is None
-    assert panel["contexts"][0]["percent_label"] == "100%"
+    assert panel["show"] is False
+    assert panel["contexts"] == []
 
 
 def test_engine_panel_reports_counts_without_loading_playlist_model(no_database, monkeypatch):
@@ -629,14 +863,8 @@ def test_engine_panel_reports_counts_without_loading_playlist_model(no_database,
     def unexpected(*args, **kwargs):
         raise AssertionError("Technical setup must not load playlist taste")
 
-    monkeypatch.setattr(taste_viz.scoring, "playlist_taste", unexpected)
+    monkeypatch.setattr(scoring, "playlist_taste", unexpected)
     panel = taste_viz.engine_panel(store)
     assert panel["vectors"] == 0
     store.rec_model.rec_vectors_count.assert_called_once_with()
     assert panel["dim"] >= 1
-
-
-def test_breadth_word_thresholds():
-    assert taste_viz._breadth_word(0.9) == "eclectic"
-    assert taste_viz._breadth_word(0.5) == "balanced"
-    assert taste_viz._breadth_word(0.1) == "focused"

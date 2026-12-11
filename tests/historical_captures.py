@@ -18,7 +18,7 @@ def legacy_capture(conn, identity_id, captured_at, item_keys, *, source="unknown
 
 def retained_capture(conn, identity_id, captured_at, item_keys, *, source="unknown"):
     """Construct already-converted historical evidence for current repair/recovery tests."""
-    from yt_playlist.core import catalog
+    from yt_playlist.repos import catalog_keys as catalog
 
     with conn:
         capture_id = conn.execute('SELECT COALESCE(MAX(capture_id),0)+1 FROM listening_observations').fetchone()[0]

@@ -1,17 +1,13 @@
-"""First sounds follows the playing playlist and reconciles additions after restart."""
-import json
-import time
+"""First Sounds extends saved occurrences without receiving playback feedback."""
 from types import SimpleNamespace
+import threading
+from unittest.mock import Mock
 
 import pytest
 
-from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core.store import Store
-from yt_playlist.controllers.playback_observations import player_snapshot
-from yt_playlist.library.generated_composition import commands
-from yt_playlist.web.first_sounds import FirstSounds, _saved_position
-from yt_playlist.web.radio_playback import PlaybackObservation, RadioPlayback
+from yt_playlist.composition.store import Store
+from yt_playlist.web.first_sounds import FirstSounds
 
 
 @pytest.fixture(scope='module')
@@ -20,198 +16,128 @@ def _pristine_current_schema():
         yield schema
 
 
-def setup_stream(store, monkeypatch):
-    identity = store.accounts.upsert_account('Main', None, True)
-    client = FakeClient(tracks={'source': [_track(f'v{i}', f'Song {i}', 'Artist') for i in range(6)]})
-    tracks = []
-    for i in range(3):
-        entry = store.tracks.upsert_track(f'v{i}', f'Song {i}', 'Artist', duration_s=200, available=True)
-        tracks.append(dict(video_id=f'v{i}', key=store.tracks.catalog_subject(entry)['identity_key'],
-                           title=f'Song {i}', artist='Artist', duration=200))
-    result = commands(store, 1).create('First sounds', tracks, client=client, account_id=identity)
-    ctx = SimpleNamespace(store=store, client_provider=lambda: {identity: client}, now_fn=lambda: 10,
-                          bridge=SimpleNamespace(), work=SimpleNamespace(accepting=True))
+def setup_stream(store, monkeypatch, *, provider=False):
+    account = store.accounts.upsert_account('Main', None, True)
+    entries = []
+    for i in range(6):
+        source = store.tracks.upsert_track(f'v{i}', f'Song {i}', 'Artist',
+                                          duration_s=200, available=True)
+        recording = store.tracks.recording_for_source(f'v{i}')
+        entries.append((source, recording, None))
+    pid = store.playlists.create_device_playlist('First sounds', entries[:3], account_id=account)
+    # No bridge or RadioPlayback is supplied: even a provider-backed playlist
+    # must extend through the ordinary saved queue without receiving a sensor.
+    ctx = SimpleNamespace(store=store, now_fn=lambda: 10,
+        local_music=SimpleNamespace(catalog={'tracks': {}, 'copies': {}, 'albums': {}}),
+        album_commands=lambda: SimpleNamespace(prepare=Mock()),
+        background_jobs=SimpleNamespace(changed=Mock()))
     stream = FirstSounds(ctx)
-    stream.begin(result)
-    playing = {'playlist_ytm_id': result['new_ytm'], 'video_id': 'v0', 'paused': False}
-    observations = []
-
-    def wire(owner):
-        monkeypatch.setattr(owner.playback, 'current', lambda: playing if not playing.get('paused') else {})
-        def observe(request):
-            observations.append(request)
-            return PlaybackObservation({'player': dict(playing), 'playback_synced': True}, time.monotonic())
-        monkeypatch.setattr(owner.playback, 'observe', observe)
-    wire(stream)
-    return stream, ctx, client, playing, observations, wire
+    stream.begin(dict(pid=pid, added=3, new_ytm='PL-first-sounds' if provider else None))
+    candidates = list(store.radio_catalog.details([f'v{i}' for i in range(6)]).values())
+    monkeypatch.setattr(stream, '_candidates', lambda: candidates)
+    return stream, ctx, pid, candidates
 
 
-def test_first_sounds_adds_new_imports_and_prepared_recommendations_without_switching_playlist(
-        file_backed_store, monkeypatch):
-    from tests.onboarding_support import publish_personal_mix
-    store = file_backed_store
-    stream, ctx, client, playing, observations, _ = setup_stream(store, monkeypatch)
-    # No extra music yet: leave the native queue and current song untouched.
-    stream.maintain()
-    assert len(stream.state['tracks']) == 3
-    store.tracks.upsert_track('v3', 'Song 3', 'Artist', duration_s=200, available=True)
-    stream.maintain()
-    playlist = stream.state['playlist']
-    assert [row['videoId'] for row in client.get_playlist(playlist)['tracks']] == ['v0', 'v1', 'v2', 'v3']
-    assert observations[-1].refresh
-    assert playing['video_id'] == 'v0'
-    suggestions = publish_personal_mix(store, now=10, count=1)
-    client._catalog.update((track['video_id'], _track(track['video_id'], track['title'], track['artist']))
-                           for track in suggestions)
-    playing['video_id'] = 'v1'
-    stream.maintain()
-    assert len(stream.state['tracks']) == 5
-    assert stream.state['tracks'][-1]['video_id'] not in {'v0', 'v1', 'v2', 'v3'}
-    assert all(request.playlist == playlist for request in observations)
-    assert store.settings.get_setting('radio_current_session') is None
-    # A later different listening choice must not receive continuation writes.
-    playing['playlist_ytm_id'] = 'OTHER'
-    stream.maintain()
-    assert len(client.get_playlist(playlist)['tracks']) == 5
+@pytest.mark.parametrize('provider', [False, True])
+def test_explicit_slot_keeps_three_successors_without_feedback(file_backed_store, monkeypatch, provider):
+    stream, ctx, pid, _ = setup_stream(file_backed_store, monkeypatch, provider=provider)
+    before = ctx.store.playlists.device_playlist(pid)['entries']
+    stream.extend(pid, before[0]['id'])
+    saved = ctx.store.playlists.device_playlist(pid)['entries']
+    assert [row['primary_video_id'] for row in saved] == ['v0', 'v1', 'v2', 'v3']
+    assert saved[:3] == before
+    ctx.background_jobs.changed.assert_called_once_with(pid)
+
+    # A repeated explicit slot already has its successors. A later app slot
+    # needs one more, independently of any YouTube receipt or observation.
+    stream.extend(pid, before[0]['id'])
+    assert ctx.background_jobs.changed.call_count == 1
+    stream.extend(pid, before[1]['id'])
+    assert [row['primary_video_id'] for row in ctx.store.playlists.device_playlist(pid)['entries']] == [
+        'v0', 'v1', 'v2', 'v3', 'v4']
+    assert ctx.background_jobs.changed.call_count == 2
 
 
-def test_lost_append_reply_survives_file_reopen_without_replaying_the_addition(
-        file_backed_store, monkeypatch):
-    store = file_backed_store
-    stream, ctx, client, playing, observations, wire = setup_stream(store, monkeypatch)
-    store.tracks.upsert_track('v3', 'Song 3', 'Artist', duration_s=200, available=True)
-    write, read = client.add_playlist_items, client.get_playlist
-    additions = []
-    offline = False
+@pytest.mark.parametrize('reason', ['other-playlist', 'missing-slot', 'stopped', 'paused'])
+def test_unrequested_or_stopped_queue_does_not_extend(file_backed_store, monkeypatch, reason):
+    stream, ctx, pid, _ = setup_stream(file_backed_store, monkeypatch)
+    before = ctx.store.playlists.device_playlist(pid)
+    occurrence = before['entries'][0]['id']
+    if reason == 'stopped':
+        stream.state['stopped'] = True
+    elif reason == 'paused':
+        monkeypatch.setattr(type(ctx.store), 'activity_paused', property(lambda _: True))
+    stream.extend(pid + 1 if reason == 'other-playlist' else pid,
+                  occurrence + 1000 if reason == 'missing-slot' else occurrence)
+    assert ctx.store.playlists.device_playlist(pid) == before
+    ctx.background_jobs.changed.assert_not_called()
 
-    def lost_reply(playlist, videos, **kwargs):
-        nonlocal offline
-        additions.extend(videos)
-        write(playlist, videos, **kwargs)
-        offline = True
-        raise ConnectionError('Reply was lost after saving')
 
-    def readback(playlist, limit=None):
-        if offline:
-            raise ConnectionError('Readback is temporarily unavailable')
-        return read(playlist, limit)
-
-    monkeypatch.setattr(client, 'add_playlist_items', lost_reply)
-    monkeypatch.setattr(client, 'get_playlist', readback)
-    with pytest.raises(ConnectionError):
-        stream.maintain()
-    saved = store.radio_checkpoints.first_sounds()
-    assert saved['pending_sent'] and saved['pending']['video_id'] == 'v3'
-    reopened = Store(store._db_path)
+def test_reopen_uses_saved_successors_without_replaying_additions(file_backed_store, monkeypatch):
+    stream, ctx, pid, candidates = setup_stream(file_backed_store, monkeypatch, provider=True)
+    first, second, _ = ctx.store.playlists.device_playlist(pid)['entries']
+    stream.extend(pid, first['id'])
+    reopened = Store(ctx.store._db_path)
     reopened._bind_repositories()
     try:
         ctx.store = reopened
         resumed = FirstSounds(ctx)
-        wire(resumed)
-        offline = False
-        resumed.maintain()
-        assert additions == ['v3']
-        assert [track['video_id'] for track in resumed.state['tracks']] == ['v0', 'v1', 'v2', 'v3']
-        assert resumed.state['pending'] is None
-        assert observations[-1].refresh
+        monkeypatch.setattr(resumed, '_candidates', lambda: candidates)
+        resumed.extend(pid, first['id'])
+        assert ctx.background_jobs.changed.call_count == 1
+        resumed.extend(pid, second['id'])
+        assert [row['primary_video_id'] for row in reopened.playlists.device_playlist(pid)['entries']] == [
+            'v0', 'v1', 'v2', 'v3', 'v4']
+        assert ctx.background_jobs.changed.call_count == 2
     finally:
         reopened.conn.close()
 
 
-def test_external_playlist_edit_settles_across_heartbeats_without_overwriting_it(
-        file_backed_store, monkeypatch):
-    from yt_playlist.web.radio_mutations import CONFIRM_TIMEOUT
+def test_explicit_play_schedules_continuation_off_the_frontend_queue(file_backed_store, monkeypatch):
+    from starlette.testclient import TestClient
+    from tests.web.test_bridge_route import _library_app, _receive_json, _wait_for
+    from yt_playlist.core.bridge import Bridge
+    from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
-    store = file_backed_store
-    stream, ctx, client, playing, observations, _ = setup_stream(store, monkeypatch)
-    store.tracks.upsert_track('v3', 'Song 3', 'Artist', duration_s=200, available=True)
-    playlist = stream.state['playlist']
-    client._tracks[playlist].append(_track('v5', 'Added elsewhere', 'Artist'))
-    before = list(client.get_playlist(playlist)['tracks'])
-    writes = list(client.added)
-    clock = [100.0]
-    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
-    ctx.work.start_thread = lambda action, **options: action()
+    stream, _, pid, candidates = setup_stream(file_backed_store, monkeypatch)
+    bridge, entered, release = Bridge(), threading.Event(), threading.Event()
+    app = _library_app(file_backed_store, bridge=bridge)
+    occurrence = file_backed_store.playlists.device_playlist(pid)['entries'][0]['id']
 
-    stream.prepare()
-    assert not stream.state['stopped']
-    clock[0] += CONFIRM_TIMEOUT + 1
-    stream.prepare()
-    assert stream.state['stopped']
-    assert store.radio_checkpoints.first_sounds()['stopped']
-    assert client.get_playlist(playlist)['tracks'] == before
-    assert client.added == writes
+    def slow_candidates():
+        entered.set()
+        assert release.wait(5), 'First Sounds worker was not released'
+        return candidates
 
-
-def test_saved_addition_keeps_refreshing_until_the_native_queue_confirms_it(
-        file_backed_store, monkeypatch):
-    store = file_backed_store
-    stream, ctx, client, playing, observations, _ = setup_stream(store, monkeypatch)
-    store.tracks.upsert_track('v3', 'Song 3', 'Artist', duration_s=200, available=True)
-    loaded = [False]
-
-    def observe(request):
-        observations.append(request)
-        return PlaybackObservation({'player': dict(playing), 'playback_synced': loaded[0]}, time.monotonic())
-
-    monkeypatch.setattr(stream.playback, 'observe', observe)
-    stream.maintain()
-    assert stream.state['refresh']
-    writes = list(client.added)
-    stream.maintain()
-    assert observations[-1].refresh
-    assert stream.state['refresh']
-    loaded[0] = True
-    stream.maintain()
-    assert not stream.state['refresh']
-    stream.maintain()
-    assert not observations[-1].refresh
-    assert client.added == writes
-    assert playing['video_id'] == 'v0'
-
-
-@pytest.mark.parametrize('case', ['direct', 'counterpart', 'unrelated', 'wrong-playlist', 'wrong-slot', 'stale-slot'])
-def test_native_counterpart_continues_only_its_confirmed_saved_slot(file_backed_store, monkeypatch, case):
-    store = file_backed_store
-    stream, ctx, client, _, _, _ = setup_stream(store, monkeypatch)
-    playlist = stream.state['playlist']
-    actual = 'v0' if case == 'direct' else 'native-v0'
-    frame = {'videoId': actual, 'playlist': playlist, 'paused': False, 'position': 12}
-    if case not in {'direct', 'unrelated'}:
-        frame['queueItem'] = {'videoId': 'v0', 'playlist': 'OTHER' if case == 'wrong-playlist' else playlist,
-                              'index': 1 if case == 'wrong-slot' else 0}
-    snapshot = player_snapshot(frame)
-    requests = []
-
-    async def request_control(payload):
-        requests.append(payload)
-        return 200, json.dumps({'ok': True, 'player': {
-            'video_id': 'changed' if case == 'stale-slot' else actual,
-            'playlist_ytm_id': playlist, 'paused': False, 'position': 12}, 'playback_synced': False})
-
-    ctx.bridge = SimpleNamespace(connected=True, now_playing=snapshot,
-        now_playing_seen_at=time.monotonic(), request_control=request_control)
-    stream.playback = RadioPlayback(ctx.bridge)
-    store.tracks.upsert_track('v3', 'Song 3', 'Artist', duration_s=200, available=True)
-    stream.maintain()
-    expected = ['v0', 'v1', 'v2', 'v3'] if case in {'direct', 'counterpart'} else ['v0', 'v1', 'v2']
-    assert [row['videoId'] for row in client.get_playlist(playlist)['tracks']] == expected
-    assert [track['video_id'] for track in stream.state['tracks']] == expected
-    assert requests[-1]['videoIds'] == expected
-    assert ctx.bridge.now_playing == snapshot  # Actual upload and position stay intact.
-    assert store.settings.get_setting('radio_current_session') is None
-
-
-@pytest.mark.parametrize(('item', 'expected'), [
-    ({'video_id': 'planned', 'index': 2}, 2),
-    ({'video_id': 'planned'}, -1),  # Repeated uploads need a proven occurrence.
-    ({'video_id': 'planned', 'index': 1}, -1),
-    ({'video_id': 'planned', 'index': True}, -1),
-    ({'video_id': 'planned', 'index': 3}, -1),
-    ({'video_id': 'native'}, 1),  # Older endpoints can identify a unique saved upload.
-])
-def test_saved_slot_precedes_an_actual_upload_elsewhere_in_the_playlist(item, expected):
-    tracks = [{'video_id': video} for video in ['planned', 'native', 'planned']]
-    player = {'video_id': 'native', 'playlist_ytm_id': 'PL'}
-    playing = {**player, 'queue_item': {**item, 'playlist': 'PL'}}
-    assert _saved_position(tracks, player, playing) == expected
+    monkeypatch.setattr(stream, '_candidates', slow_candidates)
+    with TestClient(app, base_url='http://localhost') as client:
+        stream.ctx = app.state.ctx
+        app.state.ctx.first_sounds = stream
+        with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+            try:
+                result = client.post('/play', json=dict(url='https://music.youtube.com/watch?v=v0',
+                    mixed=True, playlistId=pid, occurrenceId=occurrence)).json()
+                assert result['ok']
+                assert _receive_json(ws)['type'] == 'navigate'
+                assert entered.wait(3)
+                assert len(file_backed_store.playlists.device_playlist(pid)['entries']) == 3
+                slot = dict(playlist_id=pid, occurrence_id=occurrence)
+                # The explicit Play and generic queue event can both present
+                # this slot; the saved tail makes their scheduling idempotent.
+                assert client.post('/playlists/playing-slot', json=slot).json() == {'ok': True}
+                assert client.post('/playlists/playing-slot', json=slot).json() == {'ok': True}
+                assert client.post('/playlists/playing-slot', json={**slot, 'playlist_id': pid + 1}).json() == {'ok': False}
+                # The frontend writer remains available during selection.
+                app.state.ctx.work.command(lambda: file_backed_store.settings.set_setting('theme', 'test'))
+                assert file_backed_store.settings.get_setting('theme') == 'test'
+            finally:
+                release.set()
+            _wait_for(lambda: len(file_backed_store.playlists.device_playlist(pid)['entries']) == 4)
+            # A later app slot extends the same ordinary queue without Play or
+            # any YouTube report. Repeating it cannot append twice.
+            second = file_backed_store.playlists.device_playlist(pid)['entries'][1]['id']
+            slot = dict(playlist_id=pid, occurrence_id=second)
+            assert client.post('/playlists/playing-slot', json=slot).json() == {'ok': True}
+            assert client.post('/playlists/playing-slot', json=slot).json() == {'ok': True}
+            _wait_for(lambda: len(file_backed_store.playlists.device_playlist(pid)['entries']) == 5)
+            assert bridge.now_playing is None and not bridge._pending

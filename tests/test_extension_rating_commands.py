@@ -1,4 +1,4 @@
-"""Rate controls verify a fresh MAIN identity and the player-bar binding before clicking."""
+"""Next controls and receiver lifecycle checks against fresh MAIN player identity."""
 from pathlib import Path
 import resource
 import shutil
@@ -9,15 +9,11 @@ import pytest
 
 
 @pytest.mark.parametrize("scenario", [
-    "like", "dislike", "advance", "stale_bar", "unknown", "wrong_control",
-    "unknown_account", "unverified_credits", "album_art", "like_again", "dislike_again",
-    "unlike", "clear_dislike", "switch_to_like", "switch_to_dislike",
-    "dislike_skip", "dislike_skip_already_set", "dislike_auto_advance", "dislike_no_next",
-    "dislike_wrong_account", "next", "next_after_rating", "next_stale", "next_disabled", "next_wrong_account", "next_unknown_account",
-    "rating_target_only", "controller_data", "conflicting_controller", "missing_binding",
-    "delayed_binding", "expired_before_probe", "expired_during_probe", "cancelled_probe", "superseded_probe",
-    "unknown_expected_account",
-    "unconfirmed_click", "receiver_upgrade", "receiver_legacy",
+    "next", "next_after_rating", "next_stale", "next_disabled", "next_wrong_account", "next_unknown_account",
+    "next_other_playlist", "next_repeated_slot", "next_lagging_queue_item",
+    "next_player_api", "next_saved_repair", "next_saved_repair_disabled_button",
+    "next_duplicate", "next_reinject",
+    "rating_target_only", "receiver_upgrade", "receiver_legacy",
 ])
 def test_rate_command_matches_current_player(scenario):
     node = shutil.which("node")
@@ -25,58 +21,82 @@ def test_rate_command_matches_current_player(scenario):
         pytest.skip("Node.js is required for the extension command harness")
     script = r"""
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const scenario=process.argv[1],handlers=[],queue=[],clicks=[],snapshots=[],timers=new Map(),events=[];
+const scenario=process.argv[1],handlers=[],nextHandlers=[],queue=[],clicks=[],snapshots=[],timers=new Map(),events=[];
 const checkpoint = phase => fs.writeSync(2, JSON.stringify({scenario, phase,
   uptime: process.uptime(), usage: process.resourceUsage()}) + '\n');
 checkpoint('started');
-const albumArt=['album_art','rating_target_only','controller_data','conflicting_controller','missing_binding','delayed_binding'].includes(scenario);
-let runtime, runtimeCount=0, timerSerial=0, playerId='A',barId='A',bindingReady=false,clock=1000;
-const missingBinding=()=>scenario==='missing_binding'||(scenario==='delayed_binding'&&!bindingReady);
-const initialStatus={like_again:'LIKE',dislike_again:'DISLIKE',unlike:'LIKE',
- clear_dislike:'DISLIKE',switch_to_like:'DISLIKE',switch_to_dislike:'LIKE',
- dislike_skip_already_set:'DISLIKE'}[scenario] || 'INDIFFERENT';
-let ratingStatus=initialStatus;
+const albumArt=scenario==='rating_target_only';
+let runtime, runtimeCount=0, timerSerial=0, playerId='A', barId='A', clock=1000, apiNextCalls=0;
+let queueState = scenario==='next_repeated_slot'
+  ? {selectedItemIndex: 1, items: [
+      {playlistPanelVideoRenderer: {videoId: 'X', navigationEndpoint: {watchEndpoint: {videoId: 'X', playlistId: 'PL1', index: 0}}}},
+      {playlistPanelVideoRenderer: {videoId: 'A', navigationEndpoint: {watchEndpoint: {videoId: 'A', playlistId: 'PL1', index: 1}}}},
+    ]}
+  : null;
 const video={paused:false,muted:false,volume:1,addEventListener(){},removeEventListener(){}};
-const window={ytcfg:['unknown_account','unknown_expected_account','next_unknown_account'].includes(scenario)?null:{get:key=>key==='LOGGED_IN'?true:'brand'},addEventListener(t,fn){if(t==='message')handlers.push(fn);},
- removeEventListener(t,fn){if(t==='message')handlers.splice(handlers.indexOf(fn),1);},
- postMessage(msg){queue.push(msg);if(msg.__tcNow)snapshots.push(msg.__tcNow);}};
+const window={
+  dispatchEvent(ev){
+    if(ev.type==='tc-next' && (scenario==='next_saved_repair'||scenario==='next_saved_repair_disabled_button')){
+      playerId=barId='B';
+      return false;
+    }
+    if(ev.type==='tc-player-next'){
+      let cancelled=false;
+      const wrapped={type:ev.type,preventDefault(){cancelled=true;}};
+      for(const fn of nextHandlers)fn(wrapped);
+      return !cancelled;
+    }
+    return true;
+  },
+  ytcfg:scenario==='next_unknown_account'?null:{get:key=>key==='LOGGED_IN'?true:'brand'},
+  addEventListener(t,fn){
+    if(t==='message')handlers.push(fn);
+    if(t==='tc-player-next')nextHandlers.push(fn);
+  },
+  removeEventListener(t,fn){
+    if(t==='message')handlers.splice(handlers.indexOf(fn),1);
+    if(t==='tc-player-next')nextHandlers.splice(nextHandlers.indexOf(fn),1);
+  },
+  postMessage(msg){queue.push(msg);if(msg.__tcNow)snapshots.push(msg.__tcNow);}
+};
 const document={addEventListener(){},removeEventListener(){},querySelector(s){
  if(s==='video')return video;
- if(s==='#movie_player')return {getVideoData:()=>({video_id:playerId,title:'Song',
-   author:scenario==='rating_target_only'?'Uploader channel':'Artist'}),getPlaylistId:()=>''};
+ if(s==='#movie_player'){
+   const api={getVideoData:()=>({video_id:playerId,title:'Song',
+     author:scenario==='rating_target_only'?'Video channel':'Artist'}),
+     getPlaylistId:()=>scenario==='next_repeated_slot'?'PL1':''};
+   if(scenario==='next_player_api'){
+     api.nextVideo=()=>{apiNextCalls++;playerId=barId='B';};
+   }
+   return api;
+ }
+ if(s==='ytmusic-player-queue' && queueState){
+   return {queue:{store:{store:{getState:()=>({queue:queueState})}}}};
+ }
  if(s==='ytmusic-player-bar')return {
-   data:['rating_target_only','controller_data'].includes(scenario)||missingBinding()?undefined:{videoId:barId},
-   polymerController:scenario==='controller_data'?{data:{videoId:barId}}:
-     scenario==='conflicting_controller'?{data:{videoId:'B'}}:undefined,getAttribute:()=>''};
+   data:scenario==='rating_target_only'?undefined:{videoId:barId}, getAttribute:()=>''};
  if(s==='.title.ytmusic-player-bar')return {textContent:'Song'};
- if(s==='.byline.ytmusic-player-bar')return {textContent:scenario==='unverified_credits'?'':'Artist'};
+ if(s==='.byline.ytmusic-player-bar')return {textContent:'Artist'};
  if(s==='img.image.ytmusic-player-bar')return {src:albumArt?
    'https://lh3.googleusercontent.com/album':`https://i.ytimg.com/vi/${barId}/hqdefault.jpg`};
- if(s==='ytmusic-player-bar .next-button')return scenario==='dislike_no_next'?null:{
-   disabled:scenario==='next_disabled',getAttribute:()=>'',querySelector:()=>null,
+ if(s==='ytmusic-player-bar .next-button')return {
+   disabled:scenario==='next_disabled'||scenario==='next_saved_repair_disabled_button'||scenario==='next_player_api',
+   getAttribute:()=>'',querySelector:()=>null,
    click(){clicks.push('next');playerId=barId='B';}};
  if(s==='ytmusic-player-bar ytmusic-like-button-renderer')return {
-   data:scenario==='controller_data'||missingBinding()?undefined:
-     {target:{videoId:scenario==='wrong_control'?'B':barId}},
-   polymerController:scenario==='controller_data'?{data:{target:{videoId:barId}}}:undefined,
-   getAttribute:()=>ratingStatus,
-   querySelector:id=>({getAttribute:()=>'',click(){
-     clicks.push(id);
-     if(scenario==='unconfirmed_click')return;
-     const want=id==='#button-shape-like button'?'LIKE':'DISLIKE';
-     ratingStatus=ratingStatus===want?'INDIFFERENT':want;
-     if(scenario==='dislike_auto_advance')playerId=barId='B';
-   }})};
+   data:{target:{videoId:barId}}, getAttribute:()=>'INDIFFERENT',
+   querySelector:()=>({getAttribute:()=>'',click(){}})};
  return null;
 }};
+class CustomEventShim { constructor(type, opts){ this.type=type; this.cancelable=!!opts?.cancelable; } }
 const context=vm.createContext({window,document,navigator:{mediaSession:{metadata:null}},URL,
- Date:class extends Date{static now(){return clock;}},Intl,
+ Date:class extends Date{static now(){return clock;}},Intl,CustomEvent:CustomEventShim,
  location:{href:'https://music.youtube.com/'},console:{log(){},warn(){},debug(){}},
  chrome:{runtime:{onMessage:{addListener(fn){runtime=fn;runtimeCount++;},
   removeListener(fn){assert.equal(runtime,fn);runtime=null;runtimeCount--;}},sendMessage(msg){events.push(msg);}}},
  setInterval(){},clearInterval(){},setTimeout(fn){const id=++timerSerial;timers.set(id,fn);return id;},
  clearTimeout(id){timers.delete(id);}});
-const flush=()=>{while(queue.length){const data=queue.shift();for(const fn of handlers)fn({source:window,data});}};
+const flush=()=>{while(queue.length){const data=queue.shift();for(const fn of handlers)fn({source:window,origin:'https://music.youtube.com',data});}};
 if(scenario==='receiver_legacy')window.__tcBridgeLoaded=true;
 vm.runInContext(fs.readFileSync('extension/content.js','utf8'),context);
 checkpoint('receiver-loaded');
@@ -85,6 +105,13 @@ if(scenario==='receiver_legacy'){
 }
 vm.runInContext(fs.readFileSync('extension/nowplaying_main.js','utf8'),context);flush();
 checkpoint('sensor-flushed');
+if(scenario==='rating_target_only'){
+  const snapshot=snapshots.at(-1);
+  assert.equal(snapshot.playerBar.ratingVideoId,'A');
+  assert.equal(snapshot.playerBar.videoId,'');
+  assert.equal(snapshot.metadataVerified,false,'rating identity cannot certify missing recording credits');
+  process.exit(0);
+}
 if(scenario==='receiver_upgrade'){
   const previous=window.__tcBridgeLoaded;
   previous.revision=0;
@@ -94,84 +121,52 @@ if(scenario==='receiver_upgrade'){
   assert.equal(handlers.length,2,'one MAIN and one isolated listener remain');
   vm.runInContext(fs.readFileSync('extension/content.js','utf8'),context);
   assert.equal(runtimeCount,1,'same-revision injection is idempotent');
-}
-// Change playback without a periodic sample: the rating command must actively resample MAIN.
-if(['advance','next_stale'].includes(scenario))playerId=barId='B';
-if(scenario==='stale_bar')playerId='B';
-if(scenario==='unknown')playerId='';
-let reply;
-if(scenario==='expired_before_probe')clock=3000;
-const action=scenario.startsWith('dislike') || scenario==='switch_to_dislike'?'dislike':'like';
-const desiredStatus={like_again:'LIKE',dislike_again:'DISLIKE',unlike:'INDIFFERENT',
- clear_dislike:'INDIFFERENT',switch_to_like:'LIKE',switch_to_dislike:'DISLIKE'}[scenario] ||
- (scenario.startsWith('dislike_')?'DISLIKE':['delayed_binding','unconfirmed_click'].includes(scenario)?'LIKE':undefined);
-const skip=scenario.startsWith('dislike_') && scenario!=='dislike_again';
-assert.equal(runtime({type:scenario.startsWith('next')?'next':'rate',action,videoId:'A',
- likeStatus:desiredStatus,skip,ratingAdvance:scenario==='next_after_rating',ratingId:'one',expiresAt:2000,
- brandId:['dislike_wrong_account','next_wrong_account'].includes(scenario)?'other':
-   ['unknown_expected_account','next_unknown_account','next','next_after_rating'].includes(scenario)?'brand':undefined},{},r=>reply=r),true);
-if(scenario==='expired_during_probe')clock=3000;
-if(scenario==='cancelled_probe')runtime({type:'cancel-rating',ratingId:'one'},{},()=>{});
-if(scenario==='superseded_probe')runtime({type:'rate',ratingId:'two',action:'like',videoId:'A',
- likeStatus:'INDIFFERENT',brandId:'brand',expiresAt:2000},{},()=>{});
-assert.equal(clicks.length,0);flush();
-checkpoint('command-flushed');
-if(scenario==='unconfirmed_click'){
-  assert.equal(reply,undefined);
-  assert.equal(clicks.length,1);
-  clock=4000;
-  for(const [id,fn] of [...timers]){timers.delete(id);fn();flush();}
-  assert.equal(reply.ok,false);
-  assert.equal(reply.retryable,undefined,'a click awaiting confirmation is never safe to replay');
-  assert.equal(clicks.length,1);process.exit(0);
-}
-if(scenario==='delayed_binding'){
-  assert.equal(reply.retryable,true);assert.equal(clicks.length,0);
-  assert.equal(reply.diagnostics.receiverRevision,
-    Number(fs.readFileSync('extension/content.js','utf8').match(/const RECEIVER_REVISION = (\d+)/)[1]));
-  assert.equal(reply.diagnostics.mainRevision,
-    Number(fs.readFileSync('extension/nowplaying_main.js','utf8').match(/var SENSOR_REVISION = (\d+)/)[1]));
-  assert.equal(reply.diagnostics.binding.renderer,true);
-  assert.equal(reply.diagnostics.binding.targetIds.length,0);
-  bindingReady=true;
-  for(let i=0;i<2;i++){
-    runtime({type:'rate',action:'like',videoId:'A',likeStatus:'LIKE',brandId:'brand',expiresAt:2000},{},r=>reply=r);flush();
-    assert.equal(reply.ok,true);
-  }
-  assert.equal(clicks.length,1,'one exact desired-state click after the binding settles');
   process.exit(0);
 }
-const rejected=['advance','stale_bar','unknown','wrong_control','next_stale','next_disabled','next_wrong_account','next_unknown_account',
- 'dislike_no_next','dislike_wrong_account','conflicting_controller','missing_binding',
- 'expired_before_probe','expired_during_probe','cancelled_probe','superseded_probe','unknown_expected_account'].includes(scenario);
-const alreadySet=['like_again','dislike_again','dislike_skip_already_set'].includes(scenario);
-assert.equal(reply.ok,!rejected);
-if(['wrong_control','conflicting_controller','missing_binding'].includes(scenario))assert.equal(reply.retryable,true);
-if(scenario==='rating_target_only'){
-  const snapshot=snapshots.at(-1);
-  assert.equal(snapshot.playerBar.ratingVideoId,'A');
-  assert.equal(snapshot.playerBar.videoId,'');
-  assert.equal(snapshot.metadataVerified,false,'rating identity cannot certify missing recording credits');
+if(scenario==='next_stale')playerId=barId='B';
+let reply;
+assert.equal(runtime({type:'next',videoId:'A',
+ ...(scenario==='next_duplicate'||scenario==='next_reinject'?{intentId:'retained-next'}:{}),
+ ...(scenario==='next_other_playlist'?{playlist:'OTHER'}:{}),
+ ...(scenario==='next_repeated_slot'||scenario==='next_lagging_queue_item'?{queueIndex:3}:{}),
+ ratingAdvance:scenario==='next_after_rating',
+ brandId:scenario==='next_wrong_account'?'other':
+   ['next_unknown_account','next','next_after_rating'].includes(scenario)?'brand':undefined},{},r=>reply=r),true);
+assert.equal(clicks.length,0);flush();
+checkpoint('command-flushed');
+if(['next_duplicate','next_reinject'].includes(scenario)) {
+  assert.equal(clicks.length,1);
+  if(scenario==='next_reinject') {
+    window.__tcBridgeLoaded.revision=0;
+    vm.runInContext(fs.readFileSync('extension/content.js','utf8'),context);
+  }
+  let duplicate;
+  runtime({type:'next',videoId:'A',intentId:'retained-next'},{},result=>duplicate=result);
+  flush();
+  assert.equal(clicks.length,1,'a lost response or retry never repeats native Next');
+  assert.equal(reply.ok,true);
+  assert.equal(duplicate.ok,true);
+  process.exit(0);
 }
-if(scenario==='dislike_skip')assert.deepEqual(clicks,['#button-shape-dislike button','next']);
-else if(['dislike_skip_already_set','next','next_after_rating'].includes(scenario))assert.deepEqual(clicks,['next']);
-else if(scenario==='dislike_auto_advance' || scenario==='dislike_no_next')
- assert.deepEqual(clicks,['#button-shape-dislike button']);
-else assert.equal(clicks.length,rejected || alreadySet?0:1);
-if(scenario.startsWith('next')){
- assert.equal(ratingStatus,'INDIFFERENT');
- const requests=events.filter(m=>m.type==='pevent'&&m.kind==='next');
- assert.equal(requests.length,['next_stale','next_wrong_account','next_unknown_account'].includes(scenario)?0:1);
- if(requests.length){
+const rejected=['next_stale','next_disabled','next_wrong_account','next_unknown_account',
+ 'next_other_playlist','next_repeated_slot'].includes(scenario);
+assert.equal(reply.ok,!rejected);
+if(scenario==='next_player_api'){
+  assert.equal(apiNextCalls,1,'player.nextVideo() must run directly even when .next-button is disabled');
+  assert.equal(clicks.length,0);
+} else if(scenario==='next_saved_repair'||scenario==='next_saved_repair_disabled_button'){
+  assert.equal(clicks.length,0);
+} else if(['next','next_after_rating','next_lagging_queue_item'].includes(scenario)){
+  assert.deepEqual(clicks,['next']);
+  assert.equal(timers.size,0,'next must settle immediately without a confirmNext polling loop');
+} else {
+  assert.equal(clicks.length,0);
+}
+const requests=events.filter(m=>m.type==='pevent'&&m.kind==='next');
+assert.equal(requests.length,['next_stale','next_wrong_account','next_unknown_account','next_other_playlist','next_repeated_slot'].includes(scenario)?0:1);
+if(requests.length){
   assert.equal(requests[0].videoId,'A');assert.equal(requests[0].brandKnown,true);
   assert.equal(requests[0].ratingAdvance,scenario==='next_after_rating');
- }
- process.exit(0);
-}
-if(reply.ok){
-  assert.equal(ratingStatus,desiredStatus || (action==='like'?'LIKE':'DISLIKE'));
-  if(clicks.length && scenario!=='dislike_skip_already_set')
-    assert.equal(clicks[0],`#button-shape-${scenario==='clear_dislike'?'dislike':action} button`);
 }
 """
     started = time.monotonic()

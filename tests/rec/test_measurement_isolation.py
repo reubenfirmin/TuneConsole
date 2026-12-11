@@ -1,147 +1,138 @@
-"""A slow policy fingerprint must not serialize other UI database work."""
+"""Capture exact served facts without borrowing the application writer."""
 from concurrent.futures import ThreadPoolExecutor
-import logging
-import sqlite3
 import threading
-from types import SimpleNamespace
 
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.rec import measurement, rec_params, scorecard
-from yt_playlist.rec.rec_worker import RecWorker
 
 
-def test_ui_mutation_completes_during_fingerprint_and_offer_keeps_original_policy(tmp_path, monkeypatch, consumer_store):
-    store = consumer_store(tmp_path / "state.db")
+@pytest.fixture
+def measurement_owner(tmp_path, consumer_store):
+    store = consumer_store(tmp_path / 'state.db')
+    work = Activity()
+    work.coordinator.writer = store
+    try:
+        yield store, work
+    finally:
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+        store.conn.close()
+
+
+def test_ui_mutation_completes_during_served_fact_capture(measurement_owner, monkeypatch):
+    store, work = measurement_owner
     started, release = threading.Event(), threading.Event()
-    fingerprint = measurement._vector_identity
+    prepare = measurement._prepare_impressions
 
-    def slow_fingerprint(rows):
+    def slow_prepare(*args, **kwargs):
         started.set()
         assert release.wait(5)
-        return fingerprint(rows)
+        return prepare(*args, **kwargs)
 
-    monkeypatch.setattr(measurement, "_vector_identity", slow_fingerprint)
-    with ThreadPoolExecutor(2) as threads:
-        future = threads.submit(measurement.record_recommendations, store, "home",
-                                [{"key": "song|artist"}], 100)
+    monkeypatch.setattr(measurement, '_prepare_impressions', slow_prepare)
+    with ThreadPoolExecutor(1) as requests:
+        pending = requests.submit(measurement.record_recommendations, store, 'home',
+                                  [{'key': 'song|artist'}], 100)
         try:
             assert started.wait(5)
-            threads.submit(rec_params.set_param, store, "axis_weight_cap", 2).result(2)
-            assert not future.done()
+            work.command(rec_params.set_param, store, 'axis_weight_cap', 2)
+            assert not pending.done()
         finally:
             release.set()
-        future.result(5)
-    row = store.conn.execute("SELECT id FROM rec_served_impressions").fetchone()
+        pending.result(5)
+    assert work.command(drain, store) == 1
+    row = store.conn.execute('SELECT id FROM rec_served_impressions').fetchone()
     trace = scorecard.served_recommendation(store, row[0])
-    assert trace["configuration"]["params"]["axis_weight_cap"] == 1.4
-    assert rec_params.get_param(store, "axis_weight_cap") == 2
-    store.conn.close()
+    assert trace['identity_key'] == 'song|artist'
+    assert trace['provenance']['ranker'] == 'lane'
+    assert rec_params.get_param(store, 'axis_weight_cap') == 2
 
 
-def test_measurement_propagates_shutdown_instead_of_swallowing_it(store, monkeypatch):
+def test_capture_propagates_shutdown_instead_of_swallowing_it(store, monkeypatch):
     def stop(*args, **kwargs):
-        raise WorkClosing("shutdown")
+        raise WorkClosing('shutdown')
 
-    monkeypatch.setattr(measurement, "serving_policy", stop)
-    with pytest.raises(WorkClosing, match="shutdown"):
-        measurement.record_recommendations(store, "home", [{"key": "song|artist"}], 100)
-    assert store.conn.execute("SELECT COUNT(*) FROM rec_served_impressions").fetchone()[0] == 0
+    monkeypatch.setattr(measurement, '_prepare_impressions', stop)
+    with pytest.raises(WorkClosing, match='shutdown'):
+        measurement.record_recommendations(store, 'home', [{'key': 'song|artist'}], 100)
+    assert not store.playback_feedback.pending()
+    assert store.conn.execute('SELECT COUNT(*) FROM rec_served_impressions').fetchone()[0] == 0
 
 
-def test_queued_offer_returns_before_fingerprint_and_retains_original_state(tmp_path, monkeypatch, consumer_store):
-    store = consumer_store(tmp_path / "state.db")
-    worker = RecWorker(SimpleNamespace(store=store, work=Activity(),
-        logger=logging.getLogger(__name__), now_fn=lambda: 100), debounce_s=0)
-    monkeypatch.setattr(worker, "_start_loop", lambda: None)
-    fingerprint = measurement._vector_identity
+def test_capture_freezes_original_score_before_coordinator_projection(measurement_owner, monkeypatch):
+    store, work = measurement_owner
     calls = []
+    record = store.rec_ledger.record_served_impressions
 
-    def fingerprint_on_worker(rows):
+    def projected(*args, **kwargs):
         calls.append(threading.get_ident())
-        return fingerprint(rows)
+        return record(*args, **kwargs)
 
-    monkeypatch.setattr(measurement, "_vector_identity", fingerprint_on_worker)
-    item = {"key": "song|artist", "score": 3}
-    try:
-        measurement.record_recommendations(store, "home", [item], 100)
-        assert not calls
-        assert len(worker.jobs.measurements) == 1
-        assert not worker.busy
-        rec_params.set_param(store, "axis_weight_cap", 2)
-        item["score"] = 999
-        with ThreadPoolExecutor(1) as thread:
-            thread.submit(worker._flush_measurements).result(5)
-        assert calls and all(ident != threading.get_ident() for ident in calls)
-        row = store.conn.execute("SELECT id FROM rec_served_impressions").fetchone()
-        trace = scorecard.served_recommendation(store, row[0])
-        assert trace["configuration"]["params"]["axis_weight_cap"] == 1.4
-        assert trace["score"] == 3
-        assert not worker.jobs.measurements
-    finally:
-        worker.shutdown()
-        store.conn.close()
+    monkeypatch.setattr(store.rec_ledger, 'record_served_impressions', projected)
+    item = {'key': 'song|artist', 'score': 3}
+    measurement.record_recommendations(store, 'home', [item], 100)
+    assert not calls
+    assert store.playback_feedback.pending() == 1
+    item['score'] = 999
+    assert work.command(drain, store) == 1
+    assert calls and all(ident != threading.get_ident() for ident in calls)
+    row = store.conn.execute('SELECT id FROM rec_served_impressions').fetchone()
+    assert scorecard.served_recommendation(store, row[0])['score'] == 3
+    assert not store.playback_feedback.pending()
 
 
-def test_queue_is_bounded_and_shutdown_closes_all_pinned_readers(tmp_path, monkeypatch, caplog, consumer_store):
-    store = consumer_store(tmp_path / "state.db")
-    worker = RecWorker(SimpleNamespace(store=store, work=Activity(),
-        logger=logging.getLogger(__name__), now_fn=lambda: 100))
-    monkeypatch.setattr(worker, "_start_loop", lambda: None)
+def test_capture_releases_readers_and_keeps_backlog_beyond_the_old_memory_limit(
+        measurement_owner, monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+
+    store, work = measurement_owner
     readers = []
-    capture = measurement.CapturedOffer.__init__
+    read_view = store.read_view
 
-    def track_reader(offer, *args, **kwargs):
-        capture(offer, *args, **kwargs)
-        readers.append(offer.snapshot.store.conn)
+    @contextmanager
+    def observed_view(**kwargs):
+        with read_view(**kwargs) as reader:
+            readers.append(reader.conn)
+            yield reader
 
-    monkeypatch.setattr(measurement.CapturedOffer, "__init__", track_reader)
-    try:
-        for _ in range(65):
-            measurement.record_recommendations(store, "home", [{"key": "song|artist"}], 100)
-        assert len(worker.jobs.measurements) == 64
-        assert "backlog full" in caplog.text
-        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-            readers[-1].execute("SELECT 1")
-        worker.shutdown()
-        for reader in readers:
-            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-                reader.execute("SELECT 1")
-        measurement.record_recommendations(store, "home", [{"key": "song|artist"}], 100)
-        assert not worker.jobs.measurements
-        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-            readers[-1].execute("SELECT 1")
-    finally:
-        worker.shutdown()
-        store.conn.close()
+    monkeypatch.setattr(store, 'read_view', observed_view)
+    for index in range(65):
+        measurement.record_recommendations(store, 'home', [{'key': 'song|artist', 'score': index}], index)
+    assert store.playback_feedback.pending() == 65
+    assert len(readers) == 65
+    assert len(set(readers)) == 1
+    assert not any(reader.in_transaction for reader in readers)
+    assert len(store._reader_pool) == 1
+    assert work.command(drain, store) == 8
+    assert store.playback_feedback.pending() == 57
+    while store.playback_feedback.pending():
+        work.command(drain, store)
+    assert store.conn.execute('SELECT COUNT(*) FROM rec_served_impressions').fetchone()[0] == 65
 
 
-def test_existing_worker_processes_measurement_without_holding_up_response(tmp_path, monkeypatch, consumer_store):
-    store = consumer_store(tmp_path / "state.db")
-    worker = RecWorker(SimpleNamespace(store=store, work=Activity(),
-        logger=logging.getLogger(__name__), now_fn=lambda: 100), debounce_s=0)
+def test_served_fact_projection_does_not_block_navigation_reads(measurement_owner, monkeypatch):
+    store, work = measurement_owner
     started, release = threading.Event(), threading.Event()
-    fingerprint = measurement._vector_identity
+    record = store.rec_ledger.record_served_impressions
 
-    def slow(rows):
+    def slow(*args, **kwargs):
         started.set()
         assert release.wait(5)
-        return fingerprint(rows)
+        return record(*args, **kwargs)
 
-    monkeypatch.setattr(measurement, "_vector_identity", slow)
-    with ThreadPoolExecutor(1) as ui:
-        try:
-            ui.submit(measurement.record_recommendations, store, "home",
-                      [{"key": "song|artist"}], 100).result(2)
-            assert started.wait(2)
-            ui.submit(store.settings.set_setting, "interactive", "saved").result(2)
-            assert not worker.busy
-            release.set()
-            worker.join(3)
-            assert store.conn.execute("SELECT COUNT(*) FROM rec_served_impressions").fetchone()[0] == 1
-        finally:
-            release.set()
-            worker.shutdown()
-            worker.join(5)
-            store.conn.close()
+    measurement.record_recommendations(store, 'home', [{'key': 'song|artist'}], 100)
+    monkeypatch.setattr(store.rec_ledger, 'record_served_impressions', slow)
+    projecting = work.start_worker(drain, args=(store,))
+    try:
+        assert started.wait(5)
+        with store.read_view() as reader:
+            assert reader.conn.execute('PRAGMA query_only').fetchone()[0] == 1
+            assert reader.settings.get_setting('interactive') is None
+        assert not projecting.done()
+    finally:
+        release.set()
+    assert projecting.result(5) == 1

@@ -7,15 +7,9 @@ from unittest.mock import Mock
 import pytest
 
 from yt_playlist.core.migrations import Migration,MigrationError,migrate
-from yt_playlist.core.store import Store
-from yt_playlist.core import legacy_evidence
+from yt_playlist.composition.store import Store
 from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import capture_template
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These relationship owners do not construct an HTTP lifespan."""
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -58,23 +52,18 @@ def test_account_scope_guard_rejects_another_accounts_system_playlist(store):
 
 
 def test_deleted_playlist_ids_never_attach_old_feedback_to_new_memberships(store):
-    from tests.mode_fixtures import seed_modes
-    seed_modes(store,1,2)
     owner = store.accounts.upsert_account('Main',None,True)
     first = store.playlists.upsert_playlist(owner,'SAME','First',0,'h',1)
-    store.modes.log_pick(first,1,10)
     store.history.record_play_event(owner,'song|artist','video',15,playlist_ytm_id='SAME')
     store.playlists.remove_playlist(first)
     assert store.playlists.get_playlist(first) is None
     second = store.playlists.upsert_playlist(owner,'SAME','Second',0,'h',20)
     assert second!=first
-    store.modes.log_pick(second,2,30)
     store.history.record_play_event(owner,'other|artist','other-video',400,playlist_ytm_id='SAME')
     retained = store.conn.execute(
-        'SELECT m.id,m.picked_mode_id,m.account_id,s.provider_playlist_id,m.is_current '
-        'FROM playlists m JOIN playlist_scopes s ON s.id=m.playlist_scope_id '
-        'WHERE m.mode_picked_at IS NOT NULL ORDER BY m.id')
-    assert [tuple(row) for row in retained] == [(first,1,owner,'SAME',0),(second,2,owner,'SAME',1)]
+        'SELECT m.id,m.account_id,s.provider_playlist_id,m.is_current '
+        'FROM playlists m JOIN playlist_scopes s ON s.id=m.playlist_scope_id ORDER BY m.id')
+    assert [tuple(row) for row in retained] == [(first,owner,'SAME',0),(second,owner,'SAME',1)]
     assert [row[0] for row in store.conn.execute(
         'SELECT membership_ref_id FROM play_events ORDER BY played_at')] == [first, second]
     with pytest.raises(sqlite3.IntegrityError),store.conn:
@@ -82,7 +71,7 @@ def test_deleted_playlist_ids_never_attach_old_feedback_to_new_memberships(store
 
 
 def test_implicit_rowid_allocation_cannot_retarget_a_retained_membership(store):
-    from yt_playlist.core.playlist_scopes import ensure
+    from yt_playlist.repos.playlist_scopes import ensure
     owner = store.accounts.upsert_account('Main',None,True)
     first = store.playlists.upsert_playlist(owner,'FIRST','First',0,'h',1)
     store.playlists.remove_playlist(first)

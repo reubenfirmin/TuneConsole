@@ -1,5 +1,6 @@
 {# A return surface, deliberately unlike Discover's catalog grid. One dormant album becomes the
    memory to step back into; the rest form a small trail, followed by old personal playlists. #}
+{% from '_partials/thumbnails.html' import album_thumbnail, playlist_thumbnail, track_thumbnail %}
 {% if rediscover_albums or rediscover or rediscover_tracks %}
 <section id="rediscover">
   <header class="redis-intro">
@@ -9,10 +10,7 @@
   {% if rediscover_albums %}
   {% set lead = rediscover_albums[0] %}
   <div class="redis-memory">
-    <a class="redis-memory-art art-album{{ ' no-art' if not lead.thumbnail }}" href="{{ album_url(lead.browse_id) }}">
-      {% if lead.thumbnail %}<img src="{{ lead.thumbnail }}" alt="" referrerpolicy="no-referrer"
-           onerror="this.closest('.redis-memory-art').classList.add('no-art'); this.remove()">{% endif %}
-    </a>
+    {{ album_thumbnail(lead.thumbnail, lead.title, browse_id=lead.browse_id, css='redis-memory-art') }}
     <div class="redis-memory-copy">
       <h3><a href="{{ album_url(lead.browse_id) }}">{{ lead.title }}</a></h3>
       <span>{{ lead.artist }}{% if lead.year %} · {{ lead.year }}{% endif %}</span>
@@ -22,10 +20,10 @@
   {% if rediscover_albums|length > 1 %}
   <div class="redis-trail" aria-label="More albums to return to">
     {% for a in rediscover_albums[1:] %}
-    <a class="redis-trail-item" href="{{ album_url(a.browse_id) }}">
-      <span class="redis-trail-art art-album{{ ' no-art' if not a.thumbnail }}">{% if a.thumbnail %}<img src="{{ a.thumbnail }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% endif %}</span>
-      <span><strong>{{ a.title }}</strong><small>{{ a.artist }}{% if a.year %} · {{ a.year }}{% endif %}</small></span>
-    </a>
+    <div class="redis-trail-item">
+      {{ album_thumbnail(a.thumbnail, a.title, browse_id=a.browse_id, css='redis-trail-art') }}
+      <span><a href="{{ album_url(a.browse_id) }}"><strong>{{ a.title }}</strong></a><small>{{ a.artist }}{% if a.year %} · {{ a.year }}{% endif %}</small></span>
+    </div>
     {% endfor %}
   </div>
   {% endif %}
@@ -36,9 +34,7 @@
     {% for p in rediscover %}
     <div class="card card--interactive redis-card">
       <header class="redis-head">
-        <span class="redis-sleeve" aria-hidden="true"><span class="gen-th art-playlist{{ ' no-art' if not p.thumbnail }}">{% if p.thumbnail %}<img src="{{ p.thumbnail }}"
-             alt="" loading="lazy" referrerpolicy="no-referrer"
-             onerror="this.closest('.gen-th').classList.add('no-art'); this.remove()">{% endif %}</span></span>
+        <span class="redis-sleeve">{{ playlist_thumbnail(p.thumbnail, p.title, playlist_id=p.id, css='gen-th') }}</span>
         <span class="redis-meta">
           <a class="redis-title" href="{{ playlist_url(p.id) }}" title="Open in TuneConsole">{{ p.title }}</a>
           <span class="redis-sub">{{ p.track_count }} track{{ 's' if p.track_count != 1 }}{% if p.last_played %} · tracks typically last played {{ p.last_played }}{% else %} · rarely played{% endif %}</span>
@@ -55,11 +51,7 @@
         {% for t in p.tracks %}
         <tr class="srow"{% if t.video_id %} data-vid="{{ t.video_id }}"{% endif %}>
           <td class="num"><div class="track-cell"><span class="rownum">{{ loop.index }}</span></div></td>
-          <td><div class="track-cell"><span class="pl-cover">
-            {% if t.thumbnail %}<img class="pl-thumb" src="{{ t.thumbnail }}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
-            {% if t.video_id %}<a class="pl-play" href="https://music.youtube.com/watch?v={{ t.video_id|urlencode }}&amp;list={{ p.ytm|urlencode }}"
-               target="_blank" rel="noopener" title="Play {{ t.title }} on YouTube Music">▶</a>{% endif %}
-          </span></div></td>
+          <td><div class="track-cell">{{ track_thumbnail(t.thumbnail, t.title, url='https://music.youtube.com/watch?v=' ~ (t.video_id|urlencode) ~ '&list=' ~ (p.ytm|urlencode) if t.video_id else '') }}</div></td>
           <td class="t-wrap"><div class="track-cell track-cell--text">{% if t.video_id %}<a class="ptitle" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="ptitle">{{ t.title }}</span>{% endif %}</div></td>
           <td class="t-wrap"><div class="track-cell track-cell--text">{% from '_partials/artist_links.html' import artist_credit with context %}{{ artist_credit(t) }}</div></td>
         </tr>
@@ -75,13 +67,10 @@
     <header class="redis-song-intro"><h3>A little out of rotation</h3><p>Familiar songs, given room to return.</p></header>
     <div class="redis-song-grid" aria-label="Songs to revisit">
       {% for t in rediscover_tracks %}
-      <a class="redis-song" href="https://music.youtube.com/watch?v={{ t.video_id|urlencode }}" target="_blank" rel="noopener" aria-label="Play {{ t.title }} by {{ t.artist }}">
-        <span class="redis-song-art art-track{{ ' no-art' if not t.thumbnail }}">
-          {% if t.thumbnail %}<img src="{{ t.thumbnail }}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.classList.add('no-art'); this.remove()">{% endif %}
-          <svg class="redis-song-play" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M8 4.5v15L20 12Z"/></svg>
-        </span>
-        <span class="redis-song-copy"><strong>{{ t.title }}</strong><small>{{ t.artist }}</small></span>
-      </a>
+      <div class="redis-song">
+        {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id, css='redis-song-art') }}
+        <a class="redis-song-copy" href="{{ track_url(t) }}"><strong>{{ t.title }}</strong><small>{{ t.artist }}</small></a>
+      </div>
       {% endfor %}
     </div>
   </div>

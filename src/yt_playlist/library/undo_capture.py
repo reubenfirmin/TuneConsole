@@ -8,6 +8,13 @@ from yt_playlist.library.undo_conflicts import playlist_state
 logger = logging.getLogger(__name__)
 
 
+def _written_videos(detail):
+    # Music can offer another YouTube source for playback without changing the saved
+    # occurrence. Verify the IDs written to the playlist, in their exact order.
+    # Keep playlist_state's playback IDs for the later unchanged-copy check.
+    return [track.get('playlistVideoId') or track['videoId'] for track in detail['tracks']]
+
+
 def capture_copy(client, playlist_id, account_id, expected_videos=None, *, title=None,
                  description=None, addition=None):
     """Copy recovery uses the exact constrained read of its additions, including partial writes."""
@@ -17,7 +24,7 @@ def capture_copy(client, playlist_id, account_id, expected_videos=None, *, title
     if addition is not None and addition.failure:
         snapshot = addition.failure.snapshot
         post = playlist_state(snapshot) if snapshot is not None else None
-        if post is not None and (post["videos"] != list(addition.confirmed) or any(
+        if post is not None and (_written_videos(snapshot) != list(addition.confirmed) or any(
                 post.get(k) is not None and post[k] != v for k, v in metadata.items())):
             post = None
         return {"new_ytm": playlist_id, "target_identity": account_id,
@@ -29,11 +36,17 @@ def capture_copy(client, playlist_id, account_id, expected_videos=None, *, title
 
 def capture_post(client, playlist_id, *, expected_videos, expected_metadata=None,
                  sleep=time.sleep):
+    return capture_post_snapshot(client, playlist_id, expected_videos=expected_videos,
+                                 expected_metadata=expected_metadata, sleep=sleep)[0]
+
+
+def capture_post_snapshot(client, playlist_id, *, expected_videos, expected_metadata=None,
+                          sleep=time.sleep):
     # A complete later read proves contents, not ownership. Never capture an
     # unconstrained baseline, including when a caller cannot establish its effects.
     if expected_videos is None:
         logger.warning("Undo capture playlist=%s operation=verify_owned_effects unavailable", playlist_id)
-        return None
+        return None, None
     expected = list(expected_videos)
     for attempt in range(1, 4):
         detail, stage = None, "get_playlist"
@@ -43,13 +56,13 @@ def capture_post(client, playlist_id, *, expected_videos, expected_metadata=None
             validate_playlist(detail)
             state = playlist_state(detail)
             stage = "verify_written_sequence"
-            if state["videos"] != expected:
+            if _written_videos(detail) != expected:
                 raise ValueError("Readback does not match the confirmed writes")
             stage = "verify_written_metadata"
             if any(state.get(key) is not None and state[key] != value
                    for key, value in (expected_metadata or {}).items()):
                 raise ValueError("Readback metadata does not match the created playlist")
-            return state
+            return state, detail
         except Exception as exc:
             # No exception messages, response bodies, headers, titles or track IDs: parsers and
             # HTTP clients may embed credentials or entire payloads in their exception strings.
@@ -74,4 +87,4 @@ def capture_post(client, playlist_id, *, expected_videos, expected_metadata=None
                      detail.get("status", "STATUS_SUCCEEDED") != "STATUS_SUCCEEDED"))
         if attempt < 3:
             sleep(0.5 * attempt)
-    return None
+    return None, None

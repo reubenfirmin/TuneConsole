@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlencode
 
 from fastapi import Request
 from fastapi.templating import Jinja2Templates
@@ -27,6 +28,11 @@ logger = logging.getLogger("yt_playlist.web")
 async def request_form(request: Request):
     """Parse the body before dispatching a synchronous form handler to the request pool."""
     return await request.form()
+
+
+def is_htmx(request: Request) -> bool:
+    """Return True only for genuine HTMX requests (strict 'true' header value)."""
+    return request.headers.get("HX-Request") == "true"
 
 
 def form_float(value):
@@ -67,30 +73,124 @@ class Ctx:
     bridge: object | None = None       # shared Bridge instance the WS route and runtime read from
     radio: object | None = None        # saved-playlist Radio Session, set in create_app
     first_sounds: object | None = None # onboarding continuation, independent of Radio access
+    local_music: object | None = None
+    discovery_catalog: object | None = None  # retains bounded album-scan scheduling between worker passes
+    custom_commands: object | None = None
+    music_player: object | None = None
+    live_events: object | None = None
+    guest_profile: object | None = None
     updater: object | None = None         # platform updater (Flatpak portal / macOS Sparkle)
-    # Guards library sync so the background sync daemon and a manual POST /sync never run at once.
-    sync_lock: object = field(default_factory=threading.Lock)
-    # An extension connection can start a due sync without waiting for the next periodic check.
-    sync_wake: object = field(default_factory=threading.Event)
     # A Spotify Account Data import may spend hours resolving tracks through the extension. This
     # both prevents duplicate jobs and lets packaged-app idle shutdown keep the process alive.
     spotify_import_lock: object = field(default_factory=threading.Lock)
+    tv_refill_lock: object = field(default_factory=threading.Lock)
+    _tv_commands: object | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
+        from yt_playlist.controllers.worker_executions import WorkerExecutions
+        from yt_playlist.core.worker_ledger import WorkerLedger
+        from yt_playlist.core.paths import logs_dir
+        self.work.executions = WorkerExecutions(WorkerLedger(logs_dir() / 'worker-executions'), now=self.now_fn)
+        self.work.coordinator.writer = self.store
+        from yt_playlist.web.background_jobs import BackgroundJobs
+        self.background_jobs = BackgroundJobs(self)
+        from yt_playlist.core.worker_coordinator import EVIDENCE
+        if (journal := getattr(self.store, '_playback_feedback', None)) is not None:
+            def wake_observations():
+                self._schedule_journal('frontend journal', self._apply_frontend, priority=EVIDENCE)
+                self._schedule_journal('observation journal', self._apply_observations, priority=EVIDENCE)
+                self._schedule_journal('rating delivery', self._deliver_ratings, priority=EVIDENCE)
+            journal.wake = wake_observations
         self.auth_sessions().load()
+        if (playlists := getattr(self.store, 'playlists', None)) is not None:
+            playlists.wake = lambda playlist_id=None: self.background_jobs.wake(
+                'playlist mirror', playlist_id=playlist_id)
+
+    def _schedule_journal(self, name, target, **kwargs):
+        if not self.work.accepting or self.work.coordinator._thread is None:
+            return
+        try:
+            return self.work.schedule(name, target, **kwargs)
+        except RuntimeError:
+            if self.work.accepting:
+                raise
+            # The durable entry remains available when the application reopens.
+
+    def _apply_frontend(self):
+        from yt_playlist.composition.playback_feedback import apply_frontend
+        from yt_playlist.core.worker_coordinator import Again, EVIDENCE
+        try:
+            completed = apply_frontend(self.store)
+        except Exception:
+            self.logger.warning('Frontend journal retained for retry', exc_info=True)
+            return Again(5)
+        if completed:
+            if (live := getattr(self, 'live_events', None)) is not None:
+                live.notify('playback', immediate=False)
+            self._schedule_journal('observation journal', self._apply_observations, priority=EVIDENCE)
+            return Again(0)
+
+    def _apply_observations(self):
+        from yt_playlist.composition.playback_feedback import drain
+        from yt_playlist.core.worker_coordinator import Again, EVIDENCE
+        try:
+            completed = self.work.run_worker('playback_feedback', drain, self.store, skip_empty=True)
+        except Exception:
+            self.logger.warning('Observation journal retained for retry', exc_info=True)
+            return Again(5)
+        if completed:
+            if (live := getattr(self, 'live_events', None)) is not None:
+                live.notify('playback', immediate=False)
+            if (delivery := getattr(self, '_deliver_ratings', None)) is not None:
+                self._schedule_journal('rating delivery', delivery, priority=EVIDENCE)
+            return Again(0)
+        if self.store.playback_feedback.pending():
+            return Again(5)
+
+    def _deliver_ratings(self):
+        import asyncio
+        from yt_playlist.core.worker_coordinator import Again
+        from yt_playlist.library.rating_actions import deliver
+
+        def advance_skip(video, status, account, advance, *, playlist=None, queue_index=None):
+            if not advance or status != 'DISLIKE':
+                return
+            loop = getattr(self.bridge, '_loop', None)
+            if loop is None or loop.is_closed():
+                return
+            future = asyncio.run_coroutine_threadsafe(self.playback_commands().skip(
+                video, account_id=account, rating_advance=True,
+                playlist=playlist, queue_index=queue_index), loop)
+            try:
+                future.result(timeout=25)
+            except Exception:
+                future.cancel()
+                self.logger.warning('Rating advance dispatch unavailable: video=%s', video, exc_info=True)
+
+        try:
+            completed = deliver(self.store, self.clients(), mirror=advance_skip)
+        except Exception:
+            self.logger.warning('Rating delivery retained for retry', exc_info=True)
+            return Again(5)
+        if self.store.choice_capture.file.has_kinds(('recording_rating',)):
+            return Again(0 if completed else 5)
+
+    def wake_deletions(self):
+        self.background_jobs.wake('playlist deletion')
+        self.background_jobs.wake('playlist deletion recheck')
 
     def auth_sessions(self):
         from yt_playlist.controllers.auth_sessions import AuthSessions
         return AuthSessions(self.store.accounts, self.auth_expired, self.logger)
 
     def flag_auth_expired(self, account_id, label):
-        return self.auth_sessions().flag(account_id, label)
+        return self.work.command(self.auth_sessions().flag, account_id, label)
 
     def clear_auth_expired(self, account_id):
-        return self.auth_sessions().clear(account_id)
+        return self.work.command(self.auth_sessions().clear, account_id)
 
     def clear_all_auth_expired(self):
-        return self.auth_sessions().clear_all()
+        return self.work.command(self.auth_sessions().clear_all)
 
     def now(self):
         return self.now_fn()
@@ -99,17 +199,18 @@ class Ctx:
         return self.client_provider()
 
     def update_checks(self):
-        from yt_playlist.library.update_composition import checks
-        return checks(self.store)
+        from yt_playlist.composition.update_composition import checks
+        commands = checks(self.store)
+        commands.worker_run = self.work.worker_run
+        return commands
 
     def ops(self) -> PlaylistOps:
         """A PlaylistOps bound to this context's store, client provider, and clock."""
-        return PlaylistOps(self.store, self.client_provider, self.now_fn,
-                           rating_updated=self.rec_worker.trigger_rating_update if self.rec_worker else None)
+        return PlaylistOps(self.store, self.client_provider, self.now_fn)
 
     def suggestions(self):
-        from yt_playlist.library.suggestion_composition import suggestions
-        return suggestions(self.store, getattr(self, 'rec_worker', None), self.client_provider)
+        from yt_playlist.composition.suggestion_composition import suggestions
+        return suggestions(self.store, self.client_provider)
 
     def home_tuning(self, prepared):
         from yt_playlist.controllers.home_tuning import HomeTuning
@@ -126,49 +227,57 @@ class Ctx:
             parameter=lambda name: rec_params.get_param(store, name),
             set_parameter=lambda name, value: rec_params.set_param(store, name, value),
             epoch=lambda: _epoch(store, 'cards'), prepared=prepared,
-            expire=lambda now: mix_tuning.expire(store, now), reset=lambda: mix_tuning.reset(store),
+            reset=lambda now=None: mix_tuning.reset(store, selected_at=now),
             fingerprint=lambda now: home_prepared.fingerprint(store, prepared(now), now),
-            refresh=lambda: self.rec_worker.trigger_candidate_refresh() if self.rec_worker else None,
-            picker=picker)
+            picker=picker, steering=store.player_events.record_steering)
 
     def cluster_commands(self):
         import logging
         from yt_playlist.controllers.clusters import Clusters
         from yt_playlist.core.activity import activity_for
-        from yt_playlist.library import cluster_composition
+        from yt_playlist.library import playback_sources, recording_playlists
+        from yt_playlist.composition import cluster_composition
+        from yt_playlist.composition.music_api_composition import music_api
         from yt_playlist.rec import measurement, recipes
         from yt_playlist.web.cluster_scans import ClusterScans
         store = self.store
         return Clusters(store.rec_query, store.discovery, store.playlist_recipes, store.cluster_evidence,
             store.rec_model, scans=ClusterScans(activity_for(self), store.read_snapshot),
-            expand=cluster_composition.expansion, explain=cluster_composition.explanation,
+            expand=lambda reader, body: cluster_composition.expansion(reader, body, self.local_music),
+            explain=lambda reader, body: cluster_composition.explanation(reader, body, self.local_music),
             recipe=lambda *args, **kwargs: recipes.cluster_recipe(store, *args, **kwargs),
-            generated=lambda: Ctx.generated_playlists(self),
             record=lambda *args, **kwargs: measurement.record_recommendations(store, *args, **kwargs),
-            now=self.now_fn, logger=getattr(self, 'logger', logging.getLogger(__name__)))
+            saved_selection=lambda *args: Ctx.generated_playlists(self).saved_selection(*args),
+            now=self.now_fn, logger=getattr(self, 'logger', logging.getLogger(__name__)),
+            playable=lambda keys: cluster_composition.playable(store, keys, self.local_music),
+            playback_entry=lambda row: playback_sources.entry(self.local_music, row),
+            save_playlist=lambda *args, **kwargs: recording_playlists.save_generated(
+                store, music_api(self), *args, **kwargs))
 
     def road_trip_commands(self, drafts):
         from yt_playlist.controllers.road_trip_commands import RoadTripCommands
         from yt_playlist.core.accounts import client_for
+        from yt_playlist.library import recording_playlists
+        from yt_playlist.composition.music_api_composition import music_api
         from yt_playlist.rec import road_trip_candidates
         return RoadTripCommands(self.store.road_trip, drafts,
             account=lambda: client_for(self.store, self.client_provider()),
             generated=lambda: Ctx.generated_playlists(self),
             artist_genre=lambda name: road_trip_candidates.artist_genre(self.store, name), logger=self.logger,
-            artist_identity=self.store.artists.provider_identity)
+            artist_identity=self.store.artists.provider_identity,
+            save_playlist=lambda *args, **kwargs: recording_playlists.save_generated(
+                self.store, music_api(self), *args, **kwargs))
 
     def suggestion_feedback(self):
-        from yt_playlist.library.suggestion_composition import feedback
+        from yt_playlist.composition.suggestion_composition import feedback
         return feedback(self.store)
 
     def discovery_actions(self):
         from yt_playlist.controllers.discovery_actions import DiscoveryActions
-        from yt_playlist.core.accounts import client_for
         from yt_playlist.rec import rec_params
-        return DiscoveryActions(self.store.discovery,
-            retention_days=lambda: rec_params.get_param(self.store, 'discovery_gc_days'),
-            account=lambda: client_for(self.store, self.client_provider()),
-            rating=lambda *args, **kw: self.ops().set_rating(*args, **kw), logger=self.logger)
+        return DiscoveryActions(self.store.discovery, self.store.collection,
+            capture=self.store.choice_capture,
+            retention_days=lambda: rec_params.get_param(self.store, 'discovery_gc_days'))
 
     def collection_commands(self, *, reader=None):
         from yt_playlist.controllers.collection_commands import CollectionCommands
@@ -178,8 +287,7 @@ class Ctx:
         return CollectionCommands(collection,
             AccountAccess(self.store.accounts, self.store.playlists, self.client_provider()),
             now=getattr(self, 'now_fn', time.time),
-            respond=lambda *args, **kwargs: choice_evidence.safe_respond(self.store, *args, **kwargs),
-            refresh=self.rec_worker.trigger_home_refresh if getattr(self, 'rec_worker', None) else lambda: None)
+            respond=lambda *args, **kwargs: choice_evidence.safe_respond(self.store, *args, **kwargs))
 
     def music_search(self):
         if not hasattr(self, '_music_search'):
@@ -193,15 +301,13 @@ class Ctx:
                 drafting = artist_start.required(self.store)
                 if drafting:
                     self.store.settings.set_setting(artist_start.DRAFT, '1')
-                values = {key: value for key, value in item.items() if key not in ('duration',)}
+                values = {key: value for key, value in item.items() if key not in ('duration', 'available')}
                 # Metadata files reserve and publish in their own transactions.
                 # A pending save can resume this idempotent admission after a crash.
                 self.store.tracks.upsert_track(**values, available=True, created_at=self.now_fn())
                 if drafting:
                     with atomic_write(self.store):
                         artist_start.remember_song(self.store, item['video_id'], self.now_fn())
-                if self.rec_worker:
-                    self.rec_worker.trigger_mode_refresh()
 
             access = AccountAccess(self.store.accounts, self.store.playlists, self.client_provider)
 
@@ -210,13 +316,11 @@ class Ctx:
                     from yt_playlist.library.album_writes import saved_album
                     self.store.collection.add_saved_album(saved_album(browse, detail), account_id=account)
                 elif kind == 'playlist':
-                    from yt_playlist.library.sync_composition import synchronization
+                    from yt_playlist.composition.sync_composition import synchronization
                     synchronization(self.store).refresh(account, client, browse.removeprefix('VL'),
                                                         detail['title'], self.now_fn())
                 else:
                     self.store.artists.ensure_artist(detail['name'], provider='youtube', provider_id=browse)
-                if self.rec_worker:
-                    self.rec_worker.trigger_mode_refresh()
 
             entities = CatalogLibrary(access, self.store.actions, now=self.now_fn, publish=publish, logger=self.logger)
             self._music_search = MusicSearch(
@@ -228,6 +332,7 @@ class Ctx:
 
     def library_actions(self):
         from yt_playlist.controllers.library_actions import LibraryActions
+        from yt_playlist.composition.music_api_composition import music_api
         from yt_playlist.library.live_plays import resolve_identity
         from yt_playlist.rec import actions, choice_evidence, measurement
         store = self.store
@@ -238,9 +343,11 @@ class Ctx:
             respond=lambda *args, **kwargs: choice_evidence.safe_respond(store, *args, **kwargs),
             refresh_player=lambda provider_id: refresh_playlist_view(self, provider_id),
             refresh_cleanup=lambda: actions.refresh_cleanup(store, self.now_fn()),
-            refresh_content=self.rec_worker.trigger_content_update if self.rec_worker else lambda **kwargs: None,
+            refresh_content=lambda **kwargs: store.rec_refresh.enqueue(),
+            playlist_created=self.background_jobs.created,
+            playlist_changed=self.background_jobs.changed,
             wake_enrichment=self.enrich_worker.trigger if self.enrich_worker else lambda: None,
-            identity=lambda: resolve_identity(store, ''))
+            identity=lambda: resolve_identity(store, ''), music=lambda: music_api(self))
 
     def action_queries(self):
         from yt_playlist.controllers.action_queries import ActionQueries
@@ -249,66 +356,80 @@ class Ctx:
     def album_commands(self):
         from yt_playlist.controllers.album_commands import AlbumCommands
         from yt_playlist.core.accounts import main_client, catalog_client
-        from yt_playlist.library.album_fetch import fetch_album, is_upload_album
-        from yt_playlist.library.album_catalog import remember_album
-        from yt_playlist.rec import album_choices, album_notes, choice_evidence, home_cache
+        from yt_playlist.library.album_fetch import fetch_album, is_owned_youtube_album
+        from yt_playlist.library.album_catalog import registered_album, remember_album
+        from yt_playlist.composition.music_api_composition import music_api
+        from yt_playlist.rec import album_choices, album_notes, choice_evidence
         from yt_playlist.web.album_art import cover_and_mosaic
         store = self.store
         def client(browse):
             clients = self.client_provider()
-            return main_client(store, clients) if is_upload_album(browse) else catalog_client(clients)
+            return main_client(store, clients) if is_owned_youtube_album(browse) else catalog_client(clients)
         return AlbumCommands(store.collection, store.tracks, store.charts, store.genres,
             store.enrichment_reports, store.album_notes, store.rec_ledger, self.jobs,
-            client=client, fetch=fetch_album, remember=lambda *args: remember_album(store, *args),
+            client=client, fetch=fetch_album, remember=lambda browse, album:
+                store.choice_capture.record('album_catalog', {'browse': browse, 'album': album}, self.now()),
+            publish=lambda browse, album: remember_album(store, browse, album),
             now=self.now, paused=lambda: bool(getattr(store, 'activity_paused', False)),
             respond=lambda *args, **kwargs: choice_evidence.safe_respond(store, *args, **kwargs),
             present=lambda *args, **kwargs: choice_evidence.present(store, *args, **kwargs),
             feedback=lambda *args: album_choices.set_feedback(store, *args),
             feedback_state=lambda *args: album_choices.feedback_state(store, *args),
-            prepared=lambda: home_cache.read(store, 'home_prepared'),
+            prepared=lambda: album_choices.load(store, self.now()),
             read_notes=lambda *args: album_notes.read(store, *args),
-            refresh=self.rec_worker.trigger_home_refresh if self.rec_worker else lambda: None,
-            player=lambda: self.bridge, cover=cover_and_mosaic, logger=self.logger)
+            player=lambda: self.bridge, cover=cover_and_mosaic, logger=self.logger, capture=store.choice_capture,
+            catalog=lambda browse: registered_album(store, browse),
+            album_identity=lambda browse: music_api(self).album_identity(browse))
 
     def enrichment_configuration(self):
-        from yt_playlist.controllers.enrichment_configuration import EnrichmentConfiguration
+        from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
         return EnrichmentConfiguration(self.store.settings, self.store.genres,
             wake=self.enrich_worker.trigger if self.enrich_worker else lambda: None)
 
     def enrichment_commands(self):
         from yt_playlist.controllers.enrichment import EnrichmentCommands
-        from yt_playlist.core.activity import activity_for
         from yt_playlist.providers import waterfall
         store = self.store
+        def album_entries(browse):
+            return list(dict.fromkeys(t['track_id'] for t in store.charts.album_tracks_detail(browse)
+                                      if t['track_id'] is not None))
         return EnrichmentCommands(store.enrichment_reports, store.enrichment_queue, store.enrichment_state,
             store.enrichment, store.tracks, store.settings, now=self.now_fn, worker=self.enrich_worker,
-            refresh=self.rec_worker.trigger_content_update if self.rec_worker else lambda **kwargs: None,
-            jobs=self.jobs, logger=self.logger, start_thread=activity_for(self).start_thread, playlists=store.playlists,
+            refresh=lambda **kwargs: store.rec_refresh.enqueue(),
+            jobs=self.jobs, logger=self.logger, start_worker=self.start_enrichment_worker, playlists=store.playlists,
+            album_entries=album_entries,
             start_enrichment=lambda **kwargs: waterfall.start_or_rejoin_enrichment(self.jobs, store, self.logger,
-                activity_for(self).start_thread, **kwargs))
+                self.start_enrichment_worker, album_entries=album_entries, **kwargs))
+
+    def start_enrichment_worker(self, target):
+        from yt_playlist.core.activity import activity_for
+        return activity_for(self).start_worker(target, worker='playlist_enrichment', parallel=True)
 
     def generated_playlists(self):
         from yt_playlist.controllers.generated_playlists import GeneratedPlaylists
         from yt_playlist.core.accounts import AccountAccess
-        from yt_playlist.library import playlist_generated, playlist_navigation
+        from yt_playlist.library import generated_acquisition as playlist_generated, recording_playlists
+        from yt_playlist.composition.music_api_composition import music_api
         from yt_playlist.rec import choice_evidence, measurement
         from yt_playlist.web.jobs import start_playlist_enrichment
-        def navigate(client, remote_id, intent):
+        def navigate(client, remote_id, intent, first_video_id=None):
             if self.bridge is not None and self.bridge.connected:
-                self.work.start_thread(playlist_navigation.navigate_when_ready,
-                    args=(client, self.bridge, remote_id, f'https://music.youtube.com/watch?list={remote_id}'),
-                    kwargs={'intent': intent})
+                params = {'v': first_video_id, 'list': remote_id} if first_video_id else {'list': remote_id}
+                watch_url = 'https://music.youtube.com/watch?' + urlencode(params)
+                self.bridge.send_control({'type': 'navigate', 'url': watch_url}, intent=intent)
         return GeneratedPlaylists(AccountAccess(self.store.accounts, self.store.playlists, self.clients()),
-            self.jobs, self.store.modes, now=self.now_fn,
+            now=self.now_fn,
             create=lambda *args, **kwargs: playlist_generated.create_generated_playlist(self.store, *args, **kwargs),
-            query=lambda account, remote: playlist_generated.saved_playlist_query(
-                self.store, self.jobs, self.client_provider, account, remote),
             measure=lambda *args, **kwargs: measurement.record_action(self.store, *args, **kwargs),
             respond=lambda *args, **kwargs: choice_evidence.safe_respond(self.store, *args, **kwargs),
             enrich=lambda pid: start_playlist_enrichment(self, pid), navigate=navigate,
-            refresh=self.rec_worker.trigger_home_refresh if self.rec_worker else lambda: None,
             recipes=self.store.playlist_recipes,
             mix_playback=self.store.recommendations.mix_playback_details,
+            save_playlist=lambda *args, **kwargs: recording_playlists.save_generated(
+                self.store, music_api(self), *args, **kwargs,
+                duration_lookup=lambda video: playlist_generated.fetch_song_duration(
+                    next(iter(self.clients().values()), None), video)),
+            playlist_launch=getattr(self.bridge, 'playlist_launch', None),
             begin_intent=self.bridge.begin_playback_intent if self.bridge is not None else lambda: None)
 
     def playlist_queries(self):
@@ -330,7 +451,8 @@ class Ctx:
             with self.store.read_view() as reader:
                 return reader.playlists.cleanup_memberships(), reader.overlaps.cleanup_preferences()
         return Cleanup(self.store.overlaps, self.store.accounts, capture=capture,
-            publish=lambda payload, now: self.store.rec_proposals.put_proposals('cleanup', payload, now),
+            publish=lambda payload, now: self.work.schedule('cleanup summary',
+                lambda: self.store.rec_proposals.put_proposals('cleanup', payload, now)),
             paused=lambda: self.store.activity_paused, now=self.now_fn)
 
     def radio_commands(self):
@@ -339,7 +461,8 @@ class Ctx:
         return RadioCommands(self.radio, self.bridge, self.store.settings,
             completed=lambda: onboarding.setup_completed(self.store),
             require=lambda feature, **kwargs: access.require(self.store, feature, now=self.now_fn(), **kwargs),
-            logger=getattr(self, 'logger', logger))
+            logger=getattr(self, 'logger', logger),
+            requested_playback=self.background_jobs.requested_playback)
 
     def transfer_commands(self):
         from yt_playlist.controllers.transfer_commands import TransferCommands
@@ -349,17 +472,16 @@ class Ctx:
     def merge_drafts(self):
         from yt_playlist.controllers.merge_drafts import MergeDrafts
         return MergeDrafts(self.store.playlists, self.store.accounts, self.store.actions,
-                           apply=self.ops().apply_merge, now=self.now_fn)
+                           apply=self.ops().apply_merge, now=self.now_fn,
+                           wake_deletions=lambda: self.background_jobs.wake('playlist deletion'))
 
     def playback_observations(self):
-        from yt_playlist.library.playback_composition import observations
+        from yt_playlist.composition.playback_composition import observations
         return observations(self.store, getattr(self, 'rec_worker', None))
 
-    def audio_capture(self, *, choices=None):
-        from yt_playlist.controllers.audio_capture import AudioCapture
-        from yt_playlist.core.features import audio_vibes_enabled
-        return AudioCapture(self.store.audio_vibes, publication=self.store._lock,
-            enabled=audio_vibes_enabled, now=self.now, choices=choices)
+    def audio_capture(self, *, choices=None, reader=None):
+        from yt_playlist.composition.vibe_composition import audio_capture
+        return audio_capture(self.store if reader is None else reader, now=self.now, choices=choices)
 
     def tv_commands(self):
         from yt_playlist.controllers.tv_commands import TVCommands
@@ -368,37 +490,60 @@ class Ctx:
         from yt_playlist.core.activity import activity_for
         from yt_playlist.library import tv_launch, tv_stream
         from yt_playlist.rec import tv, tv_artwork, tv_visual
+        cached = getattr(self, '_tv_commands', None)
+        if cached is not None and cached.player is getattr(self, 'bridge', None):
+            return cached
+        refill_lock = getattr(self, 'tv_refill_lock', None)
+        if refill_lock is None:
+            refill_lock = threading.Lock()
+            try:
+                self.tv_refill_lock = refill_lock
+            except Exception:
+                pass
         inspector = tv_visual.Inspector()
         def contents(pid, *, artwork=True):
             with self.store.read_view() as reader:
                 return playlist_items(reader, pid, artwork=artwork, images=tv_artwork.images)
         refresh = lambda: self.rec_worker.trigger_tv_refresh() if self.rec_worker else None
         work = activity_for(self)
-        return TVCommands(self.store.playlists, self.store.playlist_recipes, self.store.accounts,
+        commands = TVCommands(self.store.playlists, self.store.playlist_recipes, self.store.accounts,
             self.store.settings, self.store.tv, self.store.rec_proposals, contents=contents,
-            status=lambda: tv.status(self.store, self.now_fn(), trigger_refresh=refresh),
+            status=lambda: tv.status(self.store, self.now_fn()),
             queue=lambda **kwargs: tv.queue(self.store, self.now_fn(), **kwargs),
             preparation_message=lambda: tv.preparation_message(self.store, self.now_fn()),
             cached=lambda: tv.cached(self.store), artwork=lambda artist: tv_artwork.images(self.store, artist),
-            request_artwork=lambda artist: tv_artwork.request(self.store, artist, self.now_fn()),
+            # Frontend work queue: save demand here; the TV worker fetches photographs.
+            request_artwork=lambda artist: work.command(tv_artwork.request, self.store, artist, self.now_fn()),
             inspect=lambda client, item, now: inspector.inspect(self.store, client, item, now),
             access=AccountAccess(self.store.accounts, self.store.playlists, self.client_provider),
             start=lambda *args: work.wrap('start TV session', tv_launch.start, self.store, self.client_provider(), *args)(),
             refill=lambda *args: work.wrap('continue TV playlist', tv_stream.refill, self.store, *args)(), refresh=refresh,
             observe=lambda *args: work.wrap('TV playback event', Ctx.playback_observations(self).observe, *args)(),
             player=self.bridge, paused=lambda: self.store.activity_paused,
-            now=self.now_fn, logger=self.logger)
+            now=self.now_fn, logger=self.logger, refill_lock=refill_lock)
+        try:
+            self._tv_commands = commands
+        except Exception:
+            pass
+        return commands
 
     def playback_commands(self, *, monotonic=time.monotonic, reader=None):
         from yt_playlist.controllers.playback_commands import PlaybackCommands
-        from yt_playlist.core import playback_feedback
-        from yt_playlist.library import live_plays, ratings
+        from yt_playlist.composition import playback_feedback
+        from yt_playlist.library import live_plays, ratings, rating_actions
         from yt_playlist.rec import measurement
         from yt_playlist.core.activity import activity_for
+        from yt_playlist.web.first_song_playlist import create_first_song_playlist
         store = getattr(self, 'store', None) if reader is None else reader
         def duration(video):
             with store.read_view() as reader:
                 return reader.tracks.duration_for_video(video)
+        live = getattr(self, 'live_events', None)
+        def save_rating(*args, **kwargs):
+            result = rating_actions.save(store, *args, **kwargs)
+            if live is not None and isinstance(result, dict) and result.get('ok'):
+                live.notify('playback', immediate=True)
+            return result
         return PlaybackCommands(self.bridge, getattr(store, 'accounts', None), getattr(store, 'tracks', None),
             getattr(store, 'playlists', None), getattr(store, 'playlist_recipes', None),
             getattr(store, 'collection', None), radio=getattr(self, 'radio', None), work=activity_for(self),
@@ -408,32 +553,55 @@ class Ctx:
             record_next=lambda *args, **kwargs: playback_feedback.record_next(store, *args, **kwargs),
             paused=lambda: bool(getattr(store, 'activity_paused', False)),
             measure=lambda *args, **kwargs: measurement.record_action(store, *args, **kwargs),
-            logger=getattr(self, 'logger', logger), monotonic=monotonic)
+            logger=getattr(self, 'logger', logger), monotonic=monotonic,
+            clients=getattr(self, 'client_provider', dict),
+            queue_mirror=self.background_jobs.playback if getattr(self, 'background_jobs', None) else None,
+            remember_playback=self.background_jobs.remember if getattr(self, 'background_jobs', None) else None,
+            first_mirror=lambda playlist_id, occurrence_id, video_id: create_first_song_playlist(
+                activity_for(self), store.playlists, lambda: getattr(self, 'client_provider', dict)() or {},
+                playlist_id, first=(occurrence_id, video_id)),
+            playlist_playback=self.first_sounds.played if getattr(self, 'first_sounds', None) else None,
+            save_rating=save_rating)
 
     def bridge_connection(self):
         from contextlib import nullcontext
         from yt_playlist.controllers.bridge_connection import BridgeConnection
         store = getattr(self, 'store', None)
+        jobs = getattr(self, 'background_jobs', None)
         return BridgeConnection(store.settings if store is not None else None,
             guard=store._lock if store is not None else nullcontext(),
             paused=lambda: bool(getattr(store, 'activity_paused', False)),
             clear_authentication=getattr(self, 'clear_all_auth_expired', lambda: None),
-            wake=getattr(getattr(self, 'sync_wake', None), 'set', lambda: None))
+            wake=(lambda: (jobs.wake('library sync'), jobs.wake('playlist mirror')))
+            if jobs is not None else (lambda: None))
 
     def bridge_observations(self, *, connected=None):
         from yt_playlist.controllers.bridge_observations import BridgeObservations
         from yt_playlist.core.activity import activity_for
-        from yt_playlist.library import live_plays, player_events
+        from yt_playlist.composition.playback_composition import observations
+        from yt_playlist.library import live_plays
         def observe(kind, body, at):
-            handler = live_plays.handle_play_event if kind == 'live' else player_events.handle_player_event
-            return handler(self, body, at)
-        radio = getattr(self, 'radio', None)
-        suspend = getattr(radio, 'suspend', None) or getattr(radio, 'stop', lambda: None)
-        def prepare():
-            first_sounds = getattr(self, 'first_sounds', None)
-            if first_sounds is not None:
-                first_sounds.prepare()
-            getattr(radio, 'prepare', lambda: None)()
+            from yt_playlist.core.db_context import RequestRead, sql_only_request_read
+            with sql_only_request_read(), RequestRead(self.store).entered():
+                return capture_observation(kind, body, at)
+        def capture_observation(kind, body, at):
+            from yt_playlist.controllers.playback_observations import verified_duration
+            result = None
+            if kind != 'duration':
+                if kind == 'live':
+                    result = live_plays.handle_play_event(self, body, at)
+                else:
+                    result = observations(self.store, getattr(self, 'rec_worker', None)).observe('player', body, at)
+            duration = verified_duration(body) if kind in {'live', 'duration'} else None
+            if duration is not None:
+                self.store.choice_capture.record('duration',
+                    {'video_id': body['videoId'], 'duration': duration}, at)
+                if getattr(self, 'radio', None) is not None:
+                    self.radio.learn_duration(body['videoId'], duration)
+            return result
+        # The extension executes one-way commands. Its observations update
+        # presentation and normal listening history, never command completion,
+        # queue mutation, preparation or retry scheduling.
         return BridgeObservations(activity_for(self), observe=observe,
             connected=connected if connected is not None else Ctx.bridge_connection(self).record,
-            prepare=prepare, logger=getattr(self, 'logger', logger), suspend=suspend)
+            logger=getattr(self, 'logger', logger))

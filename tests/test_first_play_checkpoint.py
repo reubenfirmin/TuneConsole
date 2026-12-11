@@ -5,11 +5,6 @@ import pytest
 DAY = 86400
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These SQL/index checks do not construct the web application."""
-
-
 def _history(store, key, day):
     return store.history.record_history_plays(1, day * DAY, [key], source_timezone="UTC")
 
@@ -33,7 +28,9 @@ def test_alias_disambiguation_rebuilds_renamed_history(store):
     assert store.settings.get_setting("trend_first_play_watermark") is None
     _assert_first(store, renamed, "Artist", 10)
     assert old not in store.trends.first_play_map("track")
-    assert store.conn.execute("SELECT COUNT(*) FROM listening_observations").fetchone()[0] == 2
+    observations = store.history.recent_calendar_evidence('1970-01-01', '1970-01-22', 21 * DAY, ())
+    assert sorted((row['identity_key'], row['day']) for row in observations) == [
+        (renamed, '1970-01-11'), (renamed, '1970-01-21')]
 
 
 def test_verified_reassociation_preserves_earliest_history(store):
@@ -46,7 +43,9 @@ def test_verified_reassociation_preserves_earliest_history(store):
         source="verified", evidence={"review": "same recording"}, now=100, same_recording=True)
     _assert_first(store, key, "Artist B", 10)
     assert old not in store.trends.first_play_map("track")
-    assert store.conn.execute("SELECT COUNT(*) FROM listening_observations").fetchone()[0] == 2
+    observations = store.history.recent_calendar_evidence('1970-01-01', '1970-01-22', 21 * DAY, ())
+    assert sorted((row['identity_key'], row['day']) for row in observations) == [
+        (key, '1970-01-11'), (key, '1970-01-21')]
 
 
 def test_earlier_history_is_visible_without_a_checkpoint(store):

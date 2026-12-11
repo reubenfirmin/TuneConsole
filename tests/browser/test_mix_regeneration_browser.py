@@ -43,7 +43,9 @@ def test_replacement_mix_uses_its_own_listening_offer(live_app, page, store):
     sibling_identities = siblings.evaluate_all(read_identities)
     assert len(sibling_identities) == 3
 
-    card.locator('.gen-poster').click()
+    card.hover()
+    play = card.locator('.gen-play')
+    expect(play).to_have_css('opacity', '1')
     button = card.get_by_role('button', name='Regenerate this mix')
     expect(button).to_have_attribute('hx-post', '/home/refresh-cards')
     with page.expect_response(lambda response: is_listening_response(response, 'visible')
@@ -53,7 +55,6 @@ def test_replacement_mix_uses_its_own_listening_offer(live_app, page, store):
         assert regenerated.value.ok
         expect(button).to_be_enabled()
         expect(card).not_to_have_attribute('data-choice-opportunity', original['opportunity_id'], timeout=6000)
-        card.locator('.gen-back').click()
 
     replacement = json.loads(body.get_attribute('data-recipe'))
     identity = {key: replacement[key] for key in ('opportunity_id', 'option_id')}
@@ -63,8 +64,23 @@ def test_replacement_mix_uses_its_own_listening_offer(live_app, page, store):
     assert visible.value.ok
     assert visible.value.request.post_data_json == {**identity, 'kind': 'visible'}
     assert siblings.evaluate_all(read_identities) == sibling_identities
+    artwork, control = card.locator('.gen-poster').bounding_box(), play.bounding_box()
+    assert abs(control['x'] + control['width'] / 2 - artwork['x'] - artwork['width'] / 2) <= .5
+    assert abs(control['y'] + control['height'] / 2 - artwork['y'] - artwork['height'] / 2) <= .5
 
     with page.expect_response(lambda response: is_listening_response(response, 'open')) as opened:
-        card.locator('.gen-poster').click()
+        card.locator('.gen-poster-cell').first.click()
     assert opened.value.ok
     assert opened.value.request.post_data_json == {**identity, 'kind': 'open'}
+    expect(card.locator('.gen-focus')).to_be_visible()
+    expected = json.loads(body.get_attribute('data-tracks'))
+    expect(card.locator('.gen-title')).to_have_text([track['title'] for track in expected])
+
+    with page.expect_response('**/home/refresh-cards') as refreshed_preview:
+        button.click()
+    assert refreshed_preview.value.ok
+    expect(card).not_to_have_attribute('data-choice-opportunity', identity['opportunity_id'], timeout=6000)
+    expected = json.loads(body.get_attribute('data-tracks'))
+    expect(card.locator('.gen-focus')).to_be_visible()
+    expect(card.locator('.gen-title')).to_have_text([track['title'] for track in expected])
+    assert siblings.evaluate_all(read_identities) == sibling_identities

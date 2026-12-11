@@ -3,7 +3,6 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from yt_playlist.library.playlist_mutation import apply_playlist_permutation, restore_playlist_sequence
-from yt_playlist.library.spotify_library import _order_imported_tracks
 
 
 def _client(videos):
@@ -11,10 +10,9 @@ def _client(videos):
                                       for i, video in enumerate(videos)]})
 
 
-@pytest.mark.parametrize("caller", ["undo", "import"])
 @pytest.mark.parametrize("response", [None, {}, "STATUS_SUCCEEDED", {"status": "STATUS_SUCCEEDED"}])
 @pytest.mark.parametrize("applied", [True, False])
-def test_both_callers_require_confirmed_order(monkeypatch, caller, response, applied):
+def test_undo_requires_confirmed_order(monkeypatch, response, applied):
     client = _client(["c", "a", "b"])
     edit = client.edit_playlist
 
@@ -26,15 +24,9 @@ def test_both_callers_require_confirmed_order(monkeypatch, caller, response, app
         return response
 
     monkeypatch.setattr(client, "edit_playlist", move)
-    if caller == "undo":
-        result = restore_playlist_sequence(client, "PL", ["a", "b", "c"])
-        assert result.complete is applied
-        assert result.confirmed_vids == (("a", "b", "c") if applied else ("c", "a", "b"))
-    elif applied:
-        assert [t["videoId"] for t in _order_imported_tracks(client, "PL", ["a", "b", "c"])] == ["a", "b", "c"]
-    else:
-        with pytest.raises(ValueError, match="position change|order is still unresolved"):
-            _order_imported_tracks(client, "PL", ["a", "b", "c"])
+    result = restore_playlist_sequence(client, "PL", ["a", "b", "c"])
+    assert result.complete is applied
+    assert result.confirmed_vids == (("a", "b", "c") if applied else ("c", "a", "b"))
 
 
 @pytest.mark.parametrize("response", [False, "STATUS_FAILED", {"status": "STATUS_FAILED"}])
@@ -67,9 +59,11 @@ def test_undo_restores_duplicate_occurrences_with_distinct_handles():
     assert [track["setVideoId"] for track in client._tracks["PL"]] == ["item-1", "item-0", "item-2"]
 
 
-def test_import_keeps_unmanaged_duplicates_in_their_slots():
+def test_permutation_keeps_unmanaged_duplicates_in_their_slots():
     client = _client(["external", "c", "a", "a", "b"])
-    confirmed = _order_imported_tracks(client, "PL", ["a", "b", "c"])
+    tracks = list(client._tracks['PL'])
+    apply_playlist_permutation(client, 'PL', tracks, [0, 2, 4, 3, 1], movable={1, 2, 4})
+    confirmed = client._tracks['PL']
     assert [track["setVideoId"] for track in confirmed] == ["item-0", "item-2", "item-4", "item-3", "item-1"]
     moved = [kwargs["moveItem"] for _, kwargs in client.edited]
     assert moved == ["item-1", ("item-4", "item-3")]

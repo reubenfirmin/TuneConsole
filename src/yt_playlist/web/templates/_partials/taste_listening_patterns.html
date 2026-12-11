@@ -1,0 +1,75 @@
+{% macro pattern_row(item, compact=false) %}
+<div class="listening-pattern-row{% if compact %} listening-pattern-row--preview{% endif %}">
+  <div class="listening-pattern-row-head">
+    <strong>{{ item.situation }}</strong>
+    <span class="listening-pattern-status{% if item.status == 'Established' %} listening-pattern-status--established{% endif %}">{{ item.status }}</span>
+  </div>
+  <p class="listening-pattern-lead">{{ item.lead }}</p>
+  <div class="listening-pattern-support"><strong>{{ item.support_primary }}</strong>{% if item.support_secondary %}<span>· {{ item.support_secondary }}</span>{% endif %}</div>
+  <div class="listening-pattern-meter" aria-label="{{ item.support_day_label }}: {{ item.support_days }}. Compared with other ideas in this box.">
+    <span class="listening-pattern-meter-fill" style="width: {{ item.evidence_width }}%"></span>
+  </div>
+  <span class="learning-context">{{ item.support_day_label }}: {{ item.support_days }}{% if item.show_total_days and item.support_days != item.days %} of {{ item.days }} days with listening{% endif %}{% if item.contrast is not none %} · Difference from usual: {{ '%.2f'|format(item.contrast) }}{% endif %}</span>
+  {% if item.validation_days %}<div class="learning-context">Validated on {{ item.validation_days }} {{ 'day' if item.validation_days == 1 else 'days' }}</div>{% endif %}
+  {% if not compact %}
+  <div class="learning-context">{{ item.evidence }}</div>
+  {% if item.more %}<div>More likely here · {{ item.more|join(', ') }}</div>{% endif %}
+  {% if item.less %}<div>Less likely here · {{ item.less|join(', ') }}</div>{% endif %}
+  {% endif %}
+</div>
+{% endmacro %}
+{% macro vibe_row(item) %}
+<div class="listening-pattern-row listening-pattern-vibe-row">
+  <div class="listening-pattern-row-head">
+    <strong>{{ item.situation }}</strong>
+    <span class="listening-pattern-status{% if item.status == 'Established' %} listening-pattern-status--established{% endif %}">{{ item.status }}</span>
+  </div>
+  <p class="listening-pattern-lead">{{ item.display_lead or item.lead }}</p>
+  <div class="listening-pattern-vibe-support" aria-label="{{ item.support_primary }} on {{ item.support_days }} separate {{ 'day' if item.support_days == 1 else 'days' }}">
+    <strong>{{ item.support_primary }}</strong>
+    <strong>{{ item.support_days }} separate {{ 'day' if item.support_days == 1 else 'days' }}</strong>
+  </div>
+  {% if item.validation_days %}<div class="learning-context">Validated on {{ item.validation_days }} {{ 'day' if item.validation_days == 1 else 'days' }}</div>{% endif %}
+</div>
+{% endmacro %}
+<section class="learning-activity" aria-labelledby="listening-patterns-title">
+  <div class="learning-section-head"><h2 id="listening-patterns-title">Listening patterns</h2></div>
+  {% if listening_patterns.sources %}
+  <div class="listening-pattern-sources">
+  {% for source in listening_patterns.sources %}
+  <section class="listening-pattern-source{% if source.kind == 'home_vibe' %} listening-pattern-source--vibe{% endif %}" aria-label="{{ source.title }} patterns">
+    <div class="listening-pattern-source-head">
+      <h3>{{ source.title }}</h3>
+      {% if source.kind != 'home_vibe' %}<span class="learning-context">{{ source.patterns|length }} established · {{ source.candidates|length }} developing</span>{% endif %}
+    </div>
+    {% if source.kind != 'home_vibe' or source.preview|length != 1 %}<p class="learning-context listening-pattern-evidence">{{ source.evidence }}</p>{% endif %}
+    <div class="listening-pattern-preview">
+      {% for item in source.preview %}{{ vibe_row(item) if source.kind == 'home_vibe' else pattern_row(item, true) }}{% endfor %}
+    </div>
+    {% if source.kind != 'home_vibe' or source.patterns|length + source.candidates|length > source.preview|length %}
+    <details class="listening-pattern-explore">
+      {% set situation_count = source.patterns|length + source.candidates|length %}
+      <summary>Explore all {{ situation_count }} {{ 'situation' if situation_count == 1 else 'situations' }}</summary>
+      {% for group in source.groups %}
+      <details class="listening-pattern-group">
+        <summary>{{ group.title }} <span class="learning-context">· {{ group['items']|length }}</span></summary>
+        <div class="listening-pattern-group-items">
+          {% for item in group['items'] %}{{ vibe_row(item) if source.kind == 'home_vibe' else pattern_row(item) }}{% endfor %}
+        </div>
+      </details>
+      {% endfor %}
+    </details>
+    {% endif %}
+  </section>
+  {% endfor %}
+  </div>
+  {% else %}
+  <p class="learning-context">No patterns yet.</p>
+  {% endif %}
+  {% if listening_patterns.live_checks %}
+  <h3>Choice comparisons</h3>
+  {% for check in listening_patterns.live_checks %}
+  <p class="learning-context">{{ check.title }} · {{ check.choices }} {{ 'choice' if check.choices == 1 else 'choices' }} across {{ check.days }} {{ 'day' if check.days == 1 else 'days' }} · Average chosen position: {{ '%.2f'|format(check.pattern_rank) }} with pattern, {{ '%.2f'|format(check.ordinary_rank) }} without</p>
+  {% endfor %}
+  {% endif %}
+</section>

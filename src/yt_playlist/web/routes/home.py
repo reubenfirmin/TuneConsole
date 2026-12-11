@@ -3,13 +3,34 @@ from fastapi import APIRouter, BackgroundTasks, Request, Response
 from jinja2.meta import find_referenced_templates
 
 from yt_playlist.controllers.home_query import PANELS, PanelLocked
-from yt_playlist.library.home_query_composition import open_home
+from yt_playlist.composition.home_query_composition import open_home
 from yt_playlist.web.home_timing import opening
 from yt_playlist.web.radio_projection import home_view as radio_home_view
-from yt_playlist.web.routes import home_artist_start, home_board, home_discovery, home_generation, home_growth, home_onboarding, home_tuning, home_tv
+from yt_playlist.web.routes.home_artist_start import build as _build_artist_start
+from yt_playlist.web.routes.home_board import build as _build_board
+from yt_playlist.web.routes.home_discovery import build as _build_discovery
+from yt_playlist.web.routes.home_generation import build as _build_generation
+from yt_playlist.web.routes.home_growth import build as _build_growth
+from yt_playlist.web.routes.home_onboarding import build as _build_onboarding
+from yt_playlist.web.routes.home_tuning import build as _build_tuning
+from yt_playlist.web.routes.home_tv import build as _build_tv
 from yt_playlist.web.routes.home_views import HomeViews, PoolJobs, after_response, card_view, prepare_attempt
 from yt_playlist.web.update_labels import update_instruction
 from yt_playlist.web.artist_links import navigation, radio_navigation
+
+
+_TEMPLATE_REFERENCES: dict[tuple[str, str], tuple[str, ...]] = {}
+
+
+def _referenced_templates(environment, name, source):
+    key = (name, source)
+    refs = _TEMPLATE_REFERENCES.get(key)
+    if refs is None:
+        refs = tuple(ref for ref in find_referenced_templates(environment.parse(source)) if ref)
+        if len(_TEMPLATE_REFERENCES) > 512:
+            _TEMPLATE_REFERENCES.clear()
+        _TEMPLATE_REFERENCES[key] = refs
+    return refs
 
 
 def preload_templates(environment):
@@ -23,7 +44,7 @@ def preload_templates(environment):
         visited.add(name)
         environment.get_template(name)
         source, _, _ = environment.loader.get_source(environment, name)
-        pending.extend(reference for reference in find_referenced_templates(environment.parse(source)) if reference)
+        pending.extend(_referenced_templates(environment, name, source))
 
 
 def page_view(model, artists):
@@ -41,14 +62,14 @@ def page_view(model, artists):
 def build(ctx) -> APIRouter:
     router = APIRouter()
     views = HomeViews(ctx)
-    router.include_router(home_board.build(ctx, views))
-    router.include_router(home_tuning.build(ctx, views))
-    router.include_router(home_discovery.build(ctx, views))
-    router.include_router(home_onboarding.build(ctx))
-    router.include_router(home_artist_start.build(ctx))
-    router.include_router(home_growth.build(ctx))
-    router.include_router(home_generation.build(ctx))
-    router.include_router(home_tv.build(ctx))
+    router.include_router(_build_board(ctx, views))
+    router.include_router(_build_tuning(ctx, views))
+    router.include_router(_build_discovery(ctx, views))
+    router.include_router(_build_onboarding(ctx))
+    router.include_router(_build_artist_start(ctx))
+    router.include_router(_build_growth(ctx))
+    router.include_router(_build_generation(ctx))
+    router.include_router(_build_tv(ctx))
 
     @router.get('/')
     def home_page(request: Request, background: BackgroundTasks, panel: str | None = None, fragment: bool = False):
@@ -60,19 +81,26 @@ def build(ctx) -> APIRouter:
 
         try:
             with opening() as timing:
+                now = ctx.now_fn()
                 with open_home(
-                    ctx, ctx.now_fn(), jobs=PoolJobs(ctx), schedule=views.schedule, timing=timing, defer=defer,
+                    ctx, now, jobs=PoolJobs(ctx), timing=timing, defer=defer,
                     requested=panel if panel in PANELS else None, fragment=fragment,
                     launch=request.query_params.get('radio_playlist'), flash=request.query_params.get('flash'),
                     toast=request.query_params.get('toast'), attempt=prepare_attempt(request),
                 ) as (model, reader):
                     request.state.account_growth = model['growth']
-                    context = {**page_view(model, reader.artists), 'home_fragment': fragment}
+                    local_music = request.app.state.local_music
+                    context = {**page_view(model, reader.artists), 'home_fragment': fragment,
+                               'has_local_starter': bool(local_music.catalog['entries']) and not ctx.clients(),
+                               'show_acoustid_nudge': local_music.acoustid_reminder_due(reader.settings, now)}
                     template = '_partials/home_panel.html' if fragment else 'home.html'
                     with timing.measure('template'):
                         request.state.home_shell = reader, defer
                         try:
-                            return ctx.templates.TemplateResponse(request, template, context, background=background)
+                            response = ctx.templates.TemplateResponse(request, template, context, background=background)
+                            if fragment:
+                                response.headers['X-App-Asset-Version'] = str(ctx.templates.env.globals['asset_v'])
+                            return response
                         finally:
                             del request.state.home_shell
         except PanelLocked:
@@ -81,9 +109,5 @@ def build(ctx) -> APIRouter:
     @router.get('/privacy')
     def privacy(request: Request):
         return ctx.templates.TemplateResponse(request, 'privacy.html', {})
-
-    @router.get('/home/generating')
-    def home_generating(request: Request):
-        return ctx.templates.TemplateResponse(request, 'generating.html', {})
 
     return router

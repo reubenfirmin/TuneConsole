@@ -17,12 +17,6 @@ from coverage import Coverage, CoverageData
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # These plugin/process checks do not construct the web application.
-    pass
-
-
 def overlap_module():
     path = Path(__file__).resolve().parents[1] / "scripts/test-coverage-overlap.py"
     spec = importlib.util.spec_from_file_location("test_coverage_overlap", path)
@@ -256,7 +250,9 @@ import json
 import os
 import signal
 from pathlib import Path
+import pytest
 import pytest_time_limit
+from _pytest.terminal import TerminalReporter
 
 clock = pytest_time_limit._monotonic
 start_timer = pytest_time_limit.SessionLimit.start_timer
@@ -268,7 +264,13 @@ def bounded_timer(self, delay, interval=0):
         # The blocked probe arms the actual alarm after the parent has read
         # both live progress receipts, independent of worker startup speed.
         signal.setitimer(signal.ITIMER_REAL, 0)
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    def interrupt_summary(self, excinfo):
+        self._keyboardinterrupt_memo = excinfo.getrepr(style='line')
+    # Only the exception summary is shown in this probe. Avoid rendering
+    # every stack frame and argument for the deliberately delivered alarm.
+    TerminalReporter.pytest_keyboard_interrupt = interrupt_summary
     # These probes block in Python, SQLite and coverage. They never create a
     # browser; installing Playwright's transport adapters is an unrelated input.
     pytest_time_limit.SessionLimit.protect_browser_transport = lambda self: None
@@ -359,9 +361,11 @@ def test_unstarted():
                "-p", "no:doctest", "-p", "no:unittest",
                "-q", "--assert=plain", "--tb=no", "--test-progress=" + str(progress), "--cov=subject", "--cov-context=test",
                "--cov-report=", "--cov-config=" + str(tmp_path / "coverage.ini"),
-               "--fixture-root=" + str(tmp_path / "fixtures")]
+               "--fixture-root=" + str(tmp_path / "fixtures"), "--ignore=fixtures"]
     if workers:
-        command.extend(["-p", "xdist.plugin", "-n", str(workers), "--dist=loadfile"])
+        # Each probe deliberately interrupts the run. Let both actual workers
+        # drain, with no replacement process collecting an already stopped run.
+        command.extend(["-p", "xdist.plugin", "-n", str(workers), "--dist=loadfile", "--max-worker-restart=0"])
     if interruption.startswith("deadline"):
         command.append("--test-time-limit=2")
     elif interruption.startswith("pace"):
@@ -748,3 +752,59 @@ def test_first_failure_finalizes_per_test_coverage(tmp_path, monkeypatch, damage
     assert destination.read_bytes() == retained
     assert not list(tmp_path.glob('.coverage-report-*'))
     assert all(path.read_bytes() == content for path, content in originals.items())
+
+
+def test_case_timeout_arms_and_cancels_and_rejects_non_positive_values(monkeypatch):
+    import faulthandler
+    import sys
+    import pytest_time_limit
+
+    events = []
+    monkeypatch.setattr(faulthandler, 'dump_traceback_later',
+                        lambda seconds, repeat=False, file=None, exit=False: events.append(('arm', seconds, repeat, exit, file)))
+    monkeypatch.setattr(faulthandler, 'cancel_dump_traceback_later', lambda: events.append(('cancel',)))
+    plugin = pytest_time_limit.CaseTimeout(30.0)
+    try:
+        gen = plugin.pytest_runtest_protocol(SimpleNamespace(nodeid='test_example.py::test_ok'), None)
+        next(gen)
+        with pytest.raises(StopIteration):
+            next(gen)
+        assert len(events) == 2
+        assert events[0][:4] == ('arm', 30.0, False, True)
+        # Uses an independent duplicated fd so pytest fd-capture cannot hide timeout tracebacks.
+        assert events[0][4] is not None
+        assert events[0][4].fileno() != sys.__stderr__.fileno()
+        assert events[1] == ('cancel',)
+    finally:
+        plugin.cleanup()
+    assert plugin._dump_file is None
+
+    class FakePluginManager:
+        def __init__(self):
+            self.registered = []
+
+        def register(self, plugin, name=None):
+            self.registered.append((name, plugin))
+
+    config = SimpleNamespace(
+        getoption=lambda name: -1.0 if name == 'test_case_timeout' else None,
+        pluginmanager=FakePluginManager(),
+        add_cleanup=lambda fn: None,
+    )
+    with pytest.raises(pytest.UsageError, match='--test-case-timeout'):
+        pytest_time_limit.pytest_configure(config)
+
+    cleanups = []
+    ok_config = SimpleNamespace(
+        getoption=lambda name: 120.0 if name == 'test_case_timeout' else None,
+        pluginmanager=FakePluginManager(),
+        add_cleanup=cleanups.append,
+    )
+    pytest_time_limit.pytest_configure(ok_config)
+    try:
+        assert any(name == 'test-case-timeout' and isinstance(p, pytest_time_limit.CaseTimeout)
+                   for name, p in ok_config.pluginmanager.registered)
+        assert len(cleanups) == 1
+    finally:
+        for fn in cleanups:
+            fn()

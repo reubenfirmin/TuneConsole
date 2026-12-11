@@ -20,25 +20,36 @@ def conflict(store):
     return track, playlist, providers, config
 
 
-def _rows(store, track):
-    return {row["field"]: dict(row) for row in store.conn.execute(
-        "SELECT * FROM enrichment_conflict WHERE track_id=?", (track["id"],))}
+def _statuses(store, track):
+    rows = store.enrichment.repository.conflict_inputs(track["id"])["conflicts"]
+    return {"year" if row["field"] == "mb_year" else row["field"]: row["status"] for row in rows}
+
+
+def _candidates(store, track):
+    return {field: store.enrichment_reports.enrichment_conflict_detail(track["id"], field)["candidates"]
+            for field in ("genre", "year")}
 
 
 def test_agreement_retires_conflicts_but_keeps_historical_evidence(store, conflict):
     track, playlist, providers, config = conflict
-    previous = _rows(store, track)
+    previous = _candidates(store, track)
     providers[1]._by_title = providers[0]._by_title
     _run(store, [track], providers, config)
     assert store.enrichment_reports.conflict_count_for_playlist(playlist) == 0
     assert store.enrichment_reports.unresolved_conflicts_for_playlist(playlist) == []
-    current = _rows(store, track)
-    assert all(row["resolved"] == 2 for row in current.values())
-    assert {field: row["candidates"] for field, row in current.items()} == {
-        field: row["candidates"] for field, row in previous.items()}
-    assert store.conn.execute("SELECT COUNT(*) FROM enrichment_log WHERE track_id=? "
-                              "AND provider IN ('musicbrainz','discogs') AND field IN ('genre','year')",
-                              (track['id'],)).fetchone()[0] == 8
+    assert _statuses(store, track) == {"genre": 2, "year": 2}
+    reports = store.enrichment_reports.repository
+    for field, candidates in previous.items():
+        retained = reports.provider_findings(track['id'], field)
+        assert all({key: candidate[key] for key in ('provider', 'value')}
+                   in [{key: row[key] for key in ('provider', 'value')} for row in retained]
+                   for candidate in candidates)
+    current = _candidates(store, track)
+    assert {field: {(row['provider'], row['value']) for row in candidates}
+            for field, candidates in current.items()} == {
+        'genre': {('musicbrainz', 'Rock'), ('discogs', 'Rock')},
+        'year': {('musicbrainz', '2000'), ('discogs', '2000')},
+    }
     assert store.tracks.get_track_enrichment(track["id"]) == ("Rock", "2000")
     # Even the original options become a current disagreement again after automatic retirement.
     providers[1]._by_title = {"Hyperballad": {"genre": "Pop", "year": "2001"}}
@@ -66,9 +77,9 @@ def test_partial_evidence_cannot_retire_previous_disagreements(store, conflict, 
     else:
         providers[1]._by_title = {"Hyperballad": {"genre": "Rock"}}
     _run(store, [track], providers, config)
-    rows = _rows(store, track)
-    assert rows["year"]["resolved"] == 0
-    assert rows["genre"]["resolved"] == (2 if problem == "missing-field" else 0)
+    statuses = _statuses(store, track)
+    assert statuses["year"] == 0
+    assert statuses["genre"] == (2 if problem == "missing-field" else 0)
 
 
 def test_all_previous_candidate_providers_must_return_the_field(store, conflict):
@@ -78,7 +89,7 @@ def test_all_previous_candidate_providers_must_return_the_field(store, conflict)
         {"provider": "musicbrainz", "value": "Rock"}, {"provider": "discogs", "value": "Pop"},
         {"provider": "lastfm", "value": "Jazz"}])
     _run(store, [track], providers, config)
-    assert _rows(store, track)["genre"]["resolved"] == 0
+    assert _statuses(store, track)["genre"] == 0
 
 
 def test_partial_disagreement_cannot_drop_an_unrefreshed_candidate_before_later_agreement(store, conflict):
@@ -89,22 +100,23 @@ def test_partial_disagreement_cannot_drop_an_unrefreshed_candidate_before_later_
     _run(store, [track], providers, config)  # Last.fm skipped while the others still disagree.
     providers[1]._by_title = providers[0]._by_title
     _run(store, [track], providers, config)
-    assert _rows(store, track)["genre"]["resolved"] == 0
+    assert _statuses(store, track)["genre"] == 0
 
 
-def test_agreement_preserves_user_resolution_and_new_value_reopening_rule(store, conflict):
+def test_agreement_preserves_user_resolution_when_providers_later_disagree(store, conflict):
     track, playlist, providers, config = conflict
     store.enrichment.resolve_conflict(track["id"], "genre", "Chosen")
     providers[1]._by_title = providers[0]._by_title
     _run(store, [track], providers, config)
-    assert _rows(store, track)["genre"]["resolved"] == 1
+    assert _statuses(store, track)["genre"] == 1
     assert store.tracks.get_track_enrichment(track["id"])[0] == "Chosen"
     providers[1]._by_title = {"Hyperballad": {"genre": "Pop", "year": "2000"}}
     _run(store, [track], providers, config)
-    assert _rows(store, track)["genre"]["resolved"] == 1
+    assert _statuses(store, track)["genre"] == 1
     providers[1]._by_title = {"Hyperballad": {"genre": "Jazz", "year": "2000"}}
     _run(store, [track], providers, config)
-    assert _rows(store, track)["genre"]["resolved"] == 0
+    assert _statuses(store, track)["genre"] == 1
+    assert store.enrichment_reports.conflict_count_for_playlist(playlist) == 0
     assert store.tracks.get_track_enrichment(track["id"])[0] == "Chosen"
 
 
@@ -115,6 +127,4 @@ def test_agreement_from_an_associated_item_retires_recording_facts_only(store, c
         source="user", evidence={"verified": True}, now=200)
     providers[1]._by_title = providers[0]._by_title
     _run(store, [store.tracks.catalog_subject(other)], providers, config)
-    rows = _rows(store, track)
-    assert rows["genre"]["resolved"] == 2
-    assert rows["year"]["resolved"] == 0
+    assert _statuses(store, track) == {"genre": 2, "year": 0}

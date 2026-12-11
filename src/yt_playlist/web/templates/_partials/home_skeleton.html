@@ -1,0 +1,32 @@
+{# Decorative placeholders only: never run a selector or publish a view here. #}
+<div class="home-panel-skeleton" data-home-skeleton aria-hidden="true">
+{% if area == 'directions' %}
+  {% set scaffold = mix_scaffold_swatches() %}
+  <div class="gen-lanes" data-scaffold-harmony="{{ scaffold.harmony }}">
+    {% for card_swatches in scaffold.cards %}
+    <div class="gen-card">
+      <div class="gen-poster">
+        {% for swatch in card_swatches %}<div class="gen-poster-cell"><div class="skeleton home-skeleton-art home-skeleton-swatch" style="--scaffold-l: {{ swatch.l }}; --scaffold-c: {{ swatch.c }}; --scaffold-h: {{ swatch.h }}deg; --scaffold-hi-l: {{ swatch.hi_l }}; --scaffold-hi-c: {{ swatch.hi_c }}; --scaffold-hi-h: {{ swatch.hi_h }}deg; --scaffold-delay: {{ swatch.delay }}s"></div></div>{% endfor %}
+      </div>
+      <div class="gen-head"><div class="skeleton home-skeleton-line"></div></div>
+    </div>
+    {% endfor %}
+  </div>
+{% elif area == 'album-choices' %}
+  <div class="album-editorial">
+    {% for _ in range(4) %}
+    <div class="album-choice album-choice--{{ loop.cycle('panorama', 'reverse', 'inset') }}">
+      <div class="album-sleeve"><div class="skeleton home-skeleton-art"></div></div>
+      <div class="album-story-copy"><div class="skeleton home-skeleton-line"></div><div class="skeleton home-skeleton-line"></div></div>
+    </div>
+    {% endfor %}
+  </div>
+{% else %}
+  {% for _ in range(3) %}
+  <div class="home-skeleton-row">
+    <div class="skeleton home-skeleton-art"></div>
+    <div><div class="skeleton home-skeleton-line"></div><div class="skeleton home-skeleton-line"></div></div>
+  </div>
+  {% endfor %}
+{% endif %}
+</div>

@@ -8,7 +8,7 @@ from yt_playlist.util.matching import identity_key
 
 
 class _Client:
-    def get_watch_playlist(self, vid):
+    def get_watch_playlist(self, vid=None, **kwargs):
         return {"tracks": [
             {"videoId": "new1", "title": "New Song", "artists": [{"name": "New Artist"}]},
             {"videoId": "own1", "title": "Owned", "artists": [{"name": "Owned Artist"}]}]}
@@ -18,7 +18,7 @@ def _ctx(store):
     account_id = store.accounts.upsert_account('main', None, True)
     return SimpleNamespace(store=store, client_provider=lambda: {account_id: _Client()},
                            now_fn=lambda: 1000.0,
-                           logger=SimpleNamespace(info=lambda *a, **k: None))
+                           logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None))
 
 
 def _fake_rec_dao(owned):

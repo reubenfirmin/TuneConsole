@@ -1,8 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Model map · TuneConsole{% endblock %}
 {% block page_class %}page-model-admin{% endblock %}
-{% block page_styles %}
-<link rel="stylesheet" href="/static/model-admin.css?v={{ asset_v }}">
+{% block page_assets %}
 <script defer src="/static/model-admin-layout.js?v={{ asset_v }}"></script>
 <script defer src="/static/model-admin-routing.js?v={{ asset_v }}"></script>
 <script defer src="/static/model-admin-renderer.js?v={{ asset_v }}"></script>
@@ -23,12 +22,24 @@
       {% for period in graph.periods if period.id in node.layers %}<span class="mm-period" data-period="{{ period.id }}">{{ period.title }}</span>{% endfor %}
     </div>
   </div>
+  {% if node.example %}
+  <figure class="mm-example" aria-label="Example of how this model works">
+    <figcaption>Illustration</figcaption>
+    <ol>
+      {% for title, description in node.example %}
+      <li><strong>{{ title }}</strong><p>{{ description }}</p>
+        {% if not loop.last %}<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>{% endif %}
+      </li>
+      {% endfor %}
+    </ol>
+  </figure>
+  {% endif %}
   {% if node.area != 'feature' %}
-  <dl class="mm-definition">
-    <dt>Predicts or represents</dt><dd>{{ node.output }}</dd>
-    <dt>Data & evidence</dt><dd>{{ node.inputs }}</dd>
-    <dt>Maintenance & grooming</dt><dd>{{ node.maintenance }}</dd>
-    <dt>Time horizon</dt><dd>{{ node.temporal }}</dd>
+  <dl class="mm-definition{{ ' mm-definition-columns' if node.example else '' }}">
+    <div><dt>Predicts or represents</dt><dd>{{ node.output }}</dd></div>
+    <div><dt>Data & evidence</dt><dd>{{ node.inputs }}</dd></div>
+    <div><dt>Maintenance & grooming</dt><dd class="mm-maintenance">{% for step in node.maintenance.split('\n') %}<p>{{ step }}</p>{% endfor %}</dd></div>
+    <div><dt>Time horizon</dt><dd>{{ node.temporal }}</dd></div>
   </dl>
   {% endif %}
   {% if node.caution %}<p class="mm-caveat">{{ node.caution }}</p>{% endif %}
@@ -47,11 +58,13 @@
     {% endif %}
   {% endfor %}
   <details class="mm-sources"><summary>Implementation references</summary>
+    {% if node.technical_notes %}<p>{{ node.technical_notes }}</p>{% endif %}
     <ul>{% for source in node.sources %}<li><code>{{ source }}</code></li>{% endfor %}</ul>
   </details>
 {% endmacro %}
 
 {% block body %}
+{% include "_audit_tabs.html" %}
 <div id="model-map">
   <div class="mm-feature-areas" aria-hidden="true">
     {% for area in graph.feature_areas %}<section class="mm-feature-area{{ ' mm-feature-area-backend' if area == 'Backend' else '' }}" data-mm-feature-area="{{ area }}" hidden><h2>{{ area }}</h2></section>{% endfor %}

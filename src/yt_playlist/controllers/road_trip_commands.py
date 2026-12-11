@@ -2,8 +2,7 @@
 from collections import Counter
 from copy import deepcopy
 
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
-from yt_playlist.rec.road_trip import draft_tracks
+from yt_playlist.rec.road_trip_rules import draft_tracks
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.artist_policy import token
 from yt_playlist.core.road_trip_contract import youtube_artist_choice
@@ -16,10 +15,12 @@ BLANK_RECIPE = {'id': None, 'name': '', 'own_pct': 50, 'familiarity_pct': 50,
 
 
 class RoadTripCommands:
-    def __init__(self, recipes, drafts, *, account, generated, artist_genre, logger, artist_identity=None):
+    def __init__(self, recipes, drafts, *, account, generated, artist_genre, logger, artist_identity=None,
+                 save_playlist=None):
         self.recipes, self.drafts = recipes, drafts
         self.account, self.generated, self.artist_genre, self.logger = account, generated, artist_genre, logger
         self.artist_identity = artist_identity
+        self.save_playlist = save_playlist
 
     def client(self):
         try:
@@ -45,8 +46,6 @@ class RoadTripCommands:
         if recipe is None:
             return {'missing': True}
         client = self.client()
-        if client is None:
-            return {'error': 'Connect an account to build a playlist.'}
         state = self.drafts.build(recipe_id, client)
         if state is None:
             return {'missing': True}
@@ -72,14 +71,18 @@ class RoadTripCommands:
     def admit_save(self):
         return self.generated().admit()
 
-    def save(self, recipe_id, intent, launch_id=''):
+    def save(self, recipe_id, intent, launch_id='', *, membership_revision=None, draft_revision=None):
         recipe, state = self.drafts.for_save(recipe_id)
         result = {'name': f'Road Trip: {recipe["name"]}' if recipe else 'Road Trip', 'launch_id': launch_id}
         if recipe is None or state is None:
             return {**result, 'error': 'That playlist is gone - build it again.'}
+        versions = state.get('version_policy') or {}
+        if (membership_revision is not None
+                and membership_revision != versions.get('membership_revision', '0')):
+            return {**result, 'error': str(ActionInputError('version_preview_changed'))}
         tracks = draft_tracks(state)
         if not tracks:
-            return {**result, 'error': "Couldn't save it - connect the main account and keep at least one track."}
+            return {**result, 'error': str(ActionInputError('playlist_tracks_required'))}
         stats = state['stats']
         evidence = {'model': 'road_trip', 'road_trip_recipe_id': recipe_id, 'journey': 'road_trip',
                     **{key: state[key] for key in ('own_pct', 'familiarity_pct', 'target_minutes')},
@@ -87,20 +90,24 @@ class RoadTripCommands:
                     'their_count': stats.get('their_count')}
         if 'version_policy' in state:
             evidence['version_policy'] = deepcopy(state['version_policy'])
+        saved_revision = state.get('saved_revision', state.get('device_saved_revision'))
+        if draft_revision is not None and draft_revision not in (state.get('revision'), saved_revision):
+            return {**result, 'error': str(ActionInputError('device_playlist_changed'))}
         try:
-            saved = self.generated().road_trip(self.drafts, recipe_id, state,
-                                              result['name'], tracks, evidence, intent)
-            result.update(ytm=saved['new_ytm'], pid=saved['pid'], added=saved['added'])
-            result['destination_url'] = saved.get('playlist_url') or playlist_url(saved['pid'])
-            if saved['status'] == 'rejected':
-                result['error'] = 'No songs were added to this playlist.'
-        except PlaylistAddUncertain as exc:
-            result.update(error=str(exc), partial_ytm=exc.playlist_id)
+            if draft_revision and draft_revision == saved_revision:
+                state = {**state, 'revision': draft_revision}
+            pid = self.drafts.save_playlist(recipe_id, state, lambda: self.save_playlist(
+                result['name'], tracks,
+                recipe=evidence, now=self.drafts.now()))
+            if pid is None:
+                return {**result, 'error': str(ActionInputError('device_playlist_changed'))}
+            self.generated().saved_selection(pid, tracks, evidence)
+            result.update(ytm=None, pid=pid, added=len(tracks), destination_url=playlist_url(pid))
         except ActionInputError as exc:
             result['error'] = str(exc)
         except Exception:
             self.logger.exception('save road trip %s failed', recipe_id)
-            result['error'] = 'YouTube returned an unexpected response.'
+            result['error'] = 'This playlist has not been saved.'
         return result
 
     def autocomplete(self, query):

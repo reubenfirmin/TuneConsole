@@ -68,11 +68,11 @@ const document={addEventListener(){},querySelector(selector){
 const pageContext=vm.createContext({window,document,navigator:{mediaSession:{metadata:null}},URL,Intl,
   location:{href:'https://music.youtube.com/watch?v=browsed&list=PL_browsed'},
   chrome:{runtime:{onMessage:{addListener(fn){runtime=fn;}},
-    sendMessage(msg){worker.playback.receive(msg,{tab});}}},
+    sendMessage(msg){worker.playback.receive(msg,{tab, url: tab.url});}}},
   console:{log(){},warn(){}},setInterval(fn){polls.push(fn);return polls.length;},
   clearInterval(){},setTimeout(){},clearTimeout(){}});
 const flush=()=>{while(queued.length){const data=queued.shift();
-  for(const fn of handlers)fn({source:window,data});}};
+  for(const fn of handlers)fn({source:window,origin:'https://music.youtube.com',data});}};
 vm.runInContext(fs.readFileSync('extension/content.js','utf8'),pageContext);
 vm.runInContext(fs.readFileSync('extension/nowplaying_main.js','utf8'),pageContext);
 flush();
@@ -100,10 +100,13 @@ for(const fn of polls)fn();flush();
     if scenario == 'known_title_variant':
         for video, title in [('current', 'Song'), ('next', 'Next song')]:
             store.tracks.upsert_track(video, title, 'Artist', '', 200)
+    from yt_playlist.composition import playback_feedback
+
     ctx = SimpleNamespace(store=store)
     plays = [frame for frame in frames if frame["type"] == "play"]
     for index, frame in enumerate(plays):
         handle_play_event(ctx, frame, 1000.0 + index * 300)
+    playback_feedback.drain(store)
 
     events = store.history.play_events_since(0)
     if scenario in {"organic", "generated", "known_title_variant"}:
@@ -114,8 +117,11 @@ for(const fn of polls)fn();flush();
         assert [event["played_at"] for event in events] == [1000.0, 1300.0]
         assert all(event["account_id"] == iid and event["playlist_ytm_id"] == "PL_current" for event in events)
         assert store.settings.get_setting("last_plays_sync_at") == "1300.0"
-        assert [row[0] for row in store.conn.execute("SELECT is_generated FROM play_events")] == \
-            [int(scenario == "generated")] * 2
+        for event in events:
+            recording = store.tracks.track_detail(event['video_id'])['recording_id']
+            ledger, _ = store.tracks.track_play_ledger(recording)
+            recorded, = [row for row in ledger if row['kind'] == 'play' and row['video_id'] == event['video_id']]
+            assert recorded['is_generated'] == int(scenario == 'generated')
     else:
         assert events == []
         assert store.settings.get_setting("last_plays_sync_at") is None

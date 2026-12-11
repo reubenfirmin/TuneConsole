@@ -3,19 +3,20 @@ from contextlib import contextmanager
 
 from fastapi import HTTPException, Request
 
-from yt_playlist.rec import access, account_growth, growth_access, mix_tuning
+from yt_playlist.rec import access, account_growth
+from yt_playlist.composition import vibes_access_composition
 
 
 def state(ctx, request=None):
     if request is not None and hasattr(request.state, 'account_growth'):
         return request.state.account_growth
-    result = account_growth.view(ctx.store, ctx.now_fn(), radio=ctx.radio.bootstrap())
+    result = account_growth.view(ctx.store, ctx.now_fn())
     if request is not None:
         request.state.account_growth = result
     return result
 
 
-def guard(ctx, area, *, radio=None):
+def guard(ctx, area):
     """A FastAPI dependency; the access decision itself needs no Request.
 
     See `yt_playlist.rec.access` for the transport-neutral decision that Radio,
@@ -24,8 +25,7 @@ def guard(ctx, area, *, radio=None):
     def require(request: Request):
         growth = getattr(request.state, 'account_growth', None)
         try:
-            access.require(ctx.store, area, now=ctx.now_fn(),
-                           radio=radio, growth=growth, load_radio=ctx.radio.bootstrap)
+            access.require(ctx.store, area, now=ctx.now_fn(), growth=growth)
         except access.AccessDenied as exc:
             raise HTTPException(409, str(exc)) from exc
     return require
@@ -36,13 +36,12 @@ def vibe_selection(ctx):
     now = ctx.now_fn()
     # Release the admission reader before applying tuning and assembling mixes.
     with ctx.store.read_view() as reader:
-        usage = account_growth.retained_usage(reader)
-    if not growth_access.retained_access(usage, 'vibes'):
-        # Readiness depends on current tuning. Earned access only needs to
-        # expire old controls when the new selection takes the writer.
-        mix_tuning.expire(ctx.store, now)
+        earned = account_growth.retained_access(reader, 'vibes')
+    if not earned:
+        # Readiness interprets expired controls without mutating them. Reject
+        # unavailable or invalid choices before ever asking for the writer.
         with ctx.store.read_view() as reader:
-            if not account_growth.vibe_access(reader, now, lambda: ctx.radio.bootstrap(reader=reader), usage=usage):
+            if not vibes_access_composition.allowed(reader, now):
                 raise HTTPException(409, access.DENIED_MESSAGE)
     yield now
 

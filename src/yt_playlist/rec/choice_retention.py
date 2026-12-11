@@ -3,7 +3,8 @@ import hashlib
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.evidence_ledger import canonical, EvidenceBudgetExceeded, EvidenceConflict
-from yt_playlist.rec.choice_context import CORRECTION_CONTRACT, correction_context
+from yt_playlist.core.choice_checkpoints import CORRECTION_CONTRACT
+from yt_playlist.core.choice_contexts import correction_context
 from yt_playlist.controllers.choice_context import ChoiceContexts
 from yt_playlist.rec import group_roots
 

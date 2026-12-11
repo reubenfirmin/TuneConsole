@@ -20,7 +20,7 @@ def _pristine_current_schema():
 
 @pytest.fixture
 def store(_pristine_current_schema):
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     database = Store(':memory:')
     with closing(database.conn):
@@ -31,17 +31,18 @@ def store(_pristine_current_schema):
 @pytest.fixture(autouse=True)
 def isolated_matcher(monkeypatch):
     monkeypatch.setattr(genres, "_active", None)
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Genre matching and upgrades do not construct the HTTP application."""
+    monkeypatch.setattr(genres, "_active_keys", None)
 
 
 def test_equivalent_spellings_share_identity():
     for tag in ["Hip-Hop", "hip hop", "hiphop", "rap", "Ｈｉｐ　Ｈｏｐ"]:
         assert genres.match_tag(tag) == "Hip Hop"
     assert genres.match_tag("drum and bass") == "Drum & Bass"
+    assert genres.match_tag("electronic music") == "Electronic"
+    # Storefront buckets combine different styles and cannot be exact aliases.
+    assert genres.match_tag("Hip-Hop/Rap") is None
+    assert genres.match_tag("R&B/Soul") is None
+    assert genres.match_tag("Worldwide") is None
     assert genre_map.family("dnb") == "dnb"
     assert genre_map.subgenre("rap") == genre_map.subgenre("Hip-Hop") == "hip hop"
 
@@ -65,9 +66,12 @@ def test_restricted_catalog_caches_are_private_and_restore_the_full_vocabulary(s
         assert genre_map._load()[0]['rock'] == expected_family
         assert musical_profiles.genre_profile('Ambient') == {}
         assert not catalog.is_subgenre('Deep House', 'House')
+        assert genres.match_tag('Rock') == 'Rock'
+        assert genres.match_tag('Hip-Hop') is None
     assert genre_map.family('Rock') == family
     assert musical_profiles.genre_profile('Ambient') == profile
     assert catalog.is_subgenre('Deep House', 'House')
+    assert genres.match_tag('Hip-Hop') == 'Hip Hop'
 
 
 @pytest.mark.parametrize("left,right", [
@@ -118,8 +122,8 @@ def test_legacy_upgrade_preserves_additions_removals_and_splits_disabled_aliases
     assert "Phonk" in names and "Whack-a-doodle" in names
     assert names.count("Hip Hop") == 1 and "hip-hop" not in names
     assert store.conn.execute("SELECT genre FROM catalog_tracks WHERE id=?", (track,)).fetchone()[0] == "Hip Hop"
-    captured = store.conn.execute("SELECT text_value FROM metadata_observations WHERE entry_id=? "
-                                  "AND field='genre' AND origin='user'", (track,)).fetchone()
+    captured = store.conn.execute("SELECT value FROM recording_metadata_history WHERE entry_id=? "
+                                  "AND field='genre' AND source='user'", (track,)).fetchone()
     assert captured[0] == 'hip-hop'
     store.genres.remove_genre("Phonk")
     genres.configure(store)
@@ -167,15 +171,15 @@ def test_failed_upgrade_rolls_back_catalog_enabled_list_and_revision(store):
 
 def test_musicbrainz_skips_noisy_or_disabled_top_tags_and_keeps_relevance():
     genres.set_active(["Jazz", "Drum & Bass"])
-    assert musicbrainz._top_label({"genres": [{"name": "rock", "count": 100},
+    assert genres.pick_genre(musicbrainz._ranked_tags({"genres": [{"name": "rock", "count": 100},
                                              {"name": "drum and bass", "count": 3},
-                                             {"name": "jazz", "count": 2}]}) == "Drum & Bass"
-    assert musicbrainz._top_label({"tags": [{"name": "seen live", "count": 100},
-                                           {"name": "jazz", "count": 5}]}) == "Jazz"
-    assert musicbrainz._top_label({"tags": [{"name": "seen live", "count": 100}]}) is None
+                                             {"name": "jazz", "count": 2}]})) == "Drum & Bass"
+    assert genres.pick_genre(musicbrainz._ranked_tags({"tags": [{"name": "seen live", "count": 100},
+                                           {"name": "jazz", "count": 5}]})) == "Jazz"
+    assert genres.pick_genre(musicbrainz._ranked_tags({"tags": [{"name": "seen live", "count": 100}]})) is None
 
 
-def test_musicbrainz_cached_artist_rechecks_edited_vocabulary(monkeypatch):
+def test_musicbrainz_cached_recording_rechecks_edited_vocabulary(monkeypatch):
     import io
     import json
     from types import SimpleNamespace
@@ -183,14 +187,15 @@ def test_musicbrainz_cached_artist_rechecks_edited_vocabulary(monkeypatch):
     calls = []
     def lookup(request, **kwargs):
         calls.append(request.full_url)
-        return io.StringIO(json.dumps({'id': 'artist', 'name': 'Artist', "genres": [
+        return io.StringIO(json.dumps({'id': 'recording', 'title': 'Song', "genres": [
             {"name": "hip-hop", "count": 10}, {"name": "jazz", "count": 5}]}))
     monkeypatch.setattr(musicbrainz, '_iao', MusicBrainzIAO(open_fn=lookup,
                         pacer=SimpleNamespace(wait=lambda: None)))
     genres.set_active(["Hip Hop", "Jazz"])
-    assert musicbrainz._artist_genre("artist") == "Hip Hop"
+    recording = lambda: musicbrainz._get('recording/recording', {'inc': 'genres+tags', 'fmt': 'json'})
+    assert genres.pick_genre(musicbrainz._ranked_tags(recording())) == "Hip Hop"
     genres.set_active(["Jazz"])
-    assert musicbrainz._artist_genre("artist") == "Jazz"
+    assert genres.pick_genre(musicbrainz._ranked_tags(recording())) == "Jazz"
     assert len(calls) == 1
 
 
@@ -212,8 +217,8 @@ def test_disabled_specific_tag_cannot_refine_an_enabled_parent():
 
 
 def test_recording_tags_can_refine_musicbrainz_broad_genre():
-    assert musicbrainz._top_label({'genres': [{'name': 'rock', 'count': 100}],
-                                   'tags': [{'name': 'psychedelic rock', 'count': 5}]}) == 'Psychedelic Rock'
+    assert genres.pick_genre(musicbrainz._ranked_tags({'genres': [{'name': 'rock', 'count': 100}],
+                                   'tags': [{'name': 'psychedelic rock', 'count': 5}]})) == 'Psychedelic Rock'
 
 
 def test_provider_refinement_uses_identity_after_display_rename(store):

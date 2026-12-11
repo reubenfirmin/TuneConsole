@@ -1,34 +1,27 @@
-"""Detached Spotify selection, preview actions and retained-report policy."""
-import math
-
-from yt_playlist.util.matching import identity_key
+"""Spotify source selection and retained results."""
+import csv
+import io
 
 JOB_KEY = 'spotify_library_import_job'
 ACTIVE_STATUSES = {'queued', 'running'}
 
 
 def retained_report(job):
-    if job.get('report_schema', 0) >= 5 and job.get('report'):
-        report = job['report']
-        return {**job, 'report': {**report, 'details': {**report['details'], 'unmatched_tracks': []}}}
+    # The source descriptions are the user's retry input and failure spreadsheet.
+    # Retain them in the existing compact import file, including completed reports.
     return job
 
 
 def recovered(job, now):
     return {**job, 'status': 'error', 'finished_at': now,
-            'error': 'TuneConsole stopped before the import finished. Upload the same export '
+            'error': 'TuneConsole stopped before the import finished. Open the same export '
                      'again to resume recorded transfers.'}
 
 
-def estimate(parsed):
+def source_counts(parsed):
     tracks = [track for playlist in parsed['playlists'] for track in playlist['tracks']]
-    lookups = len({identity_key(track['title'], track['artist']) for track in tracks}) + len(parsed['albums'])
-    minutes = max(5, math.ceil(lookups / 12.5))
-    hours = math.ceil(minutes / 60)
-    label = (f'about {int(math.ceil(minutes / 5) * 5)} minutes' if minutes < 60 else
-             f"up to about {hours} hour{'s' if hours != 1 else ''}")
     return {'playlists_found': len(parsed['playlists']), 'track_entries': len(tracks),
-            'albums_found': len(parsed['albums']), 'lookup_count': lookups, 'estimate_label': label}
+            'albums_found': len(parsed['albums'])}
 
 
 def selection(parsed, indices, include_albums):
@@ -42,17 +35,52 @@ def selection(parsed, indices, include_albums):
     return selected
 
 
-def album_actions(prepared, actions):
-    albums = []
-    for source, (action, selected) in zip(prepared['albums'], actions, strict=True):
-        resolution = source['resolution']
-        if action not in ('save', 'playlist', 'skip'):
-            raise ValueError('Invalid album action')
-        match = resolution['match'] if selected is None else next(
-            (c for c in resolution['candidates'] if c['browse_id'] == selected), None)
-        if selected and match is None:
-            raise ValueError('Choose an album from this preview')
-        if action == 'playlist' and match is None:
-            raise ValueError('Choose a release to create as a playlist')
-        albums.append({**source, 'action': action, 'resolution': {**resolution, 'match': match}})
-    return {**prepared, 'albums': albums}
+REASONS = {
+    'created': 'Playlist created', 'resumed': 'Existing import completed',
+    'saved': 'Album saved', 'already_exists': 'Identical playlist kept',
+    'previously_imported': 'Already imported', 'already_in_library': 'Already in Collection',
+    'empty': 'No tracks in the export', 'no_tracks_matched': 'No matching recordings found',
+    'unmatched': 'No matching recording found', 'ambiguous': 'Several different recordings match',
+    'unavailable': 'Matching recording is unavailable', 'lookup_failed': 'Search unfinished',
+    'unresolved_tracks': 'Playlist imported with missing tracks',
+    'transfer_failed': 'Playlist transfer unfinished', 'no_confident_match': 'No matching album found',
+    'lookup_or_save_failed': 'Album import unfinished',
+}
+
+
+def result_rows(report):
+    details = report.get('details') or {}
+    rows = []
+    for item in details.get('playlists', ()):
+        if not item.get('tracks_unmatched') and item.get('status') != 'failed':
+            continue
+        rows.append({'kind': 'Playlist', 'name': item['name'], 'artist': '',
+                     'result': REASONS.get(item.get('reason'), 'Import unfinished'),
+                     'missing': item.get('tracks_unmatched', 0)})
+    for item in details.get('albums', ()):
+        if item.get('status') != 'unmatched':
+            continue
+        rows.append({'kind': 'Album', 'name': item['title'], 'artist': item['artist'],
+                     'result': REASONS.get(item.get('reason'), 'Import unfinished'),
+                     'missing': 1})
+    return rows
+
+
+def failure_rows(report):
+    details = report.get('details') or {}
+    return [dict(kind='Track', **item) for item in details.get('unmatched_tracks', ())] + [
+        dict(kind='Album', **item) for item in details.get('albums', ()) if item.get('status') == 'unmatched']
+
+
+def failure_spreadsheet(report):
+    stream = io.StringIO(newline='')
+    writer = csv.writer(stream)
+    writer.writerow(('Type', 'Title', 'Artist', 'Album', 'Playlist', 'Spotify URL', 'Reason'))
+    def cell(value):
+        value = str(value or '')
+        return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) or value.startswith(('\t', '\r')) else value
+    for item in failure_rows(report):
+        writer.writerow([cell(value) for value in (item['kind'], item.get('title'), item.get('artist'),
+            item.get('album'), item.get('playlist'), item.get('spotify_url'),
+            REASONS.get(item.get('reason'), 'Import unfinished'))])
+    return ('\ufeff' + stream.getvalue()).encode('utf-8')

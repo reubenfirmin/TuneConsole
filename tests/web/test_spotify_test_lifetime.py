@@ -7,9 +7,10 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from tests.web.test_spotify_data_route import (
-    _managed_clients, _prepare_library, _select_library, _wait_for_library_job,
+    _managed_clients, _select_library, _wait_for_library_job,
     spotify_clients,
 )
+from yt_playlist.composition.spotify_transfer_composition import commands
 from yt_playlist.web.app import create_app
 from yt_playlist.web.spotify_import import save_job
 
@@ -38,13 +39,13 @@ def _blocked_job(store, open_client, phase):
             entered.set()
             assert release.wait(10), "The test did not release the Spotify provider"
 
-        def search(self, query, filter="songs"):
-            if phase == 'preview':
+        def search(self, query, filter="songs", **options):
+            if phase == 'matching':
                 self.block()
-            return super().search(query, filter)
+            return super().search(query, filter, **options)
 
         def create_playlist(self, title, description):
-            if phase == 'confirm':
+            if phase == 'writing':
                 self.block()
             return super().create_playlist(title, description)
 
@@ -53,20 +54,14 @@ def _blocked_job(store, open_client, phase):
                             catalog={'yt': _track('yt', 'Song', 'Artist')})
     web = open_client(create_app(store, lambda: {identity: remote}, now_fn=lambda: 1000,
                                  background_work=False), base_url='http://127.0.0.1:8123')
-    if phase == 'preview':
-        token, _ = _select_library(web)
-        response = web.post('/import/spotify-library/prepare', data={
-            'selection_token': token, 'identity_id': identity, 'playlist_index': '0'})
-        assert response.status_code == 200
-    else:
-        token = _prepare_library(web, store, identity, albums=False)
-        response = web.post('/import/spotify-library/confirm', data={'preview_token': token},
-                            follow_redirects=False)
-        assert response.status_code == 303
+    token, _ = _select_library(web)
+    response = web.post('/import/spotify-library/start', data={
+        'selection_token': token, 'identity_id': identity, 'playlist_index': '0'})
+    assert response.status_code == 200
     return web, remote, entered, release
 
 
-@pytest.mark.parametrize('phase', ['preview', 'confirm'])
+@pytest.mark.parametrize('phase', ['matching', 'writing'])
 def test_job_wait_is_bounded_and_reads_only_after_slow_worker_finishes(store, spotify_clients, monkeypatch, phase):
     from tests.web import test_spotify_data_route as support
 
@@ -82,7 +77,7 @@ def test_job_wait_is_bounded_and_reads_only_after_slow_worker_finishes(store, sp
     try:
         assert entered.wait(3)
         monkeypatch.setattr(store.settings, 'get_setting', observe_read)
-        worker_name = 'spotify-library-preview' if phase == 'preview' else 'spotify-library-import'
+        worker_name = 'spotify_transfer'
         with pytest.raises(AssertionError, match=worker_name):
             _wait_for_library_job(web, timeout=.03)
         assert reads == []
@@ -105,20 +100,20 @@ def test_job_wait_is_bounded_and_reads_only_after_slow_worker_finishes(store, sp
         with monkeypatch.context() as waiting:
             waiting.setattr(web.app.state.ctx.work, 'wait', finish)
             job = _wait_for_library_job(web)
-        assert job['status'] == ('preview' if phase == 'preview' else 'done')
+        assert job['status'] == 'done'
         assert reads == [()]
         assert waits == [30.] and clock[0] == 2.1
-        if phase == 'confirm':
+        if phase == 'writing':
             assert job['report']['playlists_imported'] == 1
             assert len(remote.created) == 1
     finally:
         release.set()
-        if remote.worker is not None:
-            remote.worker.join(3)
-    assert not remote.worker.is_alive()
+    assert web.app.state.ctx.work.wait(3)
+    assert not web.app.state.ctx.work.active
+    assert not commands(web.app.state.ctx).reports.running
 
 
-@pytest.mark.parametrize('phase', ['preview', 'confirm'])
+@pytest.mark.parametrize('phase', ['matching', 'writing'])
 def test_failed_body_drains_spotify_work_and_closes_http_before_store(store, phase):
     stop_observer, shutdown_seen = threading.Event(), threading.Event()
     observer = None
@@ -154,8 +149,8 @@ def test_failed_body_drains_spotify_work_and_closes_http_before_store(store, pha
     assert not web.app.state.ctx.spotify_import_lock.locked()
     # The real preview/import finished its final SQLite write during unwinding.
     job = json.loads(store.settings.get_setting('spotify_library_import_job'))
-    assert job['status'] == ('preview' if phase == 'preview' else 'done')
-    if phase == 'confirm':
+    assert job['status'] == 'done'
+    if phase == 'writing':
         assert job['report']['playlists_imported'] == 1
         assert len(store.playlists.get_playlists()) == 1
 
@@ -164,6 +159,9 @@ def test_failed_body_drains_spotify_work_and_closes_http_before_store(store, pha
 def test_idle_work_tracker_does_not_hide_an_unfinished_or_missing_job(store, spotify_clients, status):
     identity = store.accounts.upsert_account('Main', None, True)
     web = spotify_clients(create_app(store, lambda: {}, background_work=False))
+    # Let lifespan's startup Spotify import recovery finish before seeding the
+    # synthetic unfinished job row this test asserts on.
+    web.app.state.ctx.work.coordinator.submit(lambda: None, name='drain startup recovery').result(3)
     if status is not None:
         save_job(store, {'status': status, 'account_id': identity, 'started_at': 1000})
     with pytest.raises(AssertionError, match='without a finished job'):
@@ -172,6 +170,8 @@ def test_idle_work_tracker_does_not_hide_an_unfinished_or_missing_job(store, spo
 
 def test_settled_job_read_obeys_remaining_lock_deadline(store, spotify_clients):
     web = spotify_clients(create_app(store, lambda: {}, background_work=False))
+    web.app.state.ctx.work.start_worker(lambda: None).result(3)
+    assert web.app.state.ctx.work.wait(3)
     entered, release = threading.Event(), threading.Event()
 
     def hold_store():

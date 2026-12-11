@@ -5,6 +5,8 @@ Candidate ranking and historical basket construction consume these rules explici
 """
 from yt_playlist.repos.base import GENERATED_GROUP, Repo, synchronized, lookup_read
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
+from yt_playlist.repos.catalog_query import playable_tracks_sql
+from yt_playlist.core.sql import in_placeholders
 
 
 def exclude_ids(column, ids, *, connective="AND") -> str:
@@ -21,30 +23,42 @@ def duration_clause(column, maximum_seconds):
 
 class RecEligibilityRepo(Repo):
     @lookup_read
+    def offered_recordings(self, keys):
+        """Recheck a recording offer using any currently playable exact source."""
+        keys = tuple(dict.fromkeys(key for key in keys if key))
+        if not keys:
+            return {}
+        marks = in_placeholders(keys)
+        sources = playable_tracks_sql(f'SELECT * FROM catalog_tracks WHERE identity_key IN ({marks})',
+                                      prefer_playback=True)
+        return {row['key']: dict(row) for row in self.conn.execute(f'''
+            SELECT t.identity_key AS key,t.recording_id,t.video_id,t.title,t.artist,t.album,t.thumbnail,
+                   CASE WHEN s.source_type='local' THEN s.available ELSE t.available END AS available,
+                   t.duration_s AS duration,t.genre,t.mb_year AS year
+            FROM ({sources}) t JOIN track_sources s ON s.id=t.id
+        ''', keys)}
+
+    @lookup_read
     def offered_tracks(self, videos) -> dict:
-        """Current identity and playability of the exact uploads in a saved offer."""
+        """Current identity and playability of the exact YouTube sources in a saved offer."""
         videos = list(dict.fromkeys(video for video in videos if video))
-        result = {}
-        for offset in range(0, len(videos), 500):
-            batch = videos[offset:offset + 500]
-            qs = ','.join('?' * len(batch))
-            result.update({row['video_id']: dict(row) for row in self.conn.execute(
-                'SELECT identity_key AS key,video_id,title,artist,album,thumbnail,available,'
-                f'duration_s AS duration,genre,mb_year AS year FROM catalog_tracks WHERE video_id IN ({qs})', batch)})
-        return result
+        if not videos:
+            return {}
+        qs = in_placeholders(videos)
+        return {row['video_id']: dict(row) for row in self.conn.execute(
+            'SELECT identity_key AS key,recording_id,video_id,title,artist,album,thumbnail,available,'
+            f'duration_s AS duration,genre,mb_year AS year FROM catalog_tracks WHERE video_id IN ({qs})', videos)}
 
     @lookup_read
     def offer_metadata(self, videos) -> dict:
-        """Current genre and edit evidence for bounded offered uploads."""
+        """Current genre and edit evidence for bounded offered YouTube sources."""
         videos = list(dict.fromkeys(videos))
-        result = {}
-        for offset in range(0, len(videos), 500):
-            batch = videos[offset:offset + 500]
-            qs = ','.join('?' * len(batch))
-            result.update({row['video_id']: dict(row) for row in self.conn.execute(
-                'SELECT video_id,genre,duration_s AS duration,orig_title,artist_browse_id '
-                f'FROM catalog_tracks WHERE video_id IN ({qs})', batch)})
-        return result
+        if not videos:
+            return {}
+        qs = in_placeholders(videos)
+        return {row['video_id']: dict(row) for row in self.conn.execute(
+            'SELECT video_id,genre,duration_s AS duration,orig_title,artist_browse_id '
+            f'FROM catalog_tracks WHERE video_id IN ({qs})', videos)}
 
     @lookup_read
     def suppressed_candidate_keys(self, keys, now, *, surface, scope, track_kinds,
@@ -53,8 +67,8 @@ class RecEligibilityRepo(Repo):
         keys = list(dict.fromkeys(keys))
         if not keys:
             return set()
-        qs = ",".join("?" * len(keys))
-        kinds = ','.join('?' for _ in track_kinds)
+        qs = in_placeholders(keys)
+        kinds = in_placeholders(track_kinds)
         blocked = {r[0] for r in self.conn.execute(
             f"SELECT item_key FROM rec_feedback WHERE item_key IN ({qs}) "
             f'AND ((surface=? AND scope=? AND kind IN ({kinds})) '
@@ -90,7 +104,7 @@ class RecEligibilityRepo(Repo):
         excl = self.excluded_playlist_ids(group)
         if not excl:
             return set()
-        qs = ",".join("?" * len(excl))
+        qs = in_placeholders(excl)
         rows = self.conn.execute(
             "SELECT t.identity_key k FROM playlist_tracks pt JOIN catalog_tracks t ON t.id=pt.track_id "
             "GROUP BY t.identity_key "

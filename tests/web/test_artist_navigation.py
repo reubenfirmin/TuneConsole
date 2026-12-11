@@ -105,12 +105,36 @@ def test_provisional_and_unknown_provider_artists_never_acquire_a_name_match(sto
     assert store.artists.navigation(name='Same') == []
 
 
+def test_album_indexes_batch_exact_credits_without_per_album_queries(store, monkeypatch):
+    account, _, (matador, other) = seed_artists(store)
+    # Both albums have the same display artist. The bulk read must still use
+    # each album's credited identity, and include unknown IDs as empty results.
+    credits = store.artists.album_navigation_credits(['B_matador', 'B_other', 'missing', 'B_matador', None])
+    assert credits['missing'] == []
+    assert [row['artist_id'] for row in credits['B_matador']] == [matador]
+    assert [row['artist_id'] for row in credits['B_other']] == [other]
+
+    def no_individual_lookup(*args, **kwargs):
+        raise AssertionError('An album index must use its batched artist credits')
+
+    monkeypatch.setattr(store.artists, 'album_credits', no_individual_lookup)
+    client = TestClient(create_app(store, lambda: {account: FakeClient()}, background_work=False),
+                        base_url='http://127.0.0.1')
+    for path in ('/albums', '/albums?view=saved'):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert set(artist_hrefs(response)) == {f'/artist?artist_id={matador}', f'/artist?artist_id={other}'}
+
+
 def test_collaboration_and_live_provider_credits_keep_each_artist_identity(store):
     account, playlist, (matador, other) = seed_artists(store)
     collab = store.tracks.upsert_track('collab', 'Collaboration', 'Matador & Guest', '', 180,
         credits=[{'name': 'Matador', 'id': 'UC_matador'}, {'name': 'Guest', 'id': 'UC_guest'}])
     store.playlists.set_playlist_tracks(playlist, [collab])
     guest = store.artists.track_credits(collab)[1]['artist_id']
+    with store.artists.repository.transaction():
+        store.artists.repository.add_provider(matador, 'youtube', 'UC_matador_other')
+        store.artists.repository.add_provider(guest, 'youtube', 'UC_guest_other')
     client = TestClient(create_app(store, lambda: {}, background_work=False), base_url='http://127.0.0.1')
     assert artist_hrefs(client.get(f'/playlist/{playlist}')) == [
         f'/artist?artist_id={matador}', f'/artist?artist_id={guest}']

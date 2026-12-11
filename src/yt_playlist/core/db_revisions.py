@@ -1,21 +1,26 @@
 """Connection-local revisions for optimistic publication of disposable read snapshots.
 
-TEMP triggers follow real writes, including cascades and rollbacks. Nothing is added to the
-persisted schema: these counters only need to live as long as this connection's readers. Other
-connections are detected separately through SQLite's data_version.
+TEMP triggers follow real writes, including cascades and rollbacks. The counters
+live in a memory database attached to this connection. Other connections are
+detected separately through SQLite's data_version.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import sqlite3
 
+from yt_playlist.core.sqlite_workspaces import image
+from yt_playlist.core.connection import ConnectionRepo
+from yt_playlist.core.sqlite_lifecycle import begin_read, schema_version
+from yt_playlist.core.sql import chunked
+
+
+_REVISION_DB = 'tuneconsole_revisions'
 
 # These built-in table-valued functions derive rows from their SQL arguments.
 # Actual tables with these names still have ordinary revision guards.
 DERIVED_TABLES = frozenset({'json_each', 'json_tree'})
 
 
-_KEY_COLUMNS = {"settings": "key", "rec_proposals": "surface", "player_events": "kind",
-                "rec_proposal_cache_heads": "surface", "rec_proposal_cache_builds": "cache_id",
-                "rec_proposal_cache_chunks": "cache_id",
+_KEY_COLUMNS = {"settings": "key", "player_events": "kind",
                 "recordings": "identity_key", "youtube_items": "video_id",
                 "catalog_entries": "recording_id", "track_sources": ("recording_id", "video_id", "id"),
                 "unresolved_items": "entry_id",
@@ -26,16 +31,14 @@ _KEY_COLUMNS = {"settings": "key", "rec_proposals": "surface", "player_events": 
                 "metadata_choice_heads": "entry_id",
                 "metadata_runtime_choices": "entry_id", "metadata_runtime_recording_sources": "recording_id",
                 "metadata_runtime_entry_sources": "entry_id", "metadata_runtime_recording_genres": "recording_id",
-                "metadata_observations": "entry_id",
                 "metadata_file_writes": ("id", "owner_key"),
-                "native_metadata_observations": "id", "metadata_deliveries": "id",
                 "published_metadata_head": "id", "published_metadata_destination_head": "id",
                 "published_metadata_destination_native": "source_key",
                 "published_metadata_destination_deliveries": "id",
                 "rec_musical_profiles": "identity_key", "entry_artists": "entry_id", "track_artists": "entry_id",
                 "recording_vibes": "recording_id", "sample_attributes": "recording_id",
+                "enrichment_provider_state": "recording_id",
                 "measurements": "recording_id",
-                "vibe_versions": "id",
                 "vibe_definitions": "vibe",
                 "choice_learning_heads": "surface", "choice_learning_publications": "id",
                 "choice_learning_parameters": "publication_id", "choice_learning_exclusions": "publication_id",
@@ -44,10 +47,8 @@ _KEY_COLUMNS = {"settings": "key", "rec_proposals": "surface", "player_events": 
                 "choice_interest_features": "publication_id", "choice_interest_tracks": "publication_id",
                 "choice_album_interests": "publication_id", "choice_album_track_days": "publication_id",
                 "choice_interest_mix_descriptors": "publication_id",
-                "group_generations": "id", "group_publications": "generation_id",
-                "generation_groups": "generation_id", "taste_groups": "id", "group_versions": "id",
-                "group_version_aliases": "external_version", "group_members": "group_version_id",
-                "recommendation_policies": "version", "recommendation_policy_bodies": "version"}
+                "taste_groups": "id", "group_members": "recording_id",
+                "recording_neighbor_edges": ("recording_a_id", "recording_b_id")}
 # Keep the applied durable preview trigger definitions on their original keys.
 _SNAPSHOT_KEY_COLUMNS = {**_KEY_COLUMNS, 'playlists': 'playlist_scope_id',
                          'prepared_recording_inputs': 'recording_id',
@@ -58,29 +59,29 @@ _SNAPSHOT_KEY_COLUMNS = {**_KEY_COLUMNS, 'playlists': 'playlist_scope_id',
                                                     'chunk_generation_id'),
                          'playlist_scopes': 'provider_playlist_id',
                          'playlist_items': 'playlist_id',
-                         'choice_learning_publications': 'surface',
-                         'group_versions': ('id', 'generation_id', 'external_version')}
+                         'choice_learning_publications': 'surface'}
 # Chunk generations and file addresses can have the same numeric ID.
 _SNAPSHOT_KEY_NAMESPACES = {('collection_file_writes', 'chunk_generation_id'): 'chunk-generation:'}
 # Keyed musical-link readers consume membership and verified classifier values. The
 # delivery token fences incoming alternatives; changing it alone must not
 # discard a model calculation. Unannotated reads still guard the complete row.
-_KEY_COLUMN_EXCLUSIONS = {"rec_musical_links": {"delivery_id"}, "group_versions": {"evidence_holds"},
-                          "rec_musical_sources": {"accepted_run", "accepted_at", "accepted_hash"},
-                          "group_generations": {"is_active", "build_owner", "build_expires_at", "build_ready",
-                                                "build_output_digest", "build_parent_id", "worker_checkpoint_at",
-                                                "worker_input_serial", "evidence_holds"}}
+_KEY_COLUMN_EXCLUSIONS = {"rec_musical_links": {"delivery_id"},
+                          "rec_musical_sources": {"accepted_run", "accepted_at", "accepted_hash"}}
 # A declared catalog read consumes recording fields except enrichment clocks
 # and the separately read AcousticBrainz estimates. Default reads guard the row.
 # Excluding only these fields also guards newly added catalog columns.
 _COLUMN_GROUP_EXCLUSIONS = {
-    "recordings": {"catalog": {"first_enriched_at", "last_enriched_at", "musical_profile_prepared_at",
+    "recordings": {"catalog": {"enrichment_run_history",
+                                "musical_profile_prepared_at",
                                 "acousticbrainz_estimates", "content_pending_position", "content_pending_revision"}},
     "rec_musical_profiles": {"definition": {"prepared_at"}},
 }
 _COLUMN_GROUP_INCLUSIONS = {
-    "group_generations": {"selection": {"is_active"}},
-    "recordings": {"identity": {"id", "identity_key", "redirect_recording_id"}},
+    "recordings": {
+        "identity": {"id", "identity_key", "redirect_recording_id"},
+        "enrichment_history": {"id", "has_saved_source", "has_eligible_listen", "in_collection_album",
+                               "discovery_entry_id", "redirect_recording_id", "enrichment_run_history"},
+    },
     "taste_axes": {
         "weights": {"id", "kind", "genre_key", "family_key", "value", "weight", "weight_updated_at"},
         "mix_controls": {"id", "kind", "genre_key", "family_key", "value", "home_hidden", "lean",
@@ -118,7 +119,23 @@ def _literal(value):
     return "'" + value.replace("'", "''") + "'"
 
 
-class Revisions:
+class Revisions(ConnectionRepo):
+    @staticmethod
+    def attach_workspace(conn):
+        with closing(conn.execute('PRAGMA database_list')) as cursor:
+            attached = any(name == _REVISION_DB for _, name, _ in cursor.fetchall())
+        if not attached:
+            conn.execute(f"ATTACH DATABASE ':memory:' AS {_REVISION_DB}")
+        else:
+            with closing(conn.execute(
+                f"SELECT 1 FROM {_REVISION_DB}.sqlite_schema "
+                "WHERE type='table' AND name='snapshot_revisions'"
+            )) as cursor:
+                if cursor.fetchall():
+                    return
+        # A cancelled ATTACH or failed image load can leave an empty attachment.
+        conn.deserialize(image('snapshot_revisions'), name=_REVISION_DB)
+
     @staticmethod
     def unbind(conn):
         """Retire this connection's counters when its schema is replaced."""
@@ -127,17 +144,23 @@ class Revisions:
             # Preparing DDL can refresh main's schema and automatically remove
             # TEMP triggers whose tables an external migration just retired.
             conn.execute(f'DROP TRIGGER IF EXISTS temp.{_identifier(name)}')
-        conn.execute('DROP TABLE IF EXISTS temp.snapshot_revisions')
+        if any(name == _REVISION_DB for _, name, _ in conn.execute('PRAGMA database_list')):
+            conn.execute(f'DETACH DATABASE {_REVISION_DB}')
 
     def __init__(self, conn):
-        self.conn = conn
+        super().__init__(conn)
+        # Attach and deserialize outside any transaction so SQLite 3.54+ does
+        # not reject sqlite3_deserialize() with SQLITE_BUSY on a read-locked
+        # _REVISION_DB schema.
+        owned = not conn.in_transaction
+        if owned:
+            self.attach_workspace(conn)
         # Batch TEMP DDL, releasing only the transaction this constructor owns.
         # Admission can retry a cancelled bind without leaking a transaction.
-        owned = not conn.in_transaction
         try:
             # SQLite may open BEGIN's transaction before execute is interrupted.
             if owned:
-                conn.execute('BEGIN')
+                begin_read(conn)
             self._bind()
             if owned:
                 conn.commit()
@@ -148,13 +171,11 @@ class Revisions:
 
     def _bind(self):
         conn = self.conn
-        self.schema_version = conn.execute('PRAGMA main.schema_version').fetchone()[0]
+        self.schema_version = schema_version(conn)
         self.tables = set()
         self.views = {r[0] for r in conn.execute(
             "SELECT name FROM main.sqlite_schema WHERE type='view'").fetchall()}
-        conn.execute("CREATE TEMP TABLE IF NOT EXISTS snapshot_revisions ("
-                     "table_name TEXT NOT NULL, record_key TEXT NOT NULL, revision INTEGER NOT NULL,"
-                     "PRIMARY KEY(table_name,record_key)) WITHOUT ROWID")
+        self.attach_workspace(conn)
         for row in conn.execute("SELECT name FROM main.sqlite_schema WHERE type='table' "
                                 "AND name NOT LIKE 'sqlite_%'").fetchall():
             name = row[0]
@@ -174,6 +195,9 @@ class Revisions:
                 if name in _SNAPSHOT_KEY_COLUMNS:
                     columns_for_keys = (_KEY_COLUMNS[name] if name == 'prepared_recording_inputs'
                                         else _SNAPSHOT_KEY_COLUMNS[name])
+                    if name == 'group_members' and 'group_version_id' not in columns:
+                        # Live grooming updates one recording's current placement.
+                        columns_for_keys = 'recording_id'
                     if isinstance(columns_for_keys, str):
                         columns_for_keys = (columns_for_keys,)
                     sides = ("OLD", "NEW") if operation == "UPDATE" else ("OLD",) if operation == "DELETE" else ("NEW",)
@@ -206,8 +230,6 @@ class Revisions:
                         f"OLD.{_identifier(c)} IS NOT NEW.{_identifier(c)}"
                         for c in group_columns)
                     condition = f" WHEN {group_changed}" if operation == "UPDATE" else ""
-                    if name == 'group_generations' and group == 'selection' and operation != 'UPDATE':
-                        condition = ' WHEN ' + ('NEW' if operation == 'INSERT' else 'OLD') + '.is_active=1'
                     if name == 'prepared_recording_inputs':
                         if operation == 'UPDATE':
                             condition = f' WHEN ({group_changed}) AND (OLD.recording_id IS NOT NULL OR NEW.recording_id IS NOT NULL)'
@@ -230,20 +252,20 @@ class Revisions:
         is above every earlier snapshot's serial and at most the final counter.
         Rollback restores the dependency stamps; counter gaps are harmless.
         """
-        if dependencies is None:
-            rows = self.conn.execute(
-                "SELECT table_name,record_key,revision FROM temp.snapshot_revisions")
-            return {(r[0], r[1]): r[2] for r in rows}
-        else:
+        with self._lock:
+            if dependencies is None:
+                rows = self.conn.execute(
+                    f"SELECT table_name,record_key,revision FROM {_REVISION_DB}.snapshot_revisions")
+                return {(r[0], r[1]): r[2] for r in rows}
+
             dependencies = sorted(set(dependencies))
             result = {}
-            for start in range(0, len(dependencies), 400):
-                batch = dependencies[start:start + 400]
+            for batch in chunked(dependencies):
                 values = ','.join('(?,?)' for _ in batch)
                 rows = self.conn.execute(
                     f"WITH requested(table_name,record_key) AS (VALUES {values}) "
                     "SELECT r.table_name,r.record_key,r.revision FROM requested q "
-                    "JOIN temp.snapshot_revisions r "
+                    f"JOIN {_REVISION_DB}.snapshot_revisions r "
                     "ON r.table_name=q.table_name AND r.record_key=q.record_key",
                     tuple(value for dependency in batch for value in dependency))
                 result.update(((r[0], r[1]), r[2]) for r in rows)

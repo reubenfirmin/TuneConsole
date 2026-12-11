@@ -56,9 +56,14 @@ def test_busy_or_paused_replay_defers_without_projecting_or_writing(feedback, pa
         feedback.repository.try_access.return_value.__enter__.return_value = False
     prepare, project = Mock(), Mock()
     assert feedback.apply_observation({'capture_id': 'capture'}, prepare, project) is None
-    prepare.assert_not_called()
+    if paused:
+        prepare.assert_not_called()
+        feedback.repository.receipt_result.assert_not_called()
+    else:
+        # Independent worker preparation need not reserve the writer. Its
+        # publication must still defer when the write connection is occupied.
+        prepare.assert_called_once()
     project.assert_not_called()
-    feedback.repository.receipt_result.assert_not_called()
     feedback.repository.record_receipt.assert_not_called()
 
 
@@ -77,3 +82,30 @@ def test_replay_mutex_releases_after_failure(feedback):
             raise RuntimeError('interrupted')
     feedback.queue.replaying.acquire.assert_called_once_with(blocking=False)
     feedback.queue.replaying.release.assert_called_once()
+
+
+def test_playback_inbox_offer_index_tracks_capture_acknowledge_and_external_offers(tmp_path):
+    from yt_playlist.core.playback_inbox_file import InboxFile
+
+    journal = tmp_path / 'inbox.json'
+    inbox = PlaybackInbox(InboxFile(journal))
+    other = PlaybackInbox(InboxFile(journal))
+
+    assert inbox.record('choice_offer', {'record': {'id': 'offer-1', 'format': 'mixes'},
+                                         'context': {'slot': 1}}, 10.0, deduplicate=True)
+    assert inbox.get('offer-1') == {'id': 'offer-1', 'format': 'mixes'}
+    assert inbox.context('offer-1') == {'slot': 1}
+    assert inbox.get('missing') is None
+
+    # External capture written by another instance is discovered and indexed.
+    assert other.record('choice_offer', {'record': {'id': 'offer-2', 'format': 'albums'},
+                                         'context': {'slot': 2}}, 11.0, deduplicate=True)
+    assert inbox.get('offer-2') == {'id': 'offer-2', 'format': 'albums'}
+    assert inbox.context('offer-2') == {'slot': 2}
+
+    # Acknowledging removes the offer cleanly so cached lookups return None.
+    first_row = next(row for row in inbox.file.rows(kind='choice_offer')
+                     if row['body']['data']['record']['id'] == 'offer-1')
+    inbox.file.discard(first_row)
+    assert inbox.get('offer-1') is None
+    assert inbox.get('offer-2') == {'id': 'offer-2', 'format': 'albums'}

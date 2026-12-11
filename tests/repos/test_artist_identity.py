@@ -4,10 +4,10 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import artists
+from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.migrations.runner import validate_version
 from yt_playlist.core.migrations.registry import MIGRATIONS
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import model_refresh
 
 
@@ -81,9 +81,12 @@ def test_existing_provider_reconciles_state_and_old_handles_atomically(store,oth
     candidate = store.discovery.get_discovered_artists()[0]
     assert candidate['found_at']==20 and candidate['offered_count']==1
     assert store.artist_similarity.cached_similar(old,40)==[['Neighbor',.8]]
-    captures = store.conn.execute('SELECT capture_kind FROM artist_credit_observations ORDER BY id LIMIT -1 OFFSET ?',
+    captures = store.conn.execute('SELECT capture_kind,source,delivery_key FROM artist_credit_observations ORDER BY id LIMIT -1 OFFSET ?',
                                   (observations,)).fetchall()
-    assert sorted(row[0] for row in captures)==['identity_reconciliation','provider_delivery']
+    # refresh() is a direct source capture, without a provider-delivery envelope.
+    assert sorted(row[0] for row in captures)==['capture','identity_reconciliation']
+    captured = next(row for row in captures if row[0] == 'capture')
+    assert captured['source'] == 'youtube' and captured['delivery_key'] is None
     store.discovery.mark_scanned(old,50)
     assert store.discovery.repository.artist_scan_times([old,target])=={target:50}
 
@@ -119,7 +122,7 @@ def test_feature_reconciliation_failure_keeps_completed_writes_and_retries_track
     store.discovery.record_discovery_impressions('artist',[old],'view',30)
     store.artist_similarity.cache_similar(old,[['Neighbor',.8]],20)
     store.rec_model.replace_rec_artist_vectors([(artists.token(old),b'\x00\x00\x80\x3f')])
-    store.rec_proposals.publish_prepared_home(json.dumps({'artist':artists.token(old)}),20)
+    store.rec_proposals.publish_prepared_home(json.dumps({'artist':artists.token(old)}),20, surface='album_prepared')
     owner, name = ((store.discovery,'reconcile_artist') if feature=='discovery'
                    else (store.artist_state,'reconcile_artist'))
     original = getattr(owner,name)
@@ -155,7 +158,7 @@ def test_artist_reconciliation_excludes_retired_candidates_and_rebuilds_artist_s
     store.discovery.upsert_discovered_artist('Artist', 1, [], [], None, 99, artist_id=old)
     saved_home = {'discovery_artists': [{'artist_id': old, 'artist': 'Artist', 'genre': 'Techno'}],
                   'discovery_albums': [], 'discovery_tracks': []}
-    store.rec_proposals.publish_prepared_home(json.dumps(saved_home),100)
+    store.rec_proposals.publish_prepared_home(json.dumps(saved_home),100, surface='home_discovery')
     with store.conn:
         store.conn.execute("INSERT INTO rec_model_selection_runs(started_at,result_json,identity_version) VALUES (1,'{}',2)")
     if via=='track':
@@ -169,7 +172,7 @@ def test_artist_reconciliation_excludes_retired_candidates_and_rebuilds_artist_s
     # Completed output survives model repair. Its current serving reader must
     # exclude the retired artist rather than erasing every usable Home surface.
     from yt_playlist.rec import home_prepared
-    retained = store.rec_proposals.get_proposals('home_prepared')
+    retained = store.rec_proposals.get_proposals('home_discovery')
     assert retained == saved_home
     assert home_prepared.discovery(store, retained, 101)['discovery_artists'] == []
     assert store.rec_model.content_generation()==track_space
@@ -217,10 +220,10 @@ def test_redirects_reject_unverified_targets_verified_sources_and_chains(store):
     target = store.artists.ensure_artist('Verified',provider='youtube',provider_id='verified')
     set_redirect = 'UPDATE artists SET redirect_artist_id=?,redirect_source=?,redirect_created_at=1 WHERE id=?'
     for source,destination in [(old,other),(target,old)]:
-        with pytest.raises(sqlite3.IntegrityError,match='provisional source and canonical target'):
+        with pytest.raises(sqlite3.IntegrityError,match='identity evidence and canonical target'):
             store.conn.execute(set_redirect,(destination,'test',source))
     store.conn.execute(set_redirect,(target,'test',old))
-    with pytest.raises(sqlite3.IntegrityError,match='provisional source and canonical target'):
+    with pytest.raises(sqlite3.IntegrityError,match='identity evidence and canonical target'):
         store.conn.execute(set_redirect,(old,'test',other))
     store.conn.commit()
 
@@ -263,7 +266,7 @@ def test_weaker_structured_refresh_retains_known_identity(store):
     mute(store,aid)
     store.tracks.upsert_track('v','Song','Artist',None,200,credits=[{'name':'Artist'}])
     assert store.artists.track_credits(tid)[0]['artist_id']==aid
-    assert store.artists.track_credits(tid)[0]['browse_id']=='verified'
+    assert store.artists.track_credits(tid)[0]['browse_ids']==['verified']
     assert store.tracks.identity_key_for_video('v') in store.rec_model.suppressed_keys('for_you',30)
 
 
@@ -282,7 +285,7 @@ def test_single_existing_credit_accepts_later_browse_id_without_credit_list(stor
     mute(store,aid)
     store.tracks.upsert_track('v','Song','Artist',None,200,artist_browse_id='verified')
     assert store.artists.track_credits(tid)[0]['artist_id']==aid
-    assert store.artists.track_credits(tid)[0]['browse_id']=='verified'
+    assert store.artists.track_credits(tid)[0]['browse_ids']==['verified']
 
 
 @pytest.mark.parametrize('via',['release_credits','release_track'])
@@ -336,7 +339,7 @@ def test_identifying_shared_unresolved_release_credit_does_not_identify_other_re
     assert store.artists.resolve(old)==old
     assert store.conn.execute('SELECT artist_id FROM rec_feedback').fetchone()[0]==old
     assert store.conn.execute('SELECT discography_scanned_at FROM artists WHERE id=?',(old,)).fetchone()[0]==10
-    # A later exact upload can also be identified without promoting this ambiguous state.
+    # A later exact video can also be identified without promoting this ambiguous state.
     unknown = store.tracks.upsert_track('unknown','Unknown','Artist',None,200)
     assert store.artists.track_credits(unknown)[0]['artist_id']==old
     store.tracks.upsert_track('unknown','Unknown','Artist',None,200,
@@ -345,7 +348,7 @@ def test_identifying_shared_unresolved_release_credit_does_not_identify_other_re
     assert store.artists.resolve(old)==old
 
 
-def test_retired_provisional_name_does_not_adopt_a_new_unidentified_upload(store):
+def test_retired_provisional_name_does_not_adopt_a_new_unidentified_video(store):
     old_entry = store.tracks.upsert_track('old','Old','Artist',None,200)
     old = store.artists.track_credits(old_entry)[0]['artist_id']
     known = refresh(store,'known')

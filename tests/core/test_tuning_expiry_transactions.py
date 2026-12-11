@@ -6,7 +6,8 @@ import pytest
 
 from tests.conftest import FakeClient
 from tests.core.test_predecessor_writes import installed
-from yt_playlist.rec import mix_tuning, onboarding, surfaces, taste_analysis, taste_viz
+from yt_playlist.composition import taste_reading_composition
+from yt_playlist.rec import mix_tuning, onboarding, surfaces, taste_analysis
 
 
 @pytest.mark.parametrize('installed', [107], indirect=True)
@@ -23,7 +24,7 @@ def test_expired_tuning_keeps_caller_draft_and_expiry_in_its_transaction(install
     now = 100 + mix_tuning.TTL_S + 1
     calculate = {
         'fingerprint': lambda: taste_analysis.taste_fingerprint(store, now),
-        'transparency': lambda: taste_viz.model_transparency(store, now),
+        'transparency': lambda: taste_reading_composition.read(store, 'model_transparency', now),
         'cold': lambda: surfaces.cold_candidates(store, now),
         'radio': lambda: onboarding.radio_sample(store, FakeClient(), now),
     }[calculation]
@@ -32,6 +33,10 @@ def test_expired_tuning_keeps_caller_draft_and_expiry_in_its_transaction(install
         try:
             store.conn.execute("UPDATE genre_catalog SET name='Caller draft' WHERE key='expiry-genre'")
             calculate()
+            assert store.conn.in_transaction
+            # Read calculations stay pure and leave persisted expiry to mix_tuning.expire().
+            assert store.rec_model.get_leans() == before
+            assert mix_tuning.expire(store, now) is True
             assert store.conn.in_transaction
             assert not store.rec_model.get_leans()
             assert store.settings.get_setting(mix_tuning.UPDATED_AT_SETTING) is None

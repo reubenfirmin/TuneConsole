@@ -1,6 +1,6 @@
 """catchall_playlist_ids excludes playlists too large to be a coherent listening context (size-based).
 (A #38 genre-coherence variant was tried and reverted: temporal_recall showed no gain.)"""
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def _trk(store, vid, title, artist):

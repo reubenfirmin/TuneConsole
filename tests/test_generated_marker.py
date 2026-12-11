@@ -9,20 +9,16 @@ account is the one thing every install shares, so the marker lives there and syn
 import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.library import playlist_generated, sync, playlist_metadata
+from yt_playlist.library import playlist_metadata
+from yt_playlist.library import generated_acquisition as playlist_generated
+from tests import sync_support as sync
 from yt_playlist.repos.base import GENERATED_GROUP
 from tests.conftest import FakeClient, _track
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Playlist marker checks do not construct an HTTP application."""
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 class _DescClient(FakeClient):
@@ -111,6 +107,7 @@ def test_creating_a_generated_playlist_writes_the_marker(store):
         [{"video_id": "v1", "title": "A", "artist": "X", "album": "", "thumbnail": None,
           "duration": 200}], client, 1000.0, iid)
 
-    assert client.created[0][2] == playlist_metadata.GENERATED_DESCRIPTION
+    assert playlist_metadata.GENERATED_DESCRIPTION in client.created[0][2]
+    assert 'TuneConsole mirror ' in client.created[0][2]
     assert playlist_metadata.is_generated_description(client.created[0][2])
     assert not playlist_metadata.is_generated_description(playlist_metadata.PROMOTED_DESCRIPTION)

@@ -4,7 +4,7 @@ import random
 import zlib
 from collections import Counter
 from copy import deepcopy
-from yt_playlist.core.version_policy import VersionPolicy
+from yt_playlist.util.version_policy import VersionPolicy
 
 from yt_playlist.rec import arc_energy, journeys, musical_character, rec_params, scoring, transient
 from yt_playlist.rec.ordering import _field
@@ -212,7 +212,11 @@ def roll_recipe(store, model, seed=None, now=None, avoid=None, dists=None, leans
     # consumes its random draw. Completed Vibe cards retain only journey and DJ.
     if leans is None and ordering_only and rec_params.get_param(store, "facet_mult_min") > 0:
         leans = {}
-    preferences = scoring.facet_preferences(store, now, recent=leans)
+    if leans == {}:
+        preferences = store.memoized_read(('recipe-facet-preferences', now),
+            lambda: scoring.facet_preferences(store, now, recent={}))
+    else:
+        preferences = scoring.facet_preferences(store, now, recent=leans)
 
     if dists is None:
         if ordering_only:
@@ -340,12 +344,14 @@ def theme_filter(store, items, facets, limit=None):
     item CARRIES before falling back to the library. It used to do neither - it reached for `.key`
     with getattr, which is empty on a dict, and looked every genre up in the library, which knows
     nothing about an out-of-corpus track. So Fresh rolled a theme and then ignored it, every time."""
-    fam_want, era_want = set(facets.get("genres", [])), set(facets.get("eras", []))
-    if not fam_want and not era_want:
-        return list(items)
-    keys = [k for k in (_field(i, "key") or "" for i in items) if k]
+    items = list(items)
+    if not facets.get('genres') and not facets.get('eras'):
+        return items
+    genre_keys = [key for item in items if not _field(item, 'genre') and (key := _field(item, 'key'))]
+    year_keys = [key for item in items if not _field(item, 'year') and (key := _field(item, 'key'))]
     dao = store.rec_query
-    genres, decades = dao.track_genres(keys), dao.track_decades(keys)
+    genres = dao.track_genres(genre_keys) if genre_keys else {}
+    decades = dao.track_decades(year_keys) if year_keys and facets.get('eras') else {}
     genre_axes = store.genres.feature_axes(
         (_field(i, 'genre') or '') or genres.get(_field(i, 'key') or '', '') for i in items)
     return filter_values(items, facets, genres, decades, genre_axes, limit)

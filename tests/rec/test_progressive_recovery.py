@@ -15,17 +15,14 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator,
     native_sql_calls, reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.rec import content_model, embedding_vectors, progressive, taste_modes
+from yt_playlist.rec import content_model, embedding_vectors, progressive
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core import activity, content_preparation_state, content_work, schema_inspection, sqlite_database as store_core
-from yt_playlist.core.store import Store
+from yt_playlist.core import activity, sqlite_database as store_core
+from yt_playlist.repos import content_preparation_state, schema_inspection
+from yt_playlist.repos import content_work
+from yt_playlist.composition.store import Store
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.repos.prepared_content import PreparedContentRepo
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Recovery checks do not construct the HTTP app or its sync daemon."""
 
 
 @pytest.fixture
@@ -36,7 +33,6 @@ def audit_library(tmp_path, _pristine_current_schema, monkeypatch, native_sql_ca
     bound_catalog(monkeypatch, entries=(('techno', 'Techno'), ('jazz', 'Jazz'), ('rock', 'Rock')))
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '0')
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBE_MODEL', '')
-    monkeypatch.setattr(progressive.vibe_joint_preparation, 'qualified', lambda: False)
     with _file_consumer_store(tmp_path, _pristine_current_schema) as store:
         with reuse_reporting_reader(store, monkeypatch):
             yield store
@@ -65,7 +61,6 @@ def completed_vibe_input(monkeypatch):
     monkeypatch.setattr(progressive.vibe_preparation, 'due', lambda *args: False)
     monkeypatch.setattr(progressive.vibe_preparation, 'step', lambda *args, **kwargs: False)
     monkeypatch.setattr(progressive.vibe_preparation, 'recording_steps', recording_steps)
-    monkeypatch.setattr(progressive.vibe_joint_preparation, 'qualified', lambda: False)
 
 
 def test_preallocated_encoding_preserves_exact_vectors_and_empty_rows():
@@ -86,29 +81,6 @@ def test_preallocated_encoding_preserves_exact_vectors_and_empty_rows():
     assert matrix.dtype == np.float32 and matrix.flags.c_contiguous
     empty = content_model.build_library_content(content_model.ContentInputs(['empty'], {'empty': (None, None)}, {}))
     assert empty.keys == [] and empty.matrix.shape == (0, 0)
-
-
-def test_matrix_reuse_preserves_exact_modes_without_decoding_again(store, monkeypatch):
-    catalog(store, 96)
-    inputs = embedding_vectors.content_inputs(store)
-    keys, matrix, model = content_model.build_library_content(inputs)
-    generation = {'model': json.dumps(model),
-                  'library': [(key, matrix[i].tobytes()) for i, key in enumerate(keys)]}
-    genres = {key: value[0] for key, value in inputs.content.items()}
-    expected = taste_modes.prepare_modes(store, 1000, k=3, min_members=8,
-                                          snapshot=generation, genres=genres)
-    assert expected is not None
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError('The already encoded matrix was decoded again')
-
-    monkeypatch.setattr(embedding_vectors, 'load_content_vectors', unexpected)
-    actual = taste_modes.prepare_modes(store, 1000, k=3, min_members=8,
-        snapshot=generation, genres=genres, vector_space=(keys, matrix, {}))
-    def serialized(prepared):
-        modes, retired = prepared
-        return [{**mode, 'centroid': mode['centroid'].tobytes()} for mode in modes], retired
-    assert serialized(actual) == serialized(expected)
 
 
 def _repair_after_losing_a_queue_prefix(store):
@@ -154,7 +126,6 @@ def test_periodic_audit_repairs_a_lost_queue_in_bounded_batches(
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBE_MODEL', '')
     monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
     monkeypatch.setattr(activity, 'time', SimpleNamespace(monotonic=lambda: 0.0))
-    monkeypatch.setattr(progressive.vibe_joint_preparation, 'qualified', lambda: False)
     record_property('work_budget_clock', 'controlled; production budget values unchanged')
     p = _repair_after_losing_a_queue_prefix(store)
     assert not store.conn.in_transaction
@@ -178,7 +149,7 @@ def test_periodic_audit_repairs_a_lost_queue_in_bounded_batches(
     assert store.prepared_content.pending(1)[0][0] == key
     assert store.rec_model.content_generation() == before
     drain(p, 3000)
-    assert p.fit(3060)
+    assert p.fit(2060 + progressive.AGED_EVIDENCE_SECONDS)
     assert store.rec_model.content_generation()['library'] == before['library']
 
 
@@ -278,7 +249,7 @@ def test_repair_captures_only_its_owner_counters_after_unrelated_key_churn(store
     ('recording_embedding_files', False),
 ])
 def test_repair_fences_each_read_owner_and_ignores_independent_owners(store, monkeypatch, owner, invalidates):
-    from yt_playlist.core import prepared_inputs
+    from yt_playlist.repos import prepared_inputs
 
     catalog(store, 6)
     subjects = list(store.conn.execute('SELECT id,identity_key FROM recordings ORDER BY id'))
@@ -396,11 +367,11 @@ def test_worker_polls_for_lost_input_work_without_a_catalog_write(store, monkeyp
         store.conn.execute('DELETE FROM prepared_recording_inputs WHERE recording_id='
                            '(SELECT id FROM recordings WHERE identity_key=?)', (key,))
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 2000,
-                                      logger=logging.getLogger(__name__)), debounce_s=0)
+                                      logger=logging.getLogger(__name__)))
     scheduled = []
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: scheduled.append(kwargs))
-    worker._poll_refresh()
-    assert {'full': False, 'prepare': True} in scheduled
+    worker._groom()
+    assert len(scheduled) == 1 and scheduled[0]['prepare']
     assert worker.preparation.repair(2000)
     assert store.prepared_content.pending(1)[0][0] == key
 
@@ -479,6 +450,7 @@ def test_audit_repairs_missing_inputs_for_previously_published_vectors(audit_lib
     if pool == 'discovered':
         store.discovery.upsert_discovered_track('guest|guest', 'guest', 'Guest', 'Guest', '', None,
                                                'Techno', None, None, 1000)
+        store.tracks.set_track_genre(store.tracks.track_ids_for_videos(['guest'])['guest'], 'Techno')
     p = progressive.Preparation(store)
     drain(p)
     assert p.fit(1000)
@@ -498,10 +470,11 @@ def test_audit_repairs_missing_inputs_for_previously_published_vectors(audit_lib
     assert not store.prepared_content.has_pending()
     # One repaired input is below the two-change threshold for this corpus.
     # With no new writes, the original basis reaches its aged-evidence deadline.
+    aged = 1000 + progressive.AGED_EVIDENCE_SECONDS
     assert not reopened.fit(1120)
-    assert not reopened.fit(1899)
+    assert not reopened.fit(aged - 1)
     assert store.rec_model.content_generation() == generation
-    assert reopened.due(1900) and reopened.fit(1900)
+    assert reopened.due(aged) and reopened.fit(aged)
     after = store.rec_model.content_generation()
     assert after['library'] == generation['library']
     assert after['discovered'] == generation['discovered']

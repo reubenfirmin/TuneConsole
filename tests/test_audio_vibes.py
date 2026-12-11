@@ -2,14 +2,16 @@
 import json
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.core import audio_annotations, features
-from yt_playlist.core.store import Store
+from yt_playlist.core import features
+from yt_playlist.repos import audio_annotations
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import audio_vibe_prediction, home_vibe
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as historical_prediction
 from yt_playlist.web.app import create_app
@@ -20,10 +22,9 @@ from tests.store_fixture_support import (
 from tests.home_fixture_support import home_page_bytecode, without_metadata_providers
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture
@@ -97,11 +98,8 @@ def attributes():
             'bark_loudness': 20.0}}
 
 
-def sample(*, run_id=None, point='thirty', relaxed=.1, aggressive=.9, **tags):
+def sample(*, run_id=None, point='thirty', **tags):
     scores = {f'tag{i}': 0.0 for i in range(50 - len(tags))} | tags
-    traits = {key: {'score': value, 'per_patch': [value] * 3} for key, value in {
-        'relaxed': relaxed, 'aggressive': aggressive, 'happy': .3, 'sad': .1,
-        'arousal': 6.0, 'valence': 5.5}.items()}
     target = {'thirty': 30.0, 'middle': 120.0, 'two_thirds': 160.0}[point]
     return {'id': str(uuid4()), 'run_id': run_id or str(uuid4()), 'point': point,
         'target_seconds': target, 'position_seconds': target + .1, 'source_position_seconds': target,
@@ -109,9 +107,21 @@ def sample(*, run_id=None, point='thirty', relaxed=.1, aggressive=.9, **tags):
         'artist': 'Observed artist', 'metadata_verified': False, 'analysis_location': 'youtube_tab',
         'audio_transferred_to_app': False, 'source_identity_verified': False,
         'recommendation_adoption': False, 'raw_audio_retained': False, 'analysed_seconds': 8.992,
-        'tags': scores, 'traits': traits, 'model': 'msd-musicnn-1', 'model_version': '1',
-        'mood_versions': {key: '1' for key in ('relaxed', 'aggressive', 'happy', 'sad', 'deam')},
-        'artifact_hashes': {'musicnn/model.json': 'a' * 64}, 'audio_attributes': attributes()}
+        'embedding': {'version': 'musicnn-embedding-1', 'layer': 'model/dense/BiasAdd',
+                      'graph_policy': 'restore-fused-preactivation-1', 'pooling': 'mean_full_patches',
+                      'patches': 3, 'values': [0.1] * 200},
+        'tags': scores, 'model': 'msd-musicnn-1', 'model_version': '1',
+        'artifact_hashes': {'musicnn/model.json': 'a' * 64, 'musicnn/group1-shard1of1.bin': 'b' * 64},
+        'audio_attributes': attributes()}
+
+
+def legacy_sample(*, run_id=None, point='thirty', relaxed=.1, aggressive=.9, **tags):
+    base = {key: value for key, value in sample(run_id=run_id, point=point, **tags).items() if key != 'embedding'}
+    traits = {key: {'score': value, 'per_patch': [value] * 3} for key, value in {
+        'relaxed': relaxed, 'aggressive': aggressive, 'happy': .3, 'sad': .1,
+        'arousal': 6.0, 'valence': 5.5}.items()}
+    return {**base, 'traits': traits,
+            'mood_versions': {key: '1' for key in ('relaxed', 'aggressive', 'happy', 'sad', 'deam')}}
 
 
 def test_local_switch_defaults_off_and_explicit_environment_wins(tmp_path, monkeypatch):
@@ -172,7 +182,7 @@ def test_flag_gates_rating_ui_and_feedback_but_not_collection(audio_flag_store, 
         for origin in EXTENSION_ORIGINS:
             assert client.post('/audio-vibes/samples', json=value, headers={'Origin': origin}).status_code == 200
             assert client.post('/audio-vibes/feedback', json={}, headers={'Origin': origin}).status_code == 403
-            assert client.post('/track/like', json={}, headers={'Origin': origin}).status_code == 403
+            assert client.post('/now-playing/rate', json={}, headers={'Origin': origin}).status_code == 403
         for origin in ('chrome-extension://unknown', 'https://evil.example'):
             assert client.post('/audio-vibes/samples', json=value, headers={'Origin': origin}).status_code == 403
         assert client.post('/audio-vibes/samples', json=value, headers={
@@ -183,7 +193,13 @@ def test_flag_gates_rating_ui_and_feedback_but_not_collection(audio_flag_store, 
 
 
 def test_samples_and_feedback_survive_reload_and_freeze_the_labeled_excerpts(store, monkeypatch):
+    from yt_playlist.controllers.musical_profiles import MusicalProfiles
+
+    def unexpected_publication(*args, **kwargs):
+        pytest.fail('Audio feedback prepared a recording profile in the request')
+
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
+    monkeypatch.setattr(MusicalProfiles, 'publish_recordings', unexpected_publication)
     store.settings.set_setting(home_vibe.SETTING, 'release')
     first = sample(electronic=.9, dance=.8)
     with TestClient(create_app(store, lambda: {}), base_url='http://127.0.0.1') as client:
@@ -201,7 +217,8 @@ def test_samples_and_feedback_survive_reload_and_freeze_the_labeled_excerpts(sto
             'Supports concentration without repeatedly grabbing my attention.')
         assert state['samples'][0]['source_identity_verified'] is False
         assert state['samples'][0]['metadata_verified'] is False
-        assert state['prediction'] is None
+        assert state['prediction']['sample_count'] == 1
+        assert state['prediction']['ranking'] == []
         assert state['samples'][0]['audio_attributes'] == attributes()
         assert len(client.post('/audio-vibes/samples', json=first).json()['samples']) == 1
         conflicting = {**first, 'id': str(uuid4())}
@@ -210,11 +227,11 @@ def test_samples_and_feedback_survive_reload_and_freeze_the_labeled_excerpts(sto
         label = {'run_id': first['run_id'], 'sample_ids': [first['id']], 'vibes': ['cruise', 'release'],
                  'taxonomy_version': audio_vibe_prediction.TAXONOMY_VERSION}
         assert client.post('/audio-vibes/feedback', json=label).status_code == 200
-        second = sample(run_id=first['run_id'], point='middle', relaxed=.95, aggressive=.05, acoustic=.8)
+        second = sample(run_id=first['run_id'], point='middle', acoustic=.8)
         updated = client.post('/audio-vibes/samples', json=second).json()
-        assert updated['prediction'] is None
+        assert updated['prediction']['sample_count'] == 2
         assert updated['feedback']['sample_ids'] == [first['id']]
-        assert updated['feedback']['prediction'] is None
+        assert updated['feedback']['prediction']['sample_count'] == 1
         # Clicking an active choice again must also persist removal of the last
         # label. An empty selection is not an automatic negative judgment.
         cleared = client.post('/audio-vibes/feedback', json={**label, 'vibes': []})
@@ -250,7 +267,8 @@ def test_samples_and_feedback_survive_reload_and_freeze_the_labeled_excerpts(sto
         assert state['feedback']['prediction']['sample_count'] == 3
         assert set(state['feedback']['sample_ids']) == {first['id'], second['id'], third['id']}
     assert store.settings.get_setting(home_vibe.SETTING) == 'release'
-    assert store.conn.execute('SELECT COUNT(*) FROM recordings WHERE musical_profile_version IS NOT NULL').fetchone()[0] == 0
+    key = store.tracks.identity_key_for_video(first['video_id'])
+    assert not store.musical_profiles.by_keys([key] if key else [])
 
 
 def test_embedding_only_capture_and_previous_format_retry(audio_flag_store, monkeypatch):
@@ -262,22 +280,19 @@ def test_embedding_only_capture_and_previous_format_retry(audio_flag_store, monk
     store = audio_flag_store
     compatible = samples()[0]
     provenance = {key: compatible[key] for key in ('embedding', 'model_version', 'artifact_hashes')}
-    previous = {**sample(), 'capture_reason': 'scheduled'}
+    previous = {**legacy_sample(), 'capture_reason': 'scheduled'}
     store.audio_vibes.save_sample(previous, 1)
     previous_prediction = historical_prediction.predict([previous], use_model=False, require_complete=False)
     store.audio_vibes.save_feedback(previous['run_id'], [previous['id']], ['release'],
                                     audio_vibe_prediction.TAXONOMY_VERSION, previous_prediction, 2)
-    new = {key: value for key, value in sample().items() if key not in ('traits', 'mood_versions')}
-    new.update(provenance)
+    new = {**sample(), **provenance}
 
     with TestClient(create_app(store, lambda: {}, background_work=False), base_url='http://127.0.0.1') as client:
         legacy = client.get('/audio-vibes/runs/' + previous['run_id']).json()
         assert legacy['samples'] == [previous]
         assert legacy['prediction'] is None
         assert legacy['feedback']['prediction'] == previous_prediction
-        retry = client.post('/audio-vibes/samples', json=previous)
-        assert retry.status_code == 200, retry.text
-        assert retry.json()['samples'] == [previous]
+        assert client.post('/audio-vibes/samples', json=previous).status_code == 422
         for mutation in ({'embedding': None}, {'artifact_hashes': {}}, {'traits': previous['traits']},
                          {'mood_versions': None}, {'analysed_seconds': 10.0}):
             assert client.post('/audio-vibes/samples', json={**new, **mutation}).status_code == 422
@@ -372,7 +387,7 @@ def test_failures_are_bounded_metadata_and_reach_app_logs(store, monkeypatch, ca
         assert client.post('/audio-vibes/failures', json={**value, 'attempt': 10}).status_code == 200
         for mutation in ({'pcm': [0.1]}, {'attempt': 10001}, {'message': 'x' * 513}, {'phase': 'anything'}):
             assert client.post('/audio-vibes/failures', json={**value, **mutation}).status_code == 422
-    assert store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0] == 0
+    assert not store.audio_vibes.repository.sample_conflicts(value['run_id'], None)
 
 
 @pytest.mark.parametrize('mutation', [
@@ -385,19 +400,20 @@ def test_failures_are_bounded_metadata_and_reach_app_logs(store, monkeypatch, ca
 ])
 def test_collection_rejects_audio_unbounded_or_inconsistent_metadata(store, monkeypatch, mutation):
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
+    value = {**sample(), **mutation}
     with TestClient(create_app(store, lambda: {}), base_url='http://127.0.0.1') as client:
-        assert client.post('/audio-vibes/samples', json={**sample(), **mutation}).status_code == 422
-        assert store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0] == 0
+        assert client.post('/audio-vibes/samples', json=value).status_code == 422
+    assert not store.audio_vibes.repository.sample_conflicts(value['run_id'], value['id'])
 
 
 def test_collection_rejects_nonfinite_inconsistent_patches_and_large_requests(store, monkeypatch):
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
     value = sample()
     with TestClient(create_app(store, lambda: {}), base_url='http://127.0.0.1') as client:
-        value['traits']['relaxed']['per_patch'] = [.1, .1, .9]
+        value['embedding']['patches'] = 2
         assert client.post('/audio-vibes/samples', json=value).status_code == 422
         value = sample()
-        value['traits']['relaxed']['score'] = float('nan')
+        value['embedding']['values'][0] = float('nan')
         assert client.post('/audio-vibes/samples', content=json.dumps(value)).status_code == 422
         assert client.post('/audio-vibes/samples', content=' ' * 65537).status_code == 413
 
@@ -429,8 +445,8 @@ def heuristic_prediction(samples):
 
 
 def test_vibes_are_independent_cross_genre_targets_and_require_three_samples():
-    club = sample(electronic=.95, House=.9, dance=.8)
-    metal = sample(metal=.95, dance=.8, **{'heavy metal': .9})
+    club = legacy_sample(electronic=.95, House=.9, dance=.8)
+    metal = legacy_sample(metal=.95, dance=.8, **{'heavy metal': .9})
     assert heuristic_prediction([club]) is None
     assert heuristic_prediction([club, metal]) is None
     assert heuristic_prediction([club] * 3)['ranking'] == heuristic_prediction([metal] * 3)['ranking']
@@ -438,7 +454,7 @@ def test_vibes_are_independent_cross_genre_targets_and_require_three_samples():
     # Positive tone selects uplift separately from energy and force.
     high_energy = []
     for tone in (2.0, 8.0):
-        value = sample(aggressive=.1)
+        value = legacy_sample(aggressive=.1)
         value['traits']['arousal'] = {'score': 8.0, 'per_patch': [8.0] * 3}
         value['traits']['valence'] = {'score': tone, 'per_patch': [tone] * 3}
         happy = .1 if tone == 2 else .9
@@ -450,24 +466,24 @@ def test_vibes_are_independent_cross_genre_targets_and_require_three_samples():
         assert next(r['score'] for r in high_energy[0]['ranking'] if r['vibe'] == target) == next(
             r['score'] for r in high_energy[1]['ranking'] if r['vibe'] == target)
     assert high_energy[0]['dimensions']['emotional_tone']['values'][0] < high_energy[1]['dimensions']['emotional_tone']['values'][0]
-    quiet = sample(relaxed=1.0, aggressive=0.0, dance=.9)
+    quiet = legacy_sample(relaxed=1.0, aggressive=0.0, dance=.9)
     quiet['traits']['arousal'] = {'score': 3.0, 'per_patch': [3.0] * 3}
     prediction = heuristic_prediction([quiet] * 3)
     assert 'relax' in prediction['vibes'] and 'release' not in prediction['vibes']
     assert prediction['calibrated'] is False
     assert {row['vibe'] for row in prediction['ranking']} == set(home_vibe.PRESETS)
-    heavy = sample(aggressive=1.0)
+    heavy = legacy_sample(aggressive=1.0)
     heavy['traits']['arousal'] = {'score': 2.0, 'per_patch': [2.0] * 3}
     assert heuristic_prediction([heavy] * 3)['vibes'] == ['release']
     # Cruise has a genuine measured middle, rather than another name for calm.
-    moderate = sample(relaxed=.5, aggressive=.1)
+    moderate = legacy_sample(relaxed=.5, aggressive=.1)
     moderate['traits']['arousal'] = {'score': 5.0, 'per_patch': [5.0] * 3}
     prediction = heuristic_prediction([moderate] * 3)
     assert prediction['vibes'] == ['cruise']
 
 
 def test_every_complete_song_gets_a_best_guess_even_when_all_fits_are_weak():
-    value = sample(relaxed=.3, aggressive=.55)
+    value = legacy_sample(relaxed=.3, aggressive=.55)
     for key, score in {'happy': .2, 'sad': .6, 'arousal': 5.8}.items():
         value['traits'][key] = {'score': score, 'per_patch': [score] * 3}
     assert heuristic_prediction([value] * 2) is None
@@ -481,7 +497,7 @@ def test_every_complete_song_gets_a_best_guess_even_when_all_fits_are_weak():
 
 
 def arc_sample(point, energy, force=.1):
-    value = sample(point=point, relaxed=1 - energy, aggressive=force)
+    value = legacy_sample(point=point, relaxed=1 - energy, aggressive=force)
     value['traits']['arousal'] = {'score': 1 + 8 * energy, 'per_patch': [1 + 8 * energy] * 3}
     return value
 
@@ -490,16 +506,19 @@ def target_score(prediction, target):
     return next(row['score'] for row in prediction['ranking'] if row['vibe'] == target)
 
 
-def test_arc_does_not_turn_quiet_and_intense_sections_into_moderate_cruise():
+def test_offline_cruise_uses_median_excerpt_fit_for_a_building_track():
     points = ('thirty', 'middle', 'two_thirds')
     steady = heuristic_prediction([arc_sample(point, .5) for point in points])
     building = heuristic_prediction([arc_sample(point, energy) for point, energy in zip(points, (0, .5, 1))])
-    # These have the same arithmetic feature means. Only the steady song has
-    # observed, consistently moderate excerpts; averaging invented that fit.
+    # The two tracks have the same mean features and share a moderate excerpt.
+    # Score each excerpt before taking the median so the build scores lower.
     assert steady['vibe'] == 'cruise'
     assert building['vibe'] == 'energize'
-    assert target_score(steady, 'cruise') > .8
-    assert target_score(building, 'cruise') < .4
+    cruise = next(row for row in building['ranking'] if row['vibe'] == 'cruise')
+    assert cruise['rule'] == 'middle_excerpt'
+    assert cruise['score'] == round(median(cruise['excerpt_scores']), 5)
+    assert round(max(cruise['excerpt_scores']), 5) == target_score(steady, 'cruise')
+    assert cruise['score'] < target_score(steady, 'cruise')
     assert building['aggregation'] == 'ordered_arc'
     assert building['dimensions']['intensity']['values'] == [0, .5, 1]
     assert building['dimensions']['intensity']['shape'] == 'rising'
@@ -770,7 +789,7 @@ assert.equal(nativeResults.length,1);
 // No app port is necessary to schedule, retain or deliver a completed sample.
 await import('./extension/worker/audio_collection.js');
 const {createAudioCollection}=globalThis.TuneConsoleAudioCollection;
-const key='tuneconsole.audio-collection.1',saved={},uploads=[],accepted=new Set();
+const key='tuneconsole.audio-collection.1',saved={},sampleRequests=[],accepted=new Set();
 let offline=true,loseAcknowledgement=false,wrongReceipt=false,storageFailure=false;
 let interruptedSnapshot;
 const storage={get:async()=>structuredClone(saved),set:async value=>{
@@ -792,7 +811,7 @@ function owner() {
       if(url.endsWith('/failures')) return {ok:true,json:async()=>({ok:true})};
       assert.equal(url,'http://127.0.0.1:8765/audio-vibes/samples');
       assert(saved[key].outbox.some(item=>item.id===value.id),'persist before network delivery');
-      uploads.push(value);
+      sampleRequests.push(value);
       if(offline) throw Error('backend disconnected');
       accepted.add(value.id);
       if(loseAcknowledgement){loseAcknowledgement=false;throw Error('response lost after acceptance')}
@@ -814,8 +833,8 @@ assert.equal(saved[key].outbox.length,1);
 const immutable=structuredClone(saved[key].outbox[0]);
 assert(!('traits' in immutable) && !('mood_versions' in immutable));
 assert.equal(immutable.embedding.values.length,200);
-assert.equal(uploads.length,1);
-firstOwner.worker.tick();await settle();assert.equal(uploads.length,1,'bounded retry backoff');
+assert.equal(sampleRequests.length,1);
+firstOwner.worker.tick();await settle();assert.equal(sampleRequests.length,1,'bounded retry backoff');
 // A fresh worker restores the exact UUID; a lost successful response cannot
 // create another sample and never removes an unacknowledged one.
 offline=false;loseAcknowledgement=true;
@@ -830,7 +849,7 @@ assert.equal(saved[key].outbox.length,1,'a different sample receipt is insuffici
 now+=60000;wrongReceipt=false;resumedOwner.worker.tick();await settle();
 assert.equal(saved[key].outbox.length,0);
 assert.equal(saved[key].run.points.thirty,'saved');assert.equal(accepted.size,1);
-assert(uploads.every(value=>value.id===immutable.id));
+assert(sampleRequests.every(value=>value.id===immutable.id));
 // An observer closing does not cancel capture.
 resumedOwner.worker.observe({...frame,position:120});await settle();
 assert.equal(resumedOwner.jobs.length,1);
@@ -855,14 +874,14 @@ for(const phase of ['saving','interrupted']) {
   assert.equal(saved[key].run.excerpts.thirty,undefined);
   restartedOwner.worker.observe({...frame,position:31});await settle();
   assert.equal(restartedOwner.jobs.length,1);
-  const replacementJob=restartedOwner.jobs[0],uploadCount=uploads.length;
+  const replacementJob=restartedOwner.jobs[0],requestCount=sampleRequests.length;
   assert.equal(replacementJob.not_before,30);
   restartedOwner.receive({id:replacementJob.id,type:'result',result:{...metadata,song_position_at_start:31,
     analysis_location:'youtube_tab',audio_transferred_to_app:false}});
   await settle();
-  assert.equal(uploads.length,uploadCount+1);
-  assert.equal(uploads.at(-1).run_id,interruptedSnapshot.run.id);
-  assert.equal(uploads.at(-1).position_seconds,31);
+  assert.equal(sampleRequests.length,requestCount+1);
+  assert.equal(sampleRequests.at(-1).run_id,interruptedSnapshot.run.id);
+  assert.equal(sampleRequests.at(-1).position_seconds,31);
   assert.equal(saved[key].run.points.thirty,'saved');
   assert.deepEqual(saved[key].run.excerpts.thirty,{position_seconds:31,analysed_seconds:10});
 }
@@ -872,8 +891,7 @@ const backlogOwner=owner();await backlogOwner.worker.loaded;await settle();
 const replies=[],restoreCommands=[];
 backlogOwner.worker.connect({name:'tc-audio-collection',sender:{},postMessage:value=>replies.push(value),
   onDisconnect:{addListener(){}},onMessage:{addListener:fn=>restoreCommands.push(fn)}});
-const {embedding,...oldPayload}=immutable;
-const legacy=Array.from({length:12},()=>({...oldPayload,id:crypto.randomUUID(),traits:{},mood_versions:{}}));
+const legacy=Array.from({length:12},()=>({...immutable,id:crypto.randomUUID()}));
 storageFailure=true;
 await restoreCommands[0]({type:'restore',samples:legacy});await settle();
 assert(!replies.some(value=>value.type==='restored'),'no acknowledgement before durable storage');
@@ -882,7 +900,7 @@ await restoreCommands[0]({type:'restore',samples:legacy});await settle();
 assert.equal(replies.find(value=>value.type==='restored').ids.length,12);
 assert.equal(saved[key].outbox.length,12);
 backlogOwner.worker.observe({...frame,videoId:'new-song',title:'New song'});await settle();
-assert.equal(saved[key].run.video_id,'new-song','identity advances while uploads are backed up');
+assert.equal(saved[key].run.video_id,'new-song','identity advances while sample delivery is backed up');
 assert.equal(backlogOwner.jobs.length,0,'a full durable queue prevents further capture');
 const earlier = () => replies.at(-1).recent.find(run=>run.id===immutable.run_id);
 assert.equal(earlier().sampling_complete,true,'the previous song will collect no new checks');

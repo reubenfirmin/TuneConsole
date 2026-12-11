@@ -43,8 +43,10 @@ def copy_database(source, target):
 def rebase(connection, source, logical):
     from tests.library_image.file_references import (action_backup_references, description_access_in_provider_row, description_access_receipts,
                                                      publication_file_references, quote, setting_file_references)
-    from yt_playlist.core import action_backup_inventory, paid_description_access, publication_files
-    from yt_playlist.core.policy_documents import coordinate_updates
+    from yt_playlist.repos import paid_description_access
+    from yt_playlist.repos import action_backup_inventory
+    from yt_playlist.repos import publication_files
+    from yt_playlist.core.sqlite_lifecycle import coordinate_updates
 
     fields = [(table, column) for table, column in connection.execute(
         "SELECT s.name,p.name FROM sqlite_schema s JOIN pragma_table_info(s.name) p "
@@ -97,7 +99,7 @@ def rebase(connection, source, logical):
 
 def expire_superseded_vibe_models(connection):
     from tests.library_image.file_references import tables
-    from yt_playlist.core import vibe_models
+    from yt_playlist.composition import vibe_models
 
     if not vibe_models.available(connection):
         return 0
@@ -123,16 +125,14 @@ def expire_superseded_vibe_models(connection):
 def capture(source, target):
     from tests.library_image import file_references as references
     from tests.library_image.schema_coordinates import read_schema
-    from yt_playlist.core import fao, file_paths, playback_inbox_file, wiki_cache
+    from yt_playlist.core import fao, playback_inbox_file, wiki_cache
     from yt_playlist.core.evidence_paths import record_id
-    from yt_playlist.core.playback_inbox_upgrade import legacy_path
 
     started = time.monotonic()
     database = target / 'state.db'
     logical = Path('/library') / database.name
     inbox = playback_inbox_file.inbox_path(source)
     copied_inbox = playback_inbox_file.inbox_path(database)
-    predecessor = legacy_path(source)
     inbox_rows = None
     paths = set()
     # Copy the queue before SQL. A capture acknowledged in between can be
@@ -140,12 +140,22 @@ def capture(source, target):
     try:
         fao.write(copied_inbox, fao.read(inbox))
     except FileNotFoundError:
-        if predecessor.is_file():
-            old_copy = legacy_path(database)
-            copy_database(predecessor, old_copy)
-            with closing(sqlite3.connect(old_copy)) as connection:
-                inbox_rows = connection.execute('SELECT count(*) FROM playback_feedback_inbox').fetchone()[0]
-                paths.update(rebase(connection, source, logical))
+        records = sorted((inbox.parent / 'records').glob('*.json'))
+        for record in records:
+            try:
+                fao.write(copied_inbox.parent / 'records' / record.name, fao.read(record))
+            except FileNotFoundError:
+                continue  # Already applied before SQL is captured below.
+        try:
+            fao.write(copied_inbox.parent / 'sequence', fao.read(inbox.parent / 'sequence'))
+        except FileNotFoundError:
+            pass
+        try:
+            fao.write(copied_inbox.parent / 'format', fao.read(inbox.parent / 'format'))
+        except FileNotFoundError:
+            pass
+        if records:
+            inbox_rows = len(playback_inbox_file.read(copied_inbox)['captures'])
     else:
         inbox_rows = len(playback_inbox_file.read(copied_inbox)['captures'])
 
@@ -159,11 +169,7 @@ def capture(source, target):
         # those relative paths back to the donor after reading their SQL indexes.
         for _, _, selected in references.owners(connection):
             for item in selected:
-                if isinstance(item, references.MapReference):
-                    # Copy the small archive tree without opening map pages.
-                    root = relocate(item.root, database, source)
-                    paths.update(path for path in root.glob('**/*') if not path.name.startswith('.'))
-                elif isinstance(item, references.EvidenceReferences):
+                if isinstance(item, references.EvidenceReferences):
                     # A numeric file published after the SQL copy can collide
                     # with the first new receipt issued by the private database.
                     root = relocate(item.root, database, source)
@@ -175,8 +181,6 @@ def capture(source, target):
                     paths.add(root / '.budget')
                 else:
                     paths.add(relocate(item.path, database, source))
-        archive = file_paths.root_for_database(source, None, 'archives')
-        paths.update(path for path in archive.glob('**/*') if not path.name.startswith('.'))
         paths.update(rebase(connection, source, logical))
     wiki_cards = wiki_cache.path_for(source)
     if wiki_cards.is_file():

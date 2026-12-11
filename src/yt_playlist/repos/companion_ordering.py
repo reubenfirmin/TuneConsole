@@ -1,34 +1,21 @@
 """Disposable complete rankings for album companions, with bounded read pages."""
 from contextlib import contextmanager
 import json
-from pathlib import Path
-import sqlite3
-from tempfile import TemporaryDirectory
 
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.sqlite_workspaces import open_workspace
 
 
 class CompanionOrderingRepo:
     def __init__(self, conn):
         self._conn = conn
-        conn.execute('PRAGMA cache_size=-1024')
-        conn.execute('PRAGMA temp_store=FILE')
-        conn.execute('PRAGMA mmap_size=0')
         conn.execute('BEGIN')
-        conn.execute('CREATE TABLE tracks(recording INTEGER PRIMARY KEY,metadata TEXT)')
-        conn.execute('CREATE TABLE ranking(album INTEGER,recording INTEGER,score REAL, '
-                     'PRIMARY KEY(album,recording)) WITHOUT ROWID')
-        conn.execute('CREATE INDEX ranking_order ON ranking(album,score DESC,recording)')
 
     @classmethod
     @contextmanager
     def open(cls):
-        with TemporaryDirectory(prefix='tuneconsole-companions-') as directory:
-            conn = sqlite3.connect(Path(directory) / 'ordering.db')
-            try:
-                yield cls(conn)
-            finally:
-                conn.close()
+        with open_workspace('companion_ordering') as conn:
+            yield cls(conn)
 
     def add_tracks(self, tracks):
         self._conn.executemany('INSERT INTO tracks VALUES (?,?)',

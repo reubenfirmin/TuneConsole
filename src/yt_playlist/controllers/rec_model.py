@@ -4,12 +4,15 @@ import json
 import time
 import uuid
 
-from yt_playlist.core import embeddings, model_state, rating_feedback, rec_model_policy
-from yt_playlist.core.model_state import (
+from yt_playlist.core import rating_feedback, rec_model_policy
+from yt_playlist.repos import embeddings
+from yt_playlist.repos import model_state
+from yt_playlist.repos.model_state import (
     ArtistModelState, ArtistModelUpdate, RecordingModelState, RecordingModelUpdate, UNCHANGED,
 )
 from yt_playlist.core.rec_model_policy import WEIGHT_MIN, WEIGHT_MAX
 from yt_playlist.core.recommendation_settings import LANE_NAMES
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 
 
 class RecommendationModel:
@@ -37,7 +40,7 @@ class RecommendationModel:
     def baseline_weights(self, now=None, revert_halflife_d=60., *, records=None):
         permanent = self.permanent()
         records = self.weight_records() if records is None else records
-        if permanent is not None:
+        if permanent:
             return {**permanent['weights'], **{axis: 0. for axis, row in records.items()
                     if axis.startswith('genre:') and row['weight'] == 0.}}
         now = time.time() if now is None else now
@@ -56,6 +59,7 @@ class RecommendationModel:
         now = time.time() if now is None else now
         return rec_model_policy.session_weights(raw, self.active_session(now), now, self.first_session)
 
+    @finalizer
     def set_session_weight(self, axis, weight, now, *, lo=WEIGHT_MIN, hi=WEIGHT_MAX):
         with self.guard():
             session = self.active_session(now)
@@ -69,6 +73,20 @@ class RecommendationModel:
     def clear_session_weights(self):
         self.settings.delete_setting(rec_model_policy.SESSION_WEIGHTS)
 
+    @finalizer
+    def clear_session_weight(self, axis):
+        with self.guard():
+            raw = self.settings.get_setting(rec_model_policy.SESSION_WEIGHTS)
+            document = json.loads(raw or '{}')
+            if axis not in document:
+                return
+            del document[axis]
+            if document:
+                self.settings.set_setting(rec_model_policy.SESSION_WEIGHTS, json.dumps(document, sort_keys=True))
+            else:
+                self.clear_session_weights()
+
+    @finalizer
     def nudge_weight(self, axis, factor, lo=WEIGHT_MIN, hi=WEIGHT_MAX, now=None, revert_halflife_d=60.):
         now = time.time() if now is None else now
         with self.guard():
@@ -87,7 +105,7 @@ class RecommendationModel:
         return self.repository.reset_weights()
 
     def save_taste_settings(self, param_keys, now, replace=False):
-        with self.guard(), self.recovery.retained():
+        with self.recovery.retained():
             if not replace and self.repository.checkpoint_facts()['header'] is not None:
                 return
             params = self.repository.parameter_values(param_keys)
@@ -98,7 +116,7 @@ class RecommendationModel:
             self.repository.publish_checkpoint(uuid.uuid4().hex, now, weights, reference, file_id=file_id)
 
     def restore_taste_settings(self, param_keys):
-        with self.guard(), self.recovery.retained():
+        with self.recovery.retained():
             facts = self.repository.checkpoint_facts()
             header = facts['header']
             if header is None:
@@ -110,9 +128,13 @@ class RecommendationModel:
             weights = self.repository.checkpoint_axes(accepted)
             if len({row[0] for row in weights}) != len(weights):
                 raise ValueError('Merged checkpoint axes require an explicit choice before restoring')
-            self.settings.replace_keys(param_keys, {key: value for key, value in params.items() if key in param_keys})
-            self.repository.replace_weights(weights)
-            self.clear_session_weights()
+            filtered = {key: value for key, value in params.items() if key in param_keys}
+            def commit():
+                with self.guard():
+                    self.settings.replace_keys(param_keys, filtered)
+                    self.repository.replace_weights(weights)
+                    self.clear_session_weights()
+            finalize(commit)
             return True
 
     def record_feedback(self, surface, item_key, kind, reason=None, scope='', until=None, now=None):
@@ -144,6 +166,7 @@ class RecommendationModel:
         deadlines = [self.repository.feedback_expiry(now), *self.player_events.skip_blackouts(now).values()]
         return min((at for at in deadlines if at is not None), default=None)
 
+    @finalizer
     def apply_rating_feedback(self, states, *, dislike_seconds):
         with self.guard():
             rows = self.repository.rating_rows(list(states))
@@ -156,6 +179,7 @@ class RecommendationModel:
         changes = rating_feedback.association_changes(states, rows, prior_feedback)
         self.repository.publish_association_ratings(*changes, association=association)
 
+    @finalizer
     def unban(self, identity_key, now):
         with self.guard():
             key, recording, latest = self.repository.unban_facts(identity_key)
@@ -285,13 +309,15 @@ class RecommendationModel:
         with self.vectors.retained():
             publications = [self.vectors.prepare(table, rows, replace=True, model_version=embeddings.version(table, settings))
                 for table, rows in (('rec_content_vectors', library), ('rec_discovered_content_vectors', discovered))]
-            with self.guard():
-                if (self.recording_state().generation or '') != expected_generation:
-                    return False
-                self.vectors.publish(publications)
-                self.publish_model_state(recording=RecordingModelUpdate(
-                    encoder=model, genre_revision=revision, input_fingerprint=inputs or '', generation=uuid.uuid4().hex))
-                return True
+            def commit():
+                with self.guard():
+                    if (self.recording_state().generation or '') != expected_generation:
+                        return False
+                    self.vectors.publish(publications)
+                    self.publish_model_state(recording=RecordingModelUpdate(
+                        encoder=model, genre_revision=revision, input_fingerprint=inputs or '', generation=uuid.uuid4().hex))
+                    return True
+            return finalize(commit)
 
     def vectors_by_keys(self, keys, *, content=False):
         if content:
@@ -354,9 +380,6 @@ class RecommendationModel:
     def get_rec_artist_vectors(self):
         return self.vectors.rows('rec_artist_vectors')
 
-    def rec_artist_vectors_count(self):
-        return self.vectors.count('rec_artist_vectors')
-
     def replace_rec_artist_content_vectors(self, rows):
         return self.vectors.replace('rec_artist_content_vectors', rows, self._embedding_settings())
 
@@ -378,8 +401,8 @@ class RecommendationModel:
     def recent_liked_keys(self, limit=None):
         return self.repository.recent_liked_keys(limit)
 
-    def recent_liked_with_ts(self, limit=None):
-        return self.repository.recent_liked_with_ts(limit)
+    def recent_liked_with_ts(self, limit=None, *, since=None, until=None):
+        return self.repository.recent_liked_with_ts(limit, since=since, until=until)
 
     def like_provenance(self, identity_key):
         return self.repository.like_provenance(identity_key)
@@ -434,6 +457,3 @@ class RecommendationModel:
 
     def feedback_summary(self):
         return self.repository.feedback_summary()
-
-    def recent_rating_inputs(self, since, until):
-        return self.repository.recent_rating_inputs(since, until)

@@ -6,8 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from tests.rec.test_home_prepared import cached_menu, cached_menu_schema, store
-from yt_playlist.core import fao, served_facts
-from yt_playlist.rec import album_choices, album_tuning, home_cache, home_prepared, measurement, surfaces
+from yt_playlist.core import fao
+from yt_playlist.repos import served_facts
+from yt_playlist.rec import album_choices, album_tuning, home_prepared, measurement, surfaces
 from yt_playlist.rec.worker_tasks import ServingTasks
 
 
@@ -15,7 +16,6 @@ from yt_playlist.rec.worker_tasks import ServingTasks
 def test_ready_mix_batch_does_not_strand_missing_home_summary(
         store, cached_menu, monkeypatch, summary):
     now = 1001
-    assert home_prepared.has_prepared_batch(store, now)
     surface = (home_prepared.DISCOVERY_SURFACE if summary == 'discovery'
                else home_prepared.REVISIT_SURFACE)
     assert store.rec_proposals.get_proposals(surface) is None
@@ -30,11 +30,10 @@ def test_ready_mix_batch_does_not_strand_missing_home_summary(
     def forbidden_mix(*args):
         pytest.fail('A complete mix batch must not be rebuilt to prepare a summary')
 
-    monkeypatch.setattr(home_prepared, 'prepare_mixes', forbidden_mix)
+    assert not hasattr(home_prepared, 'prepare_mixes')
 
     def stage(name, target, *args, **kwargs):
-        if target in (home_prepared.prepare, home_prepared.prepare_mixes,
-                      home_prepared.prepare_discovery, home_prepared.prepare_revisit):
+        if target in (home_prepared.prepare_discovery, home_prepared.prepare_revisit):
             return target(*args, **kwargs)
         return {'items': []} if name == 'Album choices' else False
 
@@ -49,11 +48,22 @@ def test_ready_mix_batch_does_not_strand_missing_home_summary(
                    else home_prepared.prepare_revisit)
         prepare(store, now)
         assert store.rec_proposals.get_proposals(surface) is not None
-    assert home_cache.read(store, home_prepared.SURFACE) == cached_menu
+    assert store.rec_proposals.get_proposals('home_prepared') is None
     assert actual is not None, f'A ready mix batch stranded missing {summary} preparation'
 
 
-def test_home_publishes_discovery_after_diagnostic_disappears_during_cleanup(store, monkeypatch):
+@pytest.fixture
+def collection_store(tmp_path, cached_menu_schema):
+    from tests.store_fixture_support import _file_consumer_store
+
+    # A reporting reader deliberately holds the diagnostic-file lease. This
+    # test owns collection, so leave that lease free for the real collector.
+    with _file_consumer_store(tmp_path, cached_menu_schema) as store:
+        yield store
+
+
+def test_home_publishes_discovery_after_diagnostic_disappears_during_cleanup(collection_store, monkeypatch):
+    store = collection_store
     now = time.time() + served_facts.RETAIN_SECONDS + 10
     previous = {'discovery_albums': [{'browse_id': 'old-album', 'artist': 'Old artist'}],
                 'discovery_artists': [], 'discovery_tracks': []}
@@ -65,10 +75,10 @@ def test_home_publishes_discovery_after_diagnostic_disappears_during_cleanup(sto
     remaining = files.root / served_facts.relative(2)
     original = fao.read
 
-    def remove_before_stat(path):
+    def remove_before_stat(path, *args, **kwargs):
         if path == vanished:
             vanished.unlink()
-        return original(path)
+        return original(path, *args, **kwargs)
 
     monkeypatch.setattr(fao, 'read', remove_before_stat)
     monkeypatch.setattr(album_choices, 'selection', lambda *args, **kwargs: (None, [], None))
@@ -107,14 +117,14 @@ def test_new_candidate_heads_do_not_refill_a_ready_home_board(store, cached_menu
 
     tasks = ServingTasks(SimpleNamespace(store=store, now_fn=lambda: 1001,
         client_provider=lambda: {}, logger=logging.getLogger(__name__)), stage)
-    previous = home_prepared._proposal_generation(store)
+    previous = store.recommendations.head('fresh')
     for index in range(3):
         fresh = [{'key': f'catchup {index}|artist', 'title': f'Catchup {index}',
                   'artist': 'Artist', 'video_id': f'catchup-{index}'}]
         seed_bundle_subjects(store, {'all': {}}, fresh=fresh)
         publish_bundles(store, {'all': {}}, now=1001, fresh=fresh)
-        current = home_prepared._proposal_generation(store)
+        current = store.recommendations.head('fresh')
         assert current != previous
         assert tasks.home() is False
-        assert home_cache.read(store, home_prepared.SURFACE) == cached_menu
+        assert store.rec_proposals.get_proposals('home_prepared') is None
         previous = current

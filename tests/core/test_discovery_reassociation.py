@@ -2,11 +2,11 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import catalog
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.migrations import Migration, MigrationError, migrate
 from yt_playlist.core.migrations.registry import MIGRATIONS
-from yt_playlist.core.store import Store
-from yt_playlist.core.catalog_query import LIBRARY_TRACKS_SQL, playable_tracks_sql
+from yt_playlist.composition.store import Store
+from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL, playable_tracks_sql
 from yt_playlist.rec.onboarding import library_sample
 
 
@@ -52,6 +52,7 @@ def test_partial_move_preserves_counters_and_independent_sources_through_expiry(
     assert s.discovery.discovery_sources_for_track(newkey)[0]['source_token']=='radio:a'
     # Refresh one branch, expire the other, then let the surviving branch age out.
     discover(s,'a','radio:a',50*86400)
+    s.discovery.mark_offered('track',[newkey],50*86400)
     assert s.discovery.gc_discovery_pool(50*86400,30,set())['tracks']==1
     assert [r['recording_id'] for r in s.discovery.get_discovered_tracks()]==[new]
     assert s.discovery.gc_discovery_pool(81*86400,30,set())['tracks']==1
@@ -162,7 +163,7 @@ def test_membership_and_entry_guards_reject_inconsistent_writes(store):
     store.conn.rollback()
 
 
-def test_playback_consumers_take_metadata_from_one_available_upload(store):
+def test_playback_consumers_take_metadata_from_one_available_video(store):
     s = store
     iid = s.accounts.upsert_account('main',None,True)
     a = s.tracks.upsert_track('a','A title','Artist','A release',100,False,thumbnail='a-cover')
@@ -172,14 +173,18 @@ def test_playback_consumers_take_metadata_from_one_available_upload(store):
     s.tracks.upsert_track('unavailable','Unavailable','Artist',None,100,False)
     move(s,'b',a)
     key = subject(s,a)['identity_key']
+    recording_href = f"/track/recording/{subject(s,a)['recording_id']}"
     s.history.record_history_plays(iid,86400,[key])
     for query,kind in [('Z title','songs'),('Artist','songs')]:
         section = next(r for r in s.search.omni_search(query)['sections'] if r['kind']==kind)
         assert [(r['label'],r['href'],r['thumbnail']) for r in section['rows']]==[
-            ('A title','/track/b','z-cover')]
+            ('A title',recording_href,'z-cover')]
     assert library_sample(s)==[{'video_id':'b','title':'A title','artist':'Artist','album':'Z release',
-                               'thumbnail':'z-cover','key':key,'duration':300}]
-    assert s.charts.top_tracks()==[{'title':'A title','artist':'Artist','video_id':'b','thumbnail':'z-cover','plays':1}]
+                               'thumbnail':'z-cover','key':key,'duration':300,
+                               'recording_id':subject(s,a)['recording_id']}]
+    assert s.charts.top_tracks()==[{'recording_id':subject(s,a)['recording_id'],
+                                   'title':'A title','artist':'Artist','video_id':'b',
+                                   'thumbnail':'z-cover','plays':1}]
     songs = s.charts.artist_songs('Artist')
     assert len(songs)==1
     assert (songs[0]['title'],songs[0]['video_id'],songs[0]['thumbnail'],songs[0]['album'],songs[0]['duration'],songs[0]['album_browse'])==(
@@ -191,12 +196,13 @@ def test_scoped_representative_filters_artist_release_and_account_before_selecti
     a = s.tracks.upsert_track('a','First','First artist','First release',100,True,album_browse_id='first')
     b = s.tracks.upsert_track('b','Second tune','Second artist','Second release',200,True,album_browse_id='second')
     move(s,'b',a)
+    recording_href = f"/track/recording/{subject(s,a)['recording_id']}"
     assert s.charts.artist_songs('Second artist')[0]['video_id']=='b'
     for query,kind in [('Second artist','songs'),('Second tune','songs')]:
         sections = s.search.omni_search(query)['sections']
         rows = next(section['rows'] for section in sections if section['kind']==kind)
         assert [(r['label'],r['href'],r['thumbnail']) for r in rows]==[
-            ('First','/track/b',None)]
+            ('First',recording_href,None)]
     for field,value in [('orig_artist','Second artist'),('album_browse_id','second')]:
         sql = playable_tracks_sql(f'SELECT * FROM ({LIBRARY_TRACKS_SQL}) WHERE {field}=?')
         assert [r['video_id'] for r in s.conn.execute(sql,(value,))]==['b']

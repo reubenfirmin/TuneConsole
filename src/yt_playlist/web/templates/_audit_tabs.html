@@ -1,0 +1,10 @@
+<nav class="audit-tabs" aria-label="Audit sections">
+  <span class="audit-tabs-label">Audit</span>
+  {% if model_map_available %}
+  <a href="/model-admin" {% if path.startswith('/model-admin') %}aria-current="page"{% endif %}>Model map</a>
+  <a href="/schema-admin" {% if path.startswith('/schema-admin') %}aria-current="page"{% endif %}>Schema map</a>
+  <a href="/worker-audit" {% if path.startswith('/worker-audit') %}aria-current="page"{% endif %}>Worker jobs</a>
+  {% endif %}
+  <a href="/network" {% if path.startswith('/network') %}aria-current="page"{% endif %}>Network</a>
+  <a href="/actions" {% if path.startswith('/actions') %}aria-current="page"{% endif %}>Action Log</a>
+</nav>

@@ -1,11 +1,11 @@
-"""Fixed Uplift export, four-specialist composition and bounded rollout."""
+"""Native Uplift export, independent specialist composition and bounded rollout."""
 from copy import deepcopy
 import json
 
 import pytest
 
 from tests.audio_vibe_fixture_support import (
-    assert_only_playback_annotations, disable_periodic_library_sync, qualify_related_predictions, specialist_store)
+    assert_only_playback_annotations, scored_fits, specialist_store)
 from tests.rec.test_vibe_prediction import catalog_track as track, drain, fits
 from tests.test_audio_vibe_cruise import samples
 from yt_playlist.core import features
@@ -75,15 +75,14 @@ def test_clipping_precedes_excerpt_averaging(tmp_path):
     assert result['score'] == .5  # Averaging embeddings first would produce .75.
 
 
-def test_soundtracks_map_and_manymusic_equal_strata_use_fixed_weights(tmp_path):
+def test_only_selected_native_valence_contributes(tmp_path):
     path = controlled(tmp_path, 0.)
     artifact = json.loads(path.read_text())
-    artifact['experts']['soundtracks-all']['model']['intercept'] = [1., 0.]
-    artifact['experts']['manymusic-natural']['model']['intercept'] = [1.]
+    artifact['experts']['pmemo']['model']['intercept'] = [.73]
     path.write_text(json.dumps(artifact))
     result = uplift.score(uplift.load(path), [[0.] * 200])
-    assert result['source_scores']['soundtracks-all'] == .5
-    assert result['score'] == .25 * .5 + .0625
+    assert result['source_scores'] == {'pmemo': .73}
+    assert result['score'] == .73
 
 
 def test_exact_selected_artifact_and_training_provenance():
@@ -91,13 +90,9 @@ def test_exact_selected_artifact_and_training_provenance():
     assert header['source_model_sha256'] == 'a1f1087b75f844eef74be62b39d627df611be9c2edabdc99920cbb591342f737'
     assert header['source_plan_sha256'] == '2bf73a9f8f1360f50173f2cb3311dd1f31f9584a0d51054749704e5f28bb5b66'
     assert header['training_aggregation'] == 'mean_embedding_per_annotated_recording'
-    assert header['weights'] == {'deam': .125, 'pmemo': .125, 'soundtracks-all': .25,
-        'jamendo-human-4shards': .125, 'emotify-artist': .125, 'manymusic-natural': .0625,
-        'manymusic-generated': .0625, 'memo2496-pilot': .125}
+    assert header['weights'] == {'pmemo': 1.}
     assert 'learned_weights' not in header
-    assert {s: e['training_rows'] for s, e in header['experts'].items()} == {
-        'deam': 1800, 'pmemo': 766, 'soundtracks-all': 470, 'jamendo-human-4shards': 216,
-        'emotify-artist': 400, 'manymusic-natural': 188, 'manymusic-generated': 95, 'memo2496-pilot': 63}
+    assert {s: e['training_rows'] for s, e in header['experts'].items()} == {'pmemo': 766}
 
 
 @pytest.mark.parametrize('failure', ['missing', 'disabled', 'oversize', 'malformed', 'nesting', 'format', 'signature',
@@ -121,7 +116,7 @@ def test_optional_failure_preserves_three_specialists_and_shared(failure, tmp_pa
         monkeypatch.setenv(uplift.MODE_KEY, 'unexpected')
     else:
         artifact = json.loads(path.read_text())
-        expert = artifact['experts']['soundtracks-all']
+        expert = artifact['experts']['pmemo']
         if failure == 'scale':
             expert['model']['scale'][0] = 0
         elif failure == 'coefficient':
@@ -129,11 +124,11 @@ def test_optional_failure_preserves_three_specialists_and_shared(failure, tmp_pa
         elif failure == 'shape':
             expert['model']['weights'].pop()
         elif failure == 'target':
-            expert['target_names'].reverse()
+            expert['target_names'] = ['happy']
         elif failure == 'source':
-            del artifact['experts']['memo2496-pilot']
+            del artifact['experts']['pmemo']
         elif failure == 'weights':
-            artifact['weights']['memo2496-pilot'] = 0.
+            artifact['weights']['pmemo'] = 0.
         elif failure == 'rows':
             expert['training_rows'] = True
         else:
@@ -165,15 +160,12 @@ def test_default_active_local_rollback_and_identity(monkeypatch):
     monkeypatch.delenv(uplift.ENVIRONMENT_KEY)
     assert uplift.mode() == 'active'
     assert uplift.configured_path() == str(uplift.DEFAULT_PATH)
-    active = vibe_preparation.version()
     features.LOCAL_ENV.write_text(uplift.MODE_KEY + '=off\n')
     assert uplift.mode() == 'off'
-    assert vibe_preparation.version() != active
     monkeypatch.setenv(uplift.MODE_KEY, 'active')
-    assert vibe_preparation.version() == active
+    assert uplift.mode() == 'active'
     features.LOCAL_ENV.write_text(uplift.ENVIRONMENT_KEY + '=\n')
     assert uplift.configured_path() is None
-    assert vibe_preparation.version() != active
 
 
 def test_missing_metadata_still_uses_uplift(store):
@@ -188,7 +180,6 @@ def test_missing_metadata_still_uses_uplift(store):
 
 def test_bounded_rollout_updates_one_vote_preserves_history_feedback_and_rolls_back(specialist_store, tmp_path, monkeypatch):
     store = specialist_store
-    qualify_related_predictions(monkeypatch, 'uplift')
     _tid, own = track(store, 'observed_song')
     _tid, neighbour = track(store, 'neighbour')
     _tid, unrelated = track(store, 'unrelated', artist='Another artist')
@@ -210,6 +201,7 @@ def test_bounded_rollout_updates_one_vote_preserves_history_feedback_and_rolls_b
     monkeypatch.setenv(uplift.ENVIRONMENT_KEY, str(controlled(tmp_path)))
     monkeypatch.setenv(uplift.MODE_KEY, 'active')
     statements = []
+    store._next_vibe_groom_at = 0
     store.conn.set_trace_callback(statements.append)
     drain(store, batch=1).close()
     active = musical_character.load(store, keys)
@@ -222,13 +214,13 @@ def test_bounded_rollout_updates_one_vote_preserves_history_feedback_and_rolls_b
     assert 'uplift' not in fits(store, unrelated)
     for key in keys:
         after = fits(store, key)
-        assert {vibe: fit for vibe, fit in after.items() if vibe != 'uplift'} == before[key]
+        assert scored_fits(after, exclude=('uplift',)) == scored_fits(before[key])
         assert musical_character.intensity_evidence({'musical': active[key]}) == musical_character.intensity_evidence(
             {'musical': old_profiles[key]})
-        assert home_vibe.affinity({'key': key}, 'uplift', active) == after.get('uplift', {}).get('score', .5)
-    active_stamp = vibe_preparation.version()
+        expected = {own: .9, neighbour: .5 + (.9 - .5) / 3, unrelated: None}[key]
+        assert home_vibe.affinity({'key': key}, 'uplift', active) == pytest.approx(expected)
     controlled(tmp_path, .3)
-    assert vibe_preparation.version() != active_stamp
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert fits(store, own)['uplift']['score'] == pytest.approx(.3)
     assert fits(store, neighbour)['uplift']['score'] < estimate['score']
@@ -239,12 +231,14 @@ def test_bounded_rollout_updates_one_vote_preserves_history_feedback_and_rolls_b
     assert 'uplift' not in fits(store, unrelated)
     history = {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     monkeypatch.setenv(uplift.MODE_KEY, 'off')
+    store._next_vibe_groom_at = 0
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert history <= {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     restored = musical_character.load(store, keys)
     for key in keys:
         assert fits(store, key) == before[key]
-        assert home_vibe.affinity({'key': key}, 'uplift', restored) == .5
+        assert home_vibe.affinity({'key': key}, 'uplift', restored) is None
     store.conn.set_trace_callback(None)
     assert store.audio_vibes.feedback(rows[0]['run_id']) == feedback
     assert_only_playback_annotations(statements)

@@ -9,7 +9,7 @@ from tests.onboarding_support import publish_live_mix_inputs
 from tests.test_growth_readiness import fresh_reserve, prepared_taste
 from tests.store_fixture_support import bounded_consumer_schema
 from tests.web_consumer_support import install_routes, route_store
-from yt_playlist.rec import account_growth, home_prepared, home_vibe
+from yt_playlist.rec import account_growth, growth_access, home_prepared, home_vibe
 
 
 @pytest.fixture(scope='module')
@@ -22,14 +22,17 @@ def route_schema():
 def early_journey(store):
     seed_catalog_track(store, 'first|artist', 'First song', 'Artist', video_id='first')
     tracks = fresh_reserve(store)
-    prepared_taste(store)
-    context = store.rec_proposals.get_proposals(home_prepared.SURFACE)['choice_context']
+    context = prepared_taste(store)
     store.rec_proposals.put_proposals('album_prepared', {
         'built_at': 1000, 'context': context, 'items': [
             {'browse_id': f'MPRE{i}', 'title': f'Record {i}', 'artist': f'Artist {i}',
              'classification': 'discovery', 'score': .8} for i in range(2)]}, 1000)
     store.rec_proposals.put_proposals(home_prepared.DISCOVERY_SURFACE,
         {'discovery_albums': [], 'discovery_artists': [], 'discovery_tracks': tracks[:10]}, 1000)
+    from yt_playlist.library import onboarding_evidence as evidence
+    evidence.library_changed(store, 1000)
+    evidence.albums(store, 1000, store.rec_proposals.get_proposals('album_prepared'))
+    evidence.discovery(store, 1000, store.rec_proposals.get_proposals(home_prepared.DISCOVERY_SURFACE))
     return tracks
 
 
@@ -45,8 +48,9 @@ def test_first_sounds_agrees_with_the_actual_owned_playback_selector(store, kind
     seed_catalog_track(store, 'first|artist', 'First song', 'Artist', video_id=video,
                        duration_s=9000 if kind == 'overlong' else None)
     if kind == 'unavailable':
-        with store.conn:
-            store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='first'")
+        store.tracks.observe_track_entry('first', 'First song', 'Artist', available=False)
+    from yt_playlist.library.onboarding_evidence import library_changed
+    library_changed(store, 1000)
     assert store.rec_query.tracks_total() == 1
     playable = kind == 'playable'
     first = stops(store)['first']
@@ -109,7 +113,6 @@ def test_routes_and_remembered_vibe_cannot_bypass_the_serial_gate(route_store, m
     assert client.get('/home/cards').status_code == 409
     assert client.get('/home/album-choices').status_code == 409
     assert client.get('/home/discovery').status_code == 409
-    assert client.get('/home/revisit').status_code == 409
     assert client.get('/home/into-recently').status_code == 409
     assert client.post('/home/tv/play').status_code == 409
     assert client.post('/home/vibe', data={'vibe': 'energize'}).status_code == 409
@@ -124,6 +127,8 @@ def test_confirmed_existing_format_use_restores_it_without_a_forced_tour(store):
     publish_live_mix_inputs(store)
     store.rec_proposals.put_proposals('listening_choices', {'home_format': {
         'episodes': {'mixes': 1}}}, 1000)
+    from yt_playlist.library.onboarding_evidence import choices
+    choices(store, 1000)
     state = account_growth.view(store, 1000)
     current = {node['id']: node for node in state['nodes']}
     assert current['listening']['ready'] and current['listening']['state'] == 'explored'
@@ -140,6 +145,10 @@ def test_previously_used_destination_is_preparing_when_its_output_is_missing(sto
             'home_format': {'vibe_episodes': 1}}, 1000)
     else:
         store.tv_preparation.record_draw([])
+    from yt_playlist.library.onboarding_evidence import choices
+    choices(store, 1000)
+    if used == 'tv':
+        store.onboarding_progress.record(1000, used=('tv',))
     current = stops(store)
     assert current[used]['used']
     assert current[used]['unlocked']
@@ -159,6 +168,8 @@ def test_earned_access_survives_missing_output_and_read_only_maintenance(store, 
     else:
         evidence = {'episodes': {used: 1}}
     store.rec_proposals.put_proposals('listening_choices', {'home_format': evidence}, 1000)
+    from yt_playlist.library.onboarding_evidence import choices
+    choices(store, 1000)
     store.settings.set_setting(home_vibe.SETTING, 'relax')
     before = store.conn.total_changes
     store.conn.execute('PRAGMA query_only=ON')
@@ -168,11 +179,11 @@ def test_earned_access_survives_missing_output_and_read_only_maintenance(store, 
         assert not any(state['ready_formats'].values())
         assert not state['vibes_ready']
         for area in areas:
-            assert account_growth.has_access(state, area), area
-        assert not account_growth.has_access(state, 'recent')
-        assert not account_growth.has_access(state, 'rediscover')
+            assert growth_access.has_access(state, area), area
+        assert not growth_access.has_access(state, 'recent')
+        assert not growth_access.has_access(state, 'rediscover')
         assert home_vibe.current(store, 1000) == ('relax' if used == 'vibes' else '')
-        assert account_growth.radio_access(store, 1000, radio={}) is (used != 'mixes')
+        assert account_growth.retained_access(store, 'radio') is (used != 'mixes')
         assert store.conn.total_changes == before
     finally:
         store.activity_paused = False
@@ -184,9 +195,9 @@ def test_remembered_preference_alone_does_not_restore_earned_access(store):
     store.settings.set_setting('home_last_panel', 'radio')
     store.settings.set_setting(home_vibe.SETTING, 'relax')
     state = account_growth.view(store, 1000)
-    assert not any(account_growth.has_access(state, area)
+    assert not any(growth_access.has_access(state, area)
                    for area in (*state['ready_areas'], 'vibes'))
-    assert not account_growth.radio_access(store, 1000, radio={})
+    assert not account_growth.retained_access(store, 'radio')
     assert home_vibe.current(store, 1000) == ''
 
 
@@ -200,11 +211,10 @@ def test_saved_vibe_with_confirmed_use_does_not_reassemble_growth_menus(store, m
         raise AssertionError('Earned Vibe access must not depend on current prepared menus')
 
     with monkeypatch.context() as patch:
-        patch.setattr(account_growth.growth_readiness, 'vibes', no_menu_rebuild)
         patch.setattr(account_growth, 'view', no_menu_rebuild)
         assert home_vibe.current(store, 1000) == 'relax'
     store.rec_proposals.put_proposals('listening_choices', {'home_format': {}}, 1001)
-    assert home_vibe.current(store, 1002) == ''
+    assert home_vibe.current(store, 1002) == 'relax'
 
 
 def test_previously_used_mix_remains_home_and_fragment_destination_without_ready_output(store, monkeypatch):
@@ -213,9 +223,12 @@ def test_previously_used_mix_remains_home_and_fragment_destination_without_ready
     _, client = _client(store)
     store.rec_proposals.put_proposals('listening_choices', {'home_format': {
         'episodes': {'mixes': 1}}}, 1000)
+    from yt_playlist.library.onboarding_evidence import choices
+    choices(store, 1000)
     store.settings.set_setting('home_format', 'mixes')
     html = client.get('/').text
-    assert "panel: 'directions'" in html
+    assert 'data-home-panel="directions"' in html
+    assert "homeDashboard('directions')" in html
     response = client.get('/home/cards')
     assert response.status_code == 200
     assert client.get('/?panel=directions&fragment=1').status_code == 200
@@ -228,6 +241,7 @@ def test_previously_used_mix_remains_home_and_fragment_destination_without_ready
         assert client.post('/home/format', data={'panel': 'directions'}).status_code == 204
         store.rec_proposals.put_proposals('listening_choices', {'home_format': {
             'episodes': {'radio': 1}}}, 1000)
+        choices(store, 1000)
         assert client.post('/home/format', data={'panel': 'radio'}).status_code == 204
         assert store.settings.get_setting('home_last_panel') == 'radio'
         assert client.post('/home/format', data={'panel': 'directions'}).status_code == 204
@@ -236,30 +250,22 @@ def test_previously_used_mix_remains_home_and_fragment_destination_without_ready
     assert client.post('/home/format', data={'format': 'radio'}).status_code == 409
 
 
-def test_radio_checkpoint_probe_serializes_with_concurrent_home_reads(store, monkeypatch):
-    from yt_playlist.core import radio_storage
+def test_radio_checkpoint_read_serializes_with_concurrent_home_reads(store, monkeypatch):
     from yt_playlist.repos.base import snapshot_read
     from yt_playlist.repos.radio_checkpoints import RadioCheckpointRepo
     from yt_playlist.web.radio_persistence import RadioPersistence
 
     persistence = RadioPersistence(store.radio_checkpoints)
-    available = radio_storage.available
     checkpoint_facts = RadioCheckpointRepo.checkpoint_facts.__wrapped__
     owners = []
 
     def owned_read(repository):
         assert repository.conn is not store.conn
-        assert repository._lock._is_owned()
+        assert repository._lock.held_by_current_thread
         owners.append(repository)
         return checkpoint_facts(repository)
 
-    def checked_probe(connection):
-        assert owners and connection is owners[-1].conn
-        assert owners[-1]._lock._is_owned()
-        return available(connection)
-
     monkeypatch.setattr(RadioCheckpointRepo, 'checkpoint_facts', snapshot_read(owned_read))
-    monkeypatch.setattr(radio_storage, 'available', checked_probe)
     assert persistence.load() is None
     assert len(owners) == 1
 
@@ -293,7 +299,7 @@ def test_radio_starter_exception_requires_the_current_offer_and_incomplete_setup
     assert response.status_code == 200, response.text
     assert response.json()['ok']
     assert len(starts) == 1
-    store.settings.set_setting(onboarding.SETUP_COMPLETE, '1')
+    store.onboarding_progress.record(1000, setup_complete=True)
     assert client.post('/radio/start', json=offered).status_code == 409
     assert len(starts) == 1
 

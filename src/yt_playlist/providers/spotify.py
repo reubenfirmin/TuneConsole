@@ -1,12 +1,10 @@
 """Optional source artwork for import reports; SpotifyIAO owns vendor access."""
-from yt_playlist.integrations.base import AccessState, IntegrationUnavailable
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.spotify import SpotifyIAO
+from yt_playlist.providers.base import IAOProvider
 
 _iao = SpotifyIAO()
-
-
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
+access = IAOProvider(lambda: _iao).access
 
 
 def thumbnail(album_url):
@@ -15,6 +13,11 @@ def thumbnail(album_url):
         return _iao.thumbnail(album_url)
     except IntegrationUnavailable:
         return None
+
+
+def track_metadata(uri):
+    """Return public source facts; an outage remains retryable, never a miss."""
+    return _iao.track_metadata(uri)
 
 
 def clear_cache():

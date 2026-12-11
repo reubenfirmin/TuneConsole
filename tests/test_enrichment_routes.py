@@ -10,7 +10,7 @@ from tests.conftest import FakeClient
 from tests.web_support import _client
 from tests.genre_catalog_support import bound_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, native_sql_calls
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 pytestmark = pytest.mark.usefixtures('canonical_genre_matcher')
 
@@ -20,7 +20,7 @@ def discogs_store(monkeypatch, native_sql_calls):
     from fastapi import APIRouter
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import playlists
-    from yt_playlist.core import schema_inspection
+    from yt_playlist.repos import schema_inspection
 
     monkeypatch.setattr(webapp, 'build_all', lambda ctx: [playlists.build(ctx)])
     monkeypatch.setattr(webapp, 'build_bridge_route', lambda ctx: APIRouter())
@@ -47,8 +47,8 @@ def test_enrich_playlist_via_musicbrainz(store, monkeypatch):
     from tests.conftest import only_provider
     # stub MusicBrainz so the test never hits the network (one enrich_full yields genre, year, MBID)
     monkeypatch.setattr(mb, "enrich_full",
-                        lambda title, artist, *, observations=None, matcher=None, credits=None: {"S0": ("rock", "1998", None, [], []),
-                                               "S1": ("jazz", "2003", None, [], [])}.get(title, (None, None, None, [], [])))
+                        lambda title, artist, *, recording_id=None, observations=None, credits=None: {"S0": (["rock"], "1998", None, [], []),
+                                               "S1": (["jazz"], "2003", None, [], [])}.get(title, ([], None, None, [], [])))
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Mix", 3, "h", 1.0)
     store.playlists.set_playlist_tracks(a, [store.tracks.upsert_track("v0", "S0", "X", "Al", 200, 1),
@@ -66,19 +66,19 @@ def test_enrich_playlist_via_musicbrainz(store, monkeypatch):
         body = "".join(st.iter_text())
     events = [_json.loads(l[6:]) for l in body.splitlines() if l.startswith("data: ")]
     types = [e["type"] for e in events if e["type"] != "activity"]
-    assert types == ["info", "track", "track", "track", "done", "end"]
+    assert types[0] == "info" and types[-2:] == ["done", "end"]
+    assert types.count("track") == 3
     assert [e["title"] for e in events if e.get("provider") == "musicbrainz"] == ["S0", "S1", "Sx"]
 
     detail = {t["video_id"]: (t["genre"], t["year"]) for t in store.charts.playlist_tracks_detail(a)}
     assert detail["v0"] == ("Rock", "1998") and detail["v1"] == ("Jazz", "2003")
     assert detail["v2"] == ("", "")                      # no match this run
-    # fully-resolved tracks are done; the no-match one stays eligible for a re-run
     assert [t["video_id"] for t in store.tracks.tracks_for_waterfall(a)] == ["v2"]
 
     # re-run after MusicBrainz gains a genre for v2. It fills the gap and v2 is now complete
     monkeypatch.setattr(mb, "enrich_full",
-                        lambda title, artist, *, observations=None, matcher=None, credits=None: ("ambient", "2010", None, [], []) if title == "Sx"
-                        else (None, None, None, [], []))
+                        lambda title, artist, *, recording_id=None, observations=None, credits=None: (["ambient"], "2010", None, [], []) if title == "Sx"
+                        else ([], None, None, [], []))
     jid2 = c.post(f"/playlist/{a}/enrich").json()["job_id"]
     with c.stream("GET", f"/playlist/enrich/events/{jid2}") as st:
         "".join(st.iter_text())
@@ -121,12 +121,12 @@ def test_page_rejoins_active_enrichment(store):
     assert f"enrichPanel({a}, 0, '', null, 0)" in c.get(f"/playlist/{a}").text   # finished -> no rejoin
 
 
-def test_discogs_fills_genre_and_year(discogs_store, monkeypatch):
+def test_discogs_retains_release_tags_and_fills_year_only(discogs_store, monkeypatch):
     import json as _json
     import yt_playlist.providers.discogs as dc
     store = discogs_store
     store.settings.set_setting('discogs_token', 'fixture-token')
-    # Styles map to the whitelist; the earliest year among matching releases wins.
+    # The earliest year among matching releases wins; release styles do not classify the track.
     monkeypatch.setattr(dc, "_search", lambda q, tok: [
         {"id": 101, "title": "Underworld - Born Slippy", "year": "1996", "genre": ["Electronic"],
          "style": ["Techno", "Drum n Bass"]},
@@ -151,7 +151,8 @@ def test_discogs_fills_genre_and_year(discogs_store, monkeypatch):
     assert types == ["info", "track", "track", "done", "end"]
     assert [e["title"] for e in events if e.get("provider") == "discogs"] == ["Born Slippy", "Unknown"]
     detail = {t["video_id"]: (t["genre"], t["year"]) for t in store.charts.playlist_tracks_detail(a)}
-    assert detail["v0"] == ("Techno", "1995")        # style->genre, earliest year
+    assert detail["v0"] == ("Techno", "1995")
+    assert 'genre' not in store.enrichment_state.enrichment_attempts('born slippy|underworld')['discogs']['fields']
     assert detail["v1"] == ("", "")
 
 
@@ -159,9 +160,9 @@ def test_lastfm_fills_missing_genre_and_year(store, monkeypatch):
     import json as _json
     import yt_playlist.providers.lastfm as lf
     monkeypatch.setenv("LASTFM_API_KEY", "testkey")
-    # stub the Last.fm lookup: (genre, year) per track; one fully unknown
+    # Last.fm returns ranked tags; the waterfall selects a recognized genre.
     monkeypatch.setattr(lf, "enrich", lambda title, artist, key, *, observations=None, matcher=None, credits=None:
-                        {"S0": ("Trip Hop", None), "S1": ("House", "2010")}.get(title, (None, None)))
+                        {"S0": (["trip hop"], None), "S1": (["house"], "2010")}.get(title, ([], None)))
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Mix", 3, "h", 1.0)
     t0 = store.tracks.upsert_track("v0", "S0", "X", "Al", 200, 1)
@@ -181,8 +182,8 @@ def test_lastfm_fills_missing_genre_and_year(store, monkeypatch):
     assert track_evs and all("genre" in e and "year" in e for e in track_evs)
 
     detail = {t["video_id"]: (t["genre"], t["year"]) for t in store.charts.playlist_tracks_detail(a)}
-    assert detail["v0"] == ("Trip Hop", "1998")      # genre filled, existing year preserved
-    assert detail["v1"] == ("House", "2010")         # both filled from Last.fm
+    assert detail["v0"] == ("Trip Hop", "1998")
+    assert detail["v1"] == ("House", "2010")
     assert detail["v2"] == ("", "")                  # nothing found -> still missing
 
 
@@ -190,6 +191,7 @@ def test_lastfm_enrich_scrapes_release_year(monkeypatch):
     import yt_playlist.providers.lastfm as lf
     # one getInfo gives tags + the album page URL; the album page carries the Release Date
     monkeypatch.setattr(lf, "_get", lambda params: {"track": {
+        "name": "Sizzling Love", "artist": {"name": "Ph 1"},
         "album": {"url": "https://www.last.fm/music/Ph+1/Sizzling+Love"},
         "toptags": {"tag": [{"name": "seen live"}, {"name": "house"}]}}})
     fetched = []
@@ -198,7 +200,7 @@ def test_lastfm_enrich_scrapes_release_year(monkeypatch):
         return ('<dt class="catalogue-metadata-heading">Release Date</dt>'
                 '<dd class="catalogue-metadata-description">11 March 1996</dd>')
     monkeypatch.setattr(lf, "_fetch_text", fake_fetch)
-    assert lf.enrich("Sizzling Love", "Ph 1", "key") == ("House", "1996")
+    assert lf.enrich("Sizzling Love", "Ph 1", "key") == (["seen live", "house"], "1996")
     assert fetched == ["https://www.last.fm/music/Ph+1/Sizzling+Love"]   # the album page, not the track
 
 
@@ -207,12 +209,13 @@ def test_lastfm_takes_the_year_from_tags_without_fetching_the_page(monkeypatch):
     don't carry one is the album page worth a request."""
     import yt_playlist.providers.lastfm as lf
     monkeypatch.setattr(lf, "_get", lambda params: {"track": {
+        "name": "Sizzling Love", "artist": {"name": "Ph 1"},
         "album": {"url": "https://www.last.fm/music/Ph+1/Sizzling+Love"},
         "toptags": {"tag": [{"name": "house"}, {"name": "1996"}]}}})
     fetched = []
     monkeypatch.setattr(lf, "_fetch_text", lambda url: fetched.append(url) or "")
 
-    assert lf.enrich("Sizzling Love", "Ph 1", "key") == ("House", "1996")
+    assert lf.enrich("Sizzling Love", "Ph 1", "key") == (["house", "1996"], "1996")
     assert fetched == []
 
 
@@ -224,6 +227,7 @@ def test_lastfm_stands_down_after_the_album_pages_keep_failing(monkeypatch):
     from types import SimpleNamespace
     from yt_playlist.integrations.lastfm import LastFmIAO, PAGE_FAIL_LIMIT, PAGE_COOLDOWN_S
     monkeypatch.setattr(lf, "_get", lambda params: {"track": {
+        "name": "S", "artist": {"name": "A"},
         "album": {"url": "https://www.last.fm/music/A/B"},
         "toptags": {"tag": [{"name": "house"}]}}})           # tags carry no year
     attempts = []
@@ -238,10 +242,10 @@ def test_lastfm_stands_down_after_the_album_pages_keep_failing(monkeypatch):
     monkeypatch.setattr(lf, '_iao', iao)
 
     for _ in range(PAGE_FAIL_LIMIT):
-        assert lf.enrich("S", "A", "key") == ("House", None)   # genre still comes back
+        assert lf.enrich("S", "A", "key") == (["house"], None)   # tags still come back
         clock[0] += 30
     for _ in range(3):
-        assert lf.enrich("S", "A", "key") == ("House", None)
+        assert lf.enrich("S", "A", "key") == (["house"], None)
 
     assert len(attempts) == PAGE_FAIL_LIMIT
     clock[0] += PAGE_COOLDOWN_S

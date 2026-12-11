@@ -30,11 +30,14 @@ function createRequestForwarder({origin, tabs, sensors}) {
       if (!tab) return errorReply("open music.youtube.com");
       const auth = await authHeader();
       if (!auth) return errorReply("not signed in");
-      const sendFetch = () => {
+      const sendFetch = async () => {
         outcome = "uncertain";
-        return chrome.tabs.sendMessage(tab.id, {
+        const reply = await chrome.tabs.sendMessage(tab.id, {
           type: "fetch", url: frame.url, method: frame.method, body: frame.body, auth,
+          ...(frame.timeoutMs ? {timeoutMs: frame.timeoutMs} : {}),
         });
+        if (!reply) throw new Error("no response from content script");
+        return reply;
       };
       const failed = error => {
         if (isMissingReceiver(error)) outcome = "not-dispatched";
@@ -43,18 +46,13 @@ function createRequestForwarder({origin, tabs, sensors}) {
       };
       let result;
       try {
-        result = await sendFetch();
-        if (!result) throw new Error("no response from content script");
-      } catch (e) {
-        if (!isMissingReceiver(e)) return failed(e);
-        outcome = "not-dispatched"; // Chrome explicitly confirms no receiver accepted the request.
-        const installed = await sensors.inject(tab.id);
-        if (!installed.ok) return failed(e);
-        try {
-          result = await sendFetch();
-          if (!result) throw new Error("no response from content script");
-        } catch (retryError) { return failed(retryError); }
-      }
+        result = await sendWithInject({
+          tabId: tab.id,
+          send: sendFetch,
+          inject: id => sensors.inject(id),
+          onMissing: () => { outcome = "not-dispatched"; }, // Chrome explicitly confirms no receiver accepted the request.
+        });
+      } catch (error) { return failed(error); }
       // Never forward cookies, authorization, or arbitrary upstream headers.
       const retry = result.headers?.["retry-after"];
       const headers = typeof retry === "string" && retry.length <= 256 && !/[\r\n]/.test(retry)

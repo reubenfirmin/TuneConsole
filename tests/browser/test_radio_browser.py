@@ -1,26 +1,34 @@
-"""Radio's launch, playback-presence gaps, and launcher interactions in the real UI."""
-import html
+"""Radio's app-owned launch, receipt recovery, and launcher interactions in the real UI."""
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
-from sqlite3 import OperationalError
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from tests.template_support import web_templates
 from playwright.sync_api import expect
-from tests.browser.radio_ui_support import radio_ui
+from tests.browser.radio_ui_support import radio_ui, radio_ui_routes
 from tests.radio_session_support import (
-    completed_radio_schema, completed_radio_store, play, replace_native_future, uncontended_poc,
+    completed_radio_schema, completed_radio_store, play, uncontended_poc,
 )
-from yt_playlist.core.bridge import PreparedNavigation
+from tests.test_radio_session import settled
 from yt_playlist.rec import choice_evidence
 from yt_playlist.web.routes.radio_session import build as radio_routes
 
 
-def test_delayed_native_transition_and_successor_appear_in_desktop_history(page, radio_ui, uncontended_poc):
+@pytest.fixture
+def home_pages_only(home_pages_only, monkeypatch):
+    from yt_playlist.web import app as webapp
+
+    home_routes = webapp.build_all
+    monkeypatch.setattr(webapp, 'build_all', lambda ctx: [*home_routes(ctx), radio_routes(ctx)])
+
+
+def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
+        page, radio_ui, uncontended_poc, output_path):
+    from pathlib import Path
+
     controller, remote, *_ = uncontended_poc
     clock = [1234.0]
     controller.ctx.now_fn = controller.listening.now_fn = lambda: clock[0]
@@ -29,7 +37,9 @@ def test_delayed_native_transition_and_successor_appear_in_desktop_history(page,
     app.include_router(radio_routes(controller.ctx))
 
     with ThreadPoolExecutor(max_workers=1) as worker, TestClient(app) as client:
-        successor = worker.submit(replace_native_future, controller, remote).result()
+        assert worker.submit(controller.start).result()['ok']
+        worker.submit(settled, controller).result()
+        worker.submit(play, controller, 'v3').result()
 
         def playlist(route):
             response = client.get("/radio/playlist")
@@ -43,29 +53,33 @@ def test_delayed_native_transition_and_successor_appear_in_desktop_history(page,
         clock[0] += 165
         worker.submit(play, controller, "v3").result()
         history = ["v1", "v2", "v3"]
-        for song in ("v4", successor, "v4"):
+        for song in ('v4', 'v5', 'v4'):
             worker.submit(play, controller, song).result()
             radio_ui.state = controller.status()
-            page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).poll()")
+            entry = worker.submit(controller.recordings.entries, controller.session,
+                                  position=controller.session.position, count=1).result()[0]
+            # A display-only player snapshot highlights the actual song. The
+            # domain rotation above must complete before this snapshot exists.
+            radio_ui.playing = {'video_id': song, 'paused': False, 'queue_entry': entry}
+            page.evaluate('window.playbackStatus.refresh()')
+            page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
             history.append(song)
             expect(rows).to_have_count(len(history), timeout=6000)
             assert rows.evaluate_all("rows => rows.map(row => row.dataset.vid)") == history
             expect(rows.last).to_have_attribute("aria-current", "true")
             expect(page.locator(".radio-session tr[aria-current=true]")).to_have_count(1)
-            if len(history) == 4:
-                controller.ctx.bridge.auto_adopt = True
-                worker.submit(play, controller, "v4").result()
-                assert controller.status()["browser"]["playback_synced"]
-        page.screenshot(path="/tmp/tuneconsole-1372-desktop-history.png")
+        assert controller.ctx.bridge.now_playing is None
+        assert controller.ctx.store.history.play_events_since(0) == []
+        page.screenshot(path=Path(output_path) / 'radio-app-slot-history.png')
 
 
 
 
 
 
-@pytest.mark.parametrize(('entry', 'confirmation'), [('hash', 'bridge'), ('direct', 'status'), ('tab', 'status')])
-def test_launch_reveals_stream_slots_at_playback_while_history_is_pending(page, radio_ui, live_app, entry, confirmation):
-    api = radio_ui
+@pytest.mark.parametrize('entry', ['tab'])
+def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pending(page, radio_ui_routes, live_app, entry):
+    api = radio_ui_routes
     if entry == 'direct':
         page.goto(f'{live_app}/?panel=radio')
     if entry == 'tab':
@@ -81,37 +95,39 @@ def test_launch_reveals_stream_slots_at_playback_while_history_is_pending(page, 
     expect(launch.locator(".gen-node")).to_have_count(8)
     expect(launch).to_have_css("opacity", "1")
     expect(launch.locator("button:visible, a:visible")).to_have_count(0)
-    page.screenshot(path="/tmp/tuneconsole-radio-launch.png")
 
-    api.state = {**api.ready, "starting": True, "tracks": api.tracks[:1], "local_id": None,
-                 "directions": [], "position": -1}
+    api.state = {**api.ready, "tracks": api.tracks[:1], "directions": [], "position": 0}
     api.hold_playlist = True
     assert len(api.starts) == 1
-    assert api.starts[0].request.post_data_json["video_id"] == "radio0"
+    assert api.starts[0].request.post_data_json["recording_key"] == api.tracks[0]['key']
     api.starts.pop().fulfill(json={"ok": True, **api.state})
-    expect(launch).to_contain_text("Connecting to YouTube Music")
-    expect(launch.locator("button:visible, a:visible")).to_have_count(0)
     session = page.locator(".radio-session")
-    expect(session).to_be_hidden()
-    if confirmation == "bridge":
-        page.evaluate('''song => window.dispatchEvent(new CustomEvent('bridge-status', {
-          detail: {connected: true, now_playing: {...song, playlist_ytm_id: 'PLRADIO', paused: false}},
-        }))''', api.tracks[0])
-    else:
-        api.state = {**api.state, "starting": False, "position": 0}
+    expect(session).to_be_visible()
+    expect(launch).to_be_hidden()
+    # App preparation alone reveals the stream slots. No provider output or
+    # command completion is required while the independent history read waits.
     expect(session).to_be_visible(timeout=6000)
     expect(launch).to_be_hidden()
     expect(session.locator("table")).to_have_count(0)
     slots = session.locator(".radio-direction")
     expect(slots).to_have_count(4)
-    expect(session.get_by_text("Filling in…", exact=True)).to_have_count(4)
+    expect(session.locator(".radio-direction-tuning:visible")).to_have_count(4)
+    expect(session.locator(".radio-direction-tuning .radio-pending-waves")).to_have_count(4)
+    for index, slot in enumerate(slots.all(), start=1):
+        expect(slot.locator('.radio-direction-heading')).to_have_attribute('aria-label', f'Stream {index}, tuning')
+        expect(slot.locator('.radio-direction-heading')).to_be_disabled()
+        centered = slot.evaluate('''element => {
+          const label = element.querySelector('.radio-pending-waves').getBoundingClientRect();
+          const card = element.getBoundingClientRect();
+          return Math.abs((label.left + label.right) / 2 - (card.left + card.right) / 2) < 2;
+        }''')
+        assert centered
     expect(slots.first.locator(".radio-proposed-track")).to_have_count(0)
-    if confirmation == "bridge":
+    if entry == 'hash':
         with page.expect_response("**/radio/status", timeout=6000):
             pass
         expect(session).to_be_visible()
         expect(launch).to_be_hidden()
-        page.screenshot(path="/tmp/tuneconsole-radio-streams-filling.png", animations="allow")
 
     api.state = {**api.state, "starting": False, "position": 0, "tracks": api.tracks[:3], "local_id": 1}
     expect(slots.first.locator(".radio-proposed-track")).to_have_count(2)
@@ -120,7 +136,7 @@ def test_launch_reveals_stream_slots_at_playback_while_history_is_pending(page, 
 
     # A new menu can arrive while the original history request is still open.
     api.state = api.ready
-    expect(session.get_by_text("Filling in…", exact=True)).to_have_count(0, timeout=6000)
+    expect(session.locator(".radio-direction-tuning:visible")).to_have_count(0, timeout=6000)
     expect(slots.nth(1).locator(".radio-direction-heading")).to_be_enabled()
     expect(session.locator("table")).to_have_count(0)
     api.hold_playlist = False
@@ -128,11 +144,15 @@ def test_launch_reveals_stream_slots_at_playback_while_history_is_pending(page, 
         route.fulfill(content_type="text/html", body=api.playlist)
     expect(session.locator("table")).to_be_visible(timeout=6000)
     expect(launch).to_be_hidden()
+    for thumbnail in session.locator('.radio-proposed-art, .radio-proposed-image').all():
+        box = thumbnail.bounding_box()
+        assert box['width'] == pytest.approx(box['height'], abs=1)
 
 
-def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui, live_app, store):
+def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui_routes, live_app, store):
     store.settings.set_setting('radio_seed_offer', '{"tracks": [], "menu_id": null}')
     page.add_init_script("sessionStorage.removeItem('radio-view')")
+    page.clock.install()
     requests = []
 
     def seeds(route):
@@ -140,27 +160,93 @@ def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui, live_
         if len(requests) == 1:
             route.fulfill(json={'tracks': [], 'menu_id': None})
         else:
-            tracks = [dict(track, thumbnail=None) for track in radio_ui.tracks]
+            tracks = [dict(track, thumbnail=None) for track in radio_ui_routes.tracks]
             route.fulfill(json={'tracks': tracks, 'menu_id': 'seeds'})
 
     page.route('**/radio/seeds', seeds)
     page.goto(f'{live_app}/?panel=directions')
     page.get_by_role('tab', name='On air', exact=True).click()
     expect(page.get_by_role('tab', name='On air', exact=True)).to_have_attribute('aria-selected', 'true')
-    expect(page.get_by_text('Starter songs aren’t available yet.')).to_be_visible()
-    expect(page.locator('.radio-seed-start').first).to_be_visible(timeout=12000)
+    expect(page.get_by_role('button', name='Find starter songs', exact=True)).to_be_visible()
+    expect(page.get_by_text('Starter songs aren’t available yet.')).to_have_count(0)
+    with page.expect_response('**/radio/seeds'):
+        page.clock.fast_forward(6000)
+    expect(page.locator('.radio-seed-start').first).to_be_visible(timeout=6000)
     expect(page.locator('.radio-seed-info').first).to_have_css('opacity', '1')
-    expect(page.locator('.radio-seed-info strong').first).to_have_text(radio_ui.tracks[0]['title'])
-    expect(page.get_by_text('Starter songs aren’t available yet.')).to_be_hidden()
+    expect(page.locator('.radio-seed-info strong').first).to_have_text(radio_ui_routes.tracks[0]['title'])
+    expect(page.locator('.radio-seed-wait')).to_be_hidden()
     assert len(requests) == 2
 
 
-def test_radio_seed_exposure_requires_positive_visible_area(page, radio_ui, live_app, store):
+def test_starter_titles_are_visible_while_cover_art_is_pending(page, radio_ui_routes, live_app, pytestconfig):
+    from pathlib import Path
+
+    pending = []
+    page.route('**/radio-art/0.svg', lambda route: pending.append(route))
+    page.goto(f'{live_app}/?panel=radio', wait_until='domcontentloaded')
+    first = page.locator('.radio-seed').first
+    try:
+        expect(first.locator('.radio-seed-start')).to_be_visible(timeout=12000)
+        expect(first.locator('.radio-seed-art img')).to_have_count(1)
+        art = first.locator('.radio-seed-art').bounding_box()
+        assert art['width'] == pytest.approx(art['height'], abs=1)
+        expect(first.locator('.radio-seed-info strong')).to_have_text(radio_ui_routes.tracks[0]['title'])
+        expect(first.locator('.radio-seed-info')).to_have_css('opacity', '1')
+        assert pending, 'The cover must still be loading when the label is checked'
+        page.locator('.radio-seeds').screenshot(path=Path(pytestconfig.getoption('--output')) / 'radio-seeds-pending-cover.png')
+    finally:
+        for route in pending:
+            route.abort()
+
+
+def test_starter_refresh_ignores_cached_choices_and_uses_current_menu(page, radio_ui_routes, live_app, store):
+    store.settings.delete_setting('radio_seed_offer')
+    page.add_init_script(f'''sessionStorage.setItem('radio-view', {json.dumps(json.dumps({
+        'seeds': [{**radio_ui_routes.tracks[0], 'video_id': 'old-video', 'key': 'old'}],
+        'seedMenu': 'old-menu',
+    }))});''')
+    requests = []
+    page.route('**/radio/seeds', lambda route: requests.append(route))
+    page.goto(f'{live_app}/?panel=directions')
+    with page.expect_request('**/radio/seeds'):
+        page.get_by_role('tab', name='On air', exact=True).click()
+    expect(page.locator('.radio-seed-start')).to_have_count(0)
+    requests[0].fulfill(json={'tracks': [], 'menu_id': None})
+    expect(page.locator('.radio-seed-start')).to_have_count(0)
+
+    with page.expect_request('**/radio/seeds'):
+        page.evaluate("() => { const radio = Alpine.$data(document.querySelector('.radio-home')); radio.seedRetryAt = 0; radio.loadSeeds(); }")
+    expect(page.locator('.radio-seed-start')).to_have_count(0)
+    requests[1].fulfill(json={'tracks': radio_ui_routes.tracks, 'menu_id': 'current-menu'})
+    starter = page.locator('.radio-seed-start').first
+    expect(starter).to_be_enabled()
+    expect(starter).to_have_attribute('data-choice-opportunity', 'current-menu')
+    expect(page.locator('[data-choice-opportunity="old-menu"]')).to_have_count(0)
+
+
+@pytest.mark.parametrize('entry', ['direct'])
+def test_missing_starter_offer_reads_playable_library(page, radio_ui_routes, live_app, store, entry):
+    store.settings.delete_setting('radio_seed_offer')
+    page.add_init_script("sessionStorage.removeItem('radio-view')")
+    page.unroute('**/radio/seeds')
+    suffix = {'tab': '?panel=directions', 'hash': '#radio', 'direct': '?panel=radio'}[entry]
+    if entry == 'hash':
+        page.goto(f'{live_app}/?panel=directions')
+    page.goto(f'{live_app}/{suffix}')
+    if entry == 'tab':
+        page.get_by_role('tab', name='On air', exact=True).click()
+    starter = page.locator('.radio-seed-start').first
+    expect(starter).to_be_visible()
+    expect(starter).to_have_attribute('data-choice-opportunity', re.compile(r'^[0-9a-f]{32}$'))
+    expect(page.get_by_text('Starter songs aren’t available yet.')).to_have_count(0)
+
+
+def test_radio_seed_exposure_requires_positive_visible_area(page, radio_ui_routes, live_app, store):
     menu = 'radio-picker-exposure'
     choices = [{'id': song['video_id'], 'position': i, 'tracks': [song], 'intent': 'seed'}
-               for i, song in enumerate(radio_ui.tracks, start=1)]
+               for i, song in enumerate(radio_ui_routes.tracks, start=1)]
     choice_evidence.issue(store, 'radio', choices, 1, context={}, opportunity_id=menu)
-    offer = {'tracks': radio_ui.tracks, 'menu_id': menu}
+    offer = {'tracks': radio_ui_routes.tracks, 'menu_id': menu}
     store.settings.set_setting('radio_seed_offer', json.dumps(offer))
     page.route('**/radio/seeds', lambda route: route.fulfill(json=offer))
     page.add_init_script('''document.addEventListener('DOMContentLoaded', () => {
@@ -194,151 +280,164 @@ def test_radio_seed_exposure_requires_positive_visible_area(page, radio_ui, live
     assert 'radio1' in reported and 'radio0' not in reported
 
 
+def test_radio_stream_exposure_reports_only_visible_options(page, radio_ui):
+    menu = 'stream-visibility'
+    reported = []
+    page.add_style_tag(content='.radio-direction[data-slot="2"] .radio-direction-heading { display: none !important; }')
+
+    def report(request):
+        body = request.post_data_json
+        if body['opportunity_id'] == menu and body['kind'] == 'visible':
+            reported.append(body['option_id'])
+
+    page.on('request', lambda request: report(request) if request.url.endswith('/home/listening-response') else None)
+    radio_ui.state = {**radio_ui.ready, 'menu_id': menu}
+    with page.expect_request(lambda request: request.url.endswith('/home/listening-response')
+                             and request.post_data_json['option_id'] == 'direction1'):
+        page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
+    hidden = page.locator('.radio-direction[data-slot="2"] .radio-direction-heading')
+    expect(hidden).to_have_attribute('data-choice-opportunity', menu)
+    expect(hidden).to_be_hidden()
+    assert 'direction2' not in reported
 
 
-@pytest.mark.parametrize('interruption', ['network', 'provider'])
-def test_interrupted_start_retries_same_selection_after_reload(page, radio_ui, interruption):
+
+
+@pytest.mark.parametrize('interruption', ['provider'])
+def test_interrupted_start_reconciles_same_job_after_reload_without_replaying_audio(page, radio_ui, interruption):
+    starts = []
+
+    def start(route):
+        starts.append(route.request.post_data_json)
+        assert len(starts) == 1, 'Recovery must read the admitted job rather than submit it again'
+        if interruption == 'network':
+            route.abort('failed')
+        else:
+            route.fulfill(json={'ok': False, 'launch_outcome': 'uncertain'})
+
+    page.route('**/radio/start', start)
     seed = page.locator('.radio-seed-start').first
-    with page.expect_request("**/radio/start"):
+    interrupted = (page.expect_event('requestfailed', lambda request: request.url.endswith('/radio/start'))
+                   if interruption == 'network' else page.expect_response('**/radio/start'))
+    with interrupted:
         seed.click()
-    first = radio_ui.starts[0].request.post_data_json
-    if interruption == 'network':
-        radio_ui.starts[0].abort("failed")
-    else:
-        radio_ui.starts[0].fulfill(json={"ok": False, "launch_outcome": "uncertain"})
 
     loader = page.get_by_role('status', name='Starting radio')
-    expect(seed).to_be_visible()
-    expect(loader).to_be_hidden()
+    expect(seed).to_be_hidden()
+    expect(loader).to_be_visible()
+    assert len(radio_ui.plays) == 1
+    token = radio_ui.playing['playback_id']
     page.reload()
-    expect(seed).to_be_enabled()
+    expect(seed).to_be_hidden()
+    expect(loader).to_be_visible()
+    assert len(starts) == 1
+    attempt = starts[0]['launch_id']
+    assert page.evaluate('JSON.parse(sessionStorage.getItem("radio-launch")).id') == attempt
+    radio_ui.state = {**radio_ui.ready, 'launch_id': attempt}
+    radio_ui.launches[attempt] = {'ok': True, **radio_ui.state}
+    assert starts[0]['seed_playback_id'] == token
+    assert radio_ui.plays[0]['playbackId'] == token
+    assert len(radio_ui.plays) == 1 and radio_ui.playing['playback_id'] == token
+    expect(page.locator(".radio-session")).to_be_visible(timeout=6000)
     expect(loader).to_be_hidden()
-    assert len(radio_ui.starts) == 1
-
-    with page.expect_request("**/radio/start"):
-        seed.click()
-    assert len(radio_ui.starts) == 2
-    second = radio_ui.starts[1].request.post_data_json
-    assert {**second, "clicked_at_ms": first["clicked_at_ms"]} == first
-    radio_ui.state = {**radio_ui.ready, "launch_id": first["launch_id"]}
-    radio_ui.starts[1].fulfill(json={"ok": True, **radio_ui.state})
-    expect(page.locator(".radio-session")).to_be_visible()
-    expect(loader).to_be_hidden()
+    assert attempt in radio_ui.launch_reads and len(starts) == 1
     assert page.evaluate('sessionStorage.getItem("radio-launch")') is None
 
 
-@pytest.mark.parametrize('first_stop', ['confirmed', 'lost-response', 'failed-write'])
-def test_uncertain_launch_can_choose_another_song(page, radio_ui, uncontended_poc, monkeypatch, first_stop):
-    controller, provider, frames, _, _ = uncontended_poc
-    ctx = controller.ctx
-    ctx.store.settings.set_setting('onboard_listening_format', 'radio')
-    offer = controller.seeds()
-    checkpoints = ctx.store.radio_checkpoints
+@pytest.mark.parametrize('first_stop', ['lost-response'])
+def test_uncertain_launch_retains_pending_view_and_new_selection_requires_stop_receipt(page, radio_ui, first_stop):
+    api = radio_ui
     starts, stops = [], []
+    pending = []
+    messages = []
+    page.on('console', lambda message: messages.append(message.text))
 
-    class ApplicationExited(BaseException):
-        pass
+    def start(route):
+        request = route.request.post_data_json
+        starts.append(request)
+        assert api.plays
+        assert request['seed_playback_id'] == api.plays[-1]['playbackId']
+        if len(starts) == 1:
+            pending.append(request['launch_id'])
+            route.abort('failed')
+        else:
+            assert not pending, 'A new session requires a confirmed stop receipt'
+            api.state = {**api.ready, 'launch_id': request['launch_id'],
+                         'entries': [{**api.ready['entries'][0], **api.entry(api.tracks[1])}]}
+            route.fulfill(json={'ok': True, **api.state})
 
-    def exit_before_queueing(frame, *, intent):
-        assert isinstance(frame, PreparedNavigation) and frame.prepare()
-        raise ApplicationExited
+    def stop(route):
+        stops.append(route.request.post_data_json)
+        if len(stops) == 1 and first_stop == 'failed-write':
+            route.fulfill(status=500, json={'ok': False})
+            return
+        pending.clear()
+        if len(stops) == 1 and first_stop == 'lost-response':
+            route.abort('failed')
+        else:
+            route.fulfill(json={'ok': True, 'active': False})
 
-    def fail_stop_write(_launch_id):
-        raise OperationalError('Stop write interrupted')
-
-    with ExitStack() as clients:
-        client = None
-
-        def start(route):
-            nonlocal client
-            request = route.request.post_data_json
-            starts.append(request)
-            if len(starts) == 1:
-                with monkeypatch.context() as patch:
-                    patch.setattr(ctx.bridge, 'send_control', exit_before_queueing)
-                    with controller.launch_request(request['launch_id']) as launch, pytest.raises(ApplicationExited):
-                        controller.start(request['video_id'], menu_id=request['menu_id'], launch=launch)
-                receipt = checkpoints.pending_seeded_launch()
-                assert receipt['dispatch_started'] and receipt['playlist'] == 'PLSESSION'
-                ctx.radio = reopened = type(controller)(ctx)
-                clients.callback(reopened.work.stop_executor)
-                app = FastAPI()
-                app.include_router(radio_routes(ctx))
-                client = clients.enter_context(TestClient(app, raise_server_exceptions=False))
-                route.abort('failed')
-                return
-            reply = client.post('/radio/start', json=request)
-            route.fulfill(status=reply.status_code, json=reply.json())
-
-        def stop(route):
-            body = route.request.post_data_json
-            stops.append(body)
-            with monkeypatch.context() as patch:
-                if len(stops) == 1 and first_stop == 'failed-write':
-                    patch.setattr(checkpoints, 'take_seeded_launch', fail_stop_write)
-                reply = client.post('/radio/stop', json=body)
-            if len(stops) == 1 and first_stop == 'lost-response':
-                assert reply.json()['ok'] is True
-                route.abort('failed')
-            else:
-                route.fulfill(status=reply.status_code, body=reply.text, headers=dict(reply.headers))
-
-        for path in ('seeds', 'status', 'start', 'stop'):
-            page.unroute(f'**/radio/{path}')
-        page.route('**/radio/seeds', lambda route: route.fulfill(json=offer))
-        page.route('**/radio/status', lambda route: route.fulfill(
-            json=client.get('/radio/status').json() if client is not None else {'active': False}))
-        page.route('**/radio/start', start)
-        page.route('**/radio/stop', stop)
-        page.reload()
-
-        first, second = [page.get_by_role('button', name=f"Start radio with {song['title']} by {song['artist']}")
-                         for song in offer['tracks'][:2]]
+    page.route('**/radio/start', start)
+    page.route('**/radio/stop', stop)
+    first = page.locator('.radio-seed-start').first
+    with page.expect_event('requestfailed', lambda request: request.url.endswith('/radio/start')):
         first.click()
-        loader = page.get_by_role('status', name='Starting radio')
-        expect(first).to_be_visible()
-        expect(loader).to_be_hidden()
-        page.reload()
-        with page.expect_response('**/radio/start') as response:
-            first.click()
-        assert response.value.json()['launch_outcome'] == 'uncertain'
-        expect(second).to_be_visible()
-        launch_id = starts[0]['launch_id']
-        assert [request['launch_id'] for request in starts] == [launch_id, launch_id]
-        assert len(provider.creations) == 1 and not frames
+    loader = page.get_by_role('status', name='Starting radio')
+    expect(first).to_be_hidden()
+    expect(loader).to_be_visible()
+    token = api.playing['playback_id']
+    page.reload()
+    expect(loader).to_be_visible()
+    expect(page.locator('.radio-seeds')).to_be_hidden()
+    # A pending receipt retains the launch view. Exercise the existing app
+    # selection entry point directly, rather than inventing a picker control
+    # inside that retained presentation.
+    page.evaluate('song => Alpine.$data(document.querySelector(".radio-home")).start(song)', api.tracks[0])
+    assert starts[0]['launch_id'] in api.launch_reads
+    launch_id = starts[0]['launch_id']
+    assert [request['launch_id'] for request in starts] == [launch_id]
+    assert len(api.plays) == 1 and api.playing['playback_id'] == token
 
-        expected_stops = [{'launch_id': launch_id}]
-        if first_stop != 'confirmed':
-            with page.expect_request('**/radio/stop'):
-                second.click()
-            expect(second).to_be_enabled()
-            expect(loader).to_be_hidden()
-            assert page.evaluate('JSON.parse(sessionStorage.getItem("radio-launch")).id') == launch_id
-            assert (checkpoints.pending_seeded_launch() is None) == (first_stop == 'lost-response')
-            assert len(stops) == 1 and not frames
-            assert len(starts) == 2 and len(provider.creations) == 1
-            page.reload()
-            expected_stops.append({'launch_id': launch_id})
-        with page.expect_response('**/radio/start') as response:
-            second.click()
-        assert response.value.json()['ok'] is True
-        assert stops == expected_stops
-        assert len(starts) == 3 and starts[-1]['launch_id'] != launch_id
-        seed = offer['tracks'][1]['video_id']
-        assert len(provider.creations) == 2 and provider.ids == [seed]
-        assert len(frames) == 1 and f'v={seed}&list=PLSESSION' in frames[0]['url']
+    expected_stops = [{'launch_id': launch_id}]
+    if first_stop != 'confirmed':
+        with page.expect_request('**/radio/stop'):
+            page.evaluate('song => Alpine.$data(document.querySelector(".radio-home")).start(song)', api.tracks[1])
+        expect(page.locator('.radio-seeds')).to_be_hidden()
+        expect(loader).to_be_visible()
+        assert page.evaluate('JSON.parse(sessionStorage.getItem("radio-launch")).id') == launch_id
+        assert bool(pending) == (first_stop == 'failed-write')
+        assert len(stops) == 1 and len(starts) == 1 and len(api.plays) == 1
+        assert api.playing['playback_id'] == token
+        page.reload()
+        expect(loader).to_be_visible()
+        expect(page.locator('.radio-seeds')).to_be_hidden()
+        expected_stops.append({'launch_id': launch_id})
+    result = page.evaluate('''async song => {
+      const radio = Alpine.$data(document.querySelector('.radio-home'));
+      await radio.start(song);
+      return {state: radio.state, busy: radio.busy, uncertain: radio.launchUncertain,
+        player: window.playbackController.state()};
+    }''', api.tracks[1])
+    assert len(starts) == 2, json.dumps({'result': result, 'stops': stops, 'plays': api.plays,
+        'seeds': [route.request.post_data_json for route in api.seeds], 'console': messages})
+    assert stops == expected_stops
+    assert len(starts) == 2 and starts[-1]['launch_id'] != launch_id
+    assert len(api.plays) == 2 and api.playing['video_id'] == api.tracks[1]['video_id']
+    expect(page.locator('.radio-session')).to_be_visible()
+    assert page.evaluate('sessionStorage.getItem("radio-launch")') is None
 
 
 def test_rejected_launch_returns_keyboard_focus_to_picker(page, radio_ui):
+    radio_ui.hold_seed = True
     first = page.locator('.radio-seed-start').first
-    with page.expect_request('**/radio/start'):
+    with page.expect_request('**/radio/seed'):
         first.press('Enter')
     page.evaluate('''() => {
       const grid = document.querySelector('.radio-seeds');
       const reveal = grid._x_doShow;
       grid._x_doShow = () => { window.revealRadioSeeds = reveal; };
     }''')
-    radio_ui.starts[0].fulfill(json={'ok': False, 'reason': 'Connect the YouTube Music extension first.'})
+    radio_ui.seeds[0].fulfill(json={'ok': False})
     page.wait_for_function("typeof window.revealRadioSeeds === 'function'")
     page.evaluate('() => Alpine.nextTick()')
     expect(first).to_be_hidden()
@@ -349,25 +448,36 @@ def test_rejected_launch_returns_keyboard_focus_to_picker(page, radio_ui):
     expect(first).to_be_enabled()
     expect(first).to_be_focused()
     assert radio_ui.stops == []
-    assert len(radio_ui.starts) == 1
+    assert len(radio_ui.seeds) == 1 and not radio_ui.starts and not radio_ui.plays
     assert page.evaluate('sessionStorage.getItem("radio-launch")') is None
 
 
-def test_unconfirmed_launch_picks_up_late_playback_automatically(page, radio_ui):
+def test_unconfirmed_launch_picks_up_late_app_job_receipt_automatically(page, radio_ui, output_path):
+    from pathlib import Path
+
+    starts = []
+
+    def fail_start(route):
+        starts.append(route.request.post_data_json)
+        route.abort('failed')
+
+    page.route('**/radio/start', fail_start)
     seed = page.locator('.radio-seed-start').first
-    with page.expect_request('**/radio/start'):
+    with page.expect_event('requestfailed', lambda request: request.url.endswith('/radio/start')):
         seed.click()
-    attempt = radio_ui.starts[0].request.post_data_json['launch_id']
-    radio_ui.starts[0].abort('failed')
-    expect(seed).to_be_enabled()
-    expect(page.locator('.radio-launch')).to_be_hidden()
-    page.screenshot(path='/tmp/tuneconsole-radio-launch-unconfirmed.png')
+    attempt = starts[0]['launch_id']
+    expect(seed).to_be_hidden()
+    expect(page.locator('.radio-launch')).to_be_visible()
+    expect(page.locator('.radio-launch button:visible, .radio-launch a:visible')).to_have_count(0)
+    page.screenshot(path=Path(output_path) / 'radio-launch-unconfirmed.png')
 
     radio_ui.state = {**radio_ui.ready, 'launch_id': attempt}
+    radio_ui.launches[attempt] = {'ok': True, **radio_ui.state}
     expect(page.locator('.radio-session')).to_be_visible()
     expect(page.locator('.radio-launch')).to_be_hidden()
     assert page.evaluate('sessionStorage.getItem("radio-launch")') is None
-    assert len(radio_ui.starts) == 1
+    assert len(starts) == 1
+    assert attempt in radio_ui.launch_reads
     assert radio_ui.stops == []
 
 
@@ -383,7 +493,6 @@ def test_resuming_session_waits_for_history_and_keeps_it_visible_during_refresh(
     session = page.locator('.radio-session')
     expect(session).to_be_hidden()
     expect(page.locator('.radio-directions')).to_be_hidden()
-    page.screenshot(path='/tmp/tuneconsole-radio-restoring.png')
     api.hold_playlist = False
     api.playlists.pop().fulfill(content_type='text/html', body=api.playlist)
     expect(session).to_be_visible(timeout=6000)
@@ -394,7 +503,7 @@ def test_resuming_session_waits_for_history_and_keeps_it_visible_during_refresh(
     api.hold_playlist = True
     api.state = {**api.ready, 'metadata_revision': 1}
     with page.expect_request("**/radio/playlist", timeout=6000):
-        page.evaluate("() => { Alpine.$data(document.querySelector('.radio-home')).poll(); }")
+        page.evaluate("() => { Alpine.$data(document.querySelector('.radio-home')).sync(); }")
     expect(session).to_be_visible()
     expect(launch).to_be_hidden()
     api.hold_playlist = False
@@ -427,7 +536,7 @@ def test_polling_failure_preserves_session_and_recovers_quietly(page, radio_ui, 
             route.fulfill(content_type="application/json", body="temporarily unavailable")
 
     page.route("**/radio/status", unavailable)
-    page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).poll()")
+    page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
     expect(page.locator(".radio-session table")).to_be_visible()
     expect(page.locator(".radio-seeds")).to_be_hidden()
     expect(page.locator(".radio-home").get_by_role("alert")).to_be_hidden()

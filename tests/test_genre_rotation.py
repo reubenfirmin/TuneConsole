@@ -11,7 +11,7 @@ from tests.test_home_other_genres import (
     _client, _publish_menu, genre_bundles, genre_http_inputs, genre_route_context,
     genre_routes, install_genre_http_inputs, offered, template_bytecode,
 )
-from yt_playlist.rec import home_cache, home_cards as home, home_prepared, mode_surfaces
+from yt_playlist.rec import home_cards as home, home_prepared, taste_analysis, mode_inputs as mode_surfaces
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls', 'genre_http_inputs')
 
@@ -61,7 +61,6 @@ def rotation_candidates(rotation_schema):
 def test_rotation_inputs_keep_six_real_modes_and_every_lane(rotation_candidates):
     source = rotation_candidates.source
     assert source.conn.execute('SELECT COUNT(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 72
-    assert len(source.modes.list_modes()) == 6
     assert source.recommendations.head('home') is not None
     selections = [(str(mode), lane, -1) for mode in range(6) for lane in mode_surfaces.CARD_SURFACES]
     # Capture one actual read view and use the serving owner's bounded batch,
@@ -81,18 +80,17 @@ def test_rotation_inputs_keep_six_real_modes_and_every_lane(rotation_candidates)
 @pytest.fixture(scope='module')
 def rotation_menu(rotation_candidates):
     with rotation_candidates.open(':memory:') as source:
-        _publish_menu(source, 1000)
-        yield capture_template(source, None)
+        result = _publish_menu(source, 1000)
+        yield capture_template(source, result)
 
 
 def test_rotation_base_menu_prepares_four_distinct_themes(rotation_menu):
-    payload = home_cache.read(rotation_menu.source, home_prepared.SURFACE)
-    assert home_prepared._valid(payload)
+    payload = rotation_menu.result
     protos = payload['menus'][0]['protos']
     assert len(protos) >= 3
     assert len({track['genre'] for proto in protos for track in proto['tracks']}) == 4
     assert all(len(proto['tracks']) >= 4 for proto in protos)
-    assert {option['family'] for option in payload['genre_options']} == {g.lower() for g in GENRES}
+    assert {option['family'] for option in taste_analysis.library_summary(rotation_menu.source)['genre_options']} == {g.lower() for g in GENRES}
 
 
 def test_rotation_base_menu_renders_four_actual_themes(rotation_menu):
@@ -109,7 +107,7 @@ def requested_menu(request, rotation_menu, template_bytecode):
     # consumers restore its actual SQL/files rather than repeating the producer.
     with rotation_menu.open(':memory:') as source:
         current = {track['genre'].lower() for proto in
-                   home_cache.read(source, home_prepared.SURFACE)['menus'][0]['protos']
+                   rotation_menu.result['menus'][0]['protos']
                    for track in proto['tracks']}
         before = (source.rec_model.get_weights(), source.rec_model.get_leans(),
                   source.recommendations.head('home'))

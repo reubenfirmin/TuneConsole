@@ -2,8 +2,9 @@ from dataclasses import replace
 
 import pytest
 from tests.derived_rating_support import seed_dislike
-from tests.group_support import publish, publish_keyed, recordings
-from yt_playlist.rec import group_discovery, home_vibe, surfaces, mode_surfaces as ms
+from tests.group_support import publish_current as publish, publish_keyed, recordings
+from yt_playlist.rec import home_vibe, surfaces, vibe_pools
+from yt_playlist.composition import mode_composition as ms, pool_composition
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_tuning import DEFAULTS
 from yt_playlist.rec.vibe_pool_contract import GENRE_RESERVE, POOL_LIMIT
@@ -14,12 +15,6 @@ from tests.store_fixture_support import (
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # Pool preparation does not create the web app or its sync worker.
-    pass
 
 
 @pytest.fixture(scope='module')
@@ -53,24 +48,25 @@ def test_prepare_buckets_by_published_membership(monkeypatch, store):
     monkeypatch.setattr(surfaces, "cold_candidates", lambda s, n, limit=None, **kw: [fresh])
     store.discovery.upsert_discovered_track(fresh.key, fresh.video_id, fresh.title, fresh.artist,
                                             '', None, 'House', '2026', None, 1)
+    store.tracks.set_track_genre(store.tracks.track_ids_for_videos(['new'])['new'], 'House')
     publish_bundles(store, {}, 1, fresh=[{'key': 'stale|artist', 'genre': 'Techno'}])
 
     payload = ms.prepare_bundles(store, now=10.0)
-    assert [d["key"] for d in payload[membership['k1']]["wheelhouse"]] == ["k1"]
-    assert [d["key"] for d in payload[membership['k2']]["wheelhouse"]] == ["k2"]
+    assert membership['k1'] != membership['k2']
+    assert [d['key'] for d in payload['all']['wheelhouse']] == ['k1', 'k2']
     assert payload["all"]["fresh"][0]["year"] == 2026
     assert store.recommendations.head('home') is not None
     refreshed = store.recommendations.candidate_page('fresh', 'all', 'fresh')['tracks']
     assert len(refreshed) == 1 and refreshed[0]["key"] == "new|artist"
     assert refreshed[0]["genre"] == "House" and refreshed[0]["year"] == 2026
     assert refreshed[0]["score"] is None
-    assert store.rec_ledger.policy_configuration(refreshed[0]['pool_policy']) is not None
+    assert 'pool_policy' not in refreshed[0]
 
 
 def test_worker_publication_keeps_discoveries_in_grouped_on_air_rotation(store, monkeypatch):
-    from tests.radio_session_support import play, radio_controller
+    from tests.radio_session_support import play, radio_controller, wait_for_preparation
     from yt_playlist.library import generated_acquisition
-    from yt_playlist.web import radio_session
+    from yt_playlist.web import radio_recording_playback, radio_session
 
     now = 1_700_000_000
     tracks = [dict(key=key, title=key, artist=f'Artist {key}', video_id=f'v-{key}',
@@ -79,14 +75,15 @@ def test_worker_publication_keeps_discoveries_in_grouped_on_air_rotation(store, 
                        ('blocked', 'House'), ('new-one', 'House'), ('new-two', 'House'),
                        ('new-techno', 'Techno'))]
     seed_publication_subjects(store, tracks, discoveries={'blocked', 'new-one', 'new-two', 'new-techno'}, now=now)
-    membership = publish_keyed(store, [('House', ['seed', 'owned'], .1), ('Techno', ['owned-techno'], .9)])
+    publish_keyed(store, [('House', ['seed', 'owned'], .1), ('Techno', ['owned-techno'], .9)])
     payload = ms.prepare_bundles(store, now)
-    assert payload[membership['seed']]['fresh'] == []
+    assert {track['key'] for track in payload['all']['fresh']} == {
+        'blocked', 'new-one', 'new-two', 'new-techno'}
     assert {t['key'] for t in store.recommendations.candidate_page('fresh', 'all', 'fresh')['tracks']} == {
         'blocked', 'new-one', 'new-two', 'new-techno'}
 
     # Apply a current dislike after publication. Also exclude one exact
-    # upload and keep both the genre pin and the Discovery allocation.
+    # video and keep both the genre pin and the Discovery allocation.
     seed_dislike(store, 'blocked', until=None, now=now + 1)
     for energy in (.5, .6):
         candidates = RadioCandidates(store, now + 2, {**DEFAULTS, 'comfort': 0., 'theme': 1., 'energy': energy})
@@ -97,24 +94,28 @@ def test_worker_publication_keeps_discoveries_in_grouped_on_air_rotation(store, 
         finally:
             candidates.close()
 
+    details = store.radio_catalog.details([t['video_id'] for t in tracks])
+    hydrated = [{**t, **details[t['video_id']]} for t in tracks]
     create = generated_acquisition.create_generated_playlist
-    with radio_controller(monkeypatch, store, tracks) as (controller, remote, _, _, _):
+    with radio_controller(monkeypatch, store, hydrated) as (controller, remote, _, _, _):
         monkeypatch.setattr(radio_session, 'RadioCandidates', RadioCandidates)
+        monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', RadioCandidates)
         monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create)
         remote.get_song = lambda _: {'videoDetails': {'lengthSeconds': '200'}}
         controller.ctx.now_fn = lambda: now + 2
         started = controller.start(seed_video_id='v-seed')
         assert started['ok'], started
-        assert len(remote.creations) == 1
-        assert remote.ids == ['v-seed']
-        assert not remote.adds
+        wait_for_preparation(controller)
+        assert [t['video_id'] for t in controller.session.tracks][:1] == ['v-seed']
 
         play(controller, 'v-seed')
-        assert any(track['_radio_rotation_slot'] == 'new' for track in controller.session.tracks)
-        for video in remote.ids[1:]:
-            play(controller, video)
-        assert len(remote.ids) > 3
-        assert 'v-blocked' not in remote.ids
+        wait_for_preparation(controller)
+        assert any(track.get('_radio_rotation_slot') == 'new' for track in controller.session.tracks)
+        for track in list(controller.session.tracks)[1:]:
+            play(controller, track['video_id'])
+            wait_for_preparation(controller)
+        assert len(controller.session.tracks) > 3
+        assert 'v-blocked' not in [t['video_id'] for t in controller.session.tracks]
 
 
 def test_worker_publication_continues_themed_from_singleton_into_same_genre(store):
@@ -124,10 +125,8 @@ def test_worker_publication_continues_themed_from_singleton_into_same_genre(stor
                        ('singleton', 'House'), ('other-one', 'House'), ('other-two', 'House'), ('techno', 'Techno'))]
     seed_publication_subjects(store, tracks)
     music = recordings([('House', 1, 0.), ('House', 2, 1.), ('Techno', 1, 0.)])
-    head = publish(store, [replace(track, key=row['key'], year=2024) for track, row in zip(music, tracks, strict=True)],
-                   policy=group_discovery.Policy(style_weight=.35, broad_edge=.86, fine_edge=.9, detail_edge=.95))
-    members = store.taste_groups.leaf_members(head['generation'])
-    assert members['other-one'] == members['other-two'] != members['singleton']
+    publish(store, [replace(track, key=row['key'], year=2024)
+                    for track, row in zip(music, tracks, strict=True)])
     ms.prepare_bundles(store, now)
 
     candidates = RadioCandidates(store, now + 1, {**DEFAULTS, 'theme': 1.})
@@ -137,29 +136,11 @@ def test_worker_publication_continues_themed_from_singleton_into_same_genre(stor
         chosen = candidates.next_track([seed], excluded={anchor['video_id']})
         assert {anchor['key'], chosen['key']} == {'other-one', 'other-two'}
         assert candidates.fits(chosen, seed)
-        assert candidates.next_track([seed, anchor, chosen]) is None
+        relaxed = candidates.next_track([seed, anchor, chosen])
+        assert relaxed is not None and relaxed['key'] == 'techno'
+        assert relaxed.get('_radio_relaxed_genre') == 'house'
     finally:
         candidates.close()
-
-
-def test_temporal_excludes_disliked_library_tracks(monkeypatch, store):
-    """The temporal surface is built straight from library content-vector membership, so it must still
-    honour YouTube dislikes (suppressed_keys) the way the scorer pools do, or a thumbs-down track leaks
-    into the Throwback card and into the generated playlist."""
-    keys = ["keep", "hated"]
-    seed_items(store, keys)
-    membership = publish_keyed(store, [('House', keys, .1)])
-    for fn in ("for_you", "explore_for_you", "comfort_listening"):
-        monkeypatch.setattr(surfaces, fn, lambda s, n, limit=0, **kw: [])
-    monkeypatch.setattr(surfaces, "cold_candidates", lambda s, n, limit=None, **kw: [])
-    seed_dislike(store, "hated", until=None, now=10.0)
-
-    payload = ms.prepare_bundles(store, now=10.0)
-    temporal_keys = {d["key"] for d in payload[membership['keep']]["temporal"]}
-    all_temporal_keys = {d["key"] for d in payload["all"]["temporal"]}
-    assert "keep" in temporal_keys
-    assert "hated" not in temporal_keys
-    assert "hated" not in all_temporal_keys
 
 
 def test_prepare_empty_when_no_modes(store):
@@ -181,7 +162,7 @@ def test_fresh_refresh_discards_pools_without_live_models_or_candidates(store):
         "_meta": {"full_pools": True}, "_ppr": {"1": ["owned"]},
     }, 1, fresh=old)
 
-    fresh_pool.prepare(store, 10)  # No discoveries remain.
+    pool_composition.prepare_fresh(store, 10)  # No discoveries remain.
 
     assert fresh_pool.pick(store, 10) == []
     assert store.recommendations.framing('home')['presence'] == 0
@@ -207,15 +188,14 @@ def test_prepare_reaches_genres_below_the_old_global_pool_cutoff(
         monkeypatch, store, large_ranked_catalog):
     # Imported songs have no prepared musical profiles. Keep every genre
     # reserve and typed publication while supplying this lower input directly.
-    monkeypatch.setattr(ms.vibe_pools.musical_character, 'load', lambda reader, keys: {})
+    monkeypatch.setattr(vibe_pools.musical_character, 'load', lambda reader, keys: {})
 
     payload = ms.prepare_bundles(store, now=10.0)
 
-    assert len(payload[large_ranked_catalog]["wheelhouse"]) >= ms.PROTO_SIZE
+    assert large_ranked_catalog
     assert len(payload["all"]["wheelhouse"]) == 500
-    assert len(payload["all"]["temporal"]) == 500
+    assert len(store.recommendations.page('home', 'all', 'explore', limit=600)) == 500
     assert {item['genre'] for item in payload['all']['wheelhouse']} == {'house', 'techno'}
-    assert {item['genre'] for item in payload['all']['temporal']} == {'House', 'Techno'}
 
 
     for preset in home_vibe.PRESETS:

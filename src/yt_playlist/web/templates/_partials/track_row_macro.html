@@ -1,0 +1,67 @@
+{# Reusable playlist track row macro: imports helper macros once per template render instead of per row. #}
+{% from "_partials/song_menu_button.html" import song_menu %}
+{% from '_partials/thumbnails.html' import track_thumbnail, play_icon %}
+{% from '_partials/track_cells.html' import track_metadata_cells %}
+{% from '_partials/artist_links.html' import artist_credit with context %}
+{% macro render_track_row(t, idx, pl, is_generated=false, source_editable=false, mood_states=none) -%}
+{%- set _rating = t.rating_status if t.rating_status is defined else ('LIKE' if t.liked else 'INDIFFERENT') -%}
+{%- set _liked = _rating == 'LIKE' -%}
+<tr class="srow" data-vid="{{ t.video_id or '' }}" data-local-id="{{ t.local_id|default('') or '' }}" data-recording-id="{{ t.recording_id or '' }}" data-occurrence="{{ t.occurrence_id or '' }}" data-title="{{ t.title|lower }}" data-artist="{{ t.artist|lower }}"
+    data-playlist="{{ pl.provider_playlist_id }}" data-playlist-index="{{ idx - 1 }}"
+    {% if is_generated %}data-discovery-kind="track" data-discovery-recording-id="{{ t.recording_id or '' }}" data-discovery-surface="playlist" data-discovery-offer="playlist:{{ pl.id }}"{% endif %}
+    data-album="{{ t.album|lower }}" data-plays="{{ t.plays }}" data-len="{{ t.duration or 0 }}"
+    data-year="{{ t.year or 0 }}" data-genre="{{ t.genre|lower }}">
+  <td class="num drag-handle" :title="selecting ? 'Select track' : 'Drag to reorder'"><div class="track-cell"><span class="rownum" x-show="!selecting">{{ idx }}</span>
+    <input class="playlist-row-select" type="checkbox" x-show="selecting" x-cloak
+           aria-label="Select track {{ idx }}: {{ t.title }}" :checked="!!selectedRows[{{ idx - 1 }}]"
+           @change="selectTrack({{ idx - 1 }}, $event.target.checked)"
+           {% if not (t.recording_id or t.video_id or t.local_id|default(none)) %}disabled{% endif %}>
+  </div></td>
+  <td class="col-artwork">
+    <div class="track-cell">
+    {% call track_thumbnail(t.thumbnail, t.title) %}
+      <button type="button" class="pl-play" title="Play {{ t.title }}" aria-label="Play {{ t.title }}"
+              @click="tcPlayPlaylist({{ pl.id|tojson }}, {{ idx - 1 }}).catch(tcPlaybackError)">{{ play_icon() }}</button>
+    {% endcall %}
+    </div>
+  </td>
+  <td class="liked-col" x-data='trackDetails({{ t.video_id|default(none)|tojson }}, {{ _rating|tojson }}, {{ t.recording_id|default(none)|tojson }})'
+      @track-like-changed.window="ratingChanged($event.detail)">
+    <div class="track-cell">
+    <button type="button" class="like-btn{{ ' on' if _liked }}" :class="{ on: status === 'LIKE' }"
+            aria-pressed="{{ 'true' if _liked else 'false' }}" :aria-pressed="status === 'LIKE'"
+            :title="status === 'LIKE' ? 'Remove from your Liked Music' : 'Add to your Liked Music'"
+            @click="rate('LIKE'); if ($event.detail > 0) $el.blur()">
+      <svg viewBox="0 0 24 24" fill="{{ 'currentColor' if _liked else 'none' }}" :fill="status === 'LIKE' ? 'currentColor' : 'none'"
+           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+      </svg>
+    </button>
+    </div>
+  </td>
+  <td class="t-wrap" title="{{ t.title }}">
+    <div class="track-cell track-cell--text">
+    <a class="ptitle" href="{{ track_url(t) }}">{{ t.title }}</a>
+    {% if t.source_unavailable|default(false) %}<button type="button" class="playlist-source-missing"
+            @click='chooseSource({{ t.video_id|tojson }}, {{ t.title|tojson }}, {{ t.occurrence_id|tojson }})'>Chosen audio unavailable · Review choice</button>
+    {% elif t.audio_unavailable|default(false) %}<span class="playlist-audio-unavailable">No playable audio copy available</span>{% endif %}
+    {% if t.available == 0 %}<span class="unavail" title="Currently unavailable">⚠</span>{% endif %}
+    </div>
+  </td>
+  <td class="t-wrap" title="{{ t.artist }}">
+    <div class="track-cell track-cell--text">
+    {{ artist_credit(t) }}
+    </div>
+  </td>
+  <td class="t-wrap" title="{{ t.album }}"><div class="track-cell track-cell--text">{% if t.album_browse %}<a class="alink" href="{{ album_url(t.album_browse) }}">{{ t.album }}</a>{% else %}<span class="muted">{{ t.album }}</span>{% endif %}</div></td>
+  {{ track_metadata_cells(t, plays_class='num mono col-count track-plays', duration_class='num mono col-length') }}
+  <td class="rowmenu"{% if is_generated and t.identity_key %} x-data="{ mood: {{ (mood_states or {}).get(t.identity_key, 0) }} }"{% endif %}>
+    <div class="track-cell">
+    {{ song_menu(t, {"playlist": pl.id is not none, "pid": pl.id, "play_index": idx - 1,
+                     "occurrence_id": t.occurrence_id|default(none),
+                     "source_editable": source_editable,
+                     "mood_key": t.identity_key if is_generated else ''}) }}
+    </div>
+  </td>
+</tr>
+{%- endmacro %}

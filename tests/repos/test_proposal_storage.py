@@ -4,9 +4,11 @@ from contextlib import nullcontext
 
 import pytest
 
-from yt_playlist.core import (choice_learning_state, home_offers, home_outputs,
-    listening_outputs, recommendation_requests,
-    recommendation_work, tv_recommendation_state)
+from yt_playlist.repos import home_offers, home_outputs, listening_outputs
+from yt_playlist.repos import choice_learning_publications as choice_learning_state
+from yt_playlist.repos import recommendation_work
+from yt_playlist.repos import recommendation_requests
+from yt_playlist.repos import tv_recommendation_state
 
 
 @pytest.mark.parametrize('surface,value,module,reader,empty_present', [
@@ -18,7 +20,7 @@ from yt_playlist.core import (choice_learning_state, home_offers, home_outputs,
     ('tv_preparation', {'failed': False}, recommendation_work, 'read', False),
     ('daily_model_schedule', {'next_at': 0}, recommendation_work, 'read', False),
     ('listening_edition', {'text': 'Ready'}, listening_outputs, 'encoded', True),
-    ('home_prepared', {'tracks': []}, home_outputs, 'encoded', False),
+    ('album_prepared', {'tracks': []}, home_outputs, 'encoded', False),
 ])
 def test_native_presence_does_not_read_display_content(store, monkeypatch, surface,
                                                       value, module, reader, empty_present):
@@ -40,12 +42,12 @@ def test_native_presence_does_not_read_display_content(store, monkeypatch, surfa
 @pytest.mark.parametrize('surface,original,replacement', [
     ('home_genre_request', {'epoch': 1, 'include_genres': ['unknown']}, {'epoch': 2, 'held_by_vibe': False}),
     ('tv_pool', {'at': 10, 'items': []}, {'at': 11, 'items': []}),
-    ('home_prepared', {'tracks': [{'title': 'Original'}]}, {'tracks': [{'title': 'Replacement'}]}),
+    ('album_prepared', {'tracks': [{'title': 'Original'}]}, {'tracks': [{'title': 'Replacement'}]}),
 ])
 def test_encoded_publication_keeps_caller_transaction_and_rollback(store, surface, original, replacement):
     store.rec_proposals.put_proposals(surface, original, 10)
     prepared = (store.rec_proposals.prepare_home(json.dumps(replacement), 11, surface=surface)
-                if surface == 'home_prepared' else nullcontext(None))
+                if surface == 'album_prepared' else nullcontext(None))
     with prepared as publication, pytest.raises(RuntimeError, match='interrupt publication'):
         with store._lock, store.conn.atomic():
             if publication is not None:

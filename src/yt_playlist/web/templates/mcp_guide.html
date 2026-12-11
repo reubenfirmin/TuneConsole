@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Local MCP · TuneConsole{% endblock %}
+{% block page_class %}page-mcp{% endblock %}
+{% block body %}
+<div class="mcp-guide">
+  <header class="mcp-intro">
+    <h1>Bring your music to a local assistant</h1>
+    <p>The included companion lets a local assistant use your open TuneConsole app to find songs, inspect their evidence, and play or save what you choose.</p>
+  </header>
+
+  <div class="mcp-capabilities" aria-label="What local MCP can do">
+    <article><span>01</span><h2>Find music</h2><p>Search tracks, albums, and playlists by name or filter by genre, year, listening, Vibes, and audio features.</p></article>
+    <article><span>02</span><h2>Understand the result</h2><p>See sources, listening history, measurements, and estimates, including where a score came from.</p></article>
+    <article><span>03</span><h2>Play or keep it</h2><p>Start music in the open app or save an ordered playlist with the sources you select.</p></article>
+  </div>
+
+  <section class="mcp-setup" aria-labelledby="mcp-setup-title">
+    <h2 id="mcp-setup-title">Connect your client</h2>
+    <h3>Ask your agent how to install this config</h3>
+    <div class="mcp-config" x-data="{ copied: false }">
+      <div class="mcp-config-heading"><span>Client configuration</span><button type="button" class="btn-ghost btn-sm"
+        @click="navigator.clipboard.writeText($refs.config.innerText).then(() => copied = true).catch(() => copied = false)"
+        x-text="copied ? 'Copied' : 'Copy configuration'">Copy configuration</button></div>
+      <pre x-ref="config"><code>{{ config | tojson(indent=2) }}</code></pre>
+    </div>
+    {% if alternate_config %}
+    <details class="mcp-alternate">
+      <summary>Using Podman instead?</summary>
+      <p>Use this configuration with a running Podman container named <code>tuneconsole</code>.</p>
+      <div class="mcp-config" x-data="{ copied: false }">
+        <div class="mcp-config-heading"><span>Podman configuration</span><button type="button" class="btn-ghost btn-sm"
+          @click="navigator.clipboard.writeText($refs.config.innerText).then(() => copied = true).catch(() => copied = false)"
+          x-text="copied ? 'Copied' : 'Copy Podman configuration'">Copy Podman configuration</button></div>
+        <pre x-ref="config"><code>{{ alternate_config | tojson(indent=2) }}</code></pre>
+      </div>
+    </details>
+    {% endif %}
+    <p class="mcp-more">For search filters, source choices, and playlist examples, see the <a href="https://github.com/reubenfirmin/TuneConsole/blob/main/docs/mcp.md">full local MCP guide</a>.</p>
+  </section>
+</div>
+{% endblock %}

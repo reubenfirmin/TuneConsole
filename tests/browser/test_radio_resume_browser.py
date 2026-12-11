@@ -10,55 +10,52 @@ from websockets.sync.client import connect
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
 
-@pytest.mark.parametrize('path', ['/', '/artists'])
-def test_saved_radio_survives_browser_restart_and_reclaims_playback(live_app, store, page, path):
-    from tests.browser.welcome_support import dismiss_welcome
+def test_saved_radio_survives_browser_restart_and_reclaims_playback(live_app, store, page):
+    from tests.home_fixture_support import returning_listener
+    from tests.test_playlist_mirroring import MirrorClient, settle_mirror
+
     identity = store.accounts.get_master_account().id
-    store.tracks.observe_track_entry('saved-upload', 'Take Me (Mixed)', 'Ajenda', now=1)
-    track = store.radio_catalog.details(['saved-upload'])['saved-upload']
-    local_id = store.playlists.upsert_playlist(identity, 'PLRECOVERY', 'Radio Session · Saved', 1, '', 1)
-    state = dict(version=2, phase='playing', playlist='PLRECOVERY', local_id=local_id,
-        identity=identity, title='Radio Session · Saved', episode_id='recovery-episode', started_at=1,
+    returning_listener(store, 'radio')
+    tid = store.tracks.observe_track_entry('saved-video', 'Take Me (Mixed)', 'Ajenda', now=1)
+    rec = store.tracks.recording_for_source('saved-video')
+    track = store.radio_catalog.details(['saved-video'])['saved-video']
+    local_id = store.playlists.create_device_playlist(
+        'Radio Session · Saved', [(tid, rec, None)], account_id=identity, generated=True, now=1)
+    mirror = MirrorClient()
+    assert settle_mirror(store.playlists, local_id, {identity: mirror}) == 'confirmed'
+    remote_id = store.playlists.get_playlist(local_id).provider_playlist_id
+    state = dict(version=2, phase='playing', playlist=None, local_id=local_id, app_owned=True,
+        identity=None, title='Radio Session · Saved', episode_id='recovery-episode', started_at=1,
         tracks=[track], heard=[track], position=0, furthest=0, transition=0, choices={},
-        fingerprint='controlled-browser-checkpoint', directions=None)
+        directions=None)
     _, revision = store.radio_checkpoints.load()
     store.radio_checkpoints.save(json.dumps(state), expected=revision)
     page.set_viewport_size({'width': 1280, 'height': 900})
-    page.goto(live_app + path)
-    if path == '/':
-        dismiss_welcome(page)
-    player = page.locator('.global-now-playing')
-    play = player.get_by_role('button', name='Play', exact=True)
-    expect(player).to_be_visible()
-    expect(player.locator('.hs-now-title')).to_have_text('Take Me (Mixed)')
-    expect(play).to_be_disabled()
-    expect(player.locator('.hs-eq')).to_be_hidden()
-    assert page.evaluate("playerStatus.toString().includes('radio_session_id')")
+    page.goto(live_app + '/#radio')
+    history_play = page.locator('[data-radio-position="0"]').first
+    expect(history_play).to_be_visible(timeout=8000)
     page.reload()  # Discard the entire document's status cache.
-    expect(player).to_be_visible()
-    expect(play).to_be_disabled()
+    expect(history_play).to_be_visible(timeout=8000)
 
+    player = page.locator('.global-now-playing')
     with connect(live_app.replace('http://', 'ws://') + '/bridge/ws',
                  origin=EXTENSION_ORIGIN, open_timeout=5) as extension:
         page.evaluate('window.playbackStatus.refresh()')
-        expect(play).to_be_enabled(timeout=8000)
-        expect(player.get_by_role('button', name='Next / skip')).to_be_disabled()
         # No player heartbeat is needed to recover. Merely reconnecting never navigates.
         with pytest.raises(TimeoutError):
             extension.recv(timeout=.2)
-        play.click()
-        frame = json.loads(extension.recv(timeout=5))
-        while frame == {'ping': 1}:
+        with page.expect_request('**/radio/resume') as resumed:
+            history_play.click()
+        assert resumed.value.post_data_json == {
+            'episode_id': 'recovery-episode', 'playlist_id': local_id, 'position': 0}
+        for _ in range(10):
             frame = json.loads(extension.recv(timeout=5))
-        assert frame == {'type': 'navigate',
-            'url': 'https://music.youtube.com/watch?v=saved-upload&list=PLRECOVERY'}
-        expect(play).to_be_enabled()
-        expect(player.locator('.hs-eq')).to_be_hidden()
-        report = Path('build/test-reports/1153')
-        report.mkdir(parents=True, exist_ok=True)
-        page.screenshot(path=str(report / ('recovery-home.png' if path == '/' else 'recovery-artists.png')))
-        extension.send(json.dumps({'type': 'play', 'videoId': 'saved-upload', 'title': 'Take Me (Mixed)',
-            'artist': 'Ajenda', 'playlist': 'PLRECOVERY', 'paused': False}))
+            if frame != {'ping': 1} and frame.get('type') != 'radio-session':
+                break
+        assert frame['type'] == 'navigate'
+        assert f'v=saved-video&list={remote_id}' in frame['url']
+        extension.send(json.dumps({'type': 'play', 'videoId': 'saved-video', 'title': 'Take Me (Mixed)',
+            'artist': 'Ajenda', 'playlist': remote_id, 'paused': False}))
         page.evaluate('window.playbackStatus.refresh()')
         expect(player.get_by_role('button', name='Pause', exact=True)).to_be_enabled(timeout=8000)
         expect(player.locator('.hs-now')).not_to_have_class(re.compile(r'\bpaused\b'))
@@ -70,12 +67,12 @@ def test_expired_paused_display_resumes_existing_native_player(live_app, page):
     # The bridge expiry itself is covered by test_bridge_route. Control only
     # that display boundary here, retaining the real paused owner and route.
     status = {'connected': True, 'now_playing': None, 'resumable_player': {
-        'video_id': 'paused-upload', 'title': 'Paused song', 'artist': 'Artist', 'paused': True}}
+        'video_id': 'paused-video', 'title': 'Paused song', 'artist': 'Artist', 'paused': True}}
     page.route('**/bridge/status', lambda route: route.fulfill(json=status))
     page.set_viewport_size({'width': 1280, 'height': 900})
     with connect(live_app.replace('http://', 'ws://') + '/bridge/ws',
                  origin=EXTENSION_ORIGIN, open_timeout=5) as extension:
-        extension.send(json.dumps({'type': 'play', 'videoId': 'paused-upload',
+        extension.send(json.dumps({'type': 'play', 'videoId': 'paused-video',
             'title': 'Paused song', 'artist': 'Artist', 'paused': True}))
         page.goto(live_app + '/artists')
         player = page.locator('.global-now-playing')
@@ -85,10 +82,8 @@ def test_expired_paused_display_resumes_existing_native_player(live_app, page):
         frame = json.loads(extension.recv(timeout=5))
         while frame == {'ping': 1}:
             frame = json.loads(extension.recv(timeout=5))
-        assert frame == {'id': frame['id'], 'type': 'playpause', 'action': 'play',
-            'videoId': 'paused-upload', 'resumeOnly': True}
-        expect(play).to_be_disabled()
+        assert frame == {'type': 'playpause', 'action': 'play',
+            'videoId': 'paused-video', 'resumeOnly': True}
         status['now_playing'] = {**status['resumable_player'], 'paused': False}
-        extension.send(json.dumps({'id': frame['id'], 'status': 200,
-            'body': json.dumps({'ok': True, 'videoId': 'paused-upload', 'paused': False})}))
+        page.evaluate('window.playbackStatus.refresh()')
         expect(player.get_by_role('button', name='Pause', exact=True)).to_be_enabled()

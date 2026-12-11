@@ -1,7 +1,7 @@
 """Ordered diagnostic publication and bounded recommendation-event maintenance."""
 import json
 
-from yt_playlist.core import served_facts
+from yt_playlist.repos import served_facts
 
 RETENTION_BATCH_SIZE = 256
 
@@ -10,18 +10,17 @@ class RecommendationImpressions:
     def __init__(self, repository, files, guard):
         self.repository, self.files, self.guard = repository, files, guard
 
-    def record(self, rows, *, versions):
+    def record(self, rows):
         if not rows:
             return
-        with self.guard():
-            traces = [json.loads(row[8]) for row in rows]
-            facts = [served_facts.extract(trace) for trace in traces]
-            with self.files.retained():
-                reserved = self.repository.reserve_impression_ids(rows)
-                self.files.publish_many([(identity, rows[index][9], traces[index]) for identity, index in reserved])
-                prepared = [(identity, (*rows[index][:8], served_facts.compact_provenance(rows[index][8]), rows[index][9]),
-                             facts[index]) for identity, index in reserved]
-                self.repository.insert_reserved_impressions(prepared, versions=versions)
+        traces = [json.loads(row[7]) for row in rows]
+        facts = [served_facts.extract(trace) for trace in traces]
+        with self.files.retained():
+            reserved = self.repository.reserve_impression_ids(rows)
+            self.files.publish_many([(identity, rows[index][8], traces[index]) for identity, index in reserved])
+            prepared = [(identity, (*rows[index][:7], '{}', rows[index][8]),
+                         facts[index]) for identity, index in reserved]
+            self.repository.insert_reserved_impressions(prepared)
 
     def facts(self, impression_id):
         with self.files.retained():
@@ -39,17 +38,18 @@ class RecommendationImpressions:
             return result
 
     def maintain(self, now, *, before):
-        with self.guard():
-            with self.files.collector() as admitted:
-                if not admitted:
-                    return
-                cutoff = now - served_facts.RETAIN_SECONDS
-                expired = self.repository.expire_diagnostics(cutoff, limit=RETENTION_BATCH_SIZE)
-                self.repository._prune_impression_batch(before)
-                self.repository._prune_response_batch(before)
-                if expired:
-                    self.files.delete_many(expired)
-                candidates = self.files.orphan_candidates(cutoff, limit=RETENTION_BATCH_SIZE)
-                if candidates:
-                    owned = self.repository.active_diagnostics([identity for identity, _ in candidates])
-                    self.files.delete_orphans([(identity, expected) for identity, expected in candidates if identity not in owned])
+        cutoff = now - served_facts.RETAIN_SECONDS
+        with self.files.collector() as admitted:
+            if not admitted:
+                return True
+            expired = self.repository.expire_diagnostics(cutoff, limit=RETENTION_BATCH_SIZE)
+            self.repository._prune_impression_batch(before)
+            self.repository._prune_response_batch(before)
+            if expired:
+                self.files.delete_many(expired)
+            state = {'more': False}
+            candidates = self.files.orphan_candidates(cutoff, limit=RETENTION_BATCH_SIZE, state=state)
+            if candidates:
+                owned = self.repository.active_diagnostics([identity for identity, _ in candidates])
+                self.files.delete_orphans([(identity, expected) for identity, expected in candidates if identity not in owned])
+            return bool(len(expired) >= RETENTION_BATCH_SIZE or state['more'])

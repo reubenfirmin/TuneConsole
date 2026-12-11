@@ -32,24 +32,28 @@ class ActionDocuments:
         if row['kind'] == 'merge_draft':
             return dict(self.draft(row), plan=row['draft_signature'])
         value = self.read(row, 'action', row['id'])
-        params, plan = action_policy.decode(value['params']), action_policy.decode(value['plan'])
         targets = {target['id']: target for target in facts['targets']}
         slots = {(target['role'], target['position']): target for target in targets.values()}
-        if row['kind'] == 'plan' and isinstance(params, dict) and isinstance(plan, dict):
-            params['mode'] = row['execution_mode']
-            for role, field in (('source', 'source'), ('destination', 'target')):
-                target = slots.get((role, 0))
-                if target:
-                    params[field] = target['membership_ref_id'] if target['membership_ref_id'] is not None else target['unresolved_membership_ref_id']
-                    if role == 'source':
-                        params['source_ytm'] = target['provider_playlist_id_snapshot']
-            value['params'] = json.dumps(params)
-        target = slots.get(('placement', 0))
-        if target is not None and isinstance(plan, dict):
-            plan['playlist_id'] = target['membership_ref_id'] if target['membership_ref_id'] is not None else target['unresolved_membership_ref_id']
-            plan.setdefault('after_video_id', None)
-            plan.setdefault('video_ids', [])
-            value['plan'] = json.dumps(plan)
+        placement = slots.get(('placement', 0))
+        if row['kind'] == 'plan' or placement is not None:
+            params = action_policy.decode(value['params']) if row['kind'] == 'plan' else None
+            plan = action_policy.decode(value['plan'])
+            if row['kind'] == 'plan' and isinstance(params, dict) and isinstance(plan, dict):
+                params['mode'] = row['execution_mode']
+                for role, field in (('source', 'source'), ('destination', 'target')):
+                    target = slots.get((role, 0))
+                    if target:
+                        params[field] = target['membership_ref_id'] if target['membership_ref_id'] is not None else target['unresolved_membership_ref_id']
+                        if role == 'source':
+                            params['source_ytm'] = target['provider_playlist_id_snapshot']
+                value['params'] = json.dumps(params)
+            if placement is not None and isinstance(plan, dict):
+                plan['playlist_id'] = placement['membership_ref_id'] if placement['membership_ref_id'] is not None else placement['unresolved_membership_ref_id']
+                plan.setdefault('after_video_id', None)
+                plan.setdefault('video_ids', [])
+                value['plan'] = json.dumps(plan)
+        if not value.get('undo'):
+            return value
         undo = action_policy.decode(value['undo'])
         if not isinstance(undo, dict):
             return value

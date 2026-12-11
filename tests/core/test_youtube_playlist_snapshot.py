@@ -5,8 +5,8 @@ import pytest
 
 from tests.core.test_playlist_page_accounting import first as music_page, item, page, token
 from tests.test_saved_album_snapshot import SnapshotBridge, _production_client
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
-from yt_playlist.core.youtube_playlist_report import youtube_playlist_snapshot, _layout_probe
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
+from yt_playlist.integrations.youtube_music_report import youtube_playlist_snapshot, _layout_probe
 from yt_playlist.integrations.youtube_music_sdk import bridge_client
 from yt_playlist.library.playlist_snapshot import is_complete_playlist
 

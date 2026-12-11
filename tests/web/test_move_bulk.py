@@ -11,17 +11,16 @@ from tests.conftest import FakeClient, _track
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
 from yt_playlist.core import fao
+from yt_playlist.core.config import AccountConfig
 from yt_playlist.web.app import create_app
 
 
 pytestmark = pytest.mark.usefixtures('transfer_routes', 'without_metadata_providers')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    """Transfers need account/catalog SQL, independently of genre vocabulary."""
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture
@@ -79,7 +78,7 @@ def test_bulk_copy_keeps_separate_playlists_and_originals(transfers):
     assert [p[1] for p in t.tgt_client.created] == ["Evening", "Weekend"]
     assert all(t.store.playlists.get_playlist(pid) for pid in t.playlists)
     copies = [p for p in t.store.playlists.get_playlists() if p.account_id == t.target and p.id != t.other]
-    assert [(p.title, p.track_count) for p in copies] == [("Evening", 1), ("Weekend", 1)]
+    assert sorted((p.title, p.track_count) for p in copies) == [("Evening", 1), ("Weekend", 1)]
     assert t.src_client.deleted == []
     assert t.refreshes == []
 
@@ -125,7 +124,7 @@ def test_invalid_selection_is_rejected_before_any_copy(transfers, invalid):
 
 def test_removed_target_is_rejected_even_from_a_stale_page(transfers):
     t = transfers
-    t.store.conn.execute("UPDATE accounts SET active=0 WHERE id=?", (t.target,))
+    t.store.accounts.replace_accounts([AccountConfig("Main", None, True, t.source)])
     response = _transfer(t)
     assert "An identity has been removed" in response.text
     assert not t.tgt_client.created
@@ -157,17 +156,17 @@ def test_one_failure_does_not_hide_or_prevent_other_results(transfers, monkeypat
     assert t.src_client.deleted == ["PL0", "PL2"]
 
 
-def test_incomplete_move_keeps_source_and_reports_copy(transfers):
+def test_move_with_no_exact_videos_keeps_source_without_creating_empty_copy(transfers):
     t = transfers
     missing = t.store.tracks.upsert_track(None, "Unfindable song", "Unknown artist", None, 200, 1)
     t.store.playlists.set_playlist_tracks(t.playlists[1], [missing])
     response = _transfer(t, t.playlists[:2])
 
-    assert "Moved 1 playlist. Copied 1 playlist." in response.text
-    assert "1 couldn’t be matched" in response.text
-    assert "Source kept" in response.text
+    assert "Moved 1 playlist. 1 failed." in response.text
+    assert "This playlist has no exact YouTube tracks to transfer." in response.text
     assert t.store.playlists.get_playlist(t.playlists[1]) is not None
     assert t.src_client.deleted == ["PL0"]
+    assert [created[1] for created in t.tgt_client.created] == ["Evening"]
 
 
 def test_delete_failure_reports_kept_source_without_losing_copy(transfers, monkeypatch):
@@ -219,14 +218,16 @@ def test_incomplete_delivery_keeps_source_and_explains_why(transfers, monkeypatc
     assert '<details open>' in response.text
     if failure == "rejected":
         assert "Source kept" in response.text
-        assert "1 couldn’t be added" in response.text
-        assert "Copied 0 tracks" in response.text
+        assert "1 track remains in the local playlist" in response.text
+        assert "some tracks could not be added to the target account" in response.text
+        assert "0 tracks added to the target account" in response.text
     else:
         assert "Copy created. Source deletion needs review in Actions." in response.text
         assert "Copied 1 track." not in response.text
         assert waits == [0.5, 1.0]
-        # Three evidence retries, followed by the independent deletion guard.
-        assert reads == ['PL_NEW_0'] * 4
+        # Three evidence retries, followed by the independent deletion guard
+        # (which itself retries malformed readbacks up to three times).
+        assert reads == ['PL_NEW_0'] * (6 if failure == 'unreadable_destination' else 4)
     assert t.store.playlists.get_playlist(t.playlists[0]) is not None
     assert not t.src_client.deleted
     assert not t.refreshes

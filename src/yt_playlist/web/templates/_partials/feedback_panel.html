@@ -1,8 +1,7 @@
-{# Transient feedback control panel for a Generated playlist: a simple whole-mix mood plus an
-   expandable set of per-genre / per-era levers. Everything here tilts the Home lanes and sticks
-   until you change it, NOT a permanent taste signal. The simple buttons record without swapping
-   the panel (so Detailed feedback stays reachable) and reflect your choice as 'selected', persisted from
-   the active mood across a refresh. Per-track feedback lives in the track listing, not here.
+{# More/less like this requests for a Generated playlist, with whole-mix and per-genre / per-era
+   controls. Requests influence recent recommendations; repeated requests can inform lasting
+   preferences. The simple buttons record without swapping the panel, so Detailed feedback stays
+   reachable. The selected state persists across a refresh. Per-track controls live in the track listing.
    Expects `pid`, `facets` ({genres, eras}), and `mood_state` (+1/-1/0). #}
 {% from "_macros.html" import flow_badge %}
 {% set feedback_help = "Your feedback helps shape future recommendations. Repeated choices also update your saved preferences." %}
@@ -26,7 +25,7 @@
           <path class="mood-wave" d="M3 10v4m4-8v12m4-15v18m4-10v5"/>
           <path class="mood-sign" d="M20 3v6m-3-3h6"/>
         </svg>
-        <span class="mood-label">More of this vibe</span>
+        <span class="mood-label">More like this</span>
         {% include "_partials/mood_spill.html" %}
       </button>
       <button type="button" class="mood-btn mood-btn--less" :class="{ 'fb-sel': sel === -1 }"
@@ -38,7 +37,7 @@
           <path class="mood-wave" d="M3 10v4m4-7v10m4-5v3m4-4v3"/>
           <path class="mood-sign" d="M17 6h6"/>
         </svg>
-        <span class="mood-label">Not my mood</span>
+        <span class="mood-label">Less like this</span>
         {% include "_partials/mood_tears.html" %}
       </button>
     </div>

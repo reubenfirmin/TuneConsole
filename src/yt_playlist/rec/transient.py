@@ -1,6 +1,6 @@
 """The transient model: a reactive, persistent read on recent interaction.
 
-Inputs are signed track-key events at a point in recency: mood feedback (mood_events), recent plays
+Inputs are signed track-key events at a point in recency: sound feedback, recent plays
 (history), recent ACTION-provenance likes (rec_feedback kind='like' observed live through the
 extension; sync-discovered likes carry no true action timestamp and are excluded at the repo level,
 see recent_liked_with_ts), and recent skips (#84,
@@ -18,8 +18,10 @@ from datetime import date, timedelta
 import numpy as np
 
 from yt_playlist.rec import embedding_vectors as vectors, rec_params
+from yt_playlist.rec.suggestion_policy import mood_window
 from yt_playlist.rec.transient_math import decay_weight, facet_multiplier
 from yt_playlist.core.listening_calendar import day_at
+from yt_playlist.library.listening_evidence import eligible_plays, radio_list_ids
 
 # Historical generated radio playlist IDs remain provenance after the deck controller's removal.
 _RADIO_SETTING_KEYS = ("radio_playlist_ytm", "radio_playlist_a_ytm", "radio_playlist_b_ytm")
@@ -43,21 +45,30 @@ class DatedPlay:
         return (date.fromisoformat(day_at(now, self.timezone)) - date.fromisoformat(self.day)).days * 86400
 
 
+@dataclass(frozen=True)
+class CompletedPlay:
+    at: float
+    confidence: float
+
+    def age(self, now):
+        return now - self.at
+
+
 def source_age(now, observed):
-    return observed.age(now) if isinstance(observed, DatedPlay) else now - observed
+    return observed.age(now) if isinstance(observed, (DatedPlay, CompletedPlay)) else now - observed
 
 
 def source_confidence(observed):
-    return observed.confidence if isinstance(observed, DatedPlay) else 1.
+    return observed.confidence if isinstance(observed, (DatedPlay, CompletedPlay)) else 1.
 
 
-def recent_play_evidence(store, now, *, limit, cutoff):
-    excluded = radio_list_ids(store)
+def recent_play_evidence(store, now, *, cutoff):
+    excluded = set(radio_list_ids(store))
     quarantined = store.rec_eligibility.generated_only_keys()
     plays = {}
-    for row in store.history.play_events_since(cutoff, excluded, taste_only=True):
-        if row['played_at'] <= now and row['identity_key'] not in quarantined:
-            plays[row['identity_key']] = row['played_at']
+    for row in eligible_plays(store, cutoff, now, quarantined=quarantined, radio=excluded):
+        at = row['played_at']
+        plays[row['identity_key']] = CompletedPlay(at, row['weight']) if 'weight' in row else at
     # Coarse observations have a local day, without a defensible time of day.
     first = date.fromisoformat(day_at(cutoff, None)) - timedelta(days=1)
     last = date.fromisoformat(day_at(now, None)) + timedelta(days=1)
@@ -67,53 +78,41 @@ def recent_play_evidence(store, now, *, limit, cutoff):
             continue
         observed = DatedPlay(row['day'], row['timezone'], row['source'])
         age = observed.age(now)
+        exact = plays.get(key)
+        if isinstance(exact, CompletedPlay) and day_at(exact.at, observed.timezone) == observed.day:
+            continue
         if 0 <= age <= now - cutoff and (key not in plays or age < source_age(now, plays[key])):
             plays[key] = observed
-    return sorted(plays.items(), key=lambda item: (source_age(now, item[1]), item[0]))[:limit]
+    return sorted(plays.items(), key=lambda item: (source_age(now, item[1]), item[0]))
 
 
 def recent_sources(store, now):
-    limit = rec_params.get_param(store, 'recent_play_limit')
     cutoff = recent_cutoff(store, now)
     events = [(at, direction, keys) for at, direction, keys in store.rec_signals.recent_mood_events()
               if cutoff <= at <= now]
-    plays = store.memoized_read(('recent-listener-plays', now, cutoff, limit),
-                                lambda: recent_play_evidence(store, now, limit=limit, cutoff=cutoff))
-    likes = [(key, at) for key, at in store.rec_model.recent_liked_with_ts(limit=limit) if cutoff <= at <= now]
+    if events:
+        sound_cutoff = mood_window(events[0][0], rec_params.get_param(store, 'mood_halflife_d'))
+        events = [event for event in events if event[0] >= sound_cutoff]
+    plays = store.memoized_read(('recent-listener-plays', now, cutoff),
+                                lambda: recent_play_evidence(store, now, cutoff=cutoff))
+    likes = store.rec_model.recent_liked_with_ts(since=cutoff, until=now)
     skips = [(key, at) for key, at in store.player_events.recent_skips_with_ts(cutoff) if at <= now]
     return events, plays, likes, skips
 
 
 def recent_feedback(store, now):
+    cutoff = recent_cutoff(store, now)
+
     def collect():
-        rows = store.rec_model.recent_recommendation_feedback(recent_cutoff(store, now), now)
+        rows = store.rec_model.recent_recommendation_feedback(cutoff, now)
         # Retain the newest directed response for a recording within a scope.
         return list({(row['surface'], row['scope'], row['item_key']): row for row in reversed(rows)}.values())
 
-    return store.memoized_read(('recent-recommendation-feedback', now), collect)
+    return store.memoized_read(('recent-recommendation-feedback', now, cutoff), collect)
 
 
-def radio_list_ids(store) -> list[str]:
-    """#93v2 The radio playlists' ytm ids, resolved from settings (unset/empty skipped). This module
-    and rec/layers.py read recent plays as TASTE EVIDENCE - what the user seems to want - and feed
-    that reading back into the scores that steer what radio plays next (layers tilt every surface's
-    ranking; play_facet_leans additionally graduates into PERMANENT weights daily via
-    graduation.graduate_play_exposure). Without this exclusion, a radio pick counts as evidence the
-    instant it plays, tilting the next pick toward whatever radio just queued: a closed loop that
-    runs away from anything the user actually chose (live find: an artist with 5 plays, all today,
-    all radio-queued, took over 3 of 7 picks). Machine-queued radio plays are therefore excluded
-    from every plays-read that feeds the taste model; the user's OWN signals on those same tracks -
-    skips, ratings, explicit steering - are unaffected, since those flow through their own channels.
-    Other generated sources also retain their provenance/identity quarantine in the history reader
-    and evidence_plays. Deliberate context choices enter through choice learning. Trends/stats keep
-    counting plays (descriptive, a different pipeline)."""
-    sessions = store.playlists.radio_playlist_ids()
-    transient = sorted(store.transient_radio_playlists.copy())
-    return list(dict.fromkeys(i for i in sessions + transient if i))
-
-
-def evidence_plays(store, limit):
-    """Recent plays that are actually EVIDENCE OF TASTE, for the transient model. Two filters, because
+def evidence_plays(store):
+    """Deliberate plays for the play-exposure graduation calculation. Two filters, because
     a machine-chosen play can reach the store two different ways:
 
       · by provenance - a live play_event carrying a radio playlist's id (radio_list_ids above);
@@ -131,24 +130,27 @@ def evidence_plays(store, limit):
     skips, steering) flow through their own channels and are untouched."""
     quarantined = store.rec_eligibility.generated_only_keys()
     return [(k, ts) for k, ts in
-            store.history.recent_plays_with_ts(limit=limit, exclude_list_ids=radio_list_ids(store))
+            store.history.recent_plays_with_ts(exclude_list_ids=radio_list_ids(store))
             if k not in quarantined]
 
 
-def facets_for(store, keys) -> dict:
-    """Map track identity_keys to the rec axes they carry:
-    {'genre:<fam>': [keys...], 'era:<decade>': [keys...], 'artist:<name>': [keys...]}.
-    A key contributes to at most one axis of each type (its own family / decade / artist)."""
+def facets_for(store, keys, *, include_groups=False) -> dict:
+    """Map recording keys to metadata facets and optional current group membership."""
     keys = list(dict.fromkeys(keys))
     if not keys:
         return {}
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
-            return facets_for(reader, keys)
+            return facets_for(reader, keys, include_groups=include_groups)
     dao = store.rec_query
     genres, decades, artists = dao.track_genres(keys), dao.track_decades(keys), dao.track_artists(keys)
     axes = store.genres.feature_axes(genres.values())
-    return facets_from_metadata(keys, genres, decades, artists, axes)
+    facets = facets_from_metadata(keys, genres, decades, artists, axes)
+    if include_groups:
+        from yt_playlist.repos import live_group_queries
+        for key, group in live_group_queries.member_keys(store.conn, keys).items():
+            facets.setdefault(f'group:{group}', []).append(key)
+    return facets
 
 
 def facets_from_metadata(keys, genres, decades, artists, axes):
@@ -171,13 +173,17 @@ def facets_from_metadata(keys, genres, decades, artists, axes):
     return out
 
 
-def prepared_facet_leans(store, now):
+def prepared_facet_leans(store, now, *, include_groups=False):
     """Share a brief, dependency-guarded signal capture across preparation retries."""
+    if include_groups:
+        return store.memoized_read(('prepared-current-group-facet-leans',
+                                    int(now // PREPARED_LEANS_INTERVAL_S)),
+                                   lambda: facet_leans(store, now, include_groups=True))
     return store.memoized_read(('prepared-facet-leans', int(now // PREPARED_LEANS_INTERVAL_S)),
                                lambda: facet_leans(store, now))
 
 
-def facet_leans(store, now) -> dict:
+def facet_leans(store, now, *, include_groups=False) -> dict:
     """{facet: signed strength}: the token view of the transient model. #85: every source decays on
     the wall clock (per-source half-life params); a month-old vibe tap is nearly gone even if the
     user never interacted again."""
@@ -196,7 +202,8 @@ def facet_leans(store, now) -> dict:
         play_hl=play_hl, mood_hl=mood_hl, like_hl=like_hl, skip_hl=skip_hl)
     contributions.extend(([row['item_key']], .5 * decay_weight(now - row['created_at'], like_hl), False)
                          for row in recent_feedback(store, now) if row['kind'] == 'more')
-    facets = facets_for(store, [key for keys, _, _ in contributions for key in keys])
+    facets = facets_for(store, [key for keys, _, _ in contributions for key in keys],
+                       include_groups=include_groups)
     from yt_playlist.rec import choice_learning
     choices = []
     cutoff = recent_cutoff(store, now)
@@ -211,7 +218,19 @@ def facet_leans(store, now) -> dict:
             continue
         families = {value[0] for value in store.genres.feature_axes(descriptor['genres']).values()}
         choices.append((families, weight))
-    return facet_leans_from_inputs(contributions, facets, choices)
+    leans = facet_leans_from_inputs(contributions, facets, choices)
+    for event in recent_steering(store, now):
+        axis = event['axis']
+        leans[axis] = leans.get(axis, 0.) + event['direction'] * decay_weight(now - event['at'], mood_hl)
+    return leans
+
+
+def recent_steering(store, now):
+    from yt_playlist.library import steering_learning
+
+    start = recent_cutoff(store, now)
+    return store.memoized_read(('recent-steering', start, now),
+        lambda: steering_learning.repeated(store, start, now, include_active=False))
 
 
 def signed_contributions(now, events, plays, likes, skips, *,
@@ -253,7 +272,7 @@ def facet_leans_from_inputs(contributions, facets, choices):
         counts = {}
         for key in keys:
             for facet in by_key.get(key, ()):
-                if not drop_artist or not facet.startswith('artist:'):
+                if not drop_artist or not facet.startswith(('artist:', 'group:')):
                     counts[facet] = counts.get(facet, 0) + 1
         for facet, count in counts.items():
             leans[facet] = leans.get(facet, 0.0) + signed * (count / len(keys))
@@ -282,8 +301,7 @@ def play_facet_leans(store, now) -> dict:
     gp = rec_params.get_param
     play_w = gp(store, "play_transient_w")
     play_hl = gp(store, "play_halflife_d")
-    limit = gp(store, "recent_play_limit")
-    plays = evidence_plays(store, limit)
+    plays = evidence_plays(store)
     facets = facets_for(store, [k for k, _ in plays])
     return play_leans_from_inputs(plays, facets, now, weight=play_w, half_life_d=play_hl)
 
@@ -302,7 +320,7 @@ def play_leans_from_inputs(plays, facets, now, *, weight, half_life_d):
     return leans
 
 
-def centroid_tilt(store, now, V, idx, *, consumed_plays=None):
+def centroid_tilt(store, now, V, idx, *, consumed_plays=None, sources=None, feedback=None):
     """Bounded embedding tilt from the unified transient stream: mood events, recent plays,
     recent likes (action provenance only, see recent_liked_with_ts), and recent skips (#84,
     negative), each wall-clock decayed by its own half-life (#85). None if quiet.
@@ -315,11 +333,15 @@ def centroid_tilt(store, now, V, idx, *, consumed_plays=None):
     """
     gp = rec_params.get_param
     skip_hl, skip_w = gp(store, "skip_halflife_d"), gp(store, "skip_transient_w")
-    events, plays, likes, skips = recent_sources(store, now)
+    events, plays, likes, skips = recent_sources(store, now) if sources is None else sources
     if consumed_plays:
-        plays = [(key, stamp) for key, stamp in plays if (key, stamp) not in consumed_plays]
+        # The short windows keep the start timestamp. Recent also carries
+        # the completion's confidence, so compare their shared event identity.
+        plays = [(key, stamp) for key, stamp in plays
+                 if (key, stamp.at if isinstance(stamp, CompletedPlay) else stamp) not in consumed_plays]
+    feedback = recent_feedback(store, now) if feedback is None else feedback
     events = list(events) + [(row['created_at'], .5 if row['kind'] == 'more' else -.5, [row['item_key']])
-                             for row in recent_feedback(store, now)]
+                             for row in feedback]
     if not any((events, plays, likes, skips)):
         return None
     mood_hl = gp(store, "mood_halflife_d")

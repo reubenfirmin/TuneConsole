@@ -9,7 +9,7 @@ from tests.repository_mock_support import no_database
 from yt_playlist.controllers.vibe_models import VibeModels
 from yt_playlist.core import fao, vibe_model_files
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core.vibe_provenance import ProvenanceFiles
+from yt_playlist.composition.vibe_provenance import ProvenanceFiles
 from yt_playlist.repos.vibe_models import VibeModelsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -68,17 +68,17 @@ def test_failed_model_file_cannot_complete_its_receipt(models):
 
 def original(measurement=7, recording=3):
     return dict(measurement=measurement, recording=recording, score=.8, support=.6,
-                source='provider/v', input_digest='digest', version='v')
+                source='provider', input_digest='digest')
 
 
 def measured(item, **changes):
     return dict(id=item['measurement'], recording_id=item['recording'], vibe='relax',
         score=item['score'], support=item['support'], source='provider', input_digest='digest',
-        exact_version='v', **changes)
+        **changes)
 
 
 @pytest.mark.parametrize('field', ['missing', 'recording_id', 'vibe', 'score', 'support',
-                                  'source', 'input_digest', 'exact_version'])
+                                  'source', 'input_digest'])
 def test_model_requires_exact_original_measurements(models, field):
     item = original()
     models.files.read.return_value = {'vibe': 'relax', 'inputs': [item]}
@@ -97,6 +97,14 @@ def test_original_validation_uses_bounded_batches(models):
     models.repository.measurements.side_effect = [[measured(item) for item in items[:128]], [measured(items[-1])]]
     assert models.read('generation') is value
     assert [len(call.args[0]) for call in models.repository.measurements.call_args_list] == [128, 1]
+
+
+def test_retired_label_does_not_invalidate_unchanged_original_facts(models):
+    item = original()
+    value = {'vibe': 'relax', 'inputs': [item]}
+    models.files.read.return_value = value
+    models.repository.measurements.return_value = [measured(item, exact_version='different-retired-label')]
+    assert models.read('generation') is value
 
 
 def rebuilt(models):

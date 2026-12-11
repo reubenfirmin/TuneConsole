@@ -20,7 +20,7 @@
           <span class="pid">{{ o.pct_a() }}% of A<br>{{ o.pct_b() }}% of B</span>
         </td>
         <td class="cell-actions">
-          <a class="cta" href="/merge?ids={{ o.playlist_a.id }},{{ o.playlist_b.id }}&amp;return=/cleanup%23{{ section }}">Review {{ arrow_icon('right') }}</a>
+          <a class="cta" href="/merge?ids={{ o.playlist_a.id }},{{ o.playlist_b.id }}&amp;return=/cleanup%23{{ section }}">Review</a>
           <span class="pie-wrap" @click.outside="open = false" @keydown.escape.window="open = false">
             <button type="button" class="kebab" :aria-expanded="open" aria-label="More actions" title="More actions"
                     @click="const w = $el.closest('.pie-wrap').getBoundingClientRect();

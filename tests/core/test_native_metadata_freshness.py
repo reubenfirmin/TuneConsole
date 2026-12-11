@@ -6,9 +6,13 @@ import json
 import pytest
 
 from tests.core.test_metadata_runtime import entry, runtime_store
-from yt_playlist.core import content_work, metadata_native, metadata_runtime_files as files
-from yt_playlist.core.metadata_observations import MetadataObservation
-from yt_playlist.core.store import Store
+from tests.test_audio_vibes import sample
+from yt_playlist.repos import metadata_runtime_files as files
+from yt_playlist.core import native_metadata_policy
+from yt_playlist.repos import metadata_native
+from yt_playlist.repos import content_work
+from yt_playlist.repos.metadata_observations import MetadataObservation
+from yt_playlist.composition.store import Store
 
 
 def observation(value=.8, **changes):
@@ -26,6 +30,24 @@ def source(provider='native', scope='recording', entity='native-id'):
 
 def inputs(store, key=None):
     return metadata_native.source_values(store.conn, key or source())
+
+
+def test_vibe_capture_guards_source_file_without_blocking_its_own_provenance(runtime_store):
+    store = runtime_store
+    track, _ = entry(store)
+    store.audio_vibes.save_sample({**sample(), 'video_id': 'video'}, 10)
+    record(store, track, [observation()], 'first', 10)
+
+    with store.read_snapshot() as snapshot:
+        facts = snapshot.store.vibe_predictions.repository.input_facts(['song|artist'])
+        assert facts['song|artist']['sources']['video']['sources'][0]['file']
+        store.vibe_predictions.repository.reserve_provenance([{'digest': bytes(32), 'size': 1}])
+        assert snapshot.publish(lambda: None, validate_inputs=True)
+
+    with store.read_snapshot() as snapshot:
+        snapshot.store.vibe_predictions.repository.input_facts(['song|artist'])
+        record(store, track, [observation(.1)], 'second', 20)
+        assert not snapshot.publish(lambda: pytest.fail('Published stale source file'), validate_inputs=True)
 
 
 def test_newer_identical_delivery_blocks_older_changes_and_changed_replay(runtime_store):
@@ -58,8 +80,7 @@ def test_identical_deliveries_keep_input_revision_files_and_work_unchanged(runti
         revision, 'unchanged-19', 49)
     assert paths == {path: path.read_bytes() for path in files.directory(store.conn).rglob('*.json')}
     for table in ('metadata_deliveries', 'native_metadata_observations'):
-        assert store.conn.execute('SELECT count(*) FROM '+table).fetchone()[0] == 0
-    assert store.conn.execute('SELECT selected_observations FROM rec_musical_sources').fetchone()[0] == '{}'
+        assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
 
 
 def test_equal_time_first_delivery_wins_and_replay_does_not_renew_its_time(runtime_store):
@@ -86,6 +107,24 @@ def test_partial_deliveries_keep_other_fields_and_exact_run_result(runtime_store
     record(store, track, [observation(.6, field='danceability')], 'new-danceability', 40)
     assert {key: value['value'] for key, value in inputs(store).items()} == {'mood_party': .8, 'danceability': .6}
     assert inputs(store)['mood_party']['provenance']['model_version'] == 'classifier-1'
+
+
+def test_first_partial_update_keeps_attribution_from_an_existing_raw_document():
+    payload = observation(match_evidence={'recording_mbid': 'original-recording',
+                                          'input_title': 'Original title'}).payload()
+    previous = {'observations': {'mood_party': native_metadata_policy.profile_value(payload)},
+                'field_sources': {'mood_party': ['original', 10]},
+                'raw': [payload], 'run_id': 'original', 'at': 10}
+
+    partial = native_metadata_policy.fold_observations(
+        previous, [observation(.4, field='danceability').payload()], 'partial', 20)
+    assert partial['attributions']['mood_party']['match_evidence'] == payload['match_evidence']
+    replaced = native_metadata_policy.fold_observations(
+        partial, [observation(.1, match_evidence={'recording_mbid': 'replacement'}).payload()], 'changed', 30)
+    historical = next(item for item in replaced['history'] if item[0] == 'mood_party')
+    assert historical[4:6] == ['original', 10]
+    assert historical[9]['match_evidence'] == payload['match_evidence']
+    assert replaced['attributions']['mood_party']['match_evidence'] == {'recording_mbid': 'replacement'}
 
 
 def test_new_model_provenance_is_a_real_input_change(runtime_store):
@@ -161,7 +200,7 @@ def test_a_reader_consuming_the_delivery_token_still_guards_it(runtime_store):
                                               (source(),)).fetchone()
         assert row[0] == 'first'
         record(store, track, [observation()], 'newest', 30)
-        assert not snapshot.publish(lambda: pytest.fail('Published stale delivery bookkeeping'))
+        assert not snapshot.publish(lambda: pytest.fail('Published stale delivery bookkeeping'), validate_inputs=True)
 
 
 @pytest.mark.parametrize('change', [dict(provider='other'), dict(scope='artist'), dict(entity_id='other-id')])
@@ -177,18 +216,13 @@ def test_acceptance_is_scoped_to_provider_and_source_entity(runtime_store, chang
     assert inputs(store)['mood_party']['value'] == .8
 
 
-def test_freshness_survives_relocation_and_reopen(runtime_store, tmp_path):
+def test_freshness_survives_reopen(runtime_store):
     store = runtime_store
     track, _ = entry(store)
     record(store, track, [observation()], 'first', 10)
     record(store, track, [observation()], 'newest', 30)
-    with store.conn:
-        store.conn.execute('BEGIN')
-        manifest = files.export(store.conn, tmp_path/'export')
-    moved = Store(tmp_path/'moved.db')
+    moved = Store(store._db_path)
     try:
-        store.conn.backup(moved.conn)
-        files.restore(moved.conn, manifest)
         moved.init_schema()
         record(moved, track, [observation(.1)], 'late', 20)
         assert inputs(moved)['mood_party']['value'] == .8
@@ -240,7 +274,7 @@ def test_failed_publication_rolls_back_freshness_and_allows_retry(runtime_store,
 
 
 def test_unchanged_delivery_freshness_is_rolled_back_with_its_caller(runtime_store):
-    from yt_playlist.core import metadata_observations
+    from yt_playlist.repos import metadata_observations
     store = runtime_store
     track, _ = entry(store)
     record(store, track, [observation()], 'first', 10)
@@ -254,16 +288,3 @@ def test_unchanged_delivery_freshness_is_rolled_back_with_its_caller(runtime_sto
     assert inputs(store)['mood_party']['value'] == .2
 
 
-def test_existing_active_source_lazily_adopts_its_known_capture(runtime_store):
-    store = runtime_store
-    track, _ = entry(store)
-    record(store, track, [observation()], 'first', 10)
-    # An already-active #681 source has capture provenance in its immutable
-    # file, but predates the additive current-delivery owner.
-    with store.conn:
-        store.conn.execute('UPDATE rec_musical_sources SET accepted_run=NULL,accepted_at=NULL,accepted_hash=NULL')
-    record(store, track, [observation(.1)], 'late', 5)
-    assert inputs(store)['mood_party']['value'] == .8
-    record(store, track, [observation()], 'newest', 30)
-    record(store, track, [observation(.1)], 'late', 20)
-    assert inputs(store)['mood_party']['value'] == .8

@@ -3,28 +3,31 @@ import json
 import os
 import stat
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from ytmusicapi.exceptions import YTMusicServerError
 
 from tests.test_undo_recovery import RecoveryClient
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, without_query_timing
 from yt_playlist.core import fao
-from yt_playlist.core.store import Store
-from yt_playlist.library import executor, playlist_backups, playlist_deletion, playlist_undo, playlist_generated
+from yt_playlist.composition.store import Store
+from yt_playlist.library import executor, playlist_backups, playlist_deletion, playlist_undo
+from yt_playlist.library import generated_acquisition as playlist_generated
+from yt_playlist.library.playlist_snapshot import PlaylistAbsenceUncertain
+from yt_playlist.rec.actions import take_action
 from yt_playlist.web.app import create_app
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    """Deletion consumes empty admitted SQL; genre preparation is independent."""
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture
@@ -50,6 +53,121 @@ def _reopen(database):
     store.conn.execute('PRAGMA synchronous=OFF')
     store.init_schema()
     return store
+
+
+@pytest.mark.parametrize('listing,second_present,confirmed,reads', [
+    (['SOURCE'], False, False, 1),
+    ([], True, False, 2),
+    ([], False, True, 2),
+])
+def test_deletion_requires_listing_and_second_detail_to_agree_on_absence(
+        listing, second_present, confirmed, reads):
+    class Provider:
+        detail_reads = 0
+
+        def get_playlist(self, playlist_id, limit=None):
+            self.detail_reads += 1
+            if self.detail_reads == 2 and second_present:
+                return {'tracks': [{'videoId': 'song'}], 'trackCount': 1}
+            raise YTMusicServerError('Server returned HTTP 404: Not Found.')
+
+        def get_library_playlists(self, limit=None):
+            assert limit is None
+            return [{'playlistId': value} for value in listing]
+
+    provider = Provider()
+    if confirmed:
+        assert playlist_deletion._deletion_confirmed(provider, 'SOURCE')
+    else:
+        with pytest.raises(PlaylistAbsenceUncertain):
+            playlist_deletion._deletion_confirmed(provider, 'SOURCE')
+    assert provider.detail_reads == reads
+
+
+def test_accepted_delete_with_temporary_404_keeps_backup_and_pending_journal(deletion, monkeypatch):
+    store, _, identity, source, _, client = deletion
+    accepted = []
+    original_get = client.get_playlist
+
+    def delayed_delete(playlist_id):
+        accepted.append(playlist_id)
+        return 'STATUS_SUCCEEDED'
+
+    def temporary_404(playlist_id, limit=None):
+        if accepted and playlist_id == 'SOURCE':
+            raise YTMusicServerError('Server returned HTTP 404: Not Found.')
+        return original_get(playlist_id, limit=limit)
+
+    monkeypatch.setattr(client, 'delete_playlist', delayed_delete)
+    monkeypatch.setattr(client, 'get_playlist', temporary_404)
+    action_id = playlist_deletion.queue_playlist_delete(store, source, 3)
+    with pytest.raises(ValueError, match='Deletion was not confirmed'):
+        playlist_deletion.run_playlist_delete(store, action_id, {identity: client}, 4)
+    action = store.actions.get_action(action_id)
+    entry, = json.loads(action.undo_json)['deletions']
+    assert accepted == ['SOURCE']
+    assert action.status == 'delete_pending' and entry['phase'] == 'uncertain'
+    assert Path(entry['backup']).is_file()
+    assert store.playlists.get_playlist(source) is not None
+
+    with pytest.raises(ValueError, match='still unconfirmed'):
+        playlist_deletion.reconcile_deletion(store, action_id, {identity: client}, 5)
+    assert accepted == ['SOURCE']
+    assert store.actions.get_action(action_id).status == 'delete_pending'
+    assert store.playlists.get_playlist(source) is not None
+
+    del client._tracks['SOURCE']
+    completed = playlist_deletion.reconcile_deletion(store, action_id, {identity: client}, 6)
+    assert completed.status == 'executed'
+    assert store.playlists.get_playlist(source) is None
+    assert Path(entry['backup']).is_file()
+    assert accepted == ['SOURCE']
+
+
+def test_queued_delete_survives_restart_and_removes_local_row_before_youtube(deletion):
+    store, database, identity, source, _, client = deletion
+    action_id = playlist_deletion.queue_playlist_delete(store, source, 3)
+    assert client.deleted == []
+    assert store.playlists.get_playlist(source).playlist_scope_id in store.playlists.get_hidden_playlists()
+    assert playlist_deletion.queued_playlist_deletions(store) == [action_id]
+    reopened = _reopen(database)
+    try:
+        assert playlist_deletion.queued_playlist_deletions(reopened) == [action_id]
+        playlist_deletion.run_playlist_delete(reopened, action_id, {identity: client}, 4)
+        assert client.deleted == ['SOURCE']
+        assert reopened.playlists.get_playlist(source) is None
+        assert reopened.actions.get_action(action_id).status == 'executed'
+    finally:
+        reopened.conn.close()
+
+
+@pytest.mark.parametrize('lost_reply', [False, True])
+def test_failed_background_delete_needs_confirmed_presence_for_retry_card(deletion, lost_reply):
+    store, _, identity, source, _, client = deletion
+    action_id = playlist_deletion.queue_playlist_delete(store, source, 3)
+    client.reject_delete = not lost_reply
+    client.lose_delete = lost_reply
+    with pytest.raises((ValueError, TimeoutError)):
+        playlist_deletion.run_playlist_delete(store, action_id, {identity: client}, 4)
+    cards = [item for item in take_action(store, 5, {}) if item.kind == 'playlist_delete']
+    if lost_reply:
+        assert store.actions.get_action(action_id).status == 'executed'
+        assert cards == []
+        assert playlist_deletion.queued_playlist_deletions(store) == []
+    else:
+        assert store.actions.get_action(action_id).status == 'delete_failed'
+        assert len(cards) == 1 and cards[0].cta_href == f'/actions/{action_id}/retry-deletion'
+        client.reject_delete = False
+        app = create_app(store, lambda: {identity: client}, now_fn=lambda: 6,
+                         background_work=False)
+        response = TestClient(app, base_url='http://127.0.0.1').post(f'/actions/{action_id}/retry-deletion',
+                                        follow_redirects=False)
+        assert response.status_code == 303
+        retry_id, = playlist_deletion.queued_playlist_deletions(store)
+        assert retry_id != action_id
+        playlist_deletion.run_playlist_delete(store, retry_id, {identity: client}, 7)
+        assert client.deleted == ['SOURCE']
+        assert [item for item in take_action(store, 8, {}) if item.kind == 'playlist_delete'] == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory durability")
@@ -150,49 +268,49 @@ def test_parent_sync_failure_prevents_delete_and_retry_resyncs_existing_director
     assert action.status == 'executed'
 
 
-@pytest.mark.parametrize("contender", ["manual", "empty", "generated", "planned"])
-def test_deletion_admission_covers_lookup_backup_and_transport_across_stores(deletion, monkeypatch, contender):
-    store, database, identity, source, keeper, client = deletion
-    store.playlists.set_playlist_group("SOURCE", "Generated")
-    store.playlists.set_playlist_provenance("SOURCE", origin="tuneconsole", adopted=False)
-    if contender == "planned":
-        aid = executor.store_plan(store, executor.MergePlan(source, keeper, [], []), "delete", "SOURCE", 2)
+@pytest.mark.parametrize("hold_at", ["backup", "delete"])
+def test_repeated_frontend_deletion_reuses_saved_intent_while_worker_waits(
+        deletion, monkeypatch, tmp_path, hold_at):
+    store, _, identity, source, _, client = deletion
     entered, release = threading.Event(), threading.Event()
-    original = executor.backup_playlist
+    original = client.get_playlist if hold_at == "backup" else client.delete_playlist
 
-    def pause_backup(*args, **kwargs):
-        entered.set()
-        assert release.wait(5)
+    def blocked_provider(*args, **kwargs):
+        if args[0] == "SOURCE" and not release.is_set():
+            entered.set()
+            assert release.wait(10)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(executor, "backup_playlist", pause_backup)
-    reader = _reopen(database)
-    try:
+    monkeypatch.setattr(client, "get_playlist" if hold_at == "backup" else "delete_playlist",
+                        blocked_provider)
+    app = create_app(store, lambda: {identity: client}, now_fn=lambda: 3,
+                     background_work=False)
+    with TestClient(app, base_url="http://localhost") as http:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            first = pool.submit(executor.delete_playlist, store, source, client, 3)
             try:
+                assert http.post('/playlists/delete', data={'ids': str(source)}).status_code == 200
                 assert entered.wait(5)
-                assert reader.actions.get_pending_deletion(identity, "SOURCE") is None
-                if contender == "generated":
-                    assert playlist_generated.gc_generated_playlists(reader, {identity: client}, 10**9, grace_days=0) == []
-                else:
-                    with pytest.raises(ValueError, match="already running for this playlist"):
-                        if contender == "manual":
-                            executor.delete_playlist(reader, source, client, 4)
-                        elif contender == "empty":
-                            executor.delete_empty_playlist(reader, source, client, 4)
-                        else:
-                            executor.execute_planned(reader, aid, {identity: client}, 4)
+                owner, = store.actions.get_actions()
+                repeated = pool.submit(http.post, '/playlists/delete', data={'ids': str(source)})
+                assert repeated.result(timeout=3).status_code == 200
+                assert [action.id for action in store.actions.get_actions()] == [owner.id]
+                assert store.actions.get_pending_deletion(identity, 'SOURCE').id == owner.id
+                assert store.playlists.get_playlist(source) is not None
+                assert client.deleted == []
             finally:
                 release.set()
-            first.result(timeout=5)
-        owners = [a for a in reader.actions.get_actions() if json.loads(a.undo_json).get("deletions")]
-        owner, = owners
+        deadline = time.monotonic() + 10
+        while store.actions.get_action(owner.id).status != 'executed' and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        assert store.actions.get_action(owner.id).status == 'executed'
         assert client.deleted == ["SOURCE"]
-        playlist_undo.undo_action(reader, owner.id, {identity: client}, 5)
+        entry, = json.loads(store.actions.get_action(owner.id).undo_json)['deletions']
+        assert Path(entry['backup']).is_file()
+        assert not (tmp_path / 'undo-locks').exists()
+        assert http.post(f'/undo/{owner.id}', follow_redirects=False).status_code == 303
         assert len(client.created) == 1
-    finally:
-        reader.conn.close()
+        assert [track['videoId'] for track in client._tracks['PL_NEW_0']] == ['a', 'b']
+        assert store.actions.get_action(owner.id).status == 'undone'
 
 
 @pytest.mark.parametrize("operation", ["manual", "empty", "planned", "generated"])
@@ -319,7 +437,7 @@ def test_collection_sees_intent_created_mid_sweep_without_loading_history(deleti
 
     # SOURCE's deletion creates the pending KEEP deletion before the sweep reaches KEEP.
     playlists = {playlist.id: playlist for playlist in store.playlists.get_playlists()}
-    monkeypatch.setattr(store.playlists, "get_playlists", lambda: [playlists[source], playlists[keeper]])
+    monkeypatch.setattr(store.playlists, "get_quarantined_playlists", lambda: [playlists[source], playlists[keeper]])
     monkeypatch.setattr(client, "delete_playlist", delete)
     monkeypatch.setattr(store.actions, "get_actions", no_history)
 
@@ -372,14 +490,21 @@ def test_failed_intent_commit_never_authorizes_transport(deletion, monkeypatch):
 
 
 def test_merge_interruption_keeps_one_owner_with_keeper_and_source_recovery(deletion, monkeypatch):
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
+
     store, database, identity, source, keeper, client = deletion
+    for pid, vids in ((keeper, ["a", "b"]), (source, ["a", "b"])):
+        tids = [store.tracks.upsert_track(v, v.upper(), "Artist", None, 200) for v in vids]
+        store.playlists.set_playlist_tracks(pid, tids)
 
     def interrupted(playlist_id):
         raise SystemExit("Process died in transport")
 
     monkeypatch.setattr(client, "delete_playlist", interrupted)
+    executor.apply_result(store, {identity: client}, [keeper, source], ["a", "b"], keeper, 2)
+    action, = store.actions.get_actions()
     with pytest.raises(SystemExit):
-        executor.apply_result(store, {identity: client}, [keeper, source], ["a", "b"], keeper, 2)
+        run_playlist_delete(store, action.id, {identity: client}, 2)
     reopened = _reopen(database)
     try:
         action, = reopened.actions.get_actions()
@@ -391,7 +516,7 @@ def test_merge_interruption_keeps_one_owner_with_keeper_and_source_recovery(dele
         reopened.conn.close()
 
 
-def test_action_log_offers_honest_pending_status_recheck_and_undo(deletion):
+def test_action_log_recovers_pending_deletion_on_startup(deletion):
     store, _, identity, source, _, client = deletion
     client.lose_delete = True
     with pytest.raises(TimeoutError):
@@ -399,10 +524,12 @@ def test_action_log_offers_honest_pending_status_recheck_and_undo(deletion):
     action, = store.actions.get_actions()
     with TestClient(create_app(store, lambda: {identity: client}, now_fn=lambda: 3),
                     base_url="http://127.0.0.1") as web:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and store.actions.get_action(action.id).status != 'executed':
+            time.sleep(0.05)
+        assert store.actions.get_action(action.id).status == 'executed'
         html = web.get("/actions").text
-        assert "deletion pending" in html and "The backup is saved" in html
-        assert f'/actions/{action.id}/recheck-deletion' in html and f'/undo/{action.id}' in html
-        result = web.post(f"/actions/{action.id}/recheck-deletion", follow_redirects=False)
-        assert result.status_code == 303
-        assert store.actions.get_action(action.id).status == "executed"
+        assert 'delete playlist “Source”' in html
+        assert f'/undo/{action.id}' in html
+        assert f'/actions/{action.id}/recheck-deletion' not in html
         assert client.deleted == ["SOURCE"]

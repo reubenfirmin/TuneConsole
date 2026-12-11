@@ -2,17 +2,21 @@
 from contextlib import ExitStack
 import json
 
-from yt_playlist.core import recommendation_setting_outputs as outputs
-from yt_playlist.core import spotify_job_state, entity_names, taste_control_state
-from yt_playlist.core import workflow_settings
+from yt_playlist.repos import recommendation_setting_outputs as outputs
+from yt_playlist.core import entity_names
+from yt_playlist.repos import spotify_job_state
+from yt_playlist.repos import taste_control_state
+from yt_playlist.repos import workflow_settings
 from yt_playlist.controllers.workflow_settings import WorkflowSettings
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 
 FILE_SETTINGS = outputs.KEYS | taste_control_state.KEYS | {spotify_job_state.KEY}
 
 class Settings:
-    def __init__(self, repository, files, recovery):
+    def __init__(self, repository, files, recovery, *, onboarding_configuration=None):
         self.repository, self.files = repository, files
         self.recovery = recovery
+        self.onboarding_configuration = onboarding_configuration
         self.workflows = WorkflowSettings(repository, recovery)
 
     def get_setting(self, key, default=None):
@@ -42,13 +46,19 @@ class Settings:
                     return default
         return self.repository.get_setting(key, default)
 
+    def get_settings(self, keys):
+        names = tuple(keys)
+        if any(workflow_settings.owns(key) or key in FILE_SETTINGS for key in names):
+            return {key: self.get_setting(key) for key in names}
+        return self.repository.get_settings(names)
+
     def _write(self, values, writer):
         selected = {key: raw for key, raw in values.items() if key in outputs.KEYS}
         import_job = spotify_job_state.KEY in values
         controls = {key: raw for key, raw in values.items() if key in taste_control_state.KEYS}
         workflows = {key: raw for key, raw in values.items() if workflow_settings.owns(key)}
         if not (selected or import_job or controls or workflows):
-            return writer(values)
+            return finalize(writer, values)
         prepared = {key: outputs.prepare_record(key, raw) if raw else None for key, raw in selected.items()}
         raw_job = values.get(spotify_job_state.KEY)
         job = self._prepare_job(entity_names.account_document(json.loads(raw_job))) if raw_job else None
@@ -66,7 +76,7 @@ class Settings:
                     if output is None:
                         continue
                     integrity = self.files.describe(output['encoded'])
-                    identity = self.repository.reserve_output_file(key, integrity)
+                    identity = finalize(self.repository.reserve_output_file, key, integrity)
                     durable[key] = self.files.publish_reserved(identity, output['encoded'], expected=integrity)
                     output_ids[key] = identity
                 arguments['outputs'] = prepared, durable, output_ids
@@ -79,17 +89,25 @@ class Settings:
                                          for key, (value, kind, opaque) in taste.items()}
             if file_writes:
                 arguments['file_writes'] = file_writes
-            return writer(values, **arguments)
+            return finalize(writer, values, **arguments)
 
     def _publish_recovery(self, kind, owner, value, file_writes):
         integrity = self.recovery.describe(kind, owner, value)
-        file_id = self.repository.reserve_file(kind, owner, integrity)
+        file_id = finalize(self.repository.reserve_file, kind, owner, integrity)
         reference = self.recovery.publish_reserved(file_id, kind, owner, value, expected=integrity)
         file_writes.append((file_id, kind, owner, reference))
         return reference
 
     def set_values(self, values):
-        return self._write(values, self.repository.set_values)
+        result = self._write(values, self.repository.set_values)
+        self._onboarding(values)
+        return result
+
+    def _onboarding(self, values):
+        if self.onboarding_configuration is not None and set(values).intersection({
+                'lastfm_api_key', 'deepseek_api_key', 'deepseek_daily_limit', 'enrichment_order',
+                'home_format', 'takeout_imported_at', 'last_sync_at'}):
+            self.onboarding_configuration()
 
     def publish_values(self, values):
         return self._write(values, self.repository.publish_values)
@@ -97,12 +115,16 @@ class Settings:
     def set_setting(self, key, value):
         if key in FILE_SETTINGS or workflow_settings.owns(key):
             return self.set_values({key: value})
-        return self.repository.set_setting(key, value)
+        result = finalize(self.repository.set_setting, key, value)
+        self._onboarding({key: value})
+        return result
 
     def delete_setting(self, key):
         if key in FILE_SETTINGS or workflow_settings.owns(key):
             return self.set_values({key: None})
-        return self.repository.delete_setting(key)
+        result = finalize(self.repository.delete_setting, key)
+        self._onboarding({key: None})
+        return result
 
     def get_settings_with_prefix(self, prefix):
         with self.files.retained(), self.recovery.retained():
@@ -110,6 +132,7 @@ class Settings:
             values.update((key, self.workflows.get(key)) for key in workflow_keys)
             return values
 
+    @finalizer
     def replace_keys(self, keys, values):
         return self.repository.replace_keys(keys, values)
 
@@ -123,7 +146,8 @@ class Settings:
         job = entity_names.account_document(job)
         prepared = self._prepare_job(job)
         with self.recovery.retained():
-            return self.repository.save_spotify_import_job(prepared, self._publish_job(prepared))
+            reference = self._publish_job(prepared)
+            return finalize(self.repository.save_spotify_import_job, prepared, reference)
 
     def _prepare_job(self, job):
         account = job.get('account_id') if isinstance(job, dict) else None
@@ -133,7 +157,7 @@ class Settings:
         job = prepared['value']
         value = {key: job[key] for key in spotify_job_state.OPAQUE if key in job}
         integrity = self.recovery.describe('spotify-import', prepared['identity'], value)
-        prepared['file_id'] = self.repository.reserve_file('spotify-import', prepared['identity'], integrity)
+        prepared['file_id'] = finalize(self.repository.reserve_file, 'spotify-import', prepared['identity'], integrity)
         return self.recovery.publish_reserved(prepared['file_id'], 'spotify-import', prepared['identity'], value,
                                                expected=integrity)
 
@@ -149,5 +173,6 @@ class Settings:
     def spotify_transfer_receipts(self, account_id):
         return self.workflows.receipts(account_id, token=True)
 
+    @finalizer
     def save_spotify_transfer(self, account_id, fingerprint, value):
         return self.workflows.save_transfer(account_id, fingerprint, value)

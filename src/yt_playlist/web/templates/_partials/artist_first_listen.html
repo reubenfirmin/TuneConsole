@@ -1,6 +1,6 @@
 {% if proto %}
 <section class="artist-first-set" id="gen-{{ proto.lane }}" data-first-set>
-  <div class="gen-card-body" data-name="{{ proto.name }}">
+  <div class="gen-card-body" data-name="{{ proto.name }}" data-tracks='{{ proto.tracks|tojson }}'>
     <div class="artist-first-set-copy">
       <h2>Your first set is ready.</h2>
       <button class="btn btn-primary artist-start-primary" type="button" data-onboarding-play data-artist-first-play
@@ -14,12 +14,6 @@
     <div class="artist-first-set-art" aria-hidden="true">
       {% for artist in (artists or proto.tracks)[:4] %}
       <img src="{{ artist.thumbnail or '/static/onboarding-welcome.webp' }}" alt="" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='/static/onboarding-welcome.webp'">
-      {% endfor %}
-    </div>
-    <div hidden>
-      {% for track in proto.tracks %}
-      <span class="gen-row" data-key="{{ track.key }}" data-vid="{{ track.video_id }}" data-title="{{ track.title }}"
-            data-artist="{{ track.artist }}" data-album="{{ track.album }}" data-thumb="{{ track.thumbnail or '' }}"></span>
       {% endfor %}
     </div>
   </div>

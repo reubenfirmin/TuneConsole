@@ -1,4 +1,5 @@
-from yt_playlist.core.catalog_query import LIBRARY_RECORDINGS_SQL
+from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
+from yt_playlist.repos.recording_library import RECORDINGS_SQL
 
 
 def _flags(store, entry):
@@ -8,6 +9,7 @@ def _flags(store, entry):
         (recording,),
     ).fetchone()
     assert (recording in _existing_members(store)) == any(row)
+    assert {row[0] for row in store.conn.execute(RECORDINGS_SQL)} == _existing_members(store)
     return tuple(row)
 
 

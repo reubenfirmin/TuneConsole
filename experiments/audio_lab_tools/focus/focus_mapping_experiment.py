@@ -246,7 +246,8 @@ def contrasts(d, scores):
 
 
 def local_resources(directory, plan):
-    from yt_playlist.core import audio_embedding, sample_files
+    from yt_playlist.core import audio_embedding
+    from yt_playlist.repos import sample_files
     local, model = Path(plan['local']), load(directory / 'models/full.json')
     exports, paths, resources = {}, [], {}
     for method in models.METHODS:

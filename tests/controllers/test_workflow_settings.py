@@ -1,7 +1,7 @@
 """Receipt orchestration uses SQL and file mocks, without a test database."""
 from contextlib import nullcontext
 import json
-from unittest.mock import create_autospec
+from unittest.mock import Mock, create_autospec
 
 import pytest
 
@@ -10,7 +10,7 @@ from yt_playlist.controllers.settings import Settings
 from yt_playlist.controllers.workflow_settings import WorkflowSettings
 from yt_playlist.core.collection_recovery import RecoveryFiles
 from yt_playlist.core.recommendation_files import RecommendationFiles
-from yt_playlist.core import workflow_settings as workflows
+from yt_playlist.repos import workflow_settings as workflows
 from yt_playlist.repos.settings import SettingsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -18,7 +18,7 @@ pytestmark = pytest.mark.usefixtures('no_database')
 
 @pytest.fixture
 def service():
-    repository = create_autospec(SettingsRepo, instance=True, spec_set=True)
+    repository = Mock(spec_set=SettingsRepo)
     repository.workflow_write_facts.return_value = {'prior': None, 'known': 7, 'next_id': 12}
     repository.reserve_file.side_effect = [41, 42]
     files = create_autospec(RecoveryFiles, instance=True, spec_set=True)

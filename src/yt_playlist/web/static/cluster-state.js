@@ -42,7 +42,8 @@ const ClusterGraph = (() => {
     const added = ring.map((t, i) => {
       const frac = n > 1 ? i / (gp ? n - 1 : n) : 0.5, angle = outward + (frac - 0.5) * spread;
       return { id: nextId++, parentId: parent.id, kind: 'track', key: t.key,
-        label: t.title, sub: t.artist, thumbnail: t.thumbnail, vid: t.video_id,
+        label: t.title, sub: t.artist, thumbnail: t.thumbnail, vid: t.video_id, localId: t.local_id,
+        recordingId: t.recording_id,
         genre: t.genre || '', family: t.family || '', newMusic: !!t.out_of_corpus,
         state: 'neutral', depth: parent.depth + 1,
         x: parent.x + Math.cos(angle) * distance, y: parent.y + Math.sin(angle) * distance };

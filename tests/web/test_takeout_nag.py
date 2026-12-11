@@ -1,8 +1,8 @@
-"""Optional history import follows onboarding, with a durable snooze and import retirement."""
+"""Optional history import follows onboarding, with one reminder and import retirement."""
 from fastapi.testclient import TestClient
 
 from yt_playlist.web.app import create_app
-from yt_playlist.web.routes.home_onboarding import takeout_nag_due, TAKEOUT_NAG_SNOOZE_S
+from yt_playlist.web.routes.home_onboarding import takeout_nag_due
 from tests.conftest import FakeClient, seed_catalog_track
 from tests.home_fixture_support import returning_listener
 
@@ -20,7 +20,7 @@ def _finished_onboarding(store):
     return account
 
 
-def test_due_after_onboarding_and_after_snooze_expiry(store):
+def test_due_after_onboarding_until_dismissed(store):
     assert takeout_nag_due(store, now=1000.0) is False
     store.settings.set_setting("last_sync_at", "999")
     assert takeout_nag_due(store, now=1000.0) is False
@@ -29,21 +29,19 @@ def test_due_after_onboarding_and_after_snooze_expiry(store):
     assert takeout_nag_due(store, now=REMINDER_AT - 1) is False
     assert takeout_nag_due(store, now=REMINDER_AT) is True
     store.settings.set_setting('takeout_nag_dismissed_at', str(REMINDER_AT))
-    assert takeout_nag_due(store, now=REMINDER_AT + TAKEOUT_NAG_SNOOZE_S - 1) is False
-    assert takeout_nag_due(store, now=REMINDER_AT + TAKEOUT_NAG_SNOOZE_S) is True
+    assert takeout_nag_due(store, now=REMINDER_AT + 365 * 86400) is False
 
 
 def test_terminal_once_imported(store):
     _finished_onboarding(store)
     store.settings.set_setting("takeout_nag_dismissed_at", "1000.0")
     store.settings.set_setting("takeout_imported_at", "1000.0")
-    # Even long past the snooze window, an actual import makes the nag terminal.
-    assert takeout_nag_due(store, now=1000.0 + TAKEOUT_NAG_SNOOZE_S * 10) is False
+    assert takeout_nag_due(store, now=1000.0 + 365 * 86400) is False
 
 
-def test_empty_upload_keeps_reminder_but_imported_play_suppresses_it(store):
+def test_empty_import_keeps_reminder_but_imported_play_suppresses_it(store):
     account = _finished_onboarding(store)
-    store.history.record_takeout_import('empty-upload', account, REMINDER_AT, [], 0)
+    store.history.record_takeout_import('empty-import', account, REMINDER_AT, [], 0)
     assert takeout_nag_due(store, now=REMINDER_AT) is True
     store.history.import_play_events(account, [('song|artist', 'existing-song', 60)], source='takeout')
     assert takeout_nag_due(store, now=REMINDER_AT) is False
@@ -88,8 +86,8 @@ def test_banner_waits_on_fresh_install_and_during_onboarding(store):
     assert 'id="takeout-nag"' not in response.text and 'id="lastfm-nudge"' not in response.text
 
 
-def test_unparseable_dismissal_timestamp_means_due(store):
+def test_existing_dismissal_stays_final_even_if_timestamp_is_unparseable(store):
     _finished_onboarding(store)
     store.settings.set_setting("takeout_nag_dismissed_at", "garbage")
     assert takeout_nag_due(store, now=REMINDER_AT - 1) is False
-    assert takeout_nag_due(store, now=REMINDER_AT) is True
+    assert takeout_nag_due(store, now=REMINDER_AT) is False

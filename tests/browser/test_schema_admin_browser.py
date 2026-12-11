@@ -4,8 +4,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect
 
-from yt_playlist.core import updatecheck
-from yt_playlist.core.migrations.annotation_storage import RETIRED
+from yt_playlist.composition import updatecheck
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +34,8 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     page.goto(live_app + '/playlists')
     tools = page.get_by_role('button', name='Tools')
     tools.click()
-    page.get_by_role('link', name='Schema map').click()
+    page.locator('.tools-pop').get_by_role('link', name='Audit').click()
+    page.locator('.audit-tabs').get_by_role('link', name='Schema map').click()
     root = page.locator('#schema-map')
     expect(root).to_have_attribute('data-mode', 'overview')
     diagram = root.locator('#sd-data').evaluate('node => JSON.parse(node.textContent)')
@@ -155,7 +155,7 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     assert {'discovery_memberships', 'discovery_starter_tracks', 'discovery_artist_image_state'}.isdisjoint(tables)
     assert 'artist_listening_summary' in filter_members['play_events'] & filter_members['artists']
     assert {'measurements', 'measurement_samples', 'sample_attributes'} <= filter_members['measurements']
-    assert {'measurements', 'predictions', 'recording_vibes', 'vibe_versions'} <= (
+    assert {'measurements', 'predictions', 'recording_vibes'} <= (
         filter_members['vibe_definitions'])
     assert 'vibe_model_file_writes' not in tables
     assert 'profile_file_writes' not in tables
@@ -163,12 +163,8 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     assert 'rec_musical_sources' in filter_members['track_sources']
     assert 'collection_file_writes' in filter_members['recordings'] & filter_members['track_sources']
     assert 'vibe_preparation_checkpoint' not in tables
-    assert filter_members['group_versions'] == {
-        'group_versions', 'group_members', 'group_generations', 'taste_groups',
-        'settings', 'recommendation_policies',
-    }
-    assert {'taste_groups', 'group_generations', 'group_versions', 'group_members',
-            'settings'} <= filter_members['taste_groups']
+    assert {'taste_groups', 'group_members', 'recording_neighbor_edges'} <= filter_members['taste_groups']
+    assert {'group_generations', 'group_versions', 'recommendation_policies'}.isdisjoint(tables)
     assert 'group_evidence_references' not in tables
     assert 'group_preparation_state' not in tables
     playlist_state = {'cluster_canvas', 'rec_recipes'}
@@ -176,7 +172,6 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     assert playlist_state.isdisjoint(tables)
     assert 'prepared_recording_inputs' in filter_members['recommendation_generations']
     assert preparation_inputs.isdisjoint(filter_members['recommendation_generations'])
-    assert preparation_inputs.isdisjoint(filter_members['group_generations'])
     entity_filter.select_option('accounts')
     assert {'accounts', 'account_albums', 'listening_observations'} <= filter_members['accounts']
     query.fill('listening_observations')
@@ -184,7 +179,7 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     query.fill('')
     page.screenshot(path=str(output / 'schema-map-accounts.png'))
 
-    for name in ('accounts', 'play_events', 'recordings', 'metadata_observations'):
+    for name in ('accounts', 'play_events', 'recordings', 'metadata_conflicts'):
         entity_filter.select_option(name)
         assert_clear_labels(root, filter_members[name])
 
@@ -227,7 +222,8 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     page.get_by_role('link', name='Playlists', exact=True).click()
     expect(root).to_have_count(0)
     tools.click()
-    page.get_by_role('link', name='Schema map').click()
+    page.locator('.tools-pop').get_by_role('link', name='Audit').click()
+    page.locator('.audit-tabs').get_by_role('link', name='Schema map').click()
     expect(root).to_have_attribute('data-mode', 'overview')
     assert not errors, errors
 
@@ -250,8 +246,12 @@ def test_schema_map_shows_compact_audio_annotation_storage(live_app, page):
 
     diagram = root.locator('#sd-data').evaluate('node => JSON.parse(node.textContent)')
     columns = {entity['id']: {column['name'] for column in entity['columns']} for entity in diagram['entities']}
-    assert columns.keys().isdisjoint({*RETIRED, 'acousticbrainz_vibe_inputs', 'acousticbrainz_vibe_estimates',
-                                     'audio_vibe_runs', 'vibe_measurements'})
+    assert columns.keys().isdisjoint({
+        'annotation_file_writes', 'audio_annotation_samples', 'audio_annotation_vibes',
+        'audio_annotation_predictions', 'audio_annotation_scores', 'audio_annotation_model_labels',
+        'audio_annotation_evaluations', 'audio_taxonomy_labels', 'audio_taxonomies',
+        'acousticbrainz_vibe_inputs', 'acousticbrainz_vibe_estimates', 'audio_vibe_runs', 'vibe_measurements',
+    })
     assert 'acousticbrainz_estimates' in columns['recordings']
     assert {'labels_json', 'archive_json', 'sample_1_id', 'sample_2_id', 'sample_3_id'} <= columns['audio_annotations']
     assert 'acousticbrainz_classifiers' in columns['rec_musical_links']

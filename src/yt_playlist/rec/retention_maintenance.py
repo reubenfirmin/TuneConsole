@@ -1,5 +1,6 @@
 """Serial retention slices with independent progress, failures and retry clocks."""
 from dataclasses import dataclass
+from contextlib import nullcontext
 
 from yt_playlist.core.activity import WorkClosing
 
@@ -17,33 +18,49 @@ class Progress:
 
 
 class Retention:
-    def __init__(self, store, now_fn, logger, *, execute, monotonic):
+    def __init__(self, store, now_fn, logger, *, execute, monotonic, worker_run=None):
         # Construction does no collection or file/database inspection.
         self.store, self.now_fn, self.logger = store, now_fn, logger
         self.execute, self.monotonic = execute, monotonic
         self.progress = {}
+        self.worker_run = worker_run or (lambda job: nullcontext())
 
     def run(self):
-        from yt_playlist.rec import group_roots, measurement
+        with self.worker_run('retention') as execution:
+            try:
+                return self._run()
+            finally:
+                if execution is not None and any(state.error for state in self.progress.values()):
+                    execution.status = 'failed'
+
+    def _run(self):
+        from yt_playlist.rec import group_roots, measurement, vibe_accuracy
 
         now = self.now_fn()
         repository = self.store.retention
-        self._step('managed file lifecycle', repository.maintain_managed_files, now)
-        self._step('prediction provenance retirement', repository.maintain_prediction_provenance, now)
-        self._step('musical profile file collection', repository.collect_musical_profiles, now)
-        self._step('embedding file collection', repository.collect_embeddings, now)
+        accuracy = self.progress.setdefault('Vibe prediction accuracy', Progress())
+        self._step('Vibe prediction accuracy', vibe_accuracy.prepare, self.store, accuracy.result,
+                   pending=lambda result: result.pending)
+        self._step('managed file lifecycle', repository.maintain_managed_files, now,
+                   pending=lambda _result: getattr(repository, 'managed_pending', lambda: False)())
+        self._step('prediction provenance retirement', repository.maintain_prediction_provenance, now,
+                   pending=lambda _result: getattr(repository, 'provenance_pending', lambda: False)())
+        self._step('musical profile file collection', repository.collect_musical_profiles, now,
+                   pending=lambda _result: getattr(repository, 'profiles_pending', lambda: False)())
+        self._step('embedding file collection', repository.collect_embeddings, now,
+                   pending=lambda _result: getattr(repository, 'embeddings_pending', lambda: False)())
         self._step('runtime history retirement', repository.maintain_runtime_history, now,
                    pending=lambda result: bool(result and any(result.values())))
-        retired = self._step('derived history retirement', group_roots.maintain_retention, self.store,
-                             pending=lambda result: bool(result and result['pending']))
-        if retired and any(retired.get(key, 0) for key in ('pools', 'generations', 'group_steps')):
-            # Releasing owners creates eligible policies even when the previous
-            # policy scan was idle. Do not leave that capacity asleep for 5 min.
-            policies = self.progress.get('unused recommendation policies')
-            if policies is not None and not policies.failures:
-                policies.retry_at = self.monotonic()
-        self._step('unused recommendation policies', measurement.maintain_storage, self.store, now,
+        if hasattr(repository, 'maintain_undo_history'):
+            self._step('undo history retirement', repository.maintain_undo_history, now,
+                       pending=lambda result: bool(result and result.get('pending')))
+        self._step('derived history retirement', group_roots.maintain_retention, self.store,
+                   pending=lambda result: bool(result and result['pending']))
+        self._step('served evidence retention', measurement.maintain_storage, self.store, now,
                    progress=True, pending=lambda result: result['pending'])
+        if hasattr(repository, 'reclaim_database_pages'):
+            self._step('database page reclamation', repository.reclaim_database_pages,
+                       pending=lambda result: bool(result and result['pending']))
         return min(state.retry_at for state in self.progress.values())
 
     def _step(self, name, target, *args, pending=None, **kwargs):

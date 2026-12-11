@@ -4,6 +4,7 @@ This owner may call providers. It never allocates a mix, changes draft state, or
 writes playlists; the draft application service passes its snapshots to the mixer.
 """
 import json
+import logging
 import math
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ RELATED_ARTISTS = 3
 GENRE_ARTISTS = 12
 LIKE_BONUS = 8
 DURATION_LOOKUPS = 12
+
+logger = logging.getLogger(__name__)
 
 
 class MusicClient(Protocol):
@@ -98,14 +101,18 @@ def own_rows(songs, plays, hard, muted, by_artist, learned):
     for song in songs:
         if song["key"] in hard or song["artist"] in muted:
             continue
-        extra = learned.get(song["video_id"]) or {}
+        local = song.get('local_id')
+        extra = learned.get(local or song['video_id']) or {}
         fallback = by_artist.get(song["artist"]) or {}
         candidate = _candidate(song["video_id"], song["title"], song["artist"], song["album"], song["thumbnail"],
                                song["duration"], "mine", song["genre"] or extra.get("genre") or fallback.get("genre") or "",
                                song["year"] or extra.get("year") or fallback.get("year"), plays.get(song["key"], 0))
         candidate["engagement"] = candidate["plays"] + (LIKE_BONUS if song["liked"] else 0)
         candidate["key"] = song["key"]
+        candidate['recording_id'] = song.get('recording_id')
         candidate['artist_ids'] = song.get('artist_ids', [])
+        if local:
+            candidate['local_id'] = local
         out.append(candidate)
     out.sort(key=lambda candidate: candidate["engagement"])
     for index, candidate in enumerate(out):
@@ -133,7 +140,7 @@ def _facts(title, artist):
         # Domain facts retain their short incomplete-result window; vendor access,
         # shared raw responses and retry admission belong to Deezer's IAO.
         complete = all(facts.get(field) not in (None, "")
-                       for field in ("duration", "year", "genre", "popularity"))
+                       for field in ("duration", "year", "popularity"))
         return facts, complete
 
     return dict(_metadata_cached(_FACTS_CACHE, key, load))
@@ -217,6 +224,7 @@ def _artist_page(client, name, browse_id=None):
     except (WorkClosing, WorkBudgetExceeded):
         raise
     except Exception:
+        logger.debug('Road trip artist lookup failed for %r (%s)', name, browse_id, exc_info=True)
         return None, browse_id
 
 
@@ -270,7 +278,10 @@ def artist_context(client: MusicClient, name: str, store=None, *, browse_id=None
 def _genre_songs(client, genre, limit=GENRE_SEARCH_LIMIT):
     try:
         results = client.search(genre, filter="songs") or []
+    except (WorkClosing, WorkBudgetExceeded):
+        raise
     except Exception:
+        logger.debug('Road trip genre search failed for %r', genre, exc_info=True)
         return []
     out = []
     for row in results[:limit]:
@@ -367,7 +378,7 @@ def to_candidates(rows, store=None):
 def candidate_rows(rows, metadata, artist_genres):
     out = []
     for row, facts in zip(rows, metadata, strict=True):
-        genre = artist_genres.get(row['artist']) or row['genre'] or facts.get('genre') or ''
+        genre = artist_genres.get(row['artist']) or row['genre'] or ''
         candidate = _candidate(row["video_id"], row["title"], row["artist"], row["album"], row["thumbnail"],
                                row["duration"] or facts.get("duration"), "theirs", genre, facts.get("year"))
         candidate["input"] = row.get("input")
@@ -405,6 +416,9 @@ def _resolve_durations(store, client, pool, cap=DURATION_LOOKUPS):
             details = (client.get_song(candidate["video_id"]) or {}).get("videoDetails") or {}
             seconds = details.get("lengthSeconds")
             candidate["duration"] = int(seconds) if seconds not in (None, "") else None
+        except (WorkClosing, WorkBudgetExceeded):
+            raise
         except Exception:
+            logger.debug('Road trip duration lookup failed for %s', candidate["video_id"], exc_info=True)
             candidate["duration"] = None
     return pool

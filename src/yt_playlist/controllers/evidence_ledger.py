@@ -3,7 +3,8 @@ import hashlib
 import json
 from contextlib import nullcontext
 
-from yt_playlist.core import evidence_contract, playback_bindings
+from yt_playlist.core import evidence_contract
+from yt_playlist.repos import playback_bindings
 from yt_playlist.core.choice_checkpoints import validate as validate_checkpoint
 from yt_playlist.core.evidence_inventory import Inventory
 from yt_playlist.core.evidence_ledger import EvidenceConflict
@@ -11,6 +12,7 @@ from yt_playlist.core.evidence_paths import MAX_BYTES, record_key, record_id, ma
 from yt_playlist.core.evidence_record_files import EvidenceRecordFiles
 from yt_playlist.core.evidence_retirement import Retirements, BATCH
 from yt_playlist.core import fao
+from yt_playlist.core.worker_coordinator import finalize, checkpoint
 
 
 class EvidenceLedger:
@@ -29,7 +31,14 @@ class EvidenceLedger:
         self.files.byte_budget = value
 
     def project_opportunity(self, value):
-        return self.opportunity_projection(value) if self.opportunity_projection else value
+        value = self.opportunity_projection(value) if self.opportunity_projection else value
+        if value and value.get('album_pool'):
+            from yt_playlist.core.album_choice_capture import expand
+            captured = self.get('artifact', value['album_pool'])
+            if captured is None:
+                raise ValueError('Offered album pool is no longer retained')
+            value = {**value, 'options': expand(value['options'], captured)}
+        return value
 
     def _view(self, keys=None):
         return self.files.with_references(self.repository.references(keys))
@@ -110,61 +119,110 @@ class EvidenceLedger:
         encoded = {key: evidence_contract.canonical(value) for key, value in records.items()}
         if any(not 0 < len(data) <= MAX_BYTES for data in encoded.values()):
             raise ValueError('Listening evidence exceeds its record byte budget')
-        # The existing domain publication lock serializes immutable identity and
-        # capacity decisions. No file operation runs inside either SQL unit.
-        with self.files._budget() as budget:
-            previous = self.repository.references([*records, *dependencies])
-            files = self.files.with_references(previous)
-            missing = {}
-            for record, data in encoded.items():
-                path = files._path(*record)
-                if path.is_file():
-                    if files._read_bytes(path) != data:
-                        raise EvidenceConflict(f'Conflicting {record[0]} evidence: {record[1]}')
-                else:
-                    missing[record] = hashlib.sha256(data).hexdigest(), len(data)
-            if key not in missing:
-                return files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
-            reserved = self.repository.reserve(missing)
-            files = self.files.with_references({**previous, **reserved})
-            result = files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
-            if kind == 'response' and playback_bindings.coordinates(value) is not None:
-                self.repository.complete(reserved, previous, playback=value)
+        previous = self.repository.references([*records, *dependencies])
+        files = self.files.with_references(previous)
+        missing = {}
+        for record, data in encoded.items():
+            path = files._path(*record)
+            if path.is_file():
+                if files._read_bytes(path) != data:
+                    raise EvidenceConflict(f'Conflicting {record[0]} evidence: {record[1]}')
             else:
-                self.repository.complete(reserved, previous)
-            return result
-
-    def maintain(self, *args, pending_protection=None, retire_references=None, progress=None, **kwargs):
+                missing[record] = hashlib.sha256(data).hexdigest(), len(data)
+        if key not in missing:
+            with self.files._budget() as budget:
+                return files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
+        # Never hold the file-capacity lock while waiting for the writer: another
+        # publication may need that same lock. SQL completion checks the exact
+        # previous identities after the immutable bytes have been published.
+        reserved = finalize(self.repository.reserve, missing)
+        files = self.files.with_references({**previous, **reserved})
         with self.files._budget() as budget:
-            files = self._view()
-            files.inventory_path = maintenance_path(self.directory, 1, 'inventory')
-            files.retirement_path = maintenance_path(self.directory, 1, 'retirements')
-            inventory = Inventory(files, progress=progress).scan()
-            projected = {entry['data']['id']: self.project_opportunity(entry['data'])
-                         for path, entry in inventory.items() if files.path_kind(path) == 'opportunity'}
-            files.opportunity_projection = lambda row: projected.get(row['id']) if row is not None else None
-            protection = pending_protection() if pending_protection is not None else nullcontext(((), ()))
-            with protection as pending:
+            result = files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
+        finalize(self.repository.complete, reserved, previous,
+            **({'playback': value} if kind == 'response' and playback_bindings.coordinates(value) is not None else {}))
+        return result
+
+    def maintain(self, *args, pending_protection=None, retire_references=None, progress=None,
+                 should_yield=None, **kwargs):
+        # Scan immutable files and project opportunities outside budget and
+        # playback-capture locks so live playback events are never blocked.
+        files = self._view()
+        files.inventory_path = maintenance_path(self.directory, 1, 'inventory')
+        files.retirement_path = maintenance_path(self.directory, 1, 'retirements')
+        inventory = Inventory(files, progress=progress).scan(should_yield=should_yield)
+        if inventory is None:
+            return {'deferred': True}
+        projected, checked = {}, 0
+        for path, entry in inventory.items():
+            if files.path_kind(path) == 'opportunity':
+                if should_yield is not None and checked % 64 == 0 and should_yield():
+                    return {'deferred': True}
+                checked += 1
+                row = entry['data']
+                projected[path] = self.project_opportunity(row)
+        # Feedback pin admission may need the writer. Do not retain file locks
+        # while waiting for it; the immutable inventory cache keeps this scan.
+        protection = pending_protection() if pending_protection is not None else nullcontext(((), ()))
+        with protection as pending:
+            with self.files._budget() as budget:
+                # Publications could complete between the scan and admission.
+                # Reuse already-scanned entries via stat identity so only newly
+                # added files are decoded while holding budget/capture locks.
+                files = self._view()
+                files.inventory_path = maintenance_path(self.directory, 1, 'inventory')
+                files.retirement_path = maintenance_path(self.directory, 1, 'retirements')
+                inventory = Inventory(files, progress=progress).scan(
+                    should_yield=should_yield, previous=inventory)
+                if inventory is None:
+                    return {'deferred': True}
+                current = {}
+                for path, entry in inventory.items():
+                    if files.path_kind(path) == 'opportunity':
+                        row = entry['data']
+                        if path not in projected:
+                            projected[path] = self.project_opportunity(row)
+                        current[row['id']] = projected[path]
+                files.opportunity_projection = lambda row: current.get(row['id']) if row is not None else None
+                # This turn's SQL reader pins evidence files too. Its detached
+                # receipts are sufficient now; other readers keep their leases.
+                checkpoint()
                 result = files.maintain(*args, **kwargs, progress=progress, _budget_state=budget,
                     _inventory=inventory, _defer_reconciliation=True, pending_protection=lambda: nullcontext(pending))
                 if '_retirement_offers' not in result:
                     return result
                 offers, checkpoints = sorted(result.pop('_retirement_offers')), sorted(result.pop('_retirement_checkpoints'))
+                unlink_deferred = result.pop('_unlink_deferred')
                 intent = Retirements(self.directory, path=files.retirement_path)
-                if intent.files:
-                    paths = {reference[0]: path for path, reference in files.owned_paths.items()}
-                    self.repository.retire_files({identity for identity in intent.files & paths.keys()
-                                                  if not paths[identity].exists()})
-                    intent.files.clear()
-                    intent.save()
-                if not offers and not checkpoints and retire_references is not None:
-                    retire_references([], [])
-                while offers or checkpoints:
-                    batch_offers, batch_checkpoints = offers[:BATCH], checkpoints[:BATCH]
-                    if retire_references is not None:
-                        retire_references(batch_offers, batch_checkpoints)
-                    intent.reconcile(batch_offers, batch_checkpoints, None)
-                    del offers[:BATCH]
-                    del checkpoints[:BATCH]
-                result['deferred'] = bool(intent.offers or intent.checkpoints or result.pop('_unlink_deferred'))
-                return result
+                retired_files = sorted(intent.files)
+                paths = {reference[0]: path for path, reference in files.owned_paths.items()}
+                missing = {identity for identity in retired_files
+                           if identity not in paths or not paths[identity].exists()}
+        # File deletion and capture protection finish before waiting for SQL.
+        # Addresses identify the deleted bytes even if a later publication
+        # replaces the same logical record while the writer is occupied.
+        for offset in range(0, len(retired_files), BATCH):
+            batch = retired_files[offset:offset + BATCH]
+            if deleted := missing.intersection(batch):
+                self.repository.retire_files(deleted)
+            # A failed SQL batch leaves its intent intact. Reload under the
+            # file lock before acknowledging only this completed prefix.
+            with self.files._budget():
+                intent = Retirements(self.directory, path=files.retirement_path)
+                intent.files.difference_update(batch)
+                intent.save()
+        if not offers and not checkpoints and retire_references is not None:
+            retire_references([], [])
+        while offers or checkpoints:
+            batch_offers, batch_checkpoints = offers[:BATCH], checkpoints[:BATCH]
+            if retire_references is not None:
+                retire_references(batch_offers, batch_checkpoints)
+            with self.files._budget():
+                intent = Retirements(self.directory, path=files.retirement_path)
+                intent.reconcile(batch_offers, batch_checkpoints, None)
+            del offers[:BATCH]
+            del checkpoints[:BATCH]
+        with self.files._budget():
+            intent = Retirements(self.directory, path=files.retirement_path)
+            result['deferred'] = bool(intent.files or intent.offers or intent.checkpoints or unlink_deferred)
+        return result

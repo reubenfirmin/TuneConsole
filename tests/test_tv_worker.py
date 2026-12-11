@@ -6,6 +6,14 @@ from yt_playlist.rec import rec_worker, tv
 from yt_playlist.rec.worker_queue import Job
 
 
+@pytest.fixture(autouse=True)
+def tv_poll(scheduled, monkeypatch):
+    # The shared queue fixture disables this collaborator. These tests own the
+    # actual TV poll and must restore it before checking retries and coalescing.
+    worker, _ = scheduled
+    monkeypatch.setattr(worker, '_poll_tv', rec_worker.RecWorker._poll_tv.__get__(worker))
+
+
 @pytest.mark.parametrize('available,interval', [(0, 5), (tv.QUEUE_SIZE, 60)])
 def test_tv_preparation_runs_without_opening_home_and_coalesces(scheduled, monkeypatch, available, interval):
     worker, targets = scheduled
@@ -51,7 +59,7 @@ def test_tv_failure_keeps_pool_and_does_not_block_other_jobs(scheduled, monkeypa
     monkeypatch.setattr(worker.tasks, 'tv', fail)
     monkeypatch.setattr(worker.tasks, 'ratings', lambda: calls.append('ratings') or set())
     worker.trigger_tv_refresh()
-    worker.trigger_rating_update()
+    worker._schedule(full=False, ratings=True)
     targets.pop()()
     assert calls == ['ratings', 'tv']
     assert worker.jobs.retry[Job.TV].dirty
@@ -71,8 +79,8 @@ def test_exhausted_searches_retry_deeper_candidates_without_waiting_for_cache_ex
                   for i in range(6)]
     offsets = []
     def seeds(store, at, offset=0):
-        # The controlled ranks retain the real Home publication dependency.
-        store.rec_proposals.get_proposals('home_prepared')
+        # Read the same published candidate head as the real TV seed selector.
+        store.recommendations.head('home')
         offsets.append(offset)
         return candidates[:3] if not offset else candidates[3:]
     monkeypatch.setattr(tv, 'seed_tracks', seeds)
@@ -106,7 +114,8 @@ def test_exhausted_searches_retry_deeper_candidates_without_waiting_for_cache_ex
     # search deadline and does not repeat already searched source keys.
     now[0] += 61
     candidates.append({'key': 'new-source', 'title': 'New candidate', 'artist': 'Artist', 'group': 'liked'})
-    worker.ctx.store.rec_proposals.put_proposals('home_prepared', {'new_candidates': True}, now[0])
+    from tests.onboarding_support import publish_live_mix_inputs
+    publish_live_mix_inputs(worker.ctx.store, now=now[0])
     searches = len(client.searches)
     worker._schedule(full=False, home=True)
     targets.pop()()

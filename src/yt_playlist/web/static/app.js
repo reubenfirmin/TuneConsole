@@ -7,6 +7,10 @@ function syncTopbarH() {
   }
 }
 window.addEventListener('DOMContentLoaded', syncTopbarH);
+window.addEventListener('DOMContentLoaded', () => {
+  const topbar = document.querySelector('.topbar');
+  if (topbar) new ResizeObserver(syncTopbarH).observe(topbar);
+});
 window.addEventListener('resize', syncTopbarH);
 window.addEventListener('app-page-changed', syncTopbarH);
 
@@ -126,3 +130,72 @@ document.addEventListener('htmx:confirm', (e) => {
   observer.observe(document.body, {childList: true, subtree: true});
   dialog.showModal();
 });
+
+// Shared cached genre-taxonomy fetch across Home, Road Trip, and Clusters.
+(function () {
+  const genreCache = new Map();
+  window.tcGenres = function (url = '/home/genres') {
+    if (url === '/home/genres' && window.__genreOpts) return Promise.resolve({options: window.__genreOpts});
+    if (!genreCache.has(url)) {
+      const pending = fetch(url).then(r => {
+        if (!r.ok) throw new Error('Genre fetch unavailable');
+        return r.json();
+      }).then(data => {
+        if (url === '/home/genres') window.__genreOpts = data.options || [];
+        return data;
+      }).catch(error => {
+        genreCache.delete(url);
+        throw error;
+      });
+      genreCache.set(url, pending);
+    }
+    return genreCache.get(url);
+  };
+
+  // Shared genre-tag badge DOM node used by playlist live-enrichment and song-action updates.
+  window.tcGenreBadge = function (genre) {
+    const label = document.createElement('span');
+    label.className = genre ? 'gtag' : 'muted ghint';
+    if (genre) {
+      const text = document.createElement('span');
+      text.className = 'gtag-label';
+      text.textContent = genre;
+      label.title = genre;
+      label.append(text);
+    } else {
+      label.textContent = '—';
+    }
+    return label;
+  };
+
+  // Shared responsive row-clamping observer for Home catalog and new-artist grids.
+  const clampObservers = new Map();
+  window.tcClampGrid = function (id, rows) {
+    const teardown = () => {
+      const existing = clampObservers.get(id);
+      if (existing) { existing.disconnect(); clampObservers.delete(id); }
+    };
+    teardown();
+    const grid = document.getElementById(id);
+    if (!grid) return;
+    const clamp = () => {
+      if (!grid.isConnected) { teardown(); return; }
+      if (!grid.getClientRects().length) return;
+      const items = Array.from(grid.children);
+      if (!items.length) return;
+      const tops = items.map(el => el.offsetTop);
+      const top0 = tops[0];
+      const cols = Math.max(1, tops.filter(t => t === top0).length);
+      const limit = rows * cols;
+      items.forEach((el, i) => {
+        const next = i < limit ? '' : 'none';
+        if (el.style.display !== next) el.style.display = next;
+      });
+    };
+    const observer = new ResizeObserver(clamp);
+    clampObservers.set(id, observer);
+    observer.observe(grid);
+    window.addEventListener('app-page-leaving', teardown, {once: true});
+    window.addEventListener('pagehide', teardown, {once: true});
+  };
+})();

@@ -84,13 +84,13 @@ def test_publication_retry_checks_the_original_builds_and_reuses_their_artifacts
     assert jobs["promote"]["concurrency"]["group"] == "release-production"
 
 
-def test_containers_smoke_only_on_prs_and_never_rebuild_for_publication():
+def test_containers_smoke_only_on_non_main_dispatch_and_never_rebuild_for_publication():
     steps = workflow("container")["jobs"]["build"]["steps"]
     builds = [i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/build-push-action")]
     smoke = next(i for i, s in enumerate(steps) if "packaging/container/smoke.py" in s.get("run", ""))
     stage = next(i for i, s in enumerate(steps) if "docker push" in s.get("run", ""))
     assert len(builds) == 1 and builds[0] < smoke < stage
-    assert steps[smoke]["if"] == "github.event_name == 'pull_request'"
+    assert steps[smoke]["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     assert "packaging/container/receipt.py" in steps[stage]["run"]
     assert "RepoDigests" not in steps[stage]["run"]
     assert steps[builds[0]]["with"].get("push") != "true"
@@ -105,45 +105,27 @@ def test_all_platform_builds_use_the_coordinator_normalized_version():
     assert jobs["macos"]["with"]["tag"] == "${{ inputs.tag }}"
 
 
-def test_pr_packaging_chooses_one_build_path_and_prepares_release_assets_in_ci():
+def test_pr_ci_runs_source_tests_only_and_prepare_release_builds_candidates():
     jobs = workflow("ci")["jobs"]
+    assert set(jobs) == {"plan", "unit", "browser", "coverage", "checks", "metrics"}
     assert jobs["checks"]["needs"] == ["plan", "unit", "browser", "coverage"]
     assert jobs["checks"]["if"] == "always()"
-    for name in ("containers", "macos", "wheel", "flatpak", "release-candidate"):
-        assert "checks" in jobs[name]["needs"]
-    trust = jobs["release-version"]["if"]
-    assert "head.repo.full_name == github.repository" in trust
-    assert "user.login == github.repository_owner" in trust
-    assert "base.ref == 'main'" in trust
-    assert "needs.release-version.result == 'success'" in jobs["release-candidate"]["if"]
-    for name in ("containers", "macos", "wheel"):
-        assert "needs.release-version.result == 'skipped'" in jobs[name]["if"]
-        assert "secrets" not in jobs[name]
-    assert jobs["flatpak"]["needs"] == ["checks", "wheel"]
-    assert jobs["release-candidate"]["uses"] == "./.github/workflows/prepared-candidates.yml"
-    assert jobs["release-candidate"]["with"]["revision"] == "${{ github.sha }}"
+    assert all("uses" not in job for job in jobs.values())
     prepare = workflow("prepare-release")
     assert set(prepare["on"]) == {"workflow_dispatch"}
-    assert prepare["jobs"]["version"]["if"] == "github.ref == 'refs/heads/main'"
+    assert "if" not in prepare["jobs"]["version"]
     prepared = prepare["jobs"]["prepared"]
     assert prepared["needs"] == "version"
     assert prepared["uses"] == "./.github/workflows/prepared-candidates.yml"
     assert prepared["with"]["revision"] == "${{ needs.version.outputs.revision }}"
     for name in ("containers", "macos", "flatpak"):
         assert workflow("prepared-candidates")["jobs"][name]["with"]["revision"] == "${{ inputs.revision }}"
-    # PRs use their merge revision; release builders receive the pinned tag revision.
+    # Manual dispatches use their branch revision; release builders receive the pinned commit revision.
     for name in ("container", "macos", "flatpak"):
         for job in workflow(name)["jobs"].values():
             for step in job.get("steps", []):
                 if step.get("uses", "").startswith("actions/checkout@"):
                     assert step["with"]["ref"] == "${{ inputs.revision || github.sha }}"
-
-
-def test_publisher_rehearsal_waits_for_pr_checks():
-    jobs = workflow("ci")["jobs"]
-    condition = jobs["publisher-contract"]["if"]
-    assert "!cancelled()" in condition
-    assert "needs.checks.result == 'success'" in condition
 
 
 @pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped"])
@@ -173,8 +155,10 @@ def test_platform_ci_exercises_release_build_and_packaged_smoke_on_both_architec
             assert 'test "$(uname -m)" = "${{ matrix.arch }}"' in commands
             build = next(step for step in job["steps"]
                          if "packaging/macos/build.sh --build-only" in step.get("run", ""))
-            assert "if" not in build
-            assert "build-release.sh" not in commands
+            assert build["if"] == "inputs.tag == ''"
+            signed = next(step for step in job["steps"]
+                          if "packaging/macos/build-release.sh" in step.get("run", ""))
+            assert signed["if"] == "inputs.tag != ''"
             assert "bin/sign_update" in commands
             assert "packaging/macos/smoke.sh" in commands
         else:
@@ -183,18 +167,18 @@ def test_platform_ci_exercises_release_build_and_packaged_smoke_on_both_architec
             assert "flatpak-builder" in commands and "--install-deps-from=flathub" in commands
             assert "flatpak install --user" in commands and 'python3 smoke.py "$VERSION"' in commands
         smoke = next(step for step in job["steps"] if "smoke." in step.get("run", ""))
-        assert smoke["if"] == "github.event_name == 'pull_request'"
+        assert smoke["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     smoke = next(step for step in workflow("container")["jobs"]["build"]["steps"]
                  if "packaging/container/smoke.py" in step.get("run", ""))
-    assert smoke["if"] == "github.event_name == 'pull_request'"
+    assert smoke["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     assert workflow("ci")["permissions"] == {"contents": "read"}
-    assert "secrets" not in workflow("ci")["jobs"]["flatpak"]
     assert "permissions" not in workflow("container")["jobs"]["build"]
     assert workflow("prepared-candidates")["jobs"]["provenance"]["runs-on"] == "ubuntu-24.04"
     assert workflow("release")["jobs"]["promote"]["runs-on"] == "ubuntu-24.04"
 
 
-def test_tagged_macos_build_starts_without_an_apple_identity(tmp_path):
+@pytest.mark.parametrize("tag", ["", "v1.2.3"])
+def test_only_untagged_macos_build_starts_without_an_apple_identity(tmp_path, tag):
     macos = tmp_path / "packaging/macos"
     prepared = macos / ".build-venv/bin"
     prepared.mkdir(parents=True)
@@ -202,23 +186,70 @@ def test_tagged_macos_build_starts_without_an_apple_identity(tmp_path):
     script = macos / "build.sh"
     script.write_bytes((ROOT / "packaging/macos/build.sh").read_bytes())
     completed = subprocess.run(["bash", script, "--build-only"], capture_output=True, text=True,
-                               env={"PATH": os.environ["PATH"], "RELEASE_TAG": "v1.2.3",
+                               env={"PATH": os.environ["PATH"], "RELEASE_TAG": tag,
                                     "SPARKLE_PUBLIC_ED_KEY": "configured"})
+    if tag:
+        assert completed.returncode != 0
+        assert "Tagged builds require Developer ID signing" in completed.stderr
+        assert not completed.stdout
+        return
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == "prepared environment loaded\n"
 
 
-def test_publisher_rehearsal_is_trusted_isolated_and_cleans_up_after_failure():
-    job = workflow("ci")["jobs"]["publisher-contract"]
-    assert job["needs"] == "checks"
-    assert job["permissions"] == {"contents": "write", "packages": "write"}
-    assert "github.event_name == 'pull_request'" in job["if"]
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in job["if"]
-    assert "github.event_name == 'push'" not in job["if"]
-    assert any(step.get("run") == "python3 packaging/release_services.py registry"
-               for step in job["steps"])
-    assert job["steps"][-1]["if"] == "always()"
-    assert "--cleanup-only" in job["steps"][-1]["run"]
+def test_apple_credentials_reach_signed_candidate_workflows_only():
+    secrets = {"MACOS_CERTIFICATE_P12", "MACOS_CERTIFICATE_PASSWORD",
+               "MACOS_NOTARY_APPLE_ID", "MACOS_NOTARY_APP_PASSWORD"}
+    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert all(key not in ci_text for key in secrets)
+    for name, job in (("prepare-release", "prepared"), ("prepared-candidates", "macos")):
+        forwarded = workflow(name)["jobs"][job]["secrets"]
+        assert all(forwarded[key] == "${{ secrets." + key + " }}" for key in secrets)
+    for name in ("prepared-candidates", "macos"):
+        assert secrets.issubset(workflow(name)["on"]["workflow_call"]["secrets"])
+    steps = workflow("macos")["jobs"]["build"]["steps"]
+    signed = next(step for step in steps if "packaging/macos/build-release.sh" in step.get("run", ""))
+    assert all(signed["env"][key] == "${{ secrets." + key + " }}" for key in secrets)
+    assert signed["env"]["MACOS_TEAM_ID"] == "${{ vars.MACOS_TEAM_ID }}"
+    assert signed["env"]["MACOS_SIGNING_IDENTITY"] == "${{ vars.MACOS_SIGNING_IDENTITY }}"
+    feed = next(step for step in steps if "bin/generate_appcast" in step.get("run", ""))
+    assert steps.index(signed) < steps.index(feed)
+    assert feed["env"]["SPARKLE_PRIVATE_ED_KEY"] == "${{ secrets.SPARKLE_PRIVATE_ED_KEY }}"
+    assert secrets.isdisjoint(workflow("macos")["jobs"]["build"]["env"])
+
+
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+@pytest.mark.parametrize("tag", ["", "v1.2.3"])
+def test_staging_keeps_the_stapled_download_and_arm64_alias_identical(tmp_path, arch, tag):
+    dist = tmp_path / "packaging/macos/dist"
+    dist.mkdir(parents=True)
+    (dist / "TuneConsole-1.2.3.dmg").write_bytes(b"original unstapled image")
+    download = tmp_path / f"TuneConsole-macos-{arch}.dmg"
+    if tag:
+        download.write_bytes(b"signed and stapled image")
+    stage = next(step for step in workflow("macos")["jobs"]["build"]["steps"]
+                 if step.get("name") == "Stage architecture-specific downloads")
+    completed = subprocess.run(["bash", "-e", "-c", stage["run"].replace("${{ matrix.arch }}", arch)],
+                               cwd=tmp_path, env={**os.environ, "RELEASE_TAG": tag}, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert download.read_bytes() == (b"signed and stapled image" if tag else b"original unstapled image")
+    alias = tmp_path / "TuneConsole-macos.dmg"
+    assert alias.read_bytes() == download.read_bytes() if arch == "arm64" else not alias.exists()
+
+
+def test_notarization_receipts_survive_artifact_upload():
+    steps = workflow("macos")["jobs"]["build"]["steps"]
+    diagnostic = next(step for step in steps if step.get("name") == "Retain Apple notarization diagnostics")
+    assert diagnostic["if"] == "always() && inputs.tag != ''"
+    assert "TuneConsole-macos-*.notary-log.json" in diagnostic["with"]["path"]
+    uploads = [step for step in steps
+               if step.get("with", {}).get("name", "").startswith("release-macos-")]
+    assert uploads
+    assert all("macos-notarization-*.json" in step["with"]["path"] for step in uploads)
+
+
+def test_release_preflight_and_promotion_keep_rehearsals_out_of_release_and_pr_ci():
+    assert "publisher-contract" not in workflow("ci")["jobs"]
     preflight = workflow("release")["jobs"]["preflight"]
     assert preflight["permissions"] == {"contents": "write", "packages": "write"}
     assert all("rehearse_publisher.py" not in step.get("run", "")
@@ -256,15 +287,18 @@ def test_release_timing_reuses_the_selected_candidates_exact_status_on_retry():
     assert timing["if"] == "needs.candidates.outputs.release_started_at != ''"
 
 
-def test_legacy_recovery_skips_every_builder_and_uses_original_artifact_ids():
-    jobs = workflow("prepared-candidates")["jobs"]
-    for name in ("containers", "macos", "wheel"):
-        assert jobs[name]["if"] == "inputs.source-run == ''"
+def test_prepared_candidates_workflow_builds_all_platforms_without_legacy_recovery():
+    prepare = workflow("prepare-release")
+    assert set(prepare["on"]["workflow_dispatch"]["inputs"]) == {"tag"}
+    candidates_wf = workflow("prepared-candidates")
+    assert set(candidates_wf["on"]["workflow_call"]["inputs"]) == {"version", "tag", "revision"}
+    jobs = candidates_wf["jobs"]
+    for name in ("containers", "macos", "wheel", "flatpak"):
+        assert "if" not in jobs[name]
     assert jobs["flatpak"]["needs"] == "wheel"
-    assert "inputs.source-run != '' ||" in jobs["provenance"]["if"]
-    recovery = next(step for step in jobs["provenance"]["steps"] if "artifact-ids" in step.get("with", {}))
-    assert recovery["with"]["run-id"] == "${{ inputs.source-run }}"
-    assert recovery["with"]["artifact-ids"] == "${{ steps.retained.outputs.artifact_ids }}"
+    assert jobs["provenance"]["needs"] == ["wheel", "containers", "macos", "flatpak"]
+    assert all("--recover" not in step.get("run", "") and "--repair" not in step.get("run", "")
+               for step in jobs["provenance"]["steps"])
 
 
 def test_serial_shards_keep_minimum_runtime_resolution_checks_and_diagnostics(tmp_path, monkeypatch):
@@ -332,7 +366,7 @@ def test_serial_shards_keep_minimum_runtime_resolution_checks_and_diagnostics(tm
     assert len(selected) == len(set(selected)) == len(nodes)
     assert set(selected) == set(nodes)
     assert any(step.get("uses", "").startswith("actions/setup-node") for step in jobs["unit"]["steps"])
-    assert "--tracing=retain-on-failure" in "\n".join(step.get("run", "") for step in jobs["browser"]["steps"])
+    assert "--screenshot=only-on-failure" in "\n".join(step.get("run", "") for step in jobs["browser"]["steps"])
 
 
 def test_browser_image_matches_locked_playwright_and_avoids_per_shard_os_installation():
@@ -357,7 +391,7 @@ def test_tests_and_measurements_can_only_run_on_prs():
     definition = workflow("ci")
     assert set(definition["on"]) == {"pull_request"}
     jobs = definition["jobs"]
-    for name in ("unit", "browser", "coverage", "metrics", "publisher-contract"):
+    for name in ("unit", "browser", "coverage", "metrics"):
         assert "github.event_name == 'pull_request'" in jobs[name]["if"]
     assert jobs["metrics"]["needs"] == ["plan", "coverage", "checks"]
     assert "always()" in jobs["metrics"]["if"]
@@ -381,3 +415,192 @@ def test_aggregate_cannot_ignore_failed_or_missing_shard_coverage(result):
                                for name in ("plan", "unit", "browser", "coverage")}),
     })
     assert completed.returncode != 0
+
+
+def test_directly_executed_workflow_scripts_are_executable():
+    import re
+
+    checked = set()
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        data = workflow(path.stem)
+        for job in data.get("jobs", {}).values():
+            for step in job.get("steps", []):
+                run = step.get("run", "")
+                for line in run.splitlines():
+                    for match in re.finditer(r"(?:^|\s--\s|\s&&\s|\s)(packaging/[^\s'\"]+\.sh|scripts/[^\s'\"]+\.sh)\b", line):
+                        rel = match.group(1)
+                        # Skip shell invocations that pass the script as an argument to bash/sh.
+                        prefix = line[:match.start(1)].rstrip()
+                        if prefix.endswith(("bash", "sh")):
+                            continue
+                        target = ROOT / rel
+                        assert target.is_file(), rel
+                        assert os.access(target, os.X_OK), f"{rel} is executed directly in {path.name} but lacks +x"
+                        checked.add(rel)
+    assert {"packaging/macos/build.sh", "packaging/macos/build-release.sh", "packaging/macos/smoke.sh"} <= checked
+
+
+def test_packaging_smoke_probes_import_existing_yt_playlist_symbols():
+    import ast
+    import importlib
+    import re
+
+    checked = 0
+    for rel in ("packaging/container/smoke.py", "packaging/flatpak/smoke.py"):
+        source = (ROOT / rel).read_text(encoding="utf-8")
+        for line in source.splitlines():
+            stripped = line.strip()
+            if not re.match(r"^(?:from|import)\s+yt_playlist\b", stripped):
+                continue
+            node = ast.parse(stripped).body[0]
+            if isinstance(node, ast.ImportFrom):
+                module = importlib.import_module(node.module)
+                for alias in node.names:
+                    checked += 1
+                    if not hasattr(module, alias.name):
+                        importlib.import_module(f"{node.module}.{alias.name}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    checked += 1
+                    importlib.import_module(alias.name)
+    assert checked >= 10
+
+
+def test_locked_macos_dependencies_have_prebuilt_wheels_for_both_architectures():
+    import tomllib
+    from urllib.parse import unquote, urlsplit
+    from packaging.markers import default_environment
+    from packaging.requirements import Requirement
+    from packaging.tags import compatible_tags, cpython_tags, mac_platforms
+    from packaging.utils import canonicalize_name, parse_wheel_filename
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    exported = subprocess.run(
+        ["uv", "export", "--frozen", "--no-dev", "--group", "build", "--group", "macos",
+         "--no-emit-project", "--no-hashes", "--no-header", "--no-annotate"],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    ).stdout
+    packages = {(canonicalize_name(p["name"]), p["version"]): p
+                for p in lock["package"] if "version" in p}
+    for arch in ("arm64", "x86_64"):
+        env = {**default_environment(), "sys_platform": "darwin", "os_name": "posix",
+               "platform_system": "Darwin", "platform_machine": arch,
+               "implementation_name": "cpython", "platform_python_implementation": "CPython",
+               "python_version": "3.12", "python_full_version": "3.12.0", "extra": ""}
+        platforms = list(mac_platforms((15, 0), arch))
+        tags = set(cpython_tags((3, 12), platforms=platforms))
+        tags.update(compatible_tags((3, 12), interpreter="cp312", platforms=platforms))
+        missing = []
+        for line in exported.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            req = Requirement(line)
+            if req.marker and not req.marker.evaluate(env):
+                continue
+            version = next(iter(req.specifier)).version
+            pkg = packages[(canonicalize_name(req.name), version)]
+            matched = False
+            for wheel in pkg.get("wheels", []):
+                filename = unquote(Path(urlsplit(wheel["url"]).path).name)
+                _, _, _, wheel_tags = parse_wheel_filename(filename)
+                if tags.intersection(wheel_tags):
+                    matched = True
+                    break
+            if not matched:
+                missing.append(f"{req.name}=={version}")
+        assert not missing, f"No prebuilt macOS 15 {arch} wheel in uv.lock for: {missing}"
+
+
+def test_macos_pyinstaller_spec_collect_submodules_skips_uninstalled_optional_packages():
+    import ast
+    from collections import deque
+    import importlib
+    import pkgutil
+
+    spec_path = ROOT / "packaging/macos/yt-playlist.spec"
+    tree = ast.parse(spec_path.read_text(encoding="utf-8"), filename=str(spec_path))
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "collect_submodules"
+    ]
+    assert calls, "Expected collect_submodules calls in yt-playlist.spec"
+
+    collected_by_root = {}
+    for call in calls:
+        pkg = ast.literal_eval(call.args[0])
+        filter_fn = lambda _name: True
+        for kw in call.keywords:
+            if kw.arg == "filter":
+                filter_fn = eval(compile(ast.Expression(kw.value), str(spec_path), "eval"), {})
+        todo = deque([pkg])
+        collected = set()
+        while todo:
+            name = todo.popleft()
+            if name in collected:
+                continue
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                if pkg == "mcp":
+                    raise
+                continue
+            collected.add(name)
+            pkg_path = getattr(module, "__path__", None)
+            if not pkg_path:
+                continue
+            for info in pkgutil.iter_modules(pkg_path, prefix=f"{name}."):
+                if not filter_fn(info.name):
+                    continue
+                if info.ispkg:
+                    todo.append(info.name)
+                else:
+                    collected.add(info.name)
+        collected_by_root[pkg] = collected
+
+    assert "mcp" in collected_by_root
+    mcp_mods = collected_by_root["mcp"]
+    assert "mcp.server" in mcp_mods
+    assert "mcp.server.mcpserver" in mcp_mods
+    assert "mcp.types" in mcp_mods
+    assert "mcp.cli" not in mcp_mods
+    assert "mcp.server.fastmcp" not in mcp_mods
+    assert not any(m.startswith("mcp.cli.") for m in mcp_mods)
+
+
+@pytest.mark.parametrize("tag,expected", [
+    ("v0.1.22", "0.1.22"),
+    ("v0.1.22-rc.1", "0.1.22rc1"),
+    ("0.1.22", None),
+])
+def test_macos_manual_dispatch_supports_signed_builds_and_extended_timeout(tmp_path, tag, expected):
+    macos = workflow("macos")
+    dispatch_inputs = macos["on"]["workflow_dispatch"]["inputs"]
+    assert set(dispatch_inputs) == {"tag", "version"}
+    for name in ("tag", "version"):
+        assert dispatch_inputs[name]["required"] == "false"
+        assert dispatch_inputs[name]["default"] == ""
+
+    steps = macos["jobs"]["build"]["steps"]
+    resolve = next(step for step in steps if step.get("name") == "Resolve version from manual release tag")
+    prepare = next(step for step in steps if "build.sh --prepare-only" in step.get("run", ""))
+    signed = next(step for step in steps if "packaging/macos/build-release.sh" in step.get("run", ""))
+    assert steps.index(resolve) < steps.index(prepare) < steps.index(signed)
+    assert resolve["if"] == "inputs.tag != '' && inputs.version == ''"
+    assert int(signed["timeout-minutes"]) >= 40
+
+    github_env = tmp_path / "github_env"
+    completed = subprocess.run(
+        ["bash", "-e", "-c", resolve["run"]],
+        cwd=ROOT,
+        env={**os.environ, "RELEASE_TAG": tag, "GITHUB_ENV": str(github_env)},
+        capture_output=True,
+        text=True,
+    )
+    if expected is None:
+        assert completed.returncode != 0
+        assert not github_env.exists()
+    else:
+        assert completed.returncode == 0, completed.stderr
+        assert github_env.read_text(encoding="utf-8") == f"SETUPTOOLS_SCM_PRETEND_VERSION={expected}\n"

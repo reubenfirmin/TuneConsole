@@ -2,11 +2,13 @@ function openMusicSearch(options = {}) {
   window.dispatchEvent(new CustomEvent('music-search-open', {detail: {...options, source: options.source || document.activeElement}}));
 }
 
-function musicSearch() {
+function musicSearch(options = {}) {
   return {
+    inline: !!options.inline,
     query: '', onboarding: false, sourceTab: 'library', songs: [], artists: [], albums: [], playlists: [], selected: [],
     loading: false, sectionsLoading: false, libraryLoading: false, catalogDone: false,
     searchTimer: null,
+    trackResults: [], trackOffset: 0, trackMore: false, tracksDone: false,
     sectionsDone: false, libraryDone: false, libraryCount: 0, version: 0, libraryVersion: 0, statuses: {}, intents: {}, artistBusy: '', artistNote: '',
     get catalogCount() { return this.songs.length + this.artists.length + this.albums.length + this.playlists.length; },
     get catalogReady() { return this.catalogCount > 0 || (this.catalogDone && this.sectionsDone); },
@@ -34,10 +36,13 @@ function musicSearch() {
       this.$root.close();
       // Finish this search synchronously. The native close event is queued and
       // may arrive after the user focuses the player or opens another search.
+      this.stopSearch();
+      if (this.source?.isConnected) this.source.focus({preventScroll: true});
+    },
+    stopSearch() {
       this.version++; this.controller?.abort();
       clearTimeout(this.searchTimer);
       this.loading = this.sectionsLoading = this.libraryLoading = false;
-      if (this.source?.isConnected) this.source.focus({preventScroll: true});
     },
     async json(url, options = {}) {
       const response = await fetch(url, {...options,
@@ -51,15 +56,20 @@ function musicSearch() {
     },
     search() {
       clearTimeout(this.searchTimer);
-      if (!this.$root.open) return;
+      if (!(this.inline ? this.$root.closest('dialog')?.open : this.$root.open)) return;
       const version = ++this.version, query = this.query.trim();
       this.controller?.abort(); this.controller = new AbortController();
       this.songs = []; this.artists = []; this.albums = []; this.playlists = []; this.artistNote = '';
-      this.$refs.library.replaceChildren();
+      this.$refs.library?.replaceChildren();
       this.catalogDone = this.sectionsDone = this.libraryDone = false;
       this.loading = this.sectionsLoading = this.libraryLoading = false;
+      this.trackResults = []; this.trackOffset = 0; this.trackMore = false; this.tracksDone = false;
       if (query.length < 2) return;
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(20000)]);
+      if (this.inline) {
+        this.searchTracks(0, version, signal);
+        return;
+      }
       this.loading = true;
       // Independent reads keep library navigation useful during catalog recovery.
       this.refreshLibrary();
@@ -78,12 +88,38 @@ function musicSearch() {
         .catch(error => console.debug('[Music search] catalog sections unavailable', error))
         .finally(() => { if (version === this.version) this.sectionsLoading = false; });
     },
+    async searchTracks(offset, version = this.version, signal = this.controller.signal) {
+      this.loading = true;
+      try {
+        const body = await this.json('/api/music/search', {method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({query: this.query.trim(), scope: 'library_discovery', limit: 20, offset}),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(20000)])});
+        if (version !== this.version) return;
+        this.trackResults = body.results;
+        this.trackOffset = offset;
+        this.trackMore = body.next_offset !== null;
+        this.tracksDone = true;
+      } catch (error) { console.debug('[Music search] track selection unavailable', error); }
+      finally { if (version === this.version) this.loading = false; }
+    },
+    chooseTrack(track) {
+      options.onTrackSelected(track);
+      this.stopSearch();
+      this.query = '';
+      this.trackResults = [];
+      this.trackOffset = 0;
+      this.trackMore = false;
+      this.$refs.query.focus();
+    },
     async refreshLibrary() {
+      if (this.inline) return;
       const query = this.query.trim(), version = this.version, request = ++this.libraryVersion;
       if (query.length < 2 || !this.$root.open) return;
       this.libraryLoading = true;
       try {
-        const response = await fetch('/search/omni?q=' + encodeURIComponent(query), {
+        const params = new URLSearchParams({q: query});
+        const response = await fetch('/search/omni?' + params, {
           signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(20000)])});
         if (!response.ok) throw new Error('Library search response ' + response.status);
         const html = await response.text();
@@ -94,6 +130,11 @@ function musicSearch() {
         }
       } catch (error) { console.debug('[Music search] library read unavailable', error); }
       finally { if (version === this.version && request === this.libraryVersion) this.libraryLoading = false; }
+    },
+    filterSongs() {
+      this.$refs.library.replaceChildren();
+      this.libraryDone = false;
+      this.refreshLibrary();
     },
     key(item) { return item.video_id || item.kind + ':' + item.browse_id; },
     state(item) {
@@ -128,10 +169,12 @@ function musicSearch() {
         this.intents[item.video_id] = item.pending_saved;
       }
       this.statuses[item.video_id] = previous === 'pending' ? 'checking' : 'saving';
+      if (previous !== 'pending' || !item.saveChoiceId) item.saveChoiceId = crypto.randomUUID();
       try {
         const result = await this.json('/search/songs/save', {method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({video_id: item.video_id, query: item.searchQuery, onboarding, saved: this.intents[item.video_id] !== false, check: previous === 'pending'})});
+          body: JSON.stringify({video_id: item.video_id, query: item.searchQuery, onboarding,
+            action_id: item.saveChoiceId, saved: this.intents[item.video_id] !== false, check: previous === 'pending'})});
         if (result.state === 'unavailable') {
           // A fresh result can offer the song again. Only this row is unavailable.
           delete this.statuses[item.video_id];
@@ -183,6 +226,7 @@ function musicSearch() {
       rows[index].focus();
     },
     init() {
+      if (this.inline) return;
       this.onLeaving = () => { if (this.$root.open) this.close(); };
       this.onPlaylistUpdated = event => {
         const item = this.songs.find(row => row.video_id === event.detail.video_id);
@@ -204,8 +248,9 @@ function musicSearch() {
       window.addEventListener('song-playlist-updated', this.onPlaylistUpdated);
     },
     destroy() {
-      clearTimeout(this.searchTimer);
-      this.controller?.abort(); window.removeEventListener('app-page-leaving', this.onLeaving);
+      this.stopSearch();
+      if (this.inline) return;
+      window.removeEventListener('app-page-leaving', this.onLeaving);
       document.removeEventListener('keydown', this.onShortcut);
       window.removeEventListener('song-playlist-updated', this.onPlaylistUpdated);
     },

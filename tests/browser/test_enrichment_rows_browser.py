@@ -8,7 +8,7 @@ def test_replaced_rows_keep_metadata_menu(live_app, store, page, scope):
     entry = store.tracks.upsert_track("live-row", "Live row song", "Artist", "Album", 200,
                                album_browse_id="BID")
     store.tracks.set_track_genre(entry, "Rock")
-    playlist = store.conn.execute("SELECT id FROM playlists").fetchone()[0]
+    playlist = store.playlists.get_playlists()[0].id
     store.playlists.set_playlist_tracks(playlist, [entry])
     store.collection.replace_saved_albums([{"browse": "BID", "title": "Album", "artist": "Artist",
                                  "year": "2000", "type": "Album", "thumbnail": None}])

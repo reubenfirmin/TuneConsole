@@ -1,30 +1,22 @@
 """Guide new accounts until useful listening offers arrive, then retain setup completion."""
+import logging
 import random
 
+from yt_playlist.core.activity import WorkClosing
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.rec import mix_tuning, rec_params
-from yt_playlist.rec.onboarding_outputs import MIN_MIXES, prepared_mixes_ready, starter_album
+from yt_playlist.rec.onboarding_outputs import starter_album
 
-SETUP_COMPLETE = 'onboard_setup_complete'
-LASTFM_NUDGE_SNOOZE_S = 30 * 86400
-TAKEOUT_NAG_SNOOZE_S = 90 * 86400
 INTEGRATION_REMINDER_DELAY_S = 7 * 86400
 
-
-def reminder_due(*, eligible, dismissed_at, now, snooze):
-    if not eligible:
-        return False
-    try:
-        return now - float(dismissed_at) >= snooze
-    except (ValueError, TypeError):
-        return True
+logger = logging.getLogger(__name__)
 
 
-def integration_reminder_due(*, recommendation_at, dismissed_at, now, snooze):
-    """Follow an eligible unlock recommendation one week later, retaining its snooze."""
-    return reminder_due(eligible=recommendation_at is not None
-                        and now >= recommendation_at + INTEGRATION_REMINDER_DELAY_S,
-                        dismissed_at=dismissed_at, now=now, snooze=snooze)
+def integration_reminder_due(*, recommendation_at, dismissed_at, now):
+    """Show one later reminder until the listener dismisses or completes it."""
+    return bool(recommendation_at is not None
+                and now >= recommendation_at + INTEGRATION_REMINDER_DELAY_S
+                and not dismissed_at)
 
 
 def lastfm_nudge_due(store, now):
@@ -32,7 +24,7 @@ def lastfm_nudge_due(store, now):
     node = next(node for node in account_growth.view(store, now)['nodes'] if node['id'] == 'lastfm')
     return integration_reminder_due(recommendation_at=node['recommendation_at'],
         dismissed_at=store.settings.get_setting('lastfm_nudge_dismissed_at'),
-        now=now, snooze=LASTFM_NUDGE_SNOOZE_S)
+        now=now)
 
 
 def takeout_nag_due(store, now):
@@ -40,13 +32,7 @@ def takeout_nag_due(store, now):
     node = next(node for node in account_growth.view(store, now)['nodes'] if node['id'] == 'takeout')
     return integration_reminder_due(recommendation_at=node['recommendation_at'],
         dismissed_at=store.settings.get_setting('takeout_nag_dismissed_at'),
-        now=now, snooze=TAKEOUT_NAG_SNOOZE_S)
-
-
-def completion(*, artists_required, remembered, mixes_ready, albums_ready, imported):
-    complete = not artists_required and (remembered or _setup_complete(
-        mixes_ready=mixes_ready, albums_ready=albums_ready))
-    return complete, 'artists' if artists_required else 'ready' if complete else 'import' if not imported else 'learn'
+        now=now)
 
 
 def starter(store, radio, now):
@@ -63,10 +49,12 @@ def starter(store, radio, now):
         return {**result, 'radio_bootstrap': result['bootstrap'],
                 'radio_tracks': radio.history_tracks(result['bootstrap']['state'])}
     tracks = library_sample(store, n=home_cards.PROTO_SIZE)
-    # A one-song import is not a ready listening session. Once the actual import
-    # has finished, a genuinely small collection can still be played.
-    if len(tracks) < 3 and store.settings.get_setting('last_sync_at') is None:
-        tracks = []
+    if not tracks and (first := artist_start.first_set(store, now)):
+        # A first live start completes the picker before generated songs become
+        # adopted Library music. Keep the explicit picks usable during that gap.
+        tracks = first['tracks'][:home_cards.PROTO_SIZE]
+    # First Sounds can begin with any playable collection and continues as more
+    # recordings arrive; account import bookkeeping is not listening readiness.
     return {**result, 'proto': home_cards._proto(store, 'onboard_library', 'First sounds', tracks, now)
             if tracks else None}
 
@@ -97,9 +85,10 @@ def import_progress(store, jobs, worker):
     current = progress.get('i', progress.get('index'))
     target = progress.get('total', progress.get('count'))
     completed = progress.get('completed', max(0, (current or 1) - 1))
-    imported = store.settings.get_setting('last_sync_at') is not None
+    saved = store.onboarding_progress.read()
+    imported = saved['facts'].get('imported', False)
     return dict(running=bool(job), training=bool(worker and worker.busy),
-        complete=store.settings.get_setting(SETUP_COMPLETE) == '1',
+        complete=saved['setup_complete'],
         imported=imported,
         step=next((event.get('text', '') for _, event in reversed(events) if event.get('text')), ''),
         activity=activity, current=current, target=target, completed=completed)
@@ -167,122 +156,35 @@ def complete(store):
 
 
 def setup_completed(store) -> bool:
-    """First-run completion survives disposable offers and model rebuilds.
-
-    Older installations retain actual mix offers or a presented listening menu.
-    Use that evidence to graduate them without treating fitted modes, imported
-    likes or a dismissed introduction as a usable first offer.
-    """
-    if store.settings.get_setting(SETUP_COMPLETE) == '1':
-        return True
-    for surface in ('home_shown', 'choice_window:mixes', 'choice_window:albums'):
-        try:
-            shown = store.rec_proposals.get_proposals(surface) or {}
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(shown, dict):
-            continue
-        offer = None
-        if surface == 'choice_window:mixes' and isinstance(shown.get('opportunity_id'), str) and shown['opportunity_id']:
-            from yt_playlist.rec import choice_evidence
-            offer = choice_evidence.opportunity(store, shown['opportunity_id'])
-        if presented_offer(surface, shown, offer):
-            return True
-    return False
-
-
-def presented_offer(surface, shown, offer=None):
-    """An actual presented offer graduates setup; fitted/imported state alone cannot."""
-    if surface == 'home_shown':
-        signatures = shown.get('signatures')
-        return isinstance(signatures, list) and any(isinstance(value, str) and value for value in signatures)
-    identity = shown.get('opportunity_id')
-    return bool(isinstance(identity, str) and identity and not (
-        surface == 'choice_window:mixes' and offer is not None and len(offer.get('options', [])) < MIN_MIXES))
-
-
-def _remember_completion(store, complete):
-    if (complete and not getattr(store, '_read_only', False)
-            and not getattr(store, 'activity_paused', False)
-            and store.settings.get_setting(SETUP_COMPLETE) != '1'):
-        store.settings.set_setting(SETUP_COMPLETE, '1')
+    return store.onboarding_progress.read()['setup_complete']
 
 
 def library_size(store) -> int:
     return store.rec_query.tracks_total()
 
 
-def _setup_complete(*, mixes_ready, albums_ready=False) -> bool:
-    # Verified songs can produce useful offers while unrelated imports still
-    # need retrying. Full-sync freshness and metadata coverage aren't gates.
-    return mixes_ready or albums_ready
-
-
 def arrival_status(store, now=None) -> dict:
-    """Local setup evidence, shared by Home and the app-wide setup banner.
-
-    Metadata coverage is a count, never a percentage pretending to measure model training.
-    Observations from incomplete imports are not ready songs.
-    """
-    from yt_playlist.rec import account_growth, artist_start, group_viz
-
-    with store.read_view() as reader:
-        facts = reader.readiness.arrival()
-        songs, covers = facts['songs'], facts['covers']
-        coverage = reader.enrichment_reports.coverage_stats()
-        modes = sum(group.get('leaf', False) for group in (group_viz.prepared(reader) or {}).get('groups', ()))
-        model_tracks = reader.rec_model.rec_content_vectors_count()
-        discoveries = reader.rec_model.rec_discovered_content_vectors_count()
-        imported = reader.settings.get_setting("last_sync_at") is not None
-        import time
-        growth = account_growth.view(reader, time.time() if now is None else now)
-        mixes_ready = growth['ready_formats']['mixes']
-        albums_ready = growth['ready_formats']['albums']
-        artists_required = artist_start.required(reader)
-        complete, phase = completion(artists_required=artists_required,
-            remembered=not artists_required and setup_completed(reader), mixes_ready=mixes_ready,
-            albums_ready=albums_ready, imported=imported)
-        result = {"songs": songs, "playlists": len(reader.playlists.get_playlists()),
-                "albums": len(reader.collection.get_saved_albums()),
-                "covers": list(dict.fromkeys(row["thumbnail"] or
-                    f"https://i.ytimg.com/vi/{row['video_id']}/hqdefault.jpg" for row in covers)),
-                "outcome": reader.settings.get_setting("last_sync_outcome"),
-                "setup": {"complete": complete, "phase": phase, "imported": imported,
-                          "artists_required": artists_required,
-                          "analyzed": coverage["processed"], "total": coverage["total"],
-                          "genres": coverage["genre"], "model_tracks": model_tracks,
-                          "modes": modes, "mixes_ready": mixes_ready, "albums_ready": albums_ready,
-                          "offers_ready": mixes_ready or albums_ready, "discoveries": discoveries}}
-    _remember_completion(store, complete)
-    return result
-
-
-def prepared_albums_ready(store, now=None) -> bool:
-    """Album listeners can graduate independently of prepared mixes and fitted modes."""
-    import time
-    from yt_playlist.rec import growth_readiness
-    return growth_readiness.albums(store, time.time() if now is None else now)
+    """Present saved setup evidence without opening the music library."""
+    saved = store.onboarding_progress.read()
+    facts, usable = saved['facts'], saved['usable']
+    imported = facts.get('imported', False)
+    artists_required = facts.get('artists_required', False)
+    mixes, albums = 'listening' in usable, 'albums' in usable
+    complete = saved['setup_complete']
+    return {'songs': 0, 'playlists': 0, 'albums': 0, 'covers': [], 'outcome': None,
+        **facts.get('arrival', {}), 'setup': {
+            'complete': complete,
+            'phase': 'ready' if complete else 'artists' if artists_required else 'learn' if imported else 'import',
+            'imported': imported, 'artists_required': artists_required,
+            'analyzed': facts.get('processed', 0), 'total': facts.get('total', 0),
+            'genres': facts.get('genres', 0), 'model_tracks': facts.get('model_tracks', 0),
+            'modes': facts.get('modes', 0), 'mixes_ready': mixes, 'albums_ready': albums,
+            'offers_ready': mixes or albums, 'discoveries': facts.get('discoveries', 0)}}
 
 
 def initial_setup_pending(store, now=None) -> bool:
     """Keep setup until useful offers arrive once, independently of modes."""
-    if setup_completed(store):
-        _remember_completion(store, True)
-        return False
-    import time
-    from yt_playlist.rec import account_growth
-    growth = account_growth.view(store, time.time() if now is None else now)
-    complete = _setup_complete(mixes_ready=growth['ready_formats']['mixes'],
-                               albums_ready=growth['ready_formats']['albums'])
-    _remember_completion(store, complete)
-    return not complete
-
-
-def cleanup_count(store) -> int:
-    """The CACHED playlist-cleanup count (the worker / cleanup page run the O(n^2) scan and cache it;
-    home only ever reads the cached number, never the scan)."""
-    from yt_playlist.rec.actions import CLEANUP_SURFACE
-    return (store.rec_proposals.get_proposals(CLEANUP_SURFACE) or {}).get("count", 0)
+    return not setup_completed(store)
 
 
 def _has_synced(store) -> bool:
@@ -311,7 +213,6 @@ def _discovered_sample(store, now, n):
     """Keep candidate selection and its duration eligibility in one local read view."""
     from yt_playlist.rec import surfaces
 
-    mix_tuning.expire(store, now)
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
             return _discovered_sample(reader, now, n)
@@ -335,13 +236,19 @@ def radio_sample(store, client, now, n=12) -> list[dict]:
         return []
     try:
         out = _discovered_sample(store, now, n)
+    except WorkClosing:
+        raise
     except Exception:  # noqa: BLE001 - cold pool is best-effort
+        logger.warning('Onboarding discovered sample failed', exc_info=True)
         out = []
     if len(out) >= n:
         return out[:n]
     try:
         tracks = YouTubeMusicAccess.for_client(client).home_tracks()
+    except WorkClosing:
+        raise
     except Exception:  # noqa: BLE001 - keep any local tracks when the provider is unavailable
+        logger.warning('Onboarding home tracks fetch failed', exc_info=True)
         return out
     seen = {track['video_id'] for track in out}
     maximum = rec_params.max_track_duration_s(store)

@@ -2,13 +2,16 @@
 import json
 import os
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from tests.conftest import FakeClient, _track
 from yt_playlist.core import fao
-from yt_playlist.library import executor, playlist_undo, playlist_backups, playlist_generated
+from yt_playlist.core.worker_coordinator import WorkerCoordinator
+from yt_playlist.library import executor, playlist_undo, playlist_backups
+from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.repos.base import GENERATED_GROUP
 
 
@@ -28,7 +31,7 @@ def source(store, tmp_path, monkeypatch):
     return iid, pid, client, tracks
 
 
-@pytest.mark.parametrize("operation", ["manual", "merge", "move", "duplicate", "gc"])
+@pytest.mark.parametrize("operation", ["manual", "move", "duplicate", "gc"])
 def test_every_deletion_path_backs_up_current_order_and_occurrences(store, source, tmp_path, operation):
     iid, pid, client, tracks = source
     if operation == "manual":
@@ -49,12 +52,9 @@ def test_every_deletion_path_backs_up_current_order_and_occurrences(store, sourc
         assert result["deleted"]
     else:
         keep = store.playlists.upsert_playlist(iid, "KEEP", "Kept", 3, "", 1)
-        if operation == "merge":
-            executor.apply_result(store, {iid: client}, [keep, pid], ["new", "one"], keep, 1000000)
-        else:
-            aid = executor.store_plan(store, executor.MergePlan(pid, keep, [], []),
-                                      "delete", "SOURCE", 1)
-            executor.execute_planned(store, aid, {iid: client}, 1000000)
+        aid = executor.store_plan(store, executor.MergePlan(pid, keep, [], []),
+                                  "delete", "SOURCE", 1)
+        executor.execute_planned(store, aid, {iid: client}, 1000000)
     owner, = store.conn.execute('SELECT owner_id AS id,playlist_id,playlist_account_id,playlist_provider_id,file_status '
                                "FROM collection_file_writes WHERE kind='playlist-backup' AND playlist_provider_id='SOURCE'").fetchall()
     backup = tmp_path / 'backups' / (owner['id'] + '.json')
@@ -68,6 +68,35 @@ def test_every_deletion_path_backs_up_current_order_and_occurrences(store, sourc
     assert saved["identity_id"] == iid
     assert "SOURCE" in client.deleted
     assert store.playlists.get_playlist(pid) is None
+
+
+def test_local_first_merge_backs_up_saved_order_without_remote_read(store, source, tmp_path, monkeypatch):
+    from yt_playlist.core import fao
+    from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
+
+    iid, pid, client, _ = source
+    new = store.tracks.upsert_track("new", "Added", "Artist", None, 200)
+    one = store.tracks.upsert_track("one", "Cached song", "Artist", None, 200)
+    store.playlists.set_playlist_tracks(pid, [new, one, new])
+    keep = store.playlists.upsert_playlist(iid, "KEEP", "Kept", 1, "", 1)
+    store.playlists.set_playlist_tracks(keep, [one])
+    original_get = client.get_playlist
+    monkeypatch.setattr(client, "get_playlist", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no remote read")))
+    executor.apply_result(store, {iid: client}, [keep, pid], ["new", "one"], keep, 1000000)
+    assert store.playlists.get_playlist(pid) is None
+    owner, = store.conn.execute('SELECT owner_id AS id,playlist_id,playlist_account_id,playlist_provider_id,file_status '
+                               "FROM collection_file_writes WHERE kind='playlist-backup' AND playlist_provider_id='SOURCE'").fetchall()
+    backup = tmp_path / 'backups' / (owner['id'] + '.json')
+    assert tuple(owner) == (backup.stem, pid, iid, 'SOURCE', 'ready')
+    saved = json.loads(fao.read(backup).bytes.decode())
+    assert [t["video_id"] for t in saved["tracks"]] == ["new", "one", "new"]
+    assert [t["position"] for t in saved["tracks"]] == [0, 1, 2]
+    assert saved["identity_id"] == iid
+    monkeypatch.setattr(client, "get_playlist", original_get)
+    pending = queued_playlist_deletions(store)
+    assert len(pending) == 1
+    run_playlist_delete(store, pending[0], {iid: client}, 1000001)
+    assert "SOURCE" in client.deleted
 
 
 def test_undo_uses_the_remote_snapshot_including_unseen_additions(store, source):
@@ -186,3 +215,78 @@ def test_merge_gate_and_backup_use_the_same_source_snapshot(store, source, monke
     from yt_playlist.core import fao
     payload = json.loads(fao.read(Path(json.loads(store.actions.get_action(aid).undo_json)['backup'])).bytes.decode())
     assert [t["video_id"] for t in payload["tracks"]] == ["new", "one", "new"]
+
+
+@pytest.mark.parametrize('failure', [None, 'file', 'completion'])
+def test_worker_backup_prepares_with_reader_and_returns_only_after_writer_receipt(
+        file_backed_store, tmp_path, monkeypatch, failure):
+    store = file_backed_store
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
+    account = store.accounts.upsert_account('Main', None, True)
+    playlist = store.playlists.upsert_playlist(account, 'SOURCE', 'Cached title', 1, '', 1)
+    tracks = [_track('new', 'Current title', 'Artist', set_video_id='first'),
+              _track('new', 'Current title', 'Artist', set_video_id='second')]
+    client = FakeClient(tracks={'SOURCE': tracks})
+    files, repository = store.playlist_backups.files, store.playlist_backups.repository
+    phases = []
+
+    def phase(name, query_only):
+        assert store.conn.execute('PRAGMA query_only').fetchone()[0] == query_only
+        phases.append(name)
+
+    get_playlist, describe = client.get_playlist, files.describe
+    reserve, complete, write_reserved = repository.reserve, repository.complete, files.write_reserved
+
+    def fetch(*args, **kwargs):
+        phase('provider', 1)
+        return get_playlist(*args, **kwargs)
+
+    def prepare(payload):
+        phase('prepare', 1)
+        return describe(payload)
+
+    def reserved(payload, integrity):
+        phase('reserve', 0)
+        return reserve(payload, integrity)
+
+    @contextmanager
+    def write(identity, payload, *, expected):
+        phase('file', 1)
+        if failure == 'file':
+            raise OSError('capture interrupted')
+        with write_reserved(identity, payload, expected=expected) as reference:
+            yield reference
+        phase('released', 1)
+
+    def completed(identity, reference):
+        phase('completion', 0)
+        if failure == 'completion':
+            raise OSError('capture interrupted')
+        return complete(identity, reference)
+
+    monkeypatch.setattr(client, 'get_playlist', fetch)
+    monkeypatch.setattr(files, 'describe', prepare)
+    monkeypatch.setattr(files, 'write_reserved', write)
+    monkeypatch.setattr(repository, 'reserve', reserved)
+    monkeypatch.setattr(repository, 'complete', completed)
+    coordinator = WorkerCoordinator(store)
+    capture = coordinator.submit(lambda: playlist_backups.backup_playlist(store, playlist, 2, client))
+    try:
+        if failure:
+            with pytest.raises(OSError, match='capture interrupted'):
+                capture.result(10)
+        else:
+            filename = capture.result(10)
+            payload = json.loads(fao.read(Path(filename)).bytes)
+            assert [entry['video_id'] for entry in payload['tracks']] == ['new', 'new']
+            assert [entry['set_video_id'] for entry in payload['tracks']] == ['first', 'second']
+    finally:
+        coordinator.shutdown()
+        assert coordinator.join(5)
+
+    assert phases == ['provider', 'prepare', 'reserve', 'file'] + (
+        [] if failure == 'file' else ['completion'] + ([] if failure else ['released']))
+    row, = store.conn.execute("SELECT file_status FROM collection_file_writes WHERE kind='playlist-backup'")
+    assert row['file_status'] == ('pending' if failure else 'ready')
+    assert store.playlists.get_playlist(playlist) is not None
+    assert client.deleted == []

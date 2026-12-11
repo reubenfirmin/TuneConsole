@@ -4,8 +4,8 @@
    is intuitive): an over/under ratio column. Per-dimension color via .dim-<dim>.
    t = {"rows":[...], "compare":bool, "close_days":int, "span_days":int}. #}
 {% import "_partials/_viz_tip.html" as vt %}
-{% from "_macros.html" import library_icon %}
-{% macro ticker_chart(t, dim) %}
+{% from '_partials/thumbnails.html' import artist_thumbnail, album_thumbnail, playlist_thumbnail %}
+{% macro ticker_chart(t, dim, show_percentage=true) %}
 {% set heads = {'genre': 'Sub-genre', 'year': 'Decade', 'album': 'Album', 'playlist': 'Playlist', 'artist': 'Artist'} %}
 {% set cmp = t.compare %}
 {% set cd = t.close_days %}{% set sd = t.span_days %}
@@ -16,8 +16,8 @@
     <th class="rank">#</th>
     {% if has_art %}<th class="col-thumb" aria-label="Artwork"></th>{% endif %}
     <th>{{ heads[dim] }}</th>
-    <th class="tickhead">share of listening days</th>
-    <th class="num">{{ cd }}d</th>
+    <th class="tickhead">{{ 'share of playlist plays' if dim == 'playlist' else 'share of listening days' }}</th>
+    {% if show_percentage %}<th class="num">{{ cd }}d</th>{% endif %}
     {% if cmp %}<th class="num">vs library</th>{% endif %}
   </tr></thead>
   <tbody>
@@ -25,11 +25,9 @@
     <tr>
       <td class="rank">{{ loop.index }}</td>
       {% if has_art %}
-      <td><span class="chart-art art-{{ dim }}" aria-hidden="true">
-        {{ library_icon(dim ~ 's') }}
-        {% if r.thumbnail %}<img src="{{ r.thumbnail }}" alt="" loading="lazy" referrerpolicy="no-referrer"
-             onerror="this.remove()">{% endif %}
-      </span></td>
+      <td>{% if dim == 'artist' %}{{ artist_thumbnail(r.thumbnail, r.label, css='chart-art') }}
+        {% elif dim == 'album' %}{{ album_thumbnail(r.thumbnail, r.label, browse_id=r.browse_id, album_id=r.album_id, css='chart-art') }}
+        {% else %}{{ playlist_thumbnail(r.thumbnail, r.label, playlist_id=r.playlist_id, css='chart-art') }}{% endif %}</td>
       {% endif %}
       <td class="tklabel">{% set lbl = (r.cat ~ 's') if dim == 'year' else r.label|default(r.cat) %}{% if r.link %}<a class="alink" href="{{ r.link }}">{{ lbl }}</a>{% else %}{{ lbl }}{% endif %}</td>
       <td class="tkcell">
@@ -39,7 +37,7 @@
           {% if g.open_pct is not none %}<i class="tk-open" style="left:{{ g.open_pct|round(2) }}%"></i>{% endif %}
         </span>
       </td>
-      <td class="num mono">{{ (r.close * 100)|round(1) }}%</td>
+      {% if show_percentage %}<td class="num mono">{{ (r.close * 100)|round(1) }}%</td>{% endif %}
       {% if cmp %}<td class="num mono tkratio">
         {%- if r.ratio is none %}<span class="tk-new">new</span>
         {%- elif r.ratio >= 1.05 %}<span class="tk-over">{{ arrow_icon('up') }} {{ r.ratio|round(1) }}×</span>
@@ -51,6 +49,6 @@
   </tbody>
 </table>
 {% else %}
-<p class="empty flush">No play history yet. Sync a few times to build it up.</p>
+<p class="empty flush">{{ 'No playlist plays yet.' if dim == 'playlist' else 'No play history yet. Sync a few times to build it up.' }}</p>
 {% endif %}
 {% endmacro %}

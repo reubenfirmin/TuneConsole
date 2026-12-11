@@ -4,10 +4,11 @@ import hashlib
 from pathlib import Path
 
 from yt_playlist.core import fao, playback_inbox_file, playback_inbox_upgrade
+from yt_playlist.core.sqlite_lifecycle import database_path, pin_schema_view
 
 
 def _database(conn):
-    path = conn.execute('PRAGMA database_list').fetchone()[2]
+    path = database_path(conn)
     if not path:
         raise ValueError('Feedback backup requires a file database')
     return Path(path).resolve()
@@ -39,8 +40,7 @@ def pinned(conn, target, *, backup_root=None):
     try:
         with lock:
             manifest = _copy(fao.read(source), playback_inbox_file.InboxFile(destination)) if source.exists() else None
-            conn.execute('BEGIN')
-            conn.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()
+            pin_schema_view(conn)
         yield manifest
     finally:
         conn.rollback()

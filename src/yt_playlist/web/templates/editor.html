@@ -5,12 +5,17 @@
   <div class="cmp-ids">
     {% for m in members %}
     <div><span class="ab ab-{{ loop.index0 % 8 }}">{{ m.letter }}</span> <strong>{{ m.ident }}</strong> ·
-      <a href="https://music.youtube.com/playlist?list={{ m.ytm }}" target="_blank" rel="noopener">{{ m.title }} {{ arrow_icon('external') }}</a>
+      <a href="https://music.youtube.com/playlist?list={{ m.ytm }}" target="_blank" rel="noopener">{{ m.title }}</a>
       <span class="pid">{{ m.ytm }}</span></div>
     {% endfor %}
   </div>
 </div>
 
-<div id="merge-body">{% include "_partials/merge_body.html" %}</div>
+<div id="merge-body" x-data="mergeEditor()" data-merge-ids="{{ ids_csv }}" data-merge-job="{{ merge_job_url }}"
+     @htmx:before-request.camel="start($event)" @htmx:before-swap.camel="receive($event)"
+     @htmx:after-request.camel="settle($event)"
+     @app-page-leaving.window="pause()" @app-page-changed.window="resume()">
+  {% include "_partials/merge_body.html" %}
+</div>
 
 {% endblock %}

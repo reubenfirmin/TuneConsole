@@ -1,38 +1,168 @@
 """Worker-prepared intensity bands across complete On Air track group membership."""
 import math
+import random
 from collections import defaultdict
+from dataclasses import dataclass, replace
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.rec import musical_character
+from yt_playlist.rec import musical_character, radio_rotation
 
-VERSION = 3
+VERSION = 4
 RESOLUTION = 50
 NEUTRAL = .5
-FULL_ON = 'full_on'
-CHILL = 'chill'
+
+@dataclass(frozen=True)
+class Preference:
+    share: float
+    full_on: bool
+    band_ranks: tuple[int, ...]
+    band_races: tuple[float, ...]
+    previous: float | None = None
+
+    def priority(self, value):
+        if not permits(value, self.share):
+            return math.inf
+        if value is None:
+            return 2 * (RESOLUTION + 1)  # Supported evidence comes first.
+        rank = self.band_ranks[band(value)]
+        if not self.full_on and self.share > NEUTRAL and self.previous is not None and value >= self.previous:
+            rank += RESOLUTION + 1
+        return rank
 
 
-def preference(share, position, previous=None):
+def _band_races(share, full_on, rng):
+    """One weighted draw per song, shared by group probes and final selection.
+
+    An exponential race samples bands without replacement. Removing empty or
+    exhausted bands preserves the weighted distribution over those remaining.
+    Band populations never affect their chance of selection. Cubing distance
+    toward the requested end keeps moderate bands from dominating directional
+    sessions while retaining a chance for every permitted band.
+    """
+    lower, upper = max(0., share - NEUTRAL), min(1., share + NEUTRAL)
+    half_band = .5 / RESOLUTION
+
+    def race(index):
+        left = max(lower, index / RESOLUTION - half_band)
+        right = min(upper, index / RESOLUTION + half_band)
+        midpoint = (left + right) / 2
+        distance = midpoint - lower if full_on else upper - midpoint
+        # A boundary band still has a finite chance; this floor is its half
+        # width, not a minimum song score or a separate mood threshold.
+        weight = max(half_band, distance) ** 3
+        return -math.log1p(-rng.random()) / weight
+
+    return tuple(race(index) for index in range(RESOLUTION + 1))
+
+
+def _band_ranks(races):
+    ranks = [0] * len(races)
+    for rank, index in enumerate(sorted(range(len(races)), key=races.__getitem__)):
+        ranks[index] = rank
+    return tuple(ranks)
+
+
+def permits(value, share):
+    """Limit the opposite extreme, opening the full span at Both.
+
+    The slider controls session composition, never a song's target/minimum
+    score (#1346). The neutral half-span is shifted only on the opposite side:
+    8% permits 0..0.58; Both permits 0..1; 85% permits 0.35..1. In particular,
+    85% still admits Full On songs scoring 0.72, not just songs scoring 0.85+.
+    These are ranges on the specialist engineering scale, not probabilities.
+    Unknown evidence cannot establish that a song belongs in a Chill session.
+    """
+    if value is None:
+        return share >= NEUTRAL
+    return max(0., share - NEUTRAL) <= value <= min(1., share + NEUTRAL)
+
+
+def evidence(track):
+    if '_radio_intensity' in track:
+        return track['_radio_intensity']
+    if 'intensity_evidence' in track:
+        return track['intensity_evidence']
+    return musical_character.intensity_evidence(track)[0]
+
+
+def chill_evidence(track):
+    if '_radio_chill' in track:
+        return track['_radio_chill']
+    if 'chill_evidence' in track:
+        return track['chill_evidence']
+    return musical_character.chill_evidence(track)
+
+
+def allows(track, share):
+    """Keep the raw strongest-axis veto separate from evidence of calmness."""
+    value = evidence(track)
+    if value is not None or share >= NEUTRAL:
+        return permits(value, share)
+    # Relax may be the only known specialist. It supplies positive evidence,
+    # rather than treating missing Energize/Release as measured zeroes.
+    calm = chill_evidence(track)
+    return calm is not None and calm > 0
+
+
+def selection_value(track, preference):
+    """Rank Chill slots using confidence, preserving Both/Full On composition.
+
+    Calm strength is max(confidence*Relax, min(confidence*(1-Energize),
+    confidence*(1-Release))) over available axes. The raw maximum still
+    controls eligibility, so Relax cannot excuse a strongly energetic song.
+    Weak evidence moves toward the least preferred permitted Chill band; it
+    never creates a separate confidence cutoff or changes the stored score.
+    """
+    if preference is not None and preference.share < NEUTRAL and not preference.full_on:
+        calm = chill_evidence(track)
+        if calm is None:
+            return None
+        return min(preference.share + NEUTRAL, 1 - calm)
+    return evidence(track)
+
+
+def track_priority(track, preference):
+    if preference is None:
+        return 0
+    if not allows(track, preference.share):
+        return math.inf
+    value = selection_value(track, preference)
+    return 2 * (RESOLUTION + 1) if value is None else preference.priority(value)
+
+
+def preference(share, position, previous=None, *, rng=None):
     """Spread the requested share evenly through positions after Apply."""
     if position is None:
         if share == NEUTRAL:
             return None  # Default startup before the listener applies tuning.
         position = 0
     full_on = math.floor((position + 1) * share + .5) > math.floor(position * share + .5)
-    if full_on:
-        return FULL_ON
-    if share > NEUTRAL:
-        previous = previous or {}
-        if '_radio_intensity' in previous:
-            score = previous['_radio_intensity']
-        else:
-            score = musical_character.intensity(previous)
-        return band(NEUTRAL if score is None else score)
-    return CHILL
+    score = evidence(previous or {})
+    races = _band_races(share, full_on, rng or random)
+    return Preference(share, full_on, _band_ranks(races), races, score)
+
+
+def rested(preference, items, now):
+    """Reduce a recently exhausted band's chance without banning its songs.
+
+    One rested alternative keeps the band's ordinary chance. Additional songs
+    do not increase its weight. Reuse the original draw through later probes.
+    """
+    if preference is None:
+        return None
+    weights = {}
+    for item in items:
+        value = selection_value(item, preference)
+        if value is not None and allows(item, preference.share):
+            index = band(value)
+            weight = radio_rotation.rest_weight(item, now)
+            weights[index] = max(weights.get(index, weight), weight)
+    races = tuple(race / weights.get(index, 1) for index, race in enumerate(preference.band_races))
+    return replace(preference, band_ranks=_band_ranks(races))
 
 
 def priority(value, preference):
-    return band_priority(band(value), preference)
+    return 0 if preference is None else preference.priority(value)
 
 
 def band(value):
@@ -43,19 +173,20 @@ def band_priority(value, preference):
     """Order a band by the slot's role in this mix."""
     if preference is None:
         return 0
-    if preference == FULL_ON:
-        return RESOLUTION - value
-    if preference == CHILL:
-        return value
-    # Variety in an energetic mix favors the closest softer band first.
-    return preference - value - 1 if value < preference else value
+    lower, upper = max(0., preference.share - NEUTRAL), min(1., preference.share + NEUTRAL)
+    left, right = (value - .5) / RESOLUTION, (value + .5) / RESOLUTION
+    if right < lower or left > upper:
+        return math.inf
+    return priority(min(upper, max(lower, value / RESOLUTION)), preference)
 
 
 def narrow(items, preference):
     if not items or preference is None:
         return items
-    ranked = [(priority(musical_character.intensity(item), preference), item) for item in items]
+    ranked = [(track_priority(item, preference), item) for item in items]
     best = min(value for value, _ in ranked)
+    if not math.isfinite(best):
+        return []
     return [item for value, item in ranked if value == best]
 
 
@@ -88,7 +219,8 @@ def ordered_bands(bands, preference):
     """Only small band/genre headings are ranked on a control change."""
     rank = lambda value: band_priority(int(value), preference)
     for band in sorted(bands, key=rank):
-        yield rank(band), bands[band]
+        if math.isfinite(rank(band)):
+            yield rank(band), bands[band]
 
 
 def rank_prepared_track_groups(prepared, order, preference, criteria, *, limit, eclectic, contrast):
@@ -102,7 +234,7 @@ def rank_prepared_track_groups(prepared, order, preference, criteria, *, limit, 
         bands = headings.get(mid)
         lower = (min((priorities[band] for band, labels in bands.items() if any(map(genre_allowed, labels))),
                      default=None) if bands else neutral)
-        if lower is not None:
+        if lower is not None and math.isfinite(lower):
             bounds.append((lower, position, mid))
 
     options = []

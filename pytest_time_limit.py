@@ -44,16 +44,25 @@ def pytest_addoption(parser):
         "--test-runtime-slack", type=float, default=None, metavar="SECONDS",
         help="Allowed delay behind the runtime target line (default: 10%% of the target).",
     )
+    group.addoption(
+        "--test-case-timeout", type=float, default=0, metavar="SECONDS",
+        help="Abort with all-thread tracebacks if any single test hangs past SECONDS (0 disables).",
+    )
 
 
 def pytest_configure(config):
     seconds = config.getoption("test_time_limit")
     target = config.getoption("test_runtime_target")
     slack = config.getoption("test_runtime_slack")
+    case_timeout = config.getoption("test_case_timeout")
     for option, value in (("test-time-limit", seconds), ("test-runtime-target", target),
-                          ("test-runtime-slack", slack)):
+                          ("test-runtime-slack", slack), ("test-case-timeout", case_timeout)):
         if value is not None and (not math.isfinite(value) or value < 0):
             raise pytest.UsageError(f"--{option} must be a finite, nonnegative number")
+    if case_timeout:
+        watchdog = CaseTimeout(case_timeout)
+        config.pluginmanager.register(watchdog, "test-case-timeout")
+        config.add_cleanup(watchdog.cleanup)
     if seconds and target:
         raise pytest.UsageError("Choose --test-time-limit or --test-runtime-target")
     if slack is not None and not target:
@@ -88,6 +97,7 @@ class SessionLimit:
         if any(signal.getitimer(signal.ITIMER_REAL)):
             raise pytest.UsageError("Test runtime monitoring cannot replace an existing interval timer")
         self.previous_handler = signal.signal(signal.SIGALRM, self.expired)
+        signal.siginterrupt(signal.SIGALRM, False)
         self.protect_browser_transport()
         signal.setitimer(signal.ITIMER_REAL, delay, interval)
 
@@ -412,3 +422,37 @@ class RuntimeTarget(SessionLimit):
     def cleanup(self):
         super().cleanup()
         # The pytest factory retains ownership through session/report teardown.
+
+
+class CaseTimeout:
+    """Abort with C-level all-thread tracebacks if a single test hangs indefinitely."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        # Duplicate real stderr before pytest's per-test fd capture redirects
+        # fd 2 into a hidden temp file, so a C-level timeout exit still prints
+        # all-thread tracebacks to the terminal / CI log.
+        self._dump_file = None
+        try:
+            fd = os.dup(sys.__stderr__.fileno())
+            self._dump_file = os.fdopen(fd, "w", buffering=1)
+        except Exception:
+            self._dump_file = None
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        target = self._dump_file if self._dump_file is not None else sys.__stderr__
+        faulthandler.dump_traceback_later(self.seconds, repeat=False, file=target, exit=True)
+        try:
+            return (yield)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+
+    def cleanup(self):
+        faulthandler.cancel_dump_traceback_later()
+        if self._dump_file is not None:
+            try:
+                self._dump_file.close()
+            except Exception:
+                pass
+            self._dump_file = None

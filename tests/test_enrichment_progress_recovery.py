@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.quiet_enrichment_support import quiet_enrichment
+from tests.home_fixture_support import without_metadata_providers
 from yt_playlist.web.app import create_app
 
 
@@ -55,12 +56,19 @@ def test_real_enrichment_keeps_diagnostics_internal_on_delivery_and_replay(
         assert store.tracks.get_track_enrichment(case.tracks[1])[0] == 'Rock'
 
 
-def test_album_retry_rejoins_reserved_worker_and_refresh_rejoins_stream(store, quiet_enrichment):
+@pytest.mark.usefixtures('without_metadata_providers')
+def test_album_retry_rejoins_reserved_worker_and_refresh_rejoins_stream(store, quiet_enrichment, monkeypatch):
+    from yt_playlist.web import app as webapp
+    from yt_playlist.web.routes import album, app_update, playlists
+
     case = quiet_enrichment
     case.fault = 'provider'
     case.release.clear()
-    app = create_app(store, lambda: case.clients, now_fn=lambda: case.now)
-    with TestClient(app, base_url='http://127.0.0.1') as client:
+    monkeypatch.setattr(webapp, 'build_all', lambda ctx: [album.build(ctx), app_update.build(ctx), playlists.build(ctx)])
+    # Templates still render through the album route; Home preloading is separate.
+    monkeypatch.setattr(webapp, 'preload_home_templates', lambda _env: None)
+    app = create_app(store, lambda: case.clients, now_fn=lambda: case.now, background_work=False)
+    with TestClient(app, base_url='http://127.0.0.1', backend_options={'use_uvloop': True}) as client:
         try:
             first = client.post('/album/QUIET-ALBUM/enrich').json()['job_id']
             assert case.observed.wait(3)

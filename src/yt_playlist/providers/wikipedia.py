@@ -12,9 +12,8 @@ import urllib.error
 from html import unescape
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.integrations.base import AccessState
 from yt_playlist.integrations.wikipedia import WikipediaIAO, SEARCH, SUMMARY
-from yt_playlist.providers.base import LookupUnavailable
+from yt_playlist.providers.base import IAOProvider, LookupUnavailable
 from yt_playlist.util import genre_catalog, net
 from yt_playlist.util.wikipedia_subject import matches_subject as subject_matches
 
@@ -45,8 +44,7 @@ def matches_subject(kind, display, title):
     return subject_matches(kind, display, title, canonical_name=genre_catalog.canonical_name)
 
 
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
+access = IAOProvider(lambda: _iao).access
 
 
 def _project(fetch, *args):
@@ -111,7 +109,7 @@ def _fetch_summary(kind, display, artist_genres):
     """Return a summary or confirmed miss; raise LookupUnavailable on retryable failures.
 
     Story lookups pass recent recording genres to resolve same-name articles."""
-    from yt_playlist.controllers.wikipedia_acquisition import summary
+    from yt_playlist.providers.wikipedia_acquisition import summary
     from types import SimpleNamespace
     policy = SimpleNamespace(matches_subject=matches_subject, project_summary=project_summary)
     select = None if artist_genres is None else lambda candidates, ambiguous: _select_artist_summary(
@@ -171,7 +169,7 @@ def _fetch_artwork(display):
     Require a matching musician article and original file identity; unrelated
     people, disambiguation pages and unattributed files cannot become scenery.
     """
-    from yt_playlist.controllers.wikipedia_acquisition import artwork
+    from yt_playlist.providers.wikipedia_acquisition import artwork
     from types import SimpleNamespace
     policy = SimpleNamespace(matches_subject=matches_subject, artwork_filename=artwork_filename,
                              project_artwork=project_artwork)

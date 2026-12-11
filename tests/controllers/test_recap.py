@@ -6,7 +6,6 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.genres import Genres
 from yt_playlist.controllers.recap import Recap
-from yt_playlist.rec import recap_evidence
 from yt_playlist.repos.recap import RecapRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -35,8 +34,7 @@ def test_recap_combines_observations_without_inventing_plays(recap):
     assert result['plays'] == [{'identity_key': 'song', 'played_at': 150, 'sources': ('live', 'takeout')}]
     assert result['first'] == {'song': 50, 'new': 200, 'old': 10}
     assert result['spans'] == {(1, 'generated-source'): (0, 200)}
-    recap.repository.plays.assert_called_once_with(
-        100, 200, taste_filter=recap_evidence.TASTE_FILTER, quarantine_group='Generated')
+    recap.repository.plays.assert_called_once_with(100, 200, quarantine_group='Generated')
     recap.repository.play_sources.assert_called_once_with([8])
     recap.repository.source_spans.assert_called_once_with()
 

@@ -10,7 +10,7 @@ _active_keys = None
 
 def snapshot(store):
     """Capture one immutable vocabulary for a whole enrichment command."""
-    from yt_playlist.controllers.enrichment_configuration import EnrichmentConfiguration
+    from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
     return EnrichmentConfiguration(None, store.genres).matcher()
 
 
@@ -66,7 +66,8 @@ def picker_options(store, prepared_fingerprint):
     taxonomy = store.genres.taxonomy()
     fams = sorted(taxonomy['families'])
     seen = set(fams)
-    options = [{"name": f, "kind": "family"} for f in fams]
+    options = [{"name": f, "label": genre_catalog.family_label(taxonomy['families'][f]), "kind": "family"}
+               for f in fams]
     options += [{"name": row['key'], "label": row['name'], "kind": "genre"}
                 for row in taxonomy['genres'] if row['key'] not in seen]
     plays = {g.lower(): count for g, count in

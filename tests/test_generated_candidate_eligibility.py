@@ -7,22 +7,17 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, file_consumer_store as store, native_sql_calls,
 )
-from yt_playlist.rec import library_pool, road_trip_candidates, surfaces
+from yt_playlist.rec import library_pool_inputs as library_pool, road_trip_candidates, surfaces
+from yt_playlist.composition import pool_composition
 from yt_playlist.util.matching import identity_key
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Eligibility checks do not construct the web application."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.mark.parametrize('source', ['wheelhouse', 'catalog', 'comfort', 'library_pool', 'road_trip'])
@@ -46,7 +41,7 @@ def test_generated_membership_preserves_candidates_and_user_feedback(store, sour
     now = 100 * 86400
     parameters = {'lane': 'explore', 'epoch': 0, 'include_genres': [], 'avoid_genres': []}
     if source == 'library_pool':
-        library_pool.prepare(store, now, parameters)
+        pool_composition.prepare_library(store, now, parameters)
 
     def picked():
         if source == 'library_pool':

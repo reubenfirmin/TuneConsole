@@ -21,6 +21,8 @@ import pytest
 
 from tests.bench_svd_background import _saved_library_source
 from tests.musical_provider_support import PilotHTTP, plausible_match, select_sample
+from yt_playlist.repos.research_benchmarks import provider_pilot_catalog
+from yt_playlist.core.sqlite_lifecycle import begin_read
 
 BASE = 'https://api.reccobeats.com/v1'
 
@@ -28,11 +30,8 @@ BASE = 'https://api.reccobeats.com/v1'
 def _sample(require_duration=False):
     with closing(sqlite3.connect(_saved_library_source().resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute('BEGIN')
-        rows = [dict(row) for row in conn.execute('SELECT identity_key AS key,title,artist,album,mb_year AS year,'
-            'mb_recording_id,genre,video_id,'
-            'duration_s,bpm,energy,danceability,instrumental FROM catalog_tracks '
-            'WHERE available IS NOT 0 AND video_id IS NOT NULL')]
+        begin_read(conn)
+        rows = [dict(row) for row in provider_pilot_catalog(conn)]
     return select_sample(rows, require_duration=require_duration)
 
 

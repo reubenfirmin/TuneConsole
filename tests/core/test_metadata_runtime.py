@@ -1,5 +1,4 @@
 """Runtime metadata keeps bounded facts and reads optional detail from JSON."""
-import hashlib
 import json
 import time
 import sqlite3
@@ -8,11 +7,14 @@ from contextlib import closing, contextmanager
 import pytest
 from tests.metadata_provenance_support import metadata_provenance
 
-from yt_playlist.core import catalog, fao, metadata, metadata_native
-from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core import metadata_runtime as runtime, metadata_runtime_files as files
-from yt_playlist.core.metadata_observations import MetadataObservation
-from yt_playlist.core.store import Store
+from yt_playlist.core import fao
+from yt_playlist.repos import metadata_writes as metadata
+from yt_playlist.repos import metadata_native
+from yt_playlist.repos import catalog_writes as catalog
+from yt_playlist.repos import metadata_runtime_files as files
+from yt_playlist.repos import metadata_runtime as runtime
+from yt_playlist.repos.metadata_observations import MetadataObservation
+from yt_playlist.composition.store import Store
 from yt_playlist.core.metadata_file_contract import record_path
 
 
@@ -99,6 +101,50 @@ def entry(store, video='video'):
     return identity, recording
 
 
+def test_native_current_file_retains_source_of_each_field_after_partial_updates(runtime_store):
+    store = runtime_store
+    track, recording = entry(store)
+
+    def record(run, at, bpm, party):
+        store.enrichment_state.record_metadata_observations(track, 'native', [
+            MetadataObservation('bpm', bpm, 'recording', 'native-id', 'measurement', unit='beats_per_minute'),
+            MetadataObservation('mood_party', party, 'recording', 'native-id', 'prediction', unit='classifier_probability'),
+        ], run_id=run, now=at)
+
+    record('first', 100, 120, .3)
+    record('second', 200, 130, .3)
+    record('third', 300, 130, .7)
+    source, revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
+    document = files.read(store.conn, 'native', (source,), revision)
+    assert document['field_sources'] == {'bpm': ['second', 200], 'mood_party': ['third', 300]}
+    assert [item[:9] for item in document['history']] == [
+        ['bpm', 120, 'measurement', 'beats_per_minute', 'first', 100, 'first', 100, 1],
+        ['mood_party', .3, 'prediction', 'classifier_probability', 'first', 100, 'first', 100, 1],
+    ]
+
+
+def test_native_reader_retains_replaced_values_and_nonmodel_scopes(runtime_store):
+    store = runtime_store
+    track, _ = entry(store)
+    def observation(value, scope='recording'):
+        return MetadataObservation('mood_party', value, scope, 'native-id', 'prediction',
+                                   unit='classifier_probability')
+
+    store.enrichment_state.record_metadata_observations(track, 'native', [
+        observation(.2), observation(.4, 'item')], run_id='first', now=100)
+    store.enrichment_state.record_metadata_observations(track, 'native', [
+        observation(.8)], run_id='second', now=200)
+
+    pages, cursor = [], 0
+    while page := store.enrichment_state.metadata_observations('song|artist', after_id=cursor, limit=1):
+        pages.extend(page)
+        cursor = page[-1]['id']
+    assert [(row['value'], row['provenance']['scope'], row['provenance']['delivery_id'])
+            for row in pages] == [(.2, 'recording', 'first'), (.8, 'recording', 'second'),
+                                 (.4, 'item', 'first')]
+    assert store.conn.execute("SELECT pending_position FROM rec_musical_sources WHERE scope='item'").fetchone()[0] is None
+
+
 def test_repeated_provider_results_keep_current_facts_without_delivery_history(runtime_store):
     store = runtime_store
     track, recording = entry(store)
@@ -111,13 +157,16 @@ def test_repeated_provider_results_keep_current_facts_without_delivery_history(r
         store.enrichment.apply_provider_fields(track, 'a', fields, providers=('a',), delivery_id=captured)
         store.enrichment_state.record_enrichment_attempt('song|artist', 'a', fields, video_id='video',
             run_id=str(number), delivery_id=captured, now=at+number)
+    # Scalar provider capture retains its answer; genre selection happens
+    # after the available providers have been compared.
+    store.enrichment.refresh_genre(recording, {'a': 'Jazz'}, ('a',), source_tag='Jazz')
     assert store.conn.execute('SELECT bpm,genre FROM catalog_tracks WHERE id=?', (track,)).fetchone()[:] == (129, 'Jazz')
     assert store.conn.execute('SELECT count(*) FROM enrichment_provider_state').fetchone()[0] == 1
     assert store.conn.execute('SELECT count(*) FROM recording_field_sources').fetchone()[0] == 2
     assert store.conn.execute('SELECT count(*) FROM recording_identifiers').fetchone()[0] == 1
     for table in ('metadata_deliveries', 'metadata_observations', 'provider_attempts'):
-        assert store.conn.execute('SELECT count(*) FROM '+table).fetchone()[0] == 0
-    assert store.conn.execute('SELECT field_links FROM enrichment_provider_state').fetchone()[0] == '{}'
+        assert store.conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone() is None
+    assert 'field_links' not in {row[1] for row in store.conn.execute('PRAGMA table_info(enrichment_provider_state)')}
     assert store.enrichment_state.enrichment_provider_state(recording)['a']['fields']['bpm'] == 129
     assert store.enrichment_reports.genre_provenance(track)['options'] == [{'value': 'Jazz', 'providers': ['a']}]
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
@@ -147,23 +196,24 @@ def test_manual_null_blank_reset_and_rollback_orphan(runtime_store):
     assert decisions[-1]['withdrawn']
     assert [tuple(row) for row in store.conn.execute("SELECT operation,value FROM recording_metadata_history "
         "WHERE entry_id=? AND field='bpm' ORDER BY id", (track,))] == [
-        ('select', 120), ('edit', None), ('select', 135), ('edit', ''), ('reset', 135)]
+        ('edit', None), ('select', 135), ('edit', ''), ('reset', 135)]
 
 
-def test_expiry_preserves_completion_selected_values_and_model_inputs(runtime_store):
+def test_old_provider_answer_and_model_inputs_survive_collection(runtime_store):
     store = runtime_store
     track, recording = entry(store)
     now = time.time()
-    old = now-runtime.ALTERNATIVE_SECONDS-1
+    old = now-8*86400
     store.enrichment.apply_provider_fields(track, 'a', {'genre': 'Jazz'}, providers=('a',))
     store.enrichment_state.record_enrichment_attempt('song|artist', 'a', {'genre': 'Jazz'}, now=old, video_id='video')
+    store.enrichment.refresh_genre(recording, {'a': 'Jazz'}, ('a',), source_tag='Jazz')
     observation = MetadataObservation('mood_party', .8, 'recording', 'native-id', 'prediction', unit='classifier_probability')
     store.enrichment_state.record_metadata_observations(track, 'native', [observation], run_id='native', now=old)
     key = store.conn.execute('SELECT source_key FROM rec_musical_sources').fetchone()[0]
     before = metadata_native.source_values(store.conn, key)
     with store.conn:
-        assert store.enrichment_state.expire_provider_alternatives(now) == 1
-    assert runtime.alternatives(store.conn, recording, 'a', now=now) == {}
+        assert store.enrichment_state.expire_provider_alternatives(now) == 0
+    assert runtime.alternatives(store.conn, recording, 'a', now=now)['fields'] == {'genre': 'Jazz'}
     assert store.enrichment_state.enrichment_provider_state(recording)['a']['status'] == 'found'
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (track,)).fetchone()[0] == 'Jazz'
     assert metadata_native.source_values(store.conn, key) == before
@@ -172,7 +222,48 @@ def test_expiry_preserves_completion_selected_values_and_model_inputs(runtime_st
     assert store.musical_profiles.source_input(key, observation_ids=references)[0]['observations'] == before
 
 
-def test_conflict_candidates_are_read_from_files_and_resolution_can_reopen(runtime_store):
+def test_provider_rechecks_keep_compact_value_provenance(runtime_store):
+    store = runtime_store
+    _, recording = entry(store)
+    at = time.time()
+    for offset, fields in enumerate(({'genre': 'Jazz'}, {'genre': 'Rock'}, {})):
+        store.enrichment_state.record_enrichment_attempt('song|artist', 'a', fields,
+            now=at+offset, video_id='video')
+    answer = runtime.alternatives(store.conn, recording, 'a')
+    assert answer['fields'] == {}
+    assert answer['history'] == [['genre', 'Jazz', at, at, 1], ['genre', 'Rock', at+1, at+1, 1]]
+
+
+def test_repeated_same_provider_answer_keeps_first_last_and_count(runtime_store):
+    store = runtime_store
+    _, recording = entry(store)
+    at = time.time()
+    for offset, fields in enumerate(({'genre': 'Jazz'}, {'genre': 'Jazz'}, {})):
+        store.enrichment_state.record_enrichment_attempt('song|artist', 'a', fields,
+            now=at+offset, video_id='video')
+    answer = runtime.alternatives(store.conn, recording, 'a')
+    assert answer['fields'] == {}
+    assert answer['history'] == [['genre', 'Jazz', at, at+1, 2]]
+
+
+def test_missing_provider_value_does_not_erase_unresolved_conflict(runtime_store):
+    store = runtime_store
+    track, _ = entry(store)
+    store.enrichment.upsert_conflict(track, 'genre', [
+        {'provider': 'a', 'value': 'Jazz'}, {'provider': 'b', 'value': 'Rock'}])
+    store.enrichment.upsert_conflict(track, 'genre', [
+        {'provider': 'a', 'value': 'Blues'}, {'provider': 'b', 'value': 'Rock'}],
+        refreshed_providers={'a'})
+    store.enrichment.upsert_conflict(track, 'genre', [], refreshed_providers={'a'})
+    row = runtime.conflict(store.conn, track, 'genre')
+    document = runtime.conflict_details(store.conn, row)
+    assert row['status'] == 0
+    assert [(c['provider'], c['value']) for c in document['candidates']] == [
+        ('a', 'Blues'), ('b', 'Rock')]
+    assert {(item[0], item[1]) for item in document['history']} == {('a', 'Jazz')}
+
+
+def test_conflict_candidates_are_read_from_files_and_chosen_resolution_stays_settled(runtime_store):
     store = runtime_store
     track, _ = entry(store)
     store.enrichment.apply_provider_fields(track, 'a', {'genre': 'Jazz'}, providers=('a','b'))
@@ -180,126 +271,38 @@ def test_conflict_candidates_are_read_from_files_and_resolution_can_reopen(runti
     store.enrichment.upsert_conflict(track, 'genre', candidates)
     assert store.conn.execute('SELECT candidates FROM enrichment_conflict').fetchone()[0] == '[]'
     detail = store.enrichment_reports.enrichment_conflict_detail(track, 'genre')
-    assert {option['value'] for option in detail['options']} == {'Jazz','Rock'}
+    assert {option['value'] for option in detail['options']} == {'', 'Jazz', 'Rock'}
     assert store.enrichment.resolve_enrichment_candidate(track, 'genre', 'Rock')
     assert store.conn.execute('SELECT resolved FROM enrichment_conflict').fetchone()[0] == 1
+    chosen = runtime.conflict_details(store.conn, runtime.conflict(store.conn, track, 'genre'))
+    assert chosen['resolution'][:2] == ['conflict_resolution', 'Rock']
     store.enrichment.upsert_conflict(track, 'genre', [{'provider':'a','value':'Blues'},{'provider':'b','value':'Rock'}])
-    assert store.conn.execute('SELECT resolved FROM enrichment_conflict').fetchone()[0] == 0
+    assert store.conn.execute('SELECT resolved FROM enrichment_conflict').fetchone()[0] == 1
+    refreshed = runtime.conflict_details(store.conn, runtime.conflict(store.conn, track, 'genre'))
+    assert refreshed['resolution'] == chosen['resolution']
     store.enrichment.retire_agreed_conflicts(track, {'genre': {'a':'Rock','b':'Rock'}})
-    assert store.conn.execute('SELECT resolved FROM enrichment_conflict').fetchone()[0] == 2
+    assert store.conn.execute('SELECT resolved FROM enrichment_conflict').fetchone()[0] == 1
 
 
-def test_reopen_and_file_backup_restore_use_derived_paths(runtime_store, tmp_path):
+def test_reopen_uses_derived_paths(runtime_store):
     store = runtime_store
     track, _ = entry(store)
     with store.conn:
         catalog.choose_field(store.conn, track, 'genre', 'Jazz')
-    with store.conn:
-        store.conn.execute('BEGIN')
-        manifest = files.export(store.conn, tmp_path / 'backup-files')
-    target = Store(tmp_path / 'moved.db')
+    target = Store(store._db_path)
     try:
-        store.conn.backup(target.conn)
-        files.restore(target.conn, manifest)
         target.init_schema()
         assert target.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (track,)).fetchone()[0] == 'Jazz'
         assert metadata_provenance(target, track)['decisions'][0]['source'] == 'user'
-        for _, sql in runtime.definitions():
-            assert 'filename' not in sql and 'digest' not in sql
+        for table in ('current_metadata_selections', 'metadata_conflicts'):
+            columns = [row[1] for row in target.conn.execute(f'PRAGMA table_info({table})')]
+            assert columns
+            assert not any('filename' in name or 'digest' in name for name in columns)
     finally:
         target.conn.close()
 
 
-@pytest.mark.parametrize('damage', (
-    'owner', 'kind', 'revision', 'envelope_checksum', 'transport_checksum',
-    'size', 'incomplete', 'missing_file', 'duplicate', 'unexpected',
-))
-def test_rejected_backup_preserves_all_live_metadata_bytes(runtime_store, tmp_path, damage):
-    store = runtime_store
-    track, _ = entry(store)
-    with store.conn:
-        catalog.choose_field(store.conn, track, 'bpm', 120)
-        catalog.choose_field(store.conn, track, 'genre', 'Jazz')
-    decisions = metadata_provenance(store, track)['decisions']
-    with store.conn:
-        store.conn.execute('BEGIN')
-        manifest = files.export(store.conn, tmp_path/'backup')
-    document = json.loads(fao.read(manifest).bytes)
-    paths = [files.reference_path(store.conn, member['kind'], member['owner'], member['revision']).relative_to(files.directory(store.conn))
-             for member in document['entries']]
-    before = {path: (files.directory(store.conn)/path).read_bytes() for path in paths}
-    assert len(paths) == 2
-    for index, (member, path) in enumerate(zip(document['entries'], paths)):
-        envelope = json.loads(fao.read(tmp_path / 'backup' / path).bytes)
-        if index == 0:
-            # This member remains valid on its own. Rejecting a later member
-            # must preserve the original retained decision, including its time.
-            envelope['body']['data']['at'] += 100
-        elif damage in ('owner', 'kind', 'revision'):
-            envelope['body'][damage] = {'owner': [999999], 'kind': 'native', 'revision': 2}[damage]
-        envelope['sha256'] = hashlib.sha256(canonical(envelope['body'])).hexdigest()
-        if index == 1 and damage == 'envelope_checksum':
-            envelope['sha256'] = 'wrong'
-        encoded = canonical(envelope)
-        fao.write(tmp_path / 'backup' / path, encoded)
-        member['bytes'] = len(encoded)
-        member['sha256'] = hashlib.sha256(encoded).hexdigest()
-    if damage == 'transport_checksum':
-        document['entries'][1]['sha256'] = 'wrong'
-    elif damage == 'size':
-        document['entries'][1]['bytes'] += 1
-    elif damage == 'incomplete':
-        document['entries'].pop()
-    elif damage == 'missing_file':
-        (tmp_path/'backup'/paths[1]).unlink()
-    elif damage == 'duplicate':
-        document['entries'].append(document['entries'][0])
-    elif damage == 'unexpected':
-        document['entries'].append({**document['entries'][1], 'owner': [999999]})
-    fao.write(manifest, canonical(document))
-    with pytest.raises((ValueError, FileNotFoundError)):
-        files.restore(store.conn, manifest)
-    assert {path: (files.directory(store.conn)/path).read_bytes() for path in paths} == before
-    assert metadata_provenance(store, track)['decisions'] == decisions
-
-
-def test_restore_publishes_verified_copies_after_backup_changes(runtime_store, tmp_path, monkeypatch):
-    store = runtime_store
-    track, _ = entry(store)
-    with store.conn:
-        catalog.choose_field(store.conn, track, 'bpm', None)
-        catalog.choose_field(store.conn, track, 'bpm', '')
-    decisions = metadata_provenance(store, track)['decisions']
-    with store.conn:
-        store.conn.execute('BEGIN')
-        manifest = files.export(store.conn, tmp_path/'backup')
-    members = json.loads(fao.read(manifest).bytes)['entries']
-    paths = [files.relative(member['kind'], member['owner'], member['revision']) for member in members]
-    root = files.directory(store.conn)
-    ages = {path: fao.read(root / path).info for path in paths}
-    for path in paths:
-        (root/path).unlink()
-    write = fao.write
-    published = []
-
-    def replace_backup_before_publication(target, content):
-        if target.is_relative_to(root):
-            for path in paths:
-                fao.write(tmp_path / 'backup' / path, b'{}')
-            published.append(target)
-        return write(target, content)
-
-    monkeypatch.setattr(fao, 'write', replace_backup_before_publication)
-    files.restore(store.conn, manifest)
-    assert len(published) == len(paths)
-    assert metadata_provenance(store, track)['decisions'] == decisions
-    for path in paths:
-        restored = fao.read(root / path).info
-        assert restored.compressed
-        assert (restored.mtime_ns, restored.ctime_ns) == (ages[path].mtime_ns, ages[path].ctime_ns)
-
-
-def test_waterfall_reuses_expired_completed_providers_without_refetch(runtime_store, monkeypatch):
+def test_waterfall_keeps_pre_rank_genre_answers_without_age_expiry(runtime_store, monkeypatch):
     from tests.test_waterfall import FakeProv, _cfg
     from yt_playlist.providers.waterfall import run_waterfall
     store = runtime_store
@@ -316,24 +319,24 @@ def test_waterfall_reuses_expired_completed_providers_without_refetch(runtime_st
                              run_id=str(now[0]), now_fn=lambda: now[0], reuse_completed=True)
     run()
     assert a.calls == b.calls == ['Song']
-    before = store.conn.execute('SELECT count(*) FROM metadata_observations').fetchone()[0]
-    now[0] += runtime.ALTERNATIVE_SECONDS+1
+    before = store.enrichment_state.enrichment_provider_state(recording)['a']['fields']
+    now[0] += 8*86400
     store.enrichment_state.expire_provider_alternatives(now[0])
     run()
     assert a.calls == b.calls == ['Song']
-    assert store.enrichment_state.enrichment_provider_state(recording)['a']['fields'] == {}
+    assert store.enrichment_state.enrichment_provider_state(recording)['a']['fields'] == {'genre': 'Jazz'}
     assert store.tracks.get_track_enrichment(track)[0] == 'Jazz'
-    assert store.conn.execute('SELECT count(*) FROM metadata_observations').fetchone()[0] == before == 0
+    assert store.enrichment_state.enrichment_provider_state(recording)['a']['fields'] == before
 
 
-def test_file_integrity_failure_and_backup_reader_fence(runtime_store, tmp_path):
-    from yt_playlist.core import policy_documents
+def test_file_integrity_failure_and_reader_fence(runtime_store):
+    from yt_playlist.core.file_collection import retained_reader
     store = runtime_store
     track, recording = entry(store)
     at = time.time()
     store.enrichment_state.record_enrichment_attempt('song|artist','a',{'genre':'Jazz'}, now=at, video_id='video')
-    with policy_documents.retained_reader(files.directory(store.conn)):
-        assert store.enrichment_state.expire_provider_alternatives(at+runtime.ALTERNATIVE_SECONDS+1) == 0
+    with retained_reader(files.directory(store.conn)):
+        assert store.enrichment_state.expire_provider_alternatives(at+8*86400) == 0
         assert runtime.alternatives(store.conn, recording, 'a', now=at)['fields']['genre'] == 'Jazz'
     with store.conn:
         catalog.choose_field(store.conn, track, 'genre', 'Jazz')
@@ -341,9 +344,7 @@ def test_file_integrity_failure_and_backup_reader_fence(runtime_store, tmp_path)
     path = files.directory(store.conn)/files.relative('choices', (head['id'],), head['revision'])
     path.write_text('{}')
     with pytest.raises(ValueError, match='checksum'):
-        with store.conn:
-            store.conn.execute('BEGIN')
-            files.export(store.conn, tmp_path/'bad-backup')
+        metadata_provenance(store, track)
 
 
 def test_partial_retry_cannot_reassign_another_items_fields(runtime_store):
@@ -392,16 +393,16 @@ def test_expiry_collects_deleted_subjects_and_is_bounded(runtime_store):
     # No SQL provider owns these files: failed publications/configuration changes
     # and deleted inputs must not leave expired alternatives indefinitely.
     with store.conn:
-        removed = store.enrichment_state.expire_provider_alternatives(now+runtime.ALTERNATIVE_SECONDS+1)
+        removed = store.enrichment_state.expire_provider_alternatives(now+9*86400)
     assert 0 < removed <= 128 < before
     for _ in range(4):
         with store.conn:
-            store.enrichment_state.expire_provider_alternatives(now+runtime.ALTERNATIVE_SECONDS+1)
+            store.enrichment_state.expire_provider_alternatives(now+9*86400)
     assert not list(root.rglob('*.json'))
     assert len(store.conn._close_callbacks) <= 1
 
 
-def test_relocation_restores_current_native_inputs_alternatives_and_conflicts(runtime_store, tmp_path):
+def test_reopen_reads_current_native_inputs_alternatives_and_conflicts(runtime_store):
     store = runtime_store
     track, recording = entry(store)
     now = time.time()
@@ -416,20 +417,13 @@ def test_relocation_restores_current_native_inputs_alternatives_and_conflicts(ru
         catalog.choose_field(store.conn, track, 'bpm', '')
     decisions = metadata_provenance(store, track)['decisions']
     store.enrichment_state.record_enrichment_attempt('song|artist', 'b', {'genre': 'Rock'},
-        now=now-runtime.ALTERNATIVE_SECONDS-1, video_id='video')
-    with store.conn:
-        store.conn.execute('BEGIN')
-        manifest = files.export(store.conn, tmp_path/'backup-files')
-    members = json.loads(fao.read(manifest).bytes)['entries']
-    assert sum(member['kind'] == 'alternatives' for member in members) == 1
-    moved = Store(tmp_path/'moved.db')
+        now=now-8*86400, video_id='video')
+    moved = Store(store._db_path)
     try:
-        store.conn.backup(moved.conn)
-        files.restore(moved.conn, manifest)
         moved.init_schema()
         assert metadata_native.source_values(moved.conn, source) == native
         assert moved.enrichment_state.enrichment_provider_state(recording)['a']['fields'] == {'genre':'Jazz'}
-        assert moved.enrichment_state.enrichment_provider_state(recording)['b']['fields'] == {}
+        assert moved.enrichment_state.enrichment_provider_state(recording)['b']['fields'] == {'genre': 'Rock'}
         assert metadata_provenance(moved, track)['decisions'] == decisions
         assert moved.enrichment.resolve_enrichment_candidate(track,'genre','Rock')
         assert moved.tracks.get_track_enrichment(track)[0] == 'Rock'
@@ -440,33 +434,6 @@ def test_relocation_restores_current_native_inputs_alternatives_and_conflicts(ru
             metadata_native.source_values(moved.conn, source)
     finally:
         moved.conn.close()
-
-
-@pytest.mark.parametrize('kind', ('choices', 'native', 'conflicts'))
-def test_restore_requires_each_durable_metadata_kind(runtime_store, tmp_path, kind):
-    store = runtime_store
-    track, _ = entry(store)
-    with store.conn:
-        catalog.choose_field(store.conn, track, 'bpm', None)
-        catalog.choose_field(store.conn, track, 'bpm', '')
-    store.enrichment.upsert_conflict(track, 'genre', [
-        {'provider': 'a', 'value': 'Jazz'}, {'provider': 'b', 'value': 'Rock'}])
-    store.enrichment_state.record_metadata_observations(track, 'native', [
-        MetadataObservation('mood_party', .8, 'recording', 'native-id', 'prediction',
-            unit='classifier_probability')], run_id='native', now=time.time())
-    with store.conn:
-        store.conn.execute('BEGIN')
-        manifest = files.export(store.conn, tmp_path/'backup')
-    document = json.loads(fao.read(manifest).bytes)
-    paths = [files.reference_path(store.conn, member['kind'], member['owner'], member['revision']).relative_to(files.directory(store.conn))
-             for member in document['entries']]
-    before = {path: (files.directory(store.conn)/path).read_bytes() for path in paths}
-    omitted = next(member for member in document['entries'] if member['kind'] == kind)
-    document['entries'].remove(omitted)
-    fao.write(manifest, canonical(document))
-    with pytest.raises(ValueError, match='missing a required document'):
-        files.restore(store.conn, manifest)
-    assert {path: (files.directory(store.conn)/path).read_bytes() for path in paths} == before
 
 
 def test_worker_retry_reopens_without_repeating_successful_providers(runtime_store, monkeypatch):
@@ -492,7 +459,7 @@ def test_worker_retry_reopens_without_repeating_successful_providers(runtime_sto
         worker(reopened, clock, [broken, healthy]).drain_once(limit=3)
         assert len(healthy.calls) == 3
         assert reopened.enrichment_reports.queue_remaining() == 0
-        assert reopened.conn.execute('SELECT count(*) FROM provider_attempts').fetchone()[0] == 0
+        assert reopened.conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_attempts'").fetchone() is None
     finally:
         reopened.conn.close()
 
@@ -510,7 +477,7 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
     with store.read_snapshot() as snapshot:
         assert runtime.active(snapshot.store.conn)
         store.enrichment_state.repository.store_expiry_cursor(1, 10)
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
     with store.read_snapshot() as snapshot:
         pending = snapshot.store.prepared_content.pending()
         assert snapshot.store.prepared_content.capture(pending)
@@ -519,4 +486,4 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
         assert ('recordings', 'key:song|artist') in dependencies
         with store.conn:
             catalog.choose_field(store.conn, track, 'bpm', 140)
-        assert not snapshot.publish(lambda: pytest.fail('Published stale manual input'))
+        assert not snapshot.publish(lambda: pytest.fail('Published stale manual input'), validate_inputs=True)

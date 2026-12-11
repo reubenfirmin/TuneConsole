@@ -1,15 +1,16 @@
 """Provider artist entities retain provenance and enrich normalized catalog credits."""
 import pytest
 
-from yt_playlist.providers import artist_credits, musicbrainz, lastfm, discogs, deezer
+from yt_playlist.providers import musicbrainz, lastfm, discogs, deezer
 from yt_playlist.providers.waterfall import TrackSink
+from yt_playlist.util import artist_credits
 
 
 @pytest.fixture(params=['native', 'runtime'])
 def credit_store(request):
     store = request.getfixturevalue('file_backed_store')
     if request.param == 'runtime':
-        from yt_playlist.core import metadata_runtime
+        from yt_playlist.repos import metadata_runtime
         with store.conn:
             store.conn.execute('BEGIN IMMEDIATE')
             metadata_runtime.activate(store.conn)
@@ -47,7 +48,7 @@ def test_musicbrainz_probe_exposes_verified_structured_credit(monkeypatch):
         {'artist': {'name': 'Rita Payés', 'id': 'rita'}, 'joinphrase': ' & '},
         {'artist': {'name': 'Elisabeth Roma', 'id': 'elisabeth'}}]}
     monkeypatch.setattr(musicbrainz, '_recording_search', lambda *args: [rec])
-    monkeypatch.setattr(musicbrainz, '_genre_year', lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(musicbrainz, '_genre_year', lambda *args, **kwargs: ([], None))
     result = musicbrainz.probe({'title': 'Caricias', 'artist': 'Rita Payés & Elisabeth Roma'})
     assert len(result.fields['artist_credits']) == 2
 
@@ -80,9 +81,10 @@ def test_enrichment_preserves_youtube_identities_and_records_both_provider_ids(c
     assert [row['artist_id'] for row in store.artists.track_credits(entry)] == before
     assert [store.artists.repository.provider_id('musicbrainz', member['id']) for member in credits] == before
     # Replay is an existing capture, not another identity or observation.
-    count = store.conn.execute('SELECT count(*) FROM artist_credit_observations').fetchone()[0]
+    count = store.artists.repository.credit_observation_count(entry)
+    assert count > 0
     sink.apply_fields('musicbrainz', {'artist_credits': credits})
-    assert store.conn.execute('SELECT count(*) FROM artist_credit_observations').fetchone()[0] == count
+    assert store.artists.repository.credit_observation_count(entry) == count
     assert len(store.rec_query.tracks_by_keys([sink.track['identity_key']])[sink.track['identity_key']]['artist_ids']) == 2
 
 

@@ -5,7 +5,7 @@ from pathlib import Path
 from .evidence_ledger import canonical
 
 MAX_BYTES = 8 * 1024 * 1024
-KINDS = frozenset(('alternatives', 'native', 'choices', 'conflicts'))
+KINDS = frozenset(('alternatives', 'native', 'choices', 'conflicts', 'history'))
 
 
 def owner_key(kind, owner):

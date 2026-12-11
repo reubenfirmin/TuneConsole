@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}Custom commands · TuneConsole{% endblock %}
+{% block page_class %}page-commands{% endblock %}
+{% block body %}
+{% from '_partials/music_search_controls.html' import query_field, track_results %}
+{% from '_partials/thumbnails.html' import track_thumbnail %}
+<div x-data="customCommands()" class="commands-page" @command-run-queued.window="history(0)">
+  <header class="commands-heading"><div><h1>Custom commands</h1>
+    <p>Run scripts with your music's metadata, automatically or on demand.</p></div>
+    <button type="button" @click="openWorkspace()">Preview inputs</button></header>
+  <section class="commands-section" aria-labelledby="command-definitions-title">
+    <div class="commands-heading"><h2 id="command-definitions-title">Your commands</h2>
+      <button type="button" class="primary" @click="edit()">New command</button></div>
+    <p x-show="!definitions.length && !loading">No commands yet. Add a script and choose when it runs.</p>
+    <div class="command-list"><template x-for="item in definitions" :key="item.id">
+      <article class="command-definition"><div><h3 x-text="item.name"></h3>
+        <p x-show="item.triggers.length <= 2" x-text="triggerSummary(item)"></p>
+        <details class="command-event-details" x-show="item.triggers.length > 2" x-cloak>
+          <summary x-text="triggerSummary(item)"></summary>
+          <ul><template x-for="(trigger, index) in item.triggers" :key="index">
+            <li x-text="triggerLabel(trigger)"></li>
+          </template></ul>
+        </details>
+        </div><button type="button" @click="edit(item)" :aria-label="`Edit ${item.name}`">Edit</button></article>
+    </template></div>
+  </section>
+  <dialog x-ref="editor" class="command-editor" aria-labelledby="command-editor-title"
+          @cancel.prevent="closeEditor()">
+    <h2 id="command-editor-title" x-text="draft.id ? 'Edit command' : 'New command'"></h2>
+    <form @submit.prevent="save()" class="command-form">
+      <label>Name<input x-model="draft.name" required maxlength="200" placeholder="Export my playlist"></label>
+      <label>Executable<input x-model="draft.executable" required placeholder="/home/me/bin/export-playlist"></label>
+      <label class="command-wide">Arguments <span class="muted">one per line, without shell quoting</span>
+        <textarea x-model="draft.arguments" rows="2" placeholder="--destination&#10;/home/me/Music/exports"></textarea></label>
+      <div class="command-field command-trigger-field"><span id="command-trigger-label">Run when</span>
+        <button id="command-trigger" type="button" class="command-trigger-button" x-ref="triggerButton"
+                aria-haspopup="listbox" aria-controls="command-trigger-options" aria-labelledby="command-trigger-label command-trigger-value"
+                :aria-expanded="triggerOpen.toString()" @click="triggerOpen ? closeTrigger() : openTrigger()"
+                @keydown.arrow-down.prevent="openTrigger()">
+          <span id="command-trigger-value" x-text="selectedTriggers()"></span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16l-8 9z" fill="currentColor"/></svg>
+        </button>
+        <small class="muted">Choose any events. You can also run the command manually.</small>
+        <div id="command-trigger-options" class="command-trigger-options" role="listbox" aria-multiselectable="true"
+             aria-labelledby="command-trigger-label" x-ref="triggerOptions" x-show="triggerOpen" x-cloak
+             @keydown.arrow-down.prevent="moveTrigger(1)" @keydown.arrow-up.prevent="moveTrigger(-1)"
+             @keydown.home.prevent="focusTrigger(0)" @keydown.end.prevent="focusTrigger(-1)"
+             @keydown.escape.stop.prevent="closeTrigger()" @click.outside="triggerOpen = false"
+             @focusout="if (!$el.contains($event.relatedTarget) && $event.relatedTarget !== $refs.triggerButton) triggerOpen = false">
+          {% for kind, label in triggers.items() %}
+          <button type="button" role="option" class="command-trigger-choice" data-kind="{{ kind }}"
+                  :aria-selected="triggerSelected('{{ kind }}').toString()" @click="selectTrigger('{{ kind }}')">
+            <svg class="command-trigger-check" viewBox="0 0 24 24" aria-hidden="true"
+                 :class="{'is-selected': triggerSelected('{{ kind }}')}"><rect x="3" y="3" width="18" height="18" rx="3"/>
+              <path d="m7 12 3 3 7-7"/></svg>
+            <span class="command-trigger-description"><span>{{ label }}</span><small>{{ trigger_help[kind] }}</small></span>
+          </button>
+          {% endfor %}
+        </div>
+      </div>
+      <label class="command-checkbox"><input type="checkbox" x-model="draft.enabled"> Enabled</label>
+      <template x-if="draft.kinds?.includes('command_exit')"><div class="command-wide command-form">
+        <div class="command-field"><label for="command-upstream">Upstream command</label><select id="command-upstream" x-model="draft.upstream" required><option value="">Choose a command</option>
+          <template x-for="item in definitions.filter(item => item.id !== draft.id)" :key="item.id"><option :value="item.id" :selected="item.id === draft.upstream" x-text="item.name"></option></template></select></div>
+        <label>Exit code<input type="number" x-model.number="draft.exit_code" required step="1"></label>
+      </div></template>
+      <p class="command-wide command-edit-status" role="status" x-show="editStatus" x-text="editStatus"></p>
+      <div class="command-wide command-editor-actions">
+        <button x-show="draft.id" class="command-delete" type="button" @click="remove()" :disabled="saving">Delete command</button>
+        <div class="command-buttons"><button type="button" @click="closeEditor()" :disabled="saving">Cancel</button>
+          <button class="primary" type="submit" :disabled="saving">Save command</button></div></div>
+    </form>
+  </dialog>
+  <dialog x-ref="workspace" class="command-workspace" aria-labelledby="command-tracks-title"
+          x-show="workspaceOpen" x-cloak
+          @cancel.prevent="closeWorkspace()">
+    <div class="commands-heading"><h2 id="command-tracks-title">Preview inputs</h2>
+      <button type="button" @click="closeWorkspace()">Close</button></div>
+    <div class="command-search" x-data="musicSearch({inline: true, onTrackSelected: track => choosePreview(track)})"
+         @command-preview-open.window="search()" @command-preview-close.window="stopSearch()"
+         @keydown.down.prevent="move(1)" @keydown.up.prevent="move(-1)">
+      {{ query_field('command-track-query', 'Song or artist') }}
+      {{ track_results() }}
+    </div>
+    <div class="command-preview">
+    <div x-show="previewTrack" x-cloak>
+    <label class="command-preview-picker">Preview track<select aria-label="Preview track" x-model.number="previewTrack" @change="choosePreview(previewTracks.find(track => track.track_id === previewTrack))">
+      <template x-for="track in previewTracks" :key="track.track_id"><option :value="track.track_id" x-text="`${track.title || 'Untitled track'} · ${track.artist || 'Unknown artist'}`"></option></template>
+    </select></label>
+    <div class="command-preview-track">{{ track_thumbnail('previewSelection?.artwork', 'previewSelection?.title', request="{kind: 'track', id: previewTrack}", css='command-preview-art', dynamic=true) }}
+      <div><strong x-text="previewSelection?.title || 'Untitled track'"></strong><small x-text="previewSelection?.artist || 'Unknown artist'"></small></div></div>
+    <div class="command-preview-controls"><label>Preview trigger<select aria-label="Preview trigger" x-model="previewKind" @change="if (previewTrack) preview()">{% for kind, label in triggers.items() %}<option value="{{ kind }}">{{ label }}</option>{% endfor %}</select></label>
+      <label x-show="previewKind.includes('playlist') || previewKind === 'mixtape_add'">Playlist<select aria-label="Playlist" x-model="previewPlaylist" @change="preview()"><option value="">No playlist</option>
+        <template x-for="item in previewPlaylists" :key="item.id"><option :value="item.id" x-text="item.title"></option></template></select></label></div>
+    <div class="command-buttons"><button type="button" @click="preview()">Update preview</button>
+      <button type="button" :disabled="!previewJson" @click="copy()">Copy JSON</button></div>
+    <p class="command-preview-status muted" role="status" x-show="previewStatus" x-text="previewStatus"></p>
+    <pre x-show="previewJson" class="command-json" tabindex="0" x-text="previewJson" aria-label="Command JSON preview"></pre>
+    <details class="command-context"><summary>Extra test fields (optional)</summary>
+      <p class="muted">Only you fill this box. Leave <code>{}</code> for no extra fields. The preview already includes the event name, ID and time, plus the track or playlist you chose.</p>
+      <p class="muted">These fields are added to <code>event</code> in this preview only. They are not saved or used when a command runs.</p>
+      <label for="command-preview-context">Extra event fields (JSON)</label>
+      <textarea id="command-preview-context" x-model="previewContext" @input="invalidatePreview('Update preview to use these test fields.')" rows="4"></textarea>
+    </details>
+    </div>
+    </div>
+  </dialog>
+  <section class="commands-section" aria-labelledby="command-history-title">
+    <div class="commands-heading"><h2 id="command-history-title">Execution history</h2>
+      <button type="button" x-show="runs.length || historyPage" x-cloak @click="history(0)" :disabled="historyLoading">Refresh history</button></div>
+    <p x-show="!runs.length && !historyLoading">No executions recorded yet.</p>
+    <div class="command-history"><template x-for="run in runs" :key="run.id"><article class="command-execution">
+      <div class="command-execution-summary"><div><h3 x-text="run.command_name"></h3><p><span x-text="labels[run.event.kind]"></span> · <span x-text="run.track_title || run.event.playlist?.title || (run.track_id ? 'Untitled track' : 'Playback')"></span></p></div>
+        <div class="command-execution-time muted"><time x-text="new Date(run.started_at * 1000).toLocaleString()"></time><small x-text="`${Math.round((run.finished_at - run.started_at) * 1000)} ms`"></small></div>
+        <span class="command-exit" :class="{'command-exit-failed': run.status !== 'finished' || run.exit_code !== 0}" x-text="run.exit_code === null ? run.status : `Exit ${run.exit_code}`"></span></div>
+      <details x-show="run.stdout || run.stderr"><summary>Script output<span x-show="run.output_truncated"> (excerpt)</span></summary>
+        <h4 x-show="run.stdout">Standard output</h4><pre x-show="run.stdout" x-text="run.stdout"></pre>
+        <h4 x-show="run.stderr">Standard error</h4><pre x-show="run.stderr" x-text="run.stderr"></pre></details>
+    </article></template></div>
+    <div class="command-buttons" x-show="runs.length || historyPage" x-cloak><button type="button" :disabled="historyPage === 0 || historyLoading" @click="history(historyPage - 1)">Newer executions</button>
+      <button type="button" :disabled="!historyMore || historyLoading" @click="history(historyPage + 1)">Older executions</button></div>
+  </section>
+</div>
+<script type="application/json" id="command-trigger-labels">{{ triggers|tojson }}</script>
+{% endblock %}

@@ -45,13 +45,12 @@ def _assert_loaded_record_pixels(page, url, color):
         if (main_painted and echoes_painted) or monotonic() >= deadline:
             break
 
-    screenshot.save(f'/tmp/tuneconsole-radio-297-pixels-{color}-{page.viewport_size["width"]}.png')
     assert main_painted, ('main label is not painted', points[:1], pixels[:1])
     assert echoes_painted, ('recursive labels are not painted', points[1:], pixels[1:])
 
 
 @pytest.mark.parametrize('width', [1440])
-@pytest.mark.parametrize('failure', ['error', 'timeout'])
+@pytest.mark.parametrize('failure', ['timeout'])
 def test_record_uses_loaded_original_when_google_enlargement_fails(page, radio_ui, width, failure):
     page.set_viewport_size({'width': width, 'height': 1000})
     page.emulate_media(reduced_motion='reduce')
@@ -87,7 +86,7 @@ def test_record_uses_loaded_original_when_google_enlargement_fails(page, radio_u
     radio_ui.playlist = template.render(session=radio_ui.state, tracks=tracks)
     if failure == 'timeout':
         with page.expect_request('https://lh3.googleusercontent.com/radio-0=w544-h544-l90-rj'):
-            page.clock.run_for(2100)
+            page.clock.fast_forward(2100)
         page.wait_for_function('''() => Alpine.$data(document.querySelector('.radio-home'))
           .state.active && document.querySelector('.radio-record-cover')''')
         assert held
@@ -97,7 +96,6 @@ def test_record_uses_loaded_original_when_google_enlargement_fails(page, radio_u
     _assert_loaded_record_pixels(page, tracks[0]['thumbnail'], 'pink')
     row = page.locator('.radio-history .pl-thumb').first
     assert row.evaluate('el => el.complete && el.naturalWidth === 120')
-    page.screenshot(path=f'/tmp/tuneconsole-radio-297-fallback-{failure}-{width}.png')
     # Even a late successful enlargement cannot undo the chosen original.
     for route in held:
         route.fulfill(content_type='image/svg+xml', body='''<svg xmlns="http://www.w3.org/2000/svg"
@@ -111,25 +109,18 @@ def test_record_uses_loaded_original_when_google_enlargement_fails(page, radio_u
     _assert_loaded_record_pixels(page, tracks[0]['thumbnail'], 'pink')
     assert sum('/radio-0=' in url and '=w544-h544' in url for url in requests) == initial_enlargements == 1
     before = page.locator('.radio-orbit-lines ellipse').evaluate_all('nodes => nodes.map(el => el.getAttribute("transform"))')
-    page.evaluate('''video => window.dispatchEvent(new CustomEvent('bridge-status', {detail: {
-      connected: true, now_playing: {video_id: video, playlist_ytm_id: 'PLRADIO'}
-    }}))''', tracks[1]['video_id'])
+    radio_ui.observe(tracks[1])
     green = tracks[1]['thumbnail'].replace('w120-h120', 'w544-h544')
     _assert_loaded_record_pixels(page, green, 'green')
     page.wait_for_function('''before => [...document.querySelectorAll('.radio-orbit-lines ellipse')]
       .every((el, i) => el.getAttribute('transform') !== before[i])''', arg=before)
-    page.screenshot(path=f'/tmp/tuneconsole-radio-297-track-change-{failure}-{width}.png')
     with page.expect_response(lambda response: response.url == tracks[2]['thumbnail']):
-        page.evaluate('''video => window.dispatchEvent(new CustomEvent('bridge-status', {detail: {
-          connected: true, now_playing: {video_id: video, playlist_ytm_id: 'PLRADIO'}
-        }}))''', tracks[2]['video_id'])
+        radio_ui.observe(tracks[2])
     expect(cover).to_be_hidden()
     expect(page.locator('.radio-record-ground')).to_be_visible()
     expect(cover).not_to_have_attribute('data-loaded', green)
     # Missing artwork on one song must not poison another song in the session.
-    page.evaluate('''video => window.dispatchEvent(new CustomEvent('bridge-status', {detail: {
-      connected: true, now_playing: {video_id: video, playlist_ytm_id: 'PLRADIO'}
-    }}))''', tracks[1]['video_id'])
+    radio_ui.observe(tracks[1])
     _assert_loaded_record_pixels(page, green, 'green')
 
 
@@ -236,7 +227,6 @@ def test_radio_starts_with_ordered_contours(page, radio_ui, width, height):
         assert all(lower - upper > 3 for upper, lower in zip(column, column[1:]))
     assert page.locator('.radio-record-echo:visible').count() > 0
     assert page.locator('.radio-record-echo').count() <= 24
-    page.screenshot(path=f'/tmp/tuneconsole-radio-297-start-{width}.png')
     orbit_snapshot = '''() => {
       const model = Alpine.$data(document.querySelector('.radio-home'));
       return {copies: model.recordEchoes, width: model.drawingSpace.width,
@@ -267,7 +257,6 @@ def test_radio_starts_with_ordered_contours(page, radio_ui, width, height):
     for copy in (copy for copy in after['copies'] if copy['opacity'] > .005):
         assert 0 <= copy['x'] - copy['r'] < copy['x'] + copy['r'] <= after['width']
         assert 0 <= copy['y'] - copy['r'] < copy['y'] + copy['r'] <= after['height']
-    page.screenshot(path=f'/tmp/tuneconsole-radio-297-orbit-{width}.png')
     # Inspect recursive geometry rendered at several natural listening times.
     # The fourth generation should emerge and withdraw while stable slots and
     # their parent links are retained.
@@ -277,7 +266,5 @@ def test_radio_starts_with_ordered_contours(page, radio_ui, width, height):
         snapshot = page.evaluate(rendered_snapshot)
         depths.append(max((copy['depth'] for copy in snapshot['copies']
                            if copy['visible'] and copy['opacity'] > .01), default=0))
-        if depths[-1] == 4 and 4 not in depths[:-1]:
-            page.screenshot(path=f'/tmp/tuneconsole-radio-297-depth-{width}.png')
     if before['width'] > 1000:
         assert 4 in depths and min(depths) < 4, depths

@@ -2,11 +2,10 @@
 import pytest
 from tests.musical_support import publish_intensities
 from yt_playlist.rec import arc_energy, home_cards, journeys, musical_character, recipes
-from yt_playlist.rec.vibe_score_policy import serving_prefix
 
 
 def profile(value):
-    return {'vibes': {'inputs_version': serving_prefix() + 'test-specialist', 'intensity_fits': {'energize': {
+    return {'vibes': {'intensity_fits': {'energize': {
         'score': value, 'source': 'audio_measurement', 'support': 1}}}}
 
 

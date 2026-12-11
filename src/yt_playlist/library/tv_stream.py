@@ -1,15 +1,33 @@
 """Checkpointed, bounded TV continuations through the generated-playlist writer."""
 from hashlib import sha224
+import json
 
 from yt_playlist.library.tv_launch import PendingTV, rollover
 from yt_playlist.library.playlist_snapshot import validate_playlist
-from yt_playlist.library.playlist_writes import account_additions, add_items, PlaylistAddUncertain
 from yt_playlist.library.playlist_policy import tv_continuation
 from yt_playlist.rec import tv
 
 
+def _ordered_subsequence(candidate, sequence):
+    positions = iter(sequence)
+    return all(video in positions for video in candidate)
+
+
+def _remote_matches_expected(store, playlist_id, remote_videos, before):
+    if remote_videos == before:
+        return True
+    mirror = store.playlists.mirror_state(playlist_id)
+    baseline = json.loads(mirror['mirror_baseline']) if mirror and mirror['mirror_baseline'] else None
+    if baseline is not None and baseline.get('local_revision') == mirror['local_revision']:
+        return False
+    confirmed = [item['video_id'] for item in baseline.get('items', ())] if baseline else []
+    if confirmed and remote_videos[:len(confirmed)] != confirmed:
+        return False
+    return _ordered_subsequence(remote_videos, before)
+
+
 def refill(store, client, account_id, playlist, recipe, token, request_id, items, now, *,
-           destination=None, policy='upload'):
+           destination=None, policy='source'):
     """Never replay an uncertain append, mutate an adopted/saved source, or grow beyond 60 videos."""
     receipt_key = f'{playlist.id}:{token}:{request_id}'
     if receipt := store.tv.receipt(receipt_key):
@@ -30,7 +48,7 @@ def refill(store, client, account_id, playlist, recipe, token, request_id, items
 
 
 def _refill(store, client, account_id, playlist, recipe, token, request_id, items, now, rollover_id, *,
-            destination=None, policy='upload'):
+            destination=None, policy='source'):
     live = (token and token == recipe.get('tv_stream')
             and store.playlists.is_quarantined_playlist(playlist.playlist_scope_id))
     if live:
@@ -38,7 +56,7 @@ def _refill(store, client, account_id, playlist, recipe, token, request_id, item
         if previous.get('request_id') == request_id and previous.get('state') == 'complete':
             return playlist.id, token, previous['items']
         if previous.get('state') == 'pending':
-            return _confirm(store, client, playlist, recipe, previous, now)
+            return _confirm(store, client, account_id, playlist, recipe, previous, now)
     if not items:
         raise PendingTV()
     if destination is None:
@@ -51,41 +69,27 @@ def _refill(store, client, account_id, playlist, recipe, token, request_id, item
         return rollover(store, client, account_id, rollover_id, items, now)
     before = [t['video_id'] for t in store.charts.playlist_tracks_detail(playlist.id)]
     remote = validate_playlist(client.get_playlist(playlist.provider_playlist_id, limit=None))['tracks']
-    if [t['videoId'] for t in remote] != before:
+    if not _remote_matches_expected(store, playlist.id, [t['videoId'] for t in remote], before):
         raise ValueError('This TV playlist changed elsewhere. Reset TV to continue without changing that playlist.')
     checkpoint = {'request_id': request_id, 'state': 'pending', 'items': items,
-                  'additions': additions, 'before': before, 'at': now}
-    recipe = {**recipe, 'videos': old, 'tv_refill': checkpoint}
+                  'additions': additions, 'before': before, 'at': now,
+                  'key': 'tv-refill:' + sha224(f'{playlist.id}:{token}:{request_id}'.encode()).hexdigest()}
+    recipe = {**recipe, 'videos': [*old, *additions], 'tv_refill': checkpoint}
     store.playlist_recipes.set_recipe(playlist.playlist_scope_id, recipe, now)
-    if additions:
-        # The same addition/reconciliation boundary as ordinary generated mixes.
-        outcome = account_additions(add_items, client, playlist.provider_playlist_id,
-                                    [t['video_id'] for t in additions], prior_tracks=remote)
-        try:
-            outcome.finish()
-        except PlaylistAddUncertain:
-            raise PendingTV() from None
-    return _confirm(store, client, playlist, recipe, checkpoint, now)
+    return _confirm(store, client, account_id, playlist, recipe, checkpoint, now)
 
 
-def _confirm(store, client, playlist, recipe, checkpoint, now):
+def _confirm(store, client, account_id, playlist, recipe, checkpoint, now):
+    key = checkpoint.get('key') or 'tv-refill:' + sha224(
+        f"{playlist.id}:{recipe['tv_stream']}:{checkpoint['request_id']}".encode()).hexdigest()
+    store.playlists.append_video_tracks_once(playlist.id, checkpoint['additions'], key)
     try:
-        remote = validate_playlist(client.get_playlist(playlist.provider_playlist_id, limit=None))['tracks']
-    except ValueError:
-        if now - checkpoint['at'] < 30:
-            raise PendingTV() from None
-        raise ValueError('YouTube has not confirmed the next videos. Reset TV to start a fresh session.') from None
-    before = checkpoint['before']
-    actual = [t['videoId'] for t in remote]
-    desired = before + [t['video_id'] for t in checkpoint['additions']]
-    if actual != desired:
-        if now - checkpoint['at'] < 30:
-            raise PendingTV()
-        raise ValueError('YouTube has not confirmed the next videos. Reset TV to start a fresh session.')
-    metadata = {t['video_id']: t for t in [*recipe['videos'], *checkpoint['items']]}
-    confirmed = [metadata[video] for video in actual]
-    store.playlists.publish_confirmed_tracks(playlist.id, playlist.title, confirmed, now, expected_prefix=before)
-    recipe = {**recipe, 'videos': confirmed, 'tv_refill': {
+        outcome = store.playlists.reconcile_mirror(playlist.id, {account_id: client})
+    except Exception:
+        raise PendingTV() from None
+    if outcome not in ('confirmed', 'pending_update'):
+        raise PendingTV()
+    recipe = {**recipe, 'tv_refill': {
         'request_id': checkpoint['request_id'], 'state': 'complete', 'items': checkpoint['items']}}
     store.playlist_recipes.set_recipe(playlist.playlist_scope_id, recipe, now)
     return playlist.id, recipe['tv_stream'], checkpoint['items']

@@ -20,12 +20,13 @@ from tests.bench_svd_background import _saved_library_source
 from tests.library_image.fixtures import benchmark_library
 from tests.musical_evaluation_support import coverage, holdouts, listening_packet
 from yt_playlist.core.activity import cancellable_work
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import home_vibe, mix_tuning, mode_surfaces, musical_profiles, radio_tuning, vibe_pools
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 
 from ..support.external_experiment import digest
+from .repo_sources import replay as queries
 
 
 def evaluate(temporary, patch, *, publication_seconds, diagnostics=None, warm_samples=20):
@@ -90,11 +91,9 @@ def evaluate(temporary, patch, *, publication_seconds, diagnostics=None, warm_sa
         mix_tuning.reset(store)
         cf_before = _vector_digest(store)
         report['capture_steps'] = 0
-        report['remaining_preparation'] = {table: store.conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-            for table in ('rec_content_pending', 'rec_musical_pending', 'rec_vibe_pending')}
+        report['remaining_preparation'] = queries.preparation_counts(store.conn)
         rows = measure('catalog_read', lambda: _catalog(store))
-        profiles = {key: json.loads(payload) for key, payload in store.conn.execute(
-            'SELECT identity_key,payload FROM rec_musical_profiles')}
+        profiles = {key: json.loads(payload) for key, payload in queries.musical_profiles(store.conn)}
         report.update(catalog_recordings=len(rows), profiles=len(profiles),
                       coverage=coverage(profiles, [row['key'] for row in rows]),
                       lookup_evidence=_lookup_evidence(store))

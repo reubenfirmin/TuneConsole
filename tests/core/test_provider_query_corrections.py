@@ -4,8 +4,8 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import metadata
-from yt_playlist.core.store import Store
+from yt_playlist.repos import metadata_writes as metadata
+from yt_playlist.composition.store import Store
 
 
 @pytest.mark.parametrize('version', [107])

@@ -15,7 +15,7 @@
   {% from "_macros.html" import tile %}
   <h2 class="section">Songs to discover</h2>
   <p class="section-note">New songs picked for you.</p>
-  <div class="tile-grid" id="discovery-track-grid">
+  <div class="tile-grid" id="discovery-track-grid" data-discovery-offer="{{ discovery_offer_id|default('') }}">
     {% for t in discovery_tracks %}
     {{ tile('track', t.thumbnail, t.title, t.artist,
             track_url(t), play="https://music.youtube.com/watch?v=" ~ t.video_id|urlencode, discovery_id=t.key, badge=false) }}

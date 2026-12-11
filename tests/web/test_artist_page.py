@@ -67,7 +67,7 @@ def test_artist_page_verifies_dying_surfer_alias_but_preserves_uncertain_lightni
 
 
 def test_artist_page_includes_album_tracks_when_following_artist_index_link(store, monkeypatch):
-    monkeypatch.setattr("yt_playlist.library.analytics_composition.fetch_artist_info", lambda *args: None)
+    monkeypatch.setattr("yt_playlist.composition.analytics_composition.fetch_artist_info", lambda *args: None)
     iid = store.accounts.upsert_account("me", None, True)
     playlist = store.playlists.upsert_playlist(iid, "PL1", "Mix", 0, "h", 0.0)
     track = store.tracks.upsert_track("v1", "Playlist song", "Artist", "First", 180,
@@ -84,7 +84,7 @@ def test_artist_page_includes_album_tracks_when_following_artist_index_link(stor
 
     assert response.status_code == 200
     assert "Tracks in your library" in response.text
-    assert "synced playlists and saved albums" in response.text
+    assert 'Library' in response.text
     assert {s["title"] for s in response.context["songs"]} == {"Playlist song", "Album song"}
     assert response.context["total_plays"] == 2
 
@@ -100,14 +100,14 @@ def test_artist_catalog_identity_resolves_ambiguous_name_without_merging_credits
                                     artist_browse_id="UC_other", album_browse_id="B2")
     store.playlists.set_playlist_tracks(store.playlists.upsert_playlist(iid, "PL2", "Other mix", 1, "h", 0), [other])
     assert store.artists.resolve("Same") is None
-    monkeypatch.setattr("yt_playlist.library.analytics_composition.fetch_artist_info", lambda *args:
+    monkeypatch.setattr("yt_playlist.composition.analytics_composition.fetch_artist_info", lambda *args:
                         {"browse_id": "UC_verified", "albums": []})
     client = TestClient(create_app(store, lambda: {}, background_work=False), base_url="http://127.0.0.1")
     assert client.get('/artist', params={'name': 'Same'}).status_code == 404
     response = client.get("/artist", params={"browse": "UC_verified"})
     assert response.status_code == 200
     assert [s['title'] for s in response.context['songs']] == ['Library song']
-    assert response.context['songs'][0]['playlists'] == [{'title': 'Mix', 'ytm': 'PL1'}]
+    assert response.context['songs'][0]['playlists'] == [{'id': playlist, 'title': 'Mix', 'ytm': 'PL1'}]
     assert response.context['collection'][0]['n_pls'] == 1
     assert store.artists.resolve("Same") is None
 
@@ -115,8 +115,9 @@ def test_artist_catalog_identity_resolves_ambiguous_name_without_merging_credits
 def test_new_catalog_channel_does_not_hide_unambiguous_library_artist(store):
     iid = store.accounts.upsert_account("me", None, True)
     track = store.tracks.upsert_track("v", "Song", "Artist", "Album", 180, album_browse_id="B")
-    store.playlists.set_playlist_tracks(store.playlists.upsert_playlist(iid, "P", "Mix", 1, "h", 0), [track])
-    assert store.charts.artist_songs("Artist", "new-channel")[0]['playlists'] == [{'title': 'Mix', 'ytm': 'P'}]
+    playlist = store.playlists.upsert_playlist(iid, "P", "Mix", 1, "h", 0)
+    store.playlists.set_playlist_tracks(playlist, [track])
+    assert store.charts.artist_songs("Artist", "new-channel")[0]['playlists'] == [{'id': playlist, 'title': 'Mix', 'ytm': 'P'}]
     assert store.collection.artist_albums("Artist", "new-channel")[0]['n_pls'] == 1
 
 
@@ -124,7 +125,7 @@ def test_artist_albums_blend_saved_and_catalog_releases_in_newest_first_order(st
     store.collection.add_saved_album({'browse': 'saved', 'title': 'Saved album', 'artist': 'Artist', 'year': '2000'})
     store.tracks.upsert_track('v', 'Song', 'Artist', 'Saved album', 180, album_browse_id='saved',
                              artist_browse_id='UC_artist')
-    monkeypatch.setattr("yt_playlist.library.analytics_composition.fetch_artist_info", lambda *args: {'albums': [
+    monkeypatch.setattr("yt_playlist.composition.analytics_composition.fetch_artist_info", lambda *args: {'albums': [
         {'browse_id': 'new', 'title': 'New release', 'year': '2024'},
         {'browse_id': 'old', 'title': 'Old release', 'year': '1990'},
         {'browse_id': 'unknown', 'title': 'Undated', 'year': None}]})

@@ -5,10 +5,11 @@ from dataclasses import dataclass, field
 from itertools import zip_longest
 from typing import Protocol
 
+from yt_playlist.util.version_policy import VersionPolicy, VersionSelection
 from yt_playlist.rec.journeys import journey_order
 from yt_playlist.rec.artist_variety import members
 from yt_playlist.rec.road_trip_artists import selected_artist
-from yt_playlist.rec.road_trip_ranking import CROSSOVER_SIMILARITY, TrackRanking, sample_order
+from yt_playlist.rec.road_trip_ranking import CROSSOVER_SIMILARITY, TrackRanking, sample_order, source_id
 from yt_playlist.util import genre_map
 
 AVG_TRACK_S = 210
@@ -34,6 +35,8 @@ class MixRequest:
     genre_families: dict[str,str] | None = None
     ranking: TrackRanking = field(default_factory=TrackRanking)
     artist_refs: dict[str, dict] = field(default_factory=dict)
+    version_policy: VersionPolicy | None = None
+    version_keys: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,33 @@ class MixResult:
     groups: dict[str, list[dict]]
     short: dict[str, int]
     blend_available: bool
+    version_short: bool = False
+
+
+def recording_key(row, known):
+    """Use confirmed catalog identity; an unknown source stays independent."""
+    key = known.get(source_id(row)) or row.get('key')
+    return ('recording', key) if key else ('source', source_id(row))
+
+
+def unique_candidates(rows, known, banned=()):
+    """Count a recording once, with current Library ownership before allocation.
+
+    Local files and YouTube uploads can be copies of the same recording. Keep
+    their source IDs for playback, but never count the copies as extra songs or
+    passenger slots. Matching names alone are not recording identity.
+    """
+    known = {**{source_id(row): row['key'] for row in rows if row.get('key')}, **known}
+    excluded = {recording_key({'video_id': source}, known) for source in banned}
+    unique = {}
+    for candidate in rows:
+        key = recording_key(candidate, known)
+        if key in excluded:
+            continue
+        previous = unique.get(key)
+        if previous is None or (candidate['source'] == 'mine' and previous['source'] != 'mine'):
+            unique[key] = candidate
+    return list(unique.values())
 
 
 def _artist_cap(cands, needed):
@@ -111,14 +141,15 @@ def missed_balances(tracks, quotas):
             if Counter(_bucket(candidate, kind, quota) for candidate in tracks) != Counter(quota)]
 
 
-def _fill(order, slots, cap, quotas=None, preferred_artists=(), artist_refs=None, *, bucket_for=_bucket):
+def _fill(order, slots, cap, quotas=None, preferred_artists=(), artist_refs=None, *, bucket_for=_bucket,
+          versions=None, key_for=None):
     quotas = quotas or {}
     picked, per, taken = [], Counter(), set()
     spent = {kind: Counter() for kind in quotas}
     total = 0.0
 
     def blocked(candidate, *, relax_artist=False):
-        if len(picked) >= slots:
+        if len(picked) >= slots or (versions is not None and not versions.permits(key_for(candidate))):
             return True
         if (not relax_artist and not selected_artist(candidate, preferred_artists, artist_refs or {})
                 and any(per[artist] >= cap for artist in members(candidate))):
@@ -131,10 +162,12 @@ def _fill(order, slots, cap, quotas=None, preferred_artists=(), artist_refs=None
 
     def take(candidate):
         nonlocal total
+        if versions is not None:
+            versions.take(key_for(candidate))
         for kind, quota in quotas.items():
             spent[kind][bucket_for(candidate, kind, quota)] += 1
         per.update(members(candidate))
-        taken.add(candidate["video_id"])
+        taken.add(source_id(candidate))
         picked.append(candidate)
         total += candidate["duration"] or AVG_TRACK_S
 
@@ -145,15 +178,15 @@ def _fill(order, slots, cap, quotas=None, preferred_artists=(), artist_refs=None
             for candidate in order:
                 if spent[kind][key] >= want:
                     break
-                if candidate["video_id"] in taken or bucket_for(candidate, kind, quota) != key or blocked(candidate):
+                if source_id(candidate) in taken or bucket_for(candidate, kind, quota) != key or blocked(candidate):
                     continue
                 take(candidate)
     for candidate in order:
-        if candidate["video_id"] not in taken and not blocked(candidate):
+        if source_id(candidate) not in taken and not blocked(candidate):
             take(candidate)
     # Keep explicit genre/era quotas; artist variety alone cannot shorten a mix.
     for candidate in order:
-        if candidate['video_id'] not in taken and not blocked(candidate, relax_artist=True):
+        if source_id(candidate) not in taken and not blocked(candidate, relax_artist=True):
             take(candidate)
     return picked, total
 
@@ -249,7 +282,7 @@ def _mix_weights(state):
     return {"yours": (1 - blend) * own, "theirs": (1 - blend) * (1 - own), "blend": blend}
 
 
-def _pick_mix(state, groups, orders, target_s):
+def _pick_mix(state, groups, orders, target_s, *, version_policy=None, key_for=None):
     weights = _mix_weights(state)
     seeds = state.get("inputs", {})
     artists, refs = seeds.get("artists", []), seeds.get("artist_refs", {})
@@ -257,13 +290,15 @@ def _pick_mix(state, groups, orders, target_s):
     averages = {side: (sum(c["duration"] or AVG_TRACK_S for c in rows) / len(rows)
                        if rows else AVG_TRACK_S) for side, rows in groups.items()}
 
-    def fill_party(party, wanted):
+    def fill_party(party, wanted, existing=()):
         sources = {side: orders[side] for side in wanted}
         weights = _quota_weights(state, party)
         quotas = _quotas(weights, sum(wanted.values()))
         caps = {side: _artist_cap(groups[side], count) for side, count in wanted.items()}
         preferred = artists if party == 'theirs' else ()
-        draws = {side: _fill(rows, wanted[side], caps[side], quotas, preferred, refs)
+        versions = VersionSelection(version_policy, existing=existing)
+        draws = {side: _fill(rows, wanted[side], caps[side], quotas, preferred, refs,
+                             versions=versions, key_for=key_for)
                  for side, rows in sources.items()}
         if not quotas or not any(wanted.values()):
             return draws
@@ -277,13 +312,18 @@ def _pick_mix(state, groups, orders, target_s):
             return draws
 
         cells, cell_for = fit
-        return {side: _fill(rows, wanted[side], caps[side], {'cell': cells[side]}, preferred, refs,
-                            bucket_for=lambda candidate, _kind, _quota: cell_for(candidate))
-                for side, rows in sources.items()}
+        versions = VersionSelection(version_policy, existing=existing)
+        alternate = {side: _fill(rows, wanted[side], caps[side], {'cell': cells[side]}, preferred, refs,
+                                 bucket_for=lambda candidate, _kind, _quota: cell_for(candidate),
+                                 versions=versions, key_for=key_for)
+                     for side, rows in sources.items()}
+        return alternate if sum(len(rows) for rows, _ in alternate.values()) >= sum(
+            len(rows) for rows, _ in draws.values()) else draws
 
     def fill(wanted):
-        return {**fill_party('mine', {side: wanted[side] for side in ('yours', 'blend')}),
-                **fill_party('theirs', {'theirs': wanted['theirs']})}
+        mine = fill_party('mine', {side: wanted[side] for side in ('yours', 'blend')})
+        return {**mine, **fill_party('theirs', {'theirs': wanted['theirs']},
+                                    (key_for(row) for rows, _ in mine.values() for row in rows))}
 
     attempts = {}
 
@@ -310,7 +350,8 @@ def _pick_mix(state, groups, orders, target_s):
                 sources = ('theirs',) if party == 'theirs' else ('yours', 'blend')
                 expanded = {pool: len(picked[pool]) for pool in sources}
                 expanded[side] += gap
-                replacement = fill_party(party, expanded)
+                replacement = fill_party(party, expanded,
+                                         (key_for(row) for pool in picked if pool not in sources for row in picked[pool]))
                 added = sum(len(rows) - len(picked[pool]) for pool, (rows, _) in replacement.items())
                 if added > 0:
                     for pool, (rows, secs) in replacement.items():
@@ -349,24 +390,29 @@ def construct(request: MixRequest, rng: RandomSource) -> MixResult:
              "inputs": {"artists": request.artists, "genres": request.genres, "artist_refs": request.artist_refs},
              "genre_families":request.genre_families}
     groups = {"yours": [], "theirs": [], "blend": []}
-    banned, penalized = set(request.banned), set(request.previous)
-    unique = {}
-    for candidate in request.candidates:
-        video = candidate["video_id"]
-        if video in banned:
-            continue
-        # The current library owns an upload also found in the cached passenger pool.
-        # Resolve ownership before group sizes, durations and quota allocation are computed.
-        # This also handles songs saved after passenger acquisition, in either input order.
-        previous = unique.get(video)
-        if previous is None or (candidate["source"] == "mine" and previous["source"] != "mine"):
-            unique[video] = candidate
-    for candidate in unique.values():
+    penalized = set(request.previous)
+    unique = unique_candidates(request.candidates, request.version_keys, request.banned)
+    for candidate in unique:
         candidate = request.ranking.annotate(candidate)
         groups[_mix_source(candidate, state)].append(candidate)
     state["blend_available"] = bool(groups["blend"])
-    orders = {side: sample_order(rows, rng, request.familiarity_pct / 100, penalized, request.ranking)
+    def key_for(row):
+        return request.version_keys.get(source_id(row), row.get('key'))
+
+    versions = VersionSelection(request.version_policy)
+    draws = {}
+    orders = {side: sample_order(rows, rng, request.familiarity_pct / 100, penalized, request.ranking,
+                                draw_key=(lambda row: versions.draw_key(key_for(row) or '@' + source_id(row)))
+                                if versions.memberships else None, draws=draws)
               for side, rows in groups.items()}
-    picked, short = _pick_mix(state, groups, orders, request.target_minutes * 60)
+    picked, short = _pick_mix(state, groups, orders, request.target_minutes * 60,
+                             version_policy=request.version_policy, key_for=key_for)
     ordered = journey_order(picked["yours"] + picked["blend"] + picked["theirs"], "road_trip", request.seed, _feat)
-    return MixResult(ordered, picked, groups, short, state["blend_available"])
+    version_short = False
+    if versions.memberships and sum(row['duration'] or AVG_TRACK_S for row in ordered) + AVG_TRACK_S / 2 < request.target_minutes * 60:
+        selected = {source_id(row) for row in ordered}
+        for row in ordered:
+            versions.take(key_for(row))
+        version_short = any(source_id(row) not in selected and not versions.permits(key_for(row))
+                            for row in unique)
+    return MixResult(ordered, picked, groups, short, state["blend_available"], version_short)

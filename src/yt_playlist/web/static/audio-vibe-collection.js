@@ -47,7 +47,8 @@ async function request(url, body) {
   requests.add(controller);
   try {
     const response = await fetch(url, {signal: controller.signal,
-      ...(body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {})});
+      headers: {'Accept': 'application/json', ...(body ? {'Content-Type': 'application/json'} : {})},
+      ...(body ? {method: 'POST', body: JSON.stringify(body)} : {})});
     if (!response.ok) {
       const error = Error(`Vibe request failed (HTTP ${response.status}).`);
       error.status = response.status;
@@ -244,7 +245,9 @@ function playbackHint() {
   }
 }
 function tick() {
-  connect(); playbackHint(); cards?.tick();
+  if (document.hidden && !port && !run) return;
+  connect(); playbackHint();
+  if (!document.hidden) cards?.tick();
   if (port && read(OUTBOX, []).length) restore();
   if (run && !restored.has(run.id)) loadRun(run.id);
 }
@@ -255,6 +258,7 @@ window.addEventListener('storage', event => {
   if (event.key === VIEW) { const value = read(VIEW); if (value) merge(value); }
   if (event.key === RECENT) cards?.render();
 });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !closed) tick(); });
 let timer = setInterval(tick, 2000);
 window.addEventListener('pagehide', () => {
   closed = true; clearInterval(timer);

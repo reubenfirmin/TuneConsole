@@ -1,13 +1,24 @@
 {% extends "base.html" %}{% block title %}Enrichment · TuneConsole{% endblock %}{% block page_class %}page-workflow page-enrich{% endblock %}{% block body %}
 <div class="page-head">
   <h1>Enrichment</h1>
-  <p>Genres, release years, and audio details added automatically.</p>
 </div>
 
 {# Both cards update together so status and coverage stay in sync. #}
 <div id="enrich-stats" hx-get="/enrich/stats" hx-trigger="every 3s" hx-swap="innerHTML">
   {% include "_partials/enrich_stats.html" %}
 </div>
+
+<section class="card workflow-console enrich-provider-card" aria-labelledby="enrich-provider-title">
+  <h2 id="enrich-provider-title">Genre suggestions and selections</h2>
+  <div id="enrich-provider-chart" hx-get="/enrich/providers" hx-trigger="load, every 30s" hx-sync="this:drop" hx-swap="innerHTML"></div>
+</section>
+
+<section class="card workflow-console enrich-support-card" aria-labelledby="enrich-support-title">
+  <h2 id="enrich-support-title">Song details awaiting review</h2>
+  <div id="enrich-conflict-breakdown" hx-get="/enrich/conflict-breakdown" hx-trigger="load" hx-swap="innerHTML">
+    <p class="section-note"><a href="/enrich/conflicts">Review open conflicts</a></p>
+  </div>
+</section>
 
 <div class="card workflow-console">
   <details class="advanced"{% if request.query_params.get('advanced') == 'genres' %} open{% endif %}>

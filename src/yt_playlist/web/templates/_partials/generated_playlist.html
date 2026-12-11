@@ -1,97 +1,62 @@
-{# A dated, saveable proto-playlist built from a For-You lane. Rows can be pruned via feedback;
-   "Save & play" posts the surviving rows to /home/generate, which creates the real YouTube
-   playlist (auto-grouped "Generated") and swaps this card for the saved-state confirmation. #}
-{% from "_partials/song_menu_button.html" import song_menu %}
-{% from "_macros.html" import flow_badge %}
+{# Explore the offered tracks before saving; playback uses the normal playlist page. #}
+{% set selection = namespace(tracks=[]) %}
+{% for track in p.tracks %}
+  {% set selection.tracks = selection.tracks + [dict(
+    key=track.key|default(none), recording_id=track.recording_id|default(none),
+    video_id=track.video_id|default(none), local_id=track.local_id|default(none),
+    title=track.title, artist=track.artist, album=track.album|default(''),
+    thumbnail=track.thumbnail|default(none))] %}
+{% endfor %}
 <section class="gen-card card" id="gen-{{ p.lane }}"
          {% if p.recipe and p.recipe.opportunity_id %}data-choice-opportunity="{{ p.recipe.opportunity_id }}" data-choice-option="{{ p.recipe.option_id }}"{% endif %}
-         :class="{ 'is-focused': focus === {{ p.lane|tojson|forceescape }}, 'is-muted': focus && focus !== {{ p.lane|tojson|forceescape }} }"
-         >
+         :class="{ 'is-focused': focus === {{ p.lane|tojson|forceescape }}, 'is-muted': focus && focus !== {{ p.lane|tojson|forceescape }} }">
   <div class="gen-card-body{% if regenerating %} is-arriving{% endif %}" id="gen-body-{{ p.lane }}"
-       data-genres='{{ p.genres|default([])|tojson }}'
+       data-genres='{{ p.genres|default([])|tojson }}' data-tracks='{{ selection.tracks|tojson }}'
        data-name="{{ p.name }}"{% if p.recipe %} data-recipe='{{ p.recipe|tojson }}'{% endif %}>
-  <div class="gen-poster gen-poster--{{ p.tracks[:4]|length }}" role="button" tabindex="0" aria-label="Explore {{ p.note or p.label }}"
-       data-choice-action="open"
-       @click="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')"
-       @keydown.enter.prevent="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')"
-       @keydown.space.prevent="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')">
+  <button type="button" class="gen-poster gen-poster--{{ p.tracks[:4]|length }}"
+          aria-label="Explore {{ p.note or p.label }}" data-choice-action="open"
+          {% if p.tracks %}@click="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')"{% else %}disabled{% endif %}>
     {% for f in p.tracks[:4] %}
-    <span class="gen-poster-cell"><img
+    <span class="gen-poster-cell{% if not f.video_id and not f.thumbnail %} no-art{% endif %}">
+      {% if f.video_id or f.thumbnail %}<img
       src="{{ f.thumbnail or ('https://i.ytimg.com/vi/' ~ (f.video_id|urlencode) ~ '/hqdefault.jpg') }}" alt="" decoding="async" referrerpolicy="no-referrer"
-      onerror="if(!this.dataset.fallback){this.dataset.fallback='1';this.src='https://i.ytimg.com/vi/{{ f.video_id|urlencode }}/mqdefault.jpg'}else{this.closest('.gen-poster-cell').classList.add('no-art');this.remove()}">
+      {% if f.video_id %}onerror="if(!this.dataset.fallback){this.dataset.fallback='1';this.src='https://i.ytimg.com/vi/{{ f.video_id|urlencode }}/mqdefault.jpg'}else{this.closest('.gen-poster-cell').classList.add('no-art');this.remove()}"
+      {% else %}onerror="this.closest('.gen-poster-cell').classList.add('no-art');this.remove()"{% endif %}>{% endif %}
     </span>
     {% endfor %}
-  </div>
-  <header class="gen-head" @click="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')">
+  </button>
+  {% if p.tracks %}
+  <button type="button" class="gen-play" title="Play this mix" aria-label="Save and play this mix"
+          hx-post="/home/generate" hx-target="#gen-{{ p.lane }}"
+          hx-swap="none" hx-disabled-elt="this" onclick="genOpenYT('gen-{{ p.lane }}')"
+          hx-vals='js:{mix_card: "1", name: genName("gen-{{ p.lane }}"), tracks: genTracks("gen-{{ p.lane }}"), recipe: genRecipe("gen-{{ p.lane }}")}'><span aria-hidden="true">▶</span><span class="gen-play-label">Play mix</span></button>
+  {% endif %}
+  <header class="gen-head">
     <button type="button" class="gen-back" x-show="focus === {{ p.lane|tojson|forceescape }}" x-cloak
-            @click.stop="focus = null" title="Back to all mixes" aria-label="Back to all mixes">{{ arrow_icon('left') }} All mixes</button>
-    {% if p.tracks %}
-    <button type="button" class="gen-play" x-show="focus === {{ p.lane|tojson|forceescape }}" x-cloak
-            title="Play this mix" aria-label="Save and play this mix" @click.stop
-            hx-post="/home/generate" hx-target="#gen-{{ p.lane }}"
-            hx-swap="outerHTML" hx-disabled-elt="this" onclick="genOpenYT('gen-{{ p.lane }}')"
-            hx-vals='js:{mix_card: "1", name: genName("gen-{{ p.lane }}"), tracks: genTracks("gen-{{ p.lane }}"), recipe: genRecipe("gen-{{ p.lane }}")}'><span aria-hidden="true">▶</span><span class="gen-play-label">Play mix</span></button>
-    {% endif %}
-    <div class="gen-concept">
-    <p class="gen-direction">{{ p.label }}</p>
-    <h2 class="gen-theme">{{ p.note or p.label }}</h2>
+            @click="focus = null; $nextTick(() => $el.closest('.gen-card').querySelector('.gen-poster').focus({preventScroll: true}))"
+            title="Back to all mixes" aria-label="Back to all mixes">{{ arrow_icon('left') }} All mixes</button>
+    <div class="gen-concept"{% if p.tracks %} role="button" tabindex="0"
+         aria-label="Explore {{ p.note or p.label }}" aria-controls="gen-preview-{{ p.lane }}"
+         :aria-expanded="focus === {{ p.lane|tojson|forceescape }}"
+         @click="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')"
+         @keydown.enter.prevent="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')"
+         @keydown.space.prevent="focus = {{ p.lane|tojson|forceescape }}; genReveal('gen-{{ p.lane }}')"{% endif %}>
+      <p class="gen-direction">{{ p.label }}</p>
+      <h2 class="gen-theme">{{ p.note or p.label }}</h2>
     </div>
-    {% if p.mode_id is defined %}
-    <button type="button" class="gen-refresh" x-show="focus === {{ p.lane|tojson|forceescape }}" x-cloak
-            title="Regenerate this mix" aria-label="Regenerate this mix" @click.stop="regenerateMix($el)"
-            hx-trigger="mix-regenerate" hx-post="/home/refresh-cards" hx-target="#gen-body-{{ p.lane }}"
+    <button type="button" class="gen-refresh" title="Regenerate this mix" aria-label="Regenerate this mix"
+            onclick="regenerateMix(this)" hx-trigger="mix-regenerate"
+            {% if p.mode_id is defined %}hx-post="/home/refresh-cards"
             {% if p.recipe and p.recipe.opportunity_id %}hx-vals='{{ {"opportunity_id": p.recipe.opportunity_id}|tojson }}'{% endif %}
-            hx-select="#gen-body-{{ p.lane }}" hx-swap="outerHTML"
-            hx-disabled-elt="this">{{ arrow_icon('refresh') }} <span class="gen-refresh-label">Regenerate</span></button>
-    {% else %}
-    <button type="button" class="gen-refresh" x-show="focus === {{ p.lane|tojson|forceescape }}" x-cloak
-            title="Regenerate this mix" aria-label="Regenerate this mix" @click.stop="regenerateMix($el)"
-            hx-trigger="mix-regenerate" hx-post="/home/refresh-card/{{ p.lane }}"
+            {% else %}hx-post="/home/refresh-card/{{ p.lane }}"{% endif %}
             hx-target="#gen-body-{{ p.lane }}" hx-select="#gen-body-{{ p.lane }}"
             hx-swap="outerHTML" hx-disabled-elt="this">{{ arrow_icon('refresh') }} <span class="gen-refresh-label">Regenerate</span></button>
-    {% endif %}
   </header>
   {% if p.tracks %}
-  <div class="gen-focus" x-show="focus === {{ p.lane|tojson|forceescape }}" x-cloak>
-    <header class="gen-sheet-head">
-      <p><strong>{{ p.tracks|length }}</strong> tracks</p>
-      <span>{% if p.recipe and p.recipe.journey %}{{ flow_badge(p.recipe.journey) }}{% else %}Curate the queue below{% endif %}</span>
-    </header>
-  <ol class="gen-list">
-    {% for f in p.tracks %}
-    <li class="gen-row" data-key="{{ f.key }}" data-vid="{{ f.video_id }}" data-title="{{ f.title }}"
-        {% if f.recording_id %}data-recording-id="{{ f.recording_id }}"{% endif %}
-        data-artist="{{ f.artist }}" data-album="{{ f.album }}" data-thumb="{{ f.thumbnail or '' }}">
-      <span class="gen-index" aria-hidden="true">{{ loop.index }}</span>
-      <span class="gen-th"><img src="{{ f.thumbnail or ('https://i.ytimg.com/vi/' ~ (f.video_id|urlencode) ~ '/hqdefault.jpg') }}"
-           alt="" loading="lazy" referrerpolicy="no-referrer"
-           onerror="if(!this.dataset.fallback){this.dataset.fallback='1';this.src='https://i.ytimg.com/vi/{{ f.video_id|urlencode }}/mqdefault.jpg'}else{this.closest('.gen-th').classList.add('no-art');this.remove()}"></span>
-      <a class="gen-track-play" href="https://music.youtube.com/watch?v={{ f.video_id|urlencode }}"
-         target="_blank" rel="noopener" title="Play {{ f.title }}" aria-label="Play {{ f.title }} on YouTube Music"><span aria-hidden="true">▶</span></a>
-      <span class="gen-meta">
-        <a class="gen-title" href="{{ track_url(f) }}" title="Track details">{{ f.title }}</a>
-        <span class="gen-artist">{{ f.artist }}</span>
-      </span>
-      {% if f.reason %}<span class="gen-reason-badge">{{ f.reason }}</span>{% endif %}
-      <span class="song-inline-actions gen-track-actions">
-      {{ song_menu(f) }}
-      {% if p.feedback_surface and f.key %}
-      {# Fresh (out-of-corpus) card: the one ✕ both removes the row AND records a persistent "not
-         interested" dismiss, so curating the proposal also teaches the model. #}
-      <button type="button" class="gen-rm" title="Not interested" aria-label="Not interested"
-              hx-post="/recs/feedback" hx-target="closest .gen-row" hx-swap="outerHTML swap:200ms"
-              hx-vals='{"item": {{ f.key|tojson }}, "surface": "{{ p.feedback_surface }}", "kind": "dismiss", "reason": "vibe", "lane": "cold"}'>✕</button>
-      {% else %}
-      <button type="button" class="gen-rm" title="Remove from this playlist" aria-label="Remove from this playlist"
-              onclick="this.closest('.gen-row').remove()">✕</button>
-      {% endif %}
-      </span>
-    </li>
-    {% endfor %}
-  </ol>
+  <div class="gen-focus" id="gen-preview-{{ p.lane }}" x-show="focus === {{ p.lane|tojson|forceescape }}" x-cloak>
+    <header class="gen-sheet-head"><p><strong>{{ p.tracks|length }}</strong> tracks</p></header>
+    <ol class="gen-list"></ol>
   </div>
-  {% else %}
-  <p class="section-note">Nothing to bundle yet - sync your library to get started.</p>
-  {% endif %}
+  {% else %}<p class="section-note">Nothing to bundle yet - sync your library to get started.</p>{% endif %}
   </div>
 </section>

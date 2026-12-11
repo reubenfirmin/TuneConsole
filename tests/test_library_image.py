@@ -4,6 +4,7 @@ from contextlib import ExitStack, closing
 import fcntl
 import json
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 from types import SimpleNamespace
@@ -13,6 +14,32 @@ import pytest
 
 from tests.library_image import manager as image
 from tests.library_image.schema_coordinates import read_schema
+
+
+@pytest.mark.parametrize('output_args, expected', [
+    ([], '/tmp/playwright-output'),
+    (['--output', '/reports/browser'], '/reports/browser'),
+    (['--output=/reports/browser'], '/reports/browser'),
+])
+def test_pytest_runner_uses_disposable_output_unless_explicit(tmp_path, output_args, expected):
+    run = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/test-library.py'))
+    calls = []
+
+    def execute(arguments, *, report, **options):
+        calls.append(arguments)
+        report.mkdir(parents=True)
+        if '--collect-only' in arguments:
+            (report / 'nodes.json').write_text(json.dumps(['tests/check.py::test_example']))
+        return 0
+
+    assert run['pytest_checks'](SimpleNamespace(execute=execute),
+                               ['tests/check.py', *output_args], tmp_path / 'reports', {}) == 0
+    assert len(calls) == 2
+    for arguments in calls:
+        outputs = [arg.split('=', 1)[1] if arg.startswith('--output=') else arguments[index + 1]
+                   for index, arg in enumerate(arguments) if arg == '--output' or arg.startswith('--output=')]
+        assert outputs == [expected]
+        assert '--junitxml=/reports/pytest.xml' in arguments
 
 
 def write_schema(database, version, *, regular=None):
@@ -279,10 +306,15 @@ def capture_paths(tmp_path):
     return source, target
 
 
+def playback_inbox_files(queue):
+    paths = [queue.file.sequence, queue.file.version, *queue.file.records.glob('*.json')]
+    return {path.relative_to(queue.path.parent): path.read_bytes() for path in paths}
+
+
 def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
     from tests.library_image.capture import capture
-    from yt_playlist.core import fao, playback_inbox_file, wiki_cache
-    from yt_playlist.library.playback_inbox_composition import inbox_for_database
+    from yt_playlist.core import playback_inbox_file, wiki_cache
+    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)
@@ -299,7 +331,7 @@ def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
         connection.executemany('INSERT INTO notes VALUES (?)', [(str(note),), (str(missing),)])
         connection.execute("CREATE TRIGGER immutable_note BEFORE UPDATE ON notes "
                            "BEGIN SELECT RAISE(ABORT,'immutable'); END")
-    before = source.read_bytes(), queue.path.read_bytes()
+    before = source.read_bytes(), playback_inbox_files(queue)
     with ExitStack() as stack:
         for lock in (notes / '.readers.lock', evidence / '.budget', queue.path.with_suffix('.lock')):
             handle = stack.enter_context(lock.open('a+b'))
@@ -314,13 +346,50 @@ def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
     copied = inbox_for_database(target / 'state.db', 'controlled')
     assert copied.next()['capture_id'] == identity
     assert copied.next()['body'] == {'videoId': 'original'}
-    assert fao.read(copied.path).bytes == fao.read(queue.path).bytes
-    assert before == (source.read_bytes(), queue.path.read_bytes())
+    assert playback_inbox_files(copied) == before[1]
+    assert before == (source.read_bytes(), playback_inbox_files(queue))
     assert copied.path == playback_inbox_file.inbox_path(target / 'state.db')
     assert not wiki_cache.path_for(target / 'state.db').exists()
     assert not list(target.glob('*.sqlite3*'))
     assert report['playback_inbox_rows'] == 1
-    assert report['skipped_files'] == 1
+    assert report['skipped_files'] == 2  # Missing note and onboarding progress.
+
+
+@pytest.mark.parametrize('state', ['complete', 'partial', 'absent'])
+def test_capture_preserves_onboarding_progress(file_backed_store, tmp_path, state):
+    from threading import RLock
+
+    from tests.library_image.capture import capture
+    from yt_playlist.core.onboarding_progress import MAIN_PATH, OnboardingProgress
+
+    progress = file_backed_store.onboarding_progress
+    progress.path.unlink(missing_ok=True)
+    if state == 'complete':
+        progress.record(1000., facts={'total': 37}, unlocked=MAIN_PATH,
+                        setup_complete=True, complete_at=900.)
+    elif state == 'partial':
+        progress.record(1000., facts={'total': 37, 'first_ready': True},
+                        usable=('foundation',), used=('first',))
+    expected = progress.read()
+    source = Path(file_backed_store.conn.execute('PRAGMA database_list').fetchone()[2])
+    before_sql = source.read_bytes()
+    before_progress = progress.path.read_bytes() if progress.path.exists() else None
+    destination = tmp_path / 'captured'
+    destination.mkdir()
+
+    capture(source, destination)
+
+    root = destination / 'state.db.onboarding'
+    assert OnboardingProgress(root, RLock()).read() == expected
+    copied = root / 'progress'
+    if before_progress is None:
+        assert not copied.exists()
+        assert not progress.path.exists()
+    else:
+        assert copied.read_bytes() == before_progress
+        assert progress.path.read_bytes() == before_progress
+    assert source.read_bytes() == before_sql
+    assert progress.read() == expected
 
 
 def test_capture_keeps_wikipedia_cards_for_offline_story_preparation(file_backed_store, tmp_path, monkeypatch):
@@ -328,8 +397,8 @@ def test_capture_keeps_wikipedia_cards_for_offline_story_preparation(file_backed
     from tests.library_image.capture import capture
     from yt_playlist.controllers.story_preparation import StoryPreparation
     from yt_playlist.core import wiki_cache
-    from yt_playlist.core.store import Store
-    from yt_playlist.rec import into_recently
+    from yt_playlist.composition.store import Store
+    from yt_playlist.composition import into_recently
 
     source = file_backed_store
     now = 1_800_000_000
@@ -360,8 +429,9 @@ def test_capture_keeps_wikipedia_cards_for_offline_story_preparation(file_backed
 
 def test_capture_keeps_spotify_reports_and_receipts_without_the_donor(file_backed_store, tmp_path):
     from tests.library_image.capture import capture, rebase, relocate
-    from yt_playlist.core import collection_recovery, spotify_records
-    from yt_playlist.core.store import Store
+    from yt_playlist.core import collection_recovery
+    from yt_playlist.repos import spotify_records
+    from yt_playlist.composition.store import Store
 
     source = file_backed_store
     account = source.accounts.upsert_account('Owner', None, True)
@@ -409,7 +479,7 @@ def test_capture_keeps_spotify_reports_and_receipts_without_the_donor(file_backe
 def test_capture_keeps_only_numeric_evidence_selected_by_sql(tmp_path, monkeypatch, publish_after_sql):
     from tests.library_image import capture
     from yt_playlist.core.evidence_ledger import EvidenceLedger
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     source = tmp_path / 'source.db'
     target = tmp_path / 'candidate'
@@ -471,11 +541,11 @@ def test_capture_reads_committed_wal_without_copying_it(capture_paths, regular):
     assert not (target / 'state.db-wal').exists()
 
 
-@pytest.mark.parametrize('split_provenance', [True, False], ids=['split', 'folded'])
-def test_capture_expires_superseded_model_provenance(capture_paths, split_provenance):
+def test_capture_expires_superseded_model_provenance(capture_paths):
     from tests.library_image.capture import capture
-    from yt_playlist.core import vibe_model_files, vibe_provenance
-    from yt_playlist.core.migrations import prediction_storage
+    from yt_playlist.core import vibe_model_files
+    from yt_playlist.composition import vibe_provenance
+    from yt_playlist.core.destination_schema import statements
 
     source, target = capture_paths
     selected, superseded, head = ('a' * 64, 'b' * 64, 'c' * 64)
@@ -486,28 +556,18 @@ def test_capture_expires_superseded_model_provenance(capture_paths, split_proven
     with closing(sqlite3.connect(source)) as connection, connection:
         connection.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
         connection.execute('INSERT INTO settings VALUES (?,?)', (vibe_model_files.HEAD_PREFIX + 'test', head))
-        connection.execute('CREATE TABLE recording_vibes(prediction_id INTEGER)')
-        connection.execute('INSERT INTO recording_vibes VALUES (1),(NULL)')
-        if split_provenance:
-            connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY)')
-            connection.execute('CREATE TABLE prediction_model_generations(prediction_id INTEGER,generation BLOB)')
-            connection.execute('CREATE TABLE prediction_provenance(prediction_id INTEGER,state TEXT)')
-            connection.executemany('INSERT INTO predictions VALUES (?)', [(identity,) for identity, _ in rows])
-            connection.executemany('INSERT INTO prediction_model_generations VALUES (?,?)', rows[:2])
-            connection.executemany("INSERT INTO prediction_provenance VALUES (?,'ready')",
-                                   [(identity,) for identity, _ in rows])
-            connection.execute(dict(vibe_provenance.guards())['prediction_provenance_expiry'])
-            states = 'SELECT prediction_id,state FROM prediction_provenance ORDER BY prediction_id'
-        else:
-            connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,model_generation BLOB, '
-                               'provenance_state TEXT,provenance_file_id INTEGER,provenance_fingerprint BLOB, '
-                               'provenance_bytes INTEGER)')
-            connection.executemany("INSERT INTO predictions(id,model_generation,provenance_state) VALUES (?,?,'ready')",
-                                   rows)
-            guards = dict(prediction_storage._guards())
-            connection.execute(guards['predictions_provenance_immutable'])
-            connection.execute(guards['predictions_provenance_expiry'])
-            states = 'SELECT id,provenance_state FROM predictions ORDER BY id'
+        connection.execute('CREATE TABLE recording_vibes(recording_id INTEGER,vibe TEXT,prediction_id INTEGER)')
+        connection.execute("INSERT INTO recording_vibes VALUES (1,'v',1),(2,'v',NULL)")
+        connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,recording_id INTEGER,vibe TEXT,'
+                           'model_generation BLOB,provenance_state TEXT,provenance_file_id INTEGER,'
+                           'provenance_fingerprint BLOB,provenance_bytes INTEGER)')
+        connection.executemany("INSERT INTO predictions(id,recording_id,vibe,model_generation,provenance_state) "
+                               "VALUES (?,1,'v',?,'ready')",
+                               rows)
+        for sql in statements():
+            if sql.startswith('CREATE TRIGGER predictions_provenance_'):
+                connection.execute(sql)
+        states = 'SELECT id,provenance_state FROM predictions ORDER BY id'
 
     for generation in (selected, superseded, head):
         path = source.with_suffix('.db.vibe-models') / vibe_model_files.relative(generation)
@@ -523,7 +583,7 @@ def test_capture_expires_superseded_model_provenance(capture_paths, split_proven
         before = connection.execute(states).fetchall()
     report = capture(source, target)
     assert report['expired_vibe_predictions'] == 1
-    assert report['skipped_files'] == 0
+    assert report['skipped_files'] == 1  # No saved onboarding progress.
     with closing(sqlite3.connect(source)) as connection:
         assert connection.execute(states).fetchall() == before
     with closing(sqlite3.connect(target / 'state.db')) as connection:
@@ -542,7 +602,8 @@ def test_capture_copies_runtime_metadata_from_installed_layout(capture_paths, in
     import time
 
     from tests.library_image.capture import capture
-    from yt_playlist.core import metadata_file_contract, metadata_runtime_files
+    from yt_playlist.core import metadata_file_contract
+    from yt_playlist.repos import metadata_runtime_files
 
     source, target = capture_paths
     fetched = time.time()
@@ -554,8 +615,7 @@ def test_capture_copies_runtime_metadata_from_installed_layout(capture_paths, in
     with closing(sqlite3.connect(source)) as connection, connection:
         connection.executescript('''
             CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
-            CREATE TABLE metadata_runtime_state(id INTEGER,active INTEGER);
-            INSERT INTO metadata_runtime_state VALUES (1,1);
+            INSERT INTO settings VALUES ('metadata_runtime_active','1');
             CREATE TABLE enrichment_provider_state(recording_id INTEGER,provider TEXT,at REAL,status TEXT);
             CREATE TABLE rec_musical_sources(source_key TEXT,revision INTEGER);
             INSERT INTO rec_musical_sources VALUES ('controlled-native',4);
@@ -616,23 +676,37 @@ def test_capture_reads_closed_wal_database_from_readonly_directory(capture_paths
 def test_playback_inbox_snapshot_reads_the_last_published_generation(capture_paths, monkeypatch):
     from tests.library_image.capture import capture
     from yt_playlist.core import fao
-    from yt_playlist.library.playback_inbox_composition import inbox_for_database
+    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)
+    original = playback_inbox_files(queue)
+    publish = fao._PreparedFile.publish
+    interrupted_records = []
 
-    def interrupted(*args):
-        raise OSError('interrupted capture')
+    def interrupted(prepared):
+        if prepared.path.parent == queue.file.records:
+            interrupted_records.append(prepared.path)
+            assert prepared.pending.is_file()
+            raise OSError('interrupted capture')
+        return publish(prepared)
 
     with monkeypatch.context() as patch:
         patch.setattr(fao._PreparedFile, 'publish', interrupted)
         with pytest.raises(OSError, match='interrupted capture'):
             queue.capture('player', 1, {'videoId': 'interrupted'}, 2)
-    before = queue.path.read_bytes()
+    assert len(interrupted_records) == 1
+    assert fao.read(queue.file.sequence).bytes == b'2'
+    before = source.read_bytes(), playback_inbox_files(queue)
+    assert {name: data for name, data in before[1].items() if name != Path('sequence')} == {
+        name: data for name, data in original.items() if name != Path('sequence')}
     report = capture(source, target)
     copied = inbox_for_database(target / 'state.db', 'controlled')
     assert report['playback_inbox_rows'] == copied.pending() == 1
     assert copied.next()['capture_id'] == identity
     assert copied.next()['body'] == {'videoId': 'original'}
+    assert playback_inbox_files(copied) == before[1]
     copied.acknowledge(identity)
-    assert queue.path.read_bytes() == before
+    assert copied.pending() == 0
+    assert copied.next() is None
+    assert before == (source.read_bytes(), playback_inbox_files(queue))

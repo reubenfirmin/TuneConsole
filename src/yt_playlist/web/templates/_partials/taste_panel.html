@@ -2,48 +2,40 @@
 {% if panel == 'overview' %}
 {{ tv.overview() }}
 {% elif panel == 'groups' %}
-<section class="taste-settings-section" aria-labelledby="taste-grouping-preview-title" x-data="{ query: '' }">
-  <h2 id="taste-grouping-preview-title">Music groups</h2>
-  <p class="section-note">Your library forms broad areas and smaller interests as musical details arrive. Weak connections can separate and stronger ones can bring groups together again. Small interests stay visible even when they cannot fill a mix.</p>
-  <p class="section-note">{% if group_policy == 'adaptive' %}Home’s Mix tapes now draw from these groups. Your mix choices shape which areas return, and recent listening and sound preferences shape the tracks.{% else %}Home uses the existing mixes while these groups are prepared.{% endif %}</p>
-  <label class="taste-group-search" for="music-group-search">Find a group or artist
-    <input id="music-group-search" type="search" x-model="query" placeholder="Search music groups…">
-  </label>
+<section class="taste-settings-section" aria-labelledby="taste-grouping-preview-title" x-data="musicGroups()">
+  <div class="taste-groups-head">
+    <div>
+      <h2 id="taste-grouping-preview-title">Music groups</h2>
+      <p class="section-note">Your collection is organized into groups using artist, genre, and audio attributes. These are used to produce mixes and radio sessions.</p>
+    </div>
+    <label class="taste-group-search" for="music-group-search">Find a group or artist
+      <input id="music-group-search" type="search" x-model="query">
+    </label>
+  </div>
   <div id="taste-grouping-preview-body" hx-get="/taste/grouping-preview" hx-trigger="intersect once, every 10s [document.visibilityState === 'visible' && document.getElementById('taste-grouping-preview-body').offsetParent !== null]">
     {% include "_partials/taste_grouping_preview.html" %}
   </div>
 </section>
-{% elif panel == 'experiment' %}
-{% include "_partials/taste_experiment.html" %}
 {% elif panel == 'profile' %}
 {% include "_partials/taste_profile.html" %}
+{% elif panel == 'vibes' %}
+{% include "_partials/taste_vibes.html" %}
+{% include "_partials/taste_vibe_accuracy.html" %}
 {% elif panel == 'generated' %}
 {% include "_partials/taste_generated.html" %}
-{% elif panel == 'recommendations' %}
+{% elif panel == 'settings' %}
 {% set recommendation_controls = true %}
 {% import "_partials/taste_tabs.html" as tt %}
-<div class="taste-recommendations taste-controls">
-{{ tt.bar([('intro', 'Intro'), ('main', 'Main controls'), ('genres', 'Genres'),
-           ('features', 'Settings by feature')],
-          prefix='taste-recommendation', state='recommendationTab', action='selectRecommendation',
-          label='Recommendation settings', extra_class='taste-subtabs') }}
-<p id="taste-save-status" class="section-note" role="status"></p>
+<div class="taste-settings-root taste-controls" aria-label="Taste Model settings">
+<h2>Settings</h2>
+<p class="section-note">Adjust recommendation balance, genre preferences, learning, and mix sources here. Changes are saved immediately. Use Experiment to compare sample picks before and after a change.</p>
+{{ tt.bar([('main', 'Main controls'), ('genres', 'Genres'), ('features', 'By feature'),
+           ('learning', 'Learning'), ('mix', 'Mix sources')],
+          prefix='taste-settings', state='settingsTab', action='selectSettings',
+          label='Settings sections', extra_class='taste-subtabs') }}
+<p id="taste-save-status" class="section-note" role="status" x-show="!['learning', 'mix'].includes(settingsTab)"></p>
 
-<div {{ tt.panel('intro', prefix='taste-recommendation', state='recommendationTab', extra_class='taste-recommendation-panel') }}>
-<section class="taste-intro" aria-labelledby="taste-intro-context-title">
-  <h2 id="taste-intro-context-title">How your picks take shape</h2>
-  <p>TuneConsole combines several signals: track similarity, relationships between artists, and information about genre, era, and sound. Your playlists, listening history, and feedback help it work out which music fits your taste. Recent activity can shift that balance toward what you’re enjoying now.</p>
-  <p>These settings let you change that balance: give less-played genres more room, make recommendations follow recent listening more closely, or favor specific genres. If a week of jazz is crowding out the rest of your collection, for example, reducing recent-play influence gives your broader taste more say.</p>
-  <p>Your changes are saved immediately. You’ll see them the next time recommendations refresh. In <a href="#experiment" @click.prevent="select('experiment')">Experiment</a>, save a starting point and compare sample picks before and after an adjustment. Home and Discover each use the model differently; each control explains where it applies.</p>
-</section>
-
-<div class="taste-intro-next">
-  <a class="taste-detail-link" href="#recommendations/main" @click.prevent="selectRecommendation('main')">Adjust your balance {{ arrow_icon('right') }}</a>
-  <a class="taste-detail-link" href="#experiment" @click.prevent="select('experiment')">Save and compare in Experiment {{ arrow_icon('right') }}</a>
-</div>
-</div>
-
-<div {{ tt.panel('main', prefix='taste-recommendation', state='recommendationTab', extra_class='taste-recommendation-panel') }}>
+<div {{ tt.panel('main', prefix='taste-settings', state='settingsTab', extra_class='taste-settings-panel') }}>
 <section class="taste-settings-section" id="taste-main-controls">
 <p class="section-note">These controls shape Home’s <strong>Mix tapes</strong> suggestions; recent plays, likes, and sound also influence other recommendations. For the three <strong>Follow recent</strong> controls, <strong>0% is off and 100% is the strongest influence</strong>. This measures strength, not the percentage of matching songs. <strong>Reset</strong> returns each control to its marked default.</p>
 <div class="card knob-list semantic-controls">
@@ -52,25 +44,39 @@
 </section>
 </div>
 
-<div {{ tt.panel('genres', prefix='taste-recommendation', state='recommendationTab', extra_class='taste-recommendation-panel') }}>
+<div {{ tt.panel('genres', prefix='taste-settings', state='settingsTab', extra_class='taste-settings-panel') }}>
 {% include "_partials/taste_genre_controls.html" %}
 </div>
 
-<div {{ tt.panel('features', prefix='taste-recommendation', state='recommendationTab', extra_class='taste-recommendation-panel') }}>
+<div {{ tt.panel('features', prefix='taste-settings', state='settingsTab', extra_class='taste-settings-panel') }}>
 {% with settings_sections=discovery_sections, settings_prefix='taste-feature', settings_label='Features' %}
 {% include "_partials/taste_settings.html" %}
 {% endwith %}
 </div>
-</div>
-{% elif panel == 'learning' %}
-{% include "_partials/taste_learning.html" %}
+
+<div {{ tt.panel('learning', prefix='taste-settings', state='settingsTab', extra_class='taste-settings-panel') }}>
 <section class="taste-learning-settings taste-controls" aria-labelledby="taste-learning-controls-title">
-  <h2 class="section" id="taste-learning-controls-title">Controls</h2>
+  <h2 class="section" id="taste-learning-controls-title">Learning controls</h2>
   <p id="taste-learning-save-status" class="section-note" role="status"></p>
-  {% with settings_sections=learning_sections, settings_prefix='taste-learning-controls', settings_label='Recent activity and learning settings' %}
+  {% with settings_sections=learning_sections, settings_prefix='taste-learning-controls', settings_label='Learning settings' %}
   {% include "_partials/taste_settings.html" %}
   {% endwith %}
 </section>
+</div>
+
+<div {{ tt.panel('mix', prefix='taste-settings', state='settingsTab', extra_class='taste-settings-panel') }}>
+{% include "_partials/taste_mix_settings.html" %}
+</div>
+
+</div>
+{% elif panel == 'experiment' %}
+{% include "_partials/taste_experiment.html" %}
+{% elif panel == 'learning' %}
+{% include "_partials/taste_learning.html" %}
+{% elif panel == 'patterns' %}
+<div class="taste-patterns-page taste-learning">
+  {% include "_partials/taste_listening_patterns.html" %}
+</div>
 {% elif panel == 'health' %}
 {% include "_partials/taste_health.html" %}
 {% elif panel == 'feedback' %}
@@ -135,11 +141,8 @@
     {% for b in bans %}
       <tr class="srow" data-title="{{ b.title|lower }}" data-artist="{{ b.artist|lower }}" data-album="{{ b.album|lower }}">
         <td>
-          <span class="pl-cover">
-            {% if b.thumbnail %}<img class="pl-thumb" src="{{ b.thumbnail }}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
-            {% if b.video_id %}<a class="pl-play" href="https://music.youtube.com/watch?v={{ b.video_id|urlencode }}"
-               target="_blank" rel="noopener" aria-label="Play {{ b.title }} on YouTube Music">▶</a>{% endif %}
-          </span>
+          {% from '_partials/thumbnails.html' import track_thumbnail %}
+          {{ track_thumbnail(b.thumbnail, b.title, recording_id=b.recording_id, video_id=b.video_id) }}
         </td>
         <td>{% if b.video_id %}<a class="ptitle" href="{{ track_url(b) }}">{{ b.title }}</a>{% else %}{{ b.title }}{% endif %}</td>
         <td>{% from '_partials/artist_links.html' import artist_credit with context %}{{ artist_credit(b) }}</td>

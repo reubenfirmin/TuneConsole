@@ -7,28 +7,7 @@
 // control panel rather than a one-shot create dialog. Text fields wait for Apply, so the re-render a
 // submit triggers can't pull the field out from under you mid-word.
 function roadTripBalance(rows) {
-  function apportion(weights, total) {
-    const sum = weights.reduce((a, b) => a + b, 0);
-    const raw = weights.map(v => total * (sum ? v / sum : 1 / weights.length));
-    const values = raw.map(Math.floor);
-    const order = raw.map((v, i) => i).sort((a, b) => (raw[b] - values[b]) - (raw[a] - values[a]));
-    const left = total - values.reduce((a, b) => a + b, 0);
-    order.slice(0, left).forEach(i => values[i]++);
-    return values;
-  }
-  let shares = rows.map(row => row.balance_pct);
-  // Templates and JS can update before an already-running Python server is restarted. Normalize
-  // its older response too; the versioned slider endpoint prevents submitting to its old math.
-  if (shares.some(value => value == null)) {
-    const pinned = rows.map((row, i) => i).filter(i => rows[i].target != null);
-    const floating = rows.map((row, i) => i).filter(i => rows[i].target == null);
-    const requested = pinned.reduce((sum, i) => sum + rows[i].target, 0);
-    const claimed = pinned.length ? (rows.length === 1 ? Math.round(requested * 100)
-      : floating.length ? Math.min(100, Math.round(requested * 100)) : 100) : 0;
-    shares = rows.map(() => 0);
-    apportion(pinned.map(i => rows[i].target), claimed).forEach((v, i) => { shares[pinned[i]] = v; });
-    apportion(floating.map(i => rows[i].share || 0), 100 - claimed).forEach((v, i) => { shares[floating[i]] = v; });
-  }
+  const shares = rows.map(row => row.balance_pct);
   return {
     shares,
     error: '',
@@ -226,20 +205,18 @@ function roadTripForm(initial, context) {
       return this.artists.filter(name => key(this.artistGenres[name]) === key(genre))
         .map(name => this.artistLabel(name));
     },
+    genreName(genre) { return this.genreOpts.find(o => o.name === genre)?.label || genre; },
     genreLabel(genre) {
       const artists = this.genreArtists(genre);
-      return genre + (artists.length ? ' like ' + artists.join(', ') : '');
+      return this.genreName(genre) + (artists.length ? ' like ' + artists.join(', ') : '');
     },
     loadGenres() {
-      if (window.__genreOpts) { this.genreOpts = window.__genreOpts; return; }
-      fetch('/home/genres').then(r => r.json())
-        .then(d => { window.__genreOpts = d.options || []; this.genreOpts = window.__genreOpts; })
-        .catch(() => {});
+      window.tcGenres('/home/genres').then(d => { this.genreOpts = d.options || []; }).catch(() => {});
     },
     genreSuggest(query) {
       const q = query.trim().toLowerCase();
       if (!q) return [];
-      const matches = this.genreOpts.filter(o => o.name.toLowerCase().includes(q));
+      const matches = this.genreOpts.filter(o => (o.name + ' ' + (o.label || '')).toLowerCase().includes(q));
       // Keep an exact genre reachable even when many subgenres contain its name.
       const exact = matches.find(o => o.name.toLowerCase() === q);
       return (exact ? [exact, ...matches.filter(o => o !== exact)] : matches).slice(0, 8);

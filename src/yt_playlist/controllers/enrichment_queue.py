@@ -1,8 +1,9 @@
 """Rank enrichment work and recheck each bounded batch before admission."""
 import time
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 
-from yt_playlist.enrich import queue_policy
-from yt_playlist.repos.enrichment_sql import pending_coverage
+_ADMISSION_BATCH = 64
+_VISIBLE_TRACKS = 96
 
 
 class EnrichmentQueue:
@@ -23,9 +24,9 @@ class EnrichmentQueue:
 
     def priority_enrich_batch(self, keys, limit, stale_before, *, providers=None, now=None):
         now = time.time() if now is None else now
-        selected = list(dict.fromkeys(keys))[:queue_policy.VISIBLE_TRACKS]
+        selected = list(dict.fromkeys(keys))[:_VISIBLE_TRACKS]
         rows = self.repository.priority_candidates(selected, limit, stale_before,
-            providers=providers, now=now, eligibility=queue_policy.priority_eligibility(pending_coverage()))
+            providers=providers, now=now)
         result = []
         for row in rows:
             track = self._track(row)
@@ -40,22 +41,20 @@ class EnrichmentQueue:
         if limit == 0 or providers == []:
             return []
         now = time.time() if now is None else now
-        eligibility = queue_policy.primary_eligibility(pending_coverage())
         # A fully deferred or finished queue needs no listening/container calculation.
-        if not self.repository.has_candidates(providers=providers, now=now, eligibility=eligibility):
+        if not self.repository.has_candidates(providers=providers, now=now):
             return []
 
         def priority_order():
             caught_up = self.repository.caught_up_at() or 0
-            return self.repository.priority_order(caught_up=caught_up, ordering=queue_policy.PRIORITY_ORDER)
+            return self.repository.priority_order(caught_up=caught_up)
 
         priorities = self.memoized_read('enrichment-priority-order', priority_order)
         return self.repository.select_candidates(limit, offset, priorities=priorities,
-            providers=providers, now=now, eligibility=eligibility)
+            providers=providers, now=now)
 
     def _select_resweep_batch(self, limit, stale_before, *, providers, now):
-        return self.repository.resweep_candidates(limit, stale_before, providers=providers,
-            now=now, eligibility=queue_policy.resweep_eligibility(pending_coverage()))
+        return self.repository.resweep_candidates(limit, stale_before, providers=providers, now=now)
 
     def _batch(self, limit, offset, *, providers, now, stale_before=None):
         def select(reader):
@@ -69,14 +68,12 @@ class EnrichmentQueue:
             reader = snapshot.store.enrichment_queue
             configuration = reader.repository.provider_configuration(providers)
             candidates = select(reader)
-        eligibility = (queue_policy.primary_eligibility(pending_coverage()) if stale_before is None
-                       else queue_policy.resweep_eligibility(pending_coverage()))
         result = []
         # Usual batches contain 40 tracks. Diagnostic reads still release the lock regularly.
-        for start in range(0, len(candidates), queue_policy.ADMISSION_BATCH):
-            result.extend(self.repository.admit_candidates(
-                candidates[start:start + queue_policy.ADMISSION_BATCH], configuration,
-                providers=providers, now=now, stale_before=stale_before, eligibility=eligibility))
+        for start in range(0, len(candidates), _ADMISSION_BATCH):
+            result.extend(finalize(self.repository.admit_candidates,
+                candidates[start:start + _ADMISSION_BATCH], configuration,
+                providers=providers, now=now, stale_before=stale_before))
         return [self._track(row) for row in result]
 
     def next_enrich_batch(self, limit, offset=0, *, providers=None, now=None):
@@ -86,14 +83,26 @@ class EnrichmentQueue:
         return self._batch(limit, 0, stale_before=stale_before,
                            providers=providers, now=time.time() if now is None else now)
 
+    @finalizer
     def mark_recordings_enriched(self, recording_ids, now):
         return self.repository.mark_recordings_enriched(recording_ids, now)
 
+    @finalizer
+    def start_run(self):
+        return self.repository.start_run()
+
+    @finalizer
+    def finish_run(self):
+        if self.state.enrichment_retry_status()['count'] == 0:
+            self.repository.finish_run()
+
+    @finalizer
     def save_caught_up_at(self, now, *, initialize=False):
         self.repository.save_caught_up_at(now, initialize=initialize)
 
     def caught_up_at(self):
         return self.repository.caught_up_at()
 
+    @finalizer
     def requeue_enrichment(self, track_ids):
         return self.repository.requeue_enrichment(track_ids)

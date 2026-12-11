@@ -4,27 +4,63 @@ Covers generated-playlist creation and learning provenance. Generated sources
 do not supply track-level taste evidence until explicit adoption; membership
 must never suppress a track that remains eligible for recommendations.
 """
+import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from fastapi.testclient import TestClient
 
 from yt_playlist.util.matching import identity_key
-from yt_playlist.web.app import create_app
-from yt_playlist.library import playlist_generated
+from yt_playlist.library import generated_acquisition as playlist_generated
+from yt_playlist.rec import rec_params
 from tests.conftest import FakeClient
 from tests.playlist_fixture_support import remote_catalog
+from tests.test_playlist_mirroring import settle_mirror
 from tests.home_fixture_support import home_routes_only, returning_listener, without_metadata_providers
 from tests.onboarding_support import publish_live_mix_inputs
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, mock_snapshot_coordinator, native_sql_calls)
+from tests.web_support import make_client
 
 
 def _client(store, provider):
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
+    return make_client(store, provider, background_work=False)
+
+
+@pytest.fixture(autouse=True)
+def _close_generated_clients(monkeypatch, store):
+    from yt_playlist.web.app_shutdown import drain_application
+    original = _client
+    clients = []
+
+    def create(*args):
+        client = original(*args)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(__name__ + '._client', create)
+    yield
+    for client in reversed(clients):
+        ctx = client.app.state.ctx
+        if ctx.work.closing_reason != 'shutdown':
+            asyncio.run(drain_application(ctx, threading.Event(), threading.RLock(),
+                SimpleNamespace(stop=lambda: None), [], timeout=10))
+            client.app.state.local_music.stop_identification_retry()
+        client.close()
+
+
+def _mirror_on_worker(client, store, playlist, clients):
+    def run():
+        for _ in range(10):
+            result = store.playlists.reconcile_mirror(playlist, clients)
+            if result == 'confirmed':
+                return result
+        return result
+    assert client.app.state.ctx.work.start_worker(run).result(10) == 'confirmed'
 
 
 def _seed_generated(store, iid, n=3):
@@ -86,17 +122,245 @@ def test_generate_endpoint_creates_and_groups(store):
     r = c.post("/home/generate", data={"name": "More in your wheelhouse - June 21 2026", "tracks": tracks})
 
     assert r.status_code == 200
-    assert fc.created and fc.created[0][1] == "More in your wheelhouse - June 21 2026"
-    assert fc.added and fc.added[0][1] == ["v1", "v2"]
-    new_ytm = fc.created[0][0]
-    assert store.playlists.get_playlist_groups().get(new_ytm) == "Generated"   # auto-grouped
-    # optimistically materialized so it shows in the Playlists tab right away (no sync needed)
-    saved = next(p for p in store.playlists.get_playlists() if p.provider_playlist_id == new_ytm)
-    assert f'data-generated-playlist="{new_ytm}"' in r.text
+    saved, = store.playlists.get_playlists()
+    assert not fc.created  # Saving never waits for native publication.
+    _mirror_on_worker(c, store, saved.id, {iid: fc})
+    assert len(fc.created) == 1
+    remote = fc.created[0][0]
+    assert fc.added == [(remote, ['v1', 'v2'])]
+    saved, = store.playlists.get_playlists()
+    assert saved.provider_playlist_id == remote
+    assert store.playlists.get_playlist_groups().get(saved.playlist_scope_id) == "Generated"
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == ['v1', 'v2']
+    assert f'data-generated-playlist="{saved.id}"' in r.text
     assert f'window.location.assign("/playlist/{saved.id}")' in r.text
     assert saved.title == "More in your wheelhouse - June 21 2026" and saved.track_count == 2
     assert saved.created_at == 1.0
     assert saved.thumbnail == "https://example.com/second-song.jpg"
+
+
+def test_mix_card_native_launch_names_first_saved_song(store):
+    """A complete playlist must also tell YouTube which song to start with."""
+    iid = store.accounts.upsert_account('main', None, True)
+    provider = FakeClient()
+    tracks = [{'video_id': 'v1', 'title': 'S1', 'artist': 'A'},
+              {'video_id': 'v2', 'title': 'S2', 'artist': 'A'}]
+    provider._catalog.update(remote_catalog(tracks))
+    client = _client(store, lambda: {iid: provider})
+
+    response = client.post('/home/generate', data={
+        'name': 'Mix', 'tracks': json.dumps(tracks), 'mix_card': '1', 'launch_id': 'first-song-launch',
+    }, headers={'HX-Request': 'true'})
+
+    assert response.status_code == 200
+    saved, = store.playlists.get_playlists()
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == ['v1', 'v2']
+    assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
+    assert response.json()['entries'][0]['playlistId'] == saved.id
+    assert not provider.created
+    recovered = client.post('/home/generate/reconcile', data={'launch_id': 'first-song-launch'})
+    assert recovered.json() == response.json()
+
+
+def test_mix_card_saves_complete_order_before_rejected_native_create(store, monkeypatch):
+    """Keep the chosen queue saved until the account can create its native mirror."""
+
+    class RejectedCreate(FakeClient):
+        def create_playlist(self, title, description, *, video_ids=None):
+            error = OSError('account unavailable')
+            error.response = SimpleNamespace(status_code=401)
+            raise error
+
+    account = store.accounts.upsert_account('main', None, True)
+    provider = RejectedCreate()
+    tracks = [{'video_id': 'v1', 'title': 'S1', 'artist': 'A'},
+              {'video_id': 'v2', 'title': 'S2', 'artist': 'A'}]
+    provider._catalog.update(remote_catalog(tracks))
+    client = _client(store, lambda: {account: provider})
+
+    response = client.post('/home/generate', data={
+        'name': 'Unavailable account mix', 'tracks': json.dumps(tracks),
+        'mix_card': '1', 'launch_id': 'account-unavailable',
+    }, headers={'HX-Request': 'true'})
+
+    saved, = store.playlists.get_playlists()
+    assert response.status_code == 200
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == ['v1', 'v2']
+    assert response.headers['X-Mix-Playback'] == '1'
+    assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
+    with pytest.raises(OSError, match='account unavailable'):
+        client.app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+            args=(saved.id, {account: provider})).result(5)
+    monkeypatch.setattr(provider, 'create_playlist',
+                        lambda title, description: FakeClient.create_playlist(provider, title, description))
+    _mirror_on_worker(client, store, saved.id, {account: provider})
+    assert client.post('/home/generate/reconcile', data={'launch_id': 'account-unavailable'}).json() == response.json()
+    assert len(provider.created) == 1 and provider.added == [('PL_NEW_0', ['v1', 'v2'])]
+
+
+def test_mix_launch_returns_order_before_full_youtube_readback_without_second_write(store, monkeypatch):
+    """Delayed indexing does not gate playback or duplicate the complete queue."""
+    class DelayedReadback(FakeClient):
+        stale_reads = 3
+
+        def get_playlist(self, playlistId, limit=100):
+            detail = super().get_playlist(playlistId, limit)
+            if self.added and self.stale_reads:
+                self.stale_reads -= 1
+                return {**detail, 'tracks': [], 'trackCount': 0}
+            return detail
+
+    account = store.accounts.upsert_account('main', None, True)
+    provider = DelayedReadback()
+    tracks = [{'video_id': 'v1', 'title': 'S1', 'artist': 'A'},
+              {'video_id': 'v2', 'title': 'S2', 'artist': 'A'}]
+    provider._catalog.update(remote_catalog(tracks))
+    client = _client(store, lambda: {account: provider})
+    outcomes = []
+    reconcile = store.playlists.reconcile_mirror
+
+    def tracked_reconcile(*args, **kwargs):
+        outcome = reconcile(*args, **kwargs)
+        outcomes.append((outcome, kwargs.get('observe_only', False)))
+        return outcome
+
+    monkeypatch.setattr(store.playlists, 'reconcile_mirror', tracked_reconcile)
+
+    response = client.post('/home/generate', data={
+        'name': 'Delayed mix', 'tracks': json.dumps(tracks), 'mix_card': '1',
+        'launch_id': 'delayed-readback',
+    }, headers={'HX-Request': 'true'})
+
+    assert response.status_code == 200
+    saved, = store.playlists.get_playlists()
+    assert not outcomes and not provider.created
+    assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
+    _mirror_on_worker(client, store, saved.id, {account: provider})
+    saved = store.playlists.get_playlist(saved.id)
+    assert provider.created and len(provider.created) == 1
+    assert provider.added == [(saved.provider_playlist_id, ['v1', 'v2'])]
+    assert outcomes[-1] == ('confirmed', False)
+    assert outcomes[:-1] and all(outcome == ('pending_update', False) for outcome in outcomes[:-1])
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == ['v1', 'v2']
+    assert client.post('/home/generate/reconcile', data={
+        'launch_id': 'delayed-readback'}).json() == response.json()
+
+
+def test_mix_launch_keeps_new_mirror_after_transient_not_found_read(store):
+    class DelayedIndex(FakeClient):
+        unreadable = True
+
+        def get_playlist(self, playlistId, limit=100):
+            if self.created and self.unreadable:
+                self.unreadable = False
+                error = OSError('new playlist is not indexed yet')
+                error.response = SimpleNamespace(status_code=404)
+                raise error
+            return super().get_playlist(playlistId, limit)
+
+    account = store.accounts.upsert_account('main', None, True)
+    provider = DelayedIndex()
+    tracks = [{'video_id': 'v1', 'title': 'S1', 'artist': 'A'},
+              {'video_id': 'v2', 'title': 'S2', 'artist': 'A'}]
+    provider._catalog.update(remote_catalog(tracks))
+    client = _client(store, lambda: {account: provider})
+
+    response = client.post('/home/generate', data={
+        'name': 'New mix', 'tracks': json.dumps(tracks), 'mix_card': '1',
+        'launch_id': 'not-indexed-yet',
+    }, headers={'HX-Request': 'true'})
+
+    saved, = store.playlists.get_playlists()
+    assert response.status_code == 200
+    assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
+    _mirror_on_worker(client, store, saved.id, {account: provider})
+    saved = store.playlists.get_playlist(saved.id)
+    assert len(provider.created) == 1
+    assert saved.provider_playlist_id == provider.created[0][0]
+    assert provider.added == [(saved.provider_playlist_id, ['v1', 'v2'])]
+
+
+def test_mix_receipt_is_independent_of_delayed_native_indexing(store):
+
+    class DelayedIndex(FakeClient):
+        readable = False
+
+        def get_playlist(self, playlistId, limit=100):
+            if self.created and not self.readable:
+                error = OSError('new playlist is not indexed yet')
+                error.response = SimpleNamespace(status_code=404)
+                raise error
+            return super().get_playlist(playlistId, limit)
+
+    account = store.accounts.upsert_account('main', None, True)
+    provider = DelayedIndex()
+    tracks = [{'video_id': 'v1', 'title': 'S1', 'artist': 'A'},
+              {'video_id': 'v2', 'title': 'S2', 'artist': 'A'}]
+    provider._catalog.update(remote_catalog(tracks))
+    client = _client(store, lambda: {account: provider})
+
+    response = client.post('/home/generate', data={
+        'name': 'Delayed index mix', 'tracks': json.dumps(tracks), 'mix_card': '1',
+        'launch_id': 'delayed-index',
+    }, headers={'HX-Request': 'true'})
+
+    saved, = store.playlists.get_playlists()
+    assert response.status_code == 200
+    assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
+    assert client.app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+        args=(saved.id, {account: provider})).result(5) == 'pending_create'
+    assert store.playlists.get_playlist(saved.id).provider_playlist_id == provider.created[0][0]
+    assert provider.added == []
+    pending = client.post('/home/generate/reconcile', data={'launch_id': 'delayed-index'}).json()
+    assert pending == response.json() and provider.added == []
+
+    provider.readable = True
+    _mirror_on_worker(client, store, saved.id, {account: provider})
+    saved = store.playlists.get_playlist(saved.id)
+    assert client.post('/home/generate/reconcile', data={'launch_id': 'delayed-index'}).json() == response.json()
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == ['v1', 'v2']
+    assert provider.added == [(saved.provider_playlist_id, ['v1', 'v2'])]
+    assert len(provider.created) == 1
+    client.post('/home/generate/reconcile', data={'launch_id': 'delayed-index'})
+    assert len(provider.created) == 1 and provider.added == [(saved.provider_playlist_id, ['v1', 'v2'])]
+
+
+def test_mix_launch_keeps_saved_order_while_native_mirror_is_unconfirmed(store):
+
+    class UnconfirmedReadback(FakeClient):
+        visible = False
+
+        def get_playlist(self, playlistId, limit=100):
+            detail = super().get_playlist(playlistId, limit)
+            return {**detail, 'tracks': [], 'trackCount': 0} if self.added and not self.visible else detail
+
+    account = store.accounts.upsert_account('main', None, True)
+    provider = UnconfirmedReadback()
+    tracks = [{'video_id': 'v1', 'title': 'S1', 'artist': 'A'},
+              {'video_id': 'v2', 'title': 'S2', 'artist': 'A'}]
+    provider._catalog.update(remote_catalog(tracks))
+    client = _client(store, lambda: {account: provider})
+
+    response = client.post('/home/generate', data={
+        'name': 'Unconfirmed mix', 'tracks': json.dumps(tracks), 'mix_card': '1',
+        'launch_id': 'unconfirmed-readback',
+    }, headers={'HX-Request': 'true'})
+
+    assert response.status_code == 200
+    saved, = store.playlists.get_playlists()
+    assert response.headers['X-Mix-Playback'] == '1'
+    assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
+    assert client.app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+        args=(saved.id, {account: provider})).result(5) == 'pending_update'
+    saved = store.playlists.get_playlist(saved.id)
+    assert provider.added == [(saved.provider_playlist_id, ['v1', 'v2'])]
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == ['v1', 'v2']
+    receipt = client.post('/home/generate/reconcile', data={'launch_id': 'unconfirmed-readback'}).json()
+    assert receipt == response.json()
+    provider.visible = True
+    _mirror_on_worker(client, store, saved.id, {account: provider})
+    assert client.post('/home/generate/reconcile', data={'launch_id': 'unconfirmed-readback'}).json() == response.json()
+    assert provider.added == [(saved.provider_playlist_id, ['v1', 'v2'])]
 
 
 def test_generate_result_play_and_redirect(store):
@@ -115,17 +379,60 @@ def test_generate_result_play_and_redirect(store):
     assert 'Generated</strong> group' not in r.text
     assert 'window.location.assign("/playlist/' in r.text      # this tab goes to the playlist page
     assert "genComplete(" in r.text                          # close the request's loading window
+    assert r.text.count('window.tcPlayPlaylist(') == 1       # this response owns the single launch
 
 
-def test_generate_resolves_current_uploads_in_selection_order(store):
+@pytest.mark.parametrize('response_kind', ['fragment', 'redirect', 'artist', 'mix_card'])
+@pytest.mark.parametrize('account_state', ['missing', 'disconnected', 'connected'])
+def test_generated_launch_has_one_owner(store, monkeypatch, response_kind, account_state):
+    """Every saved mix uses the common player without server navigation."""
+    iid = store.accounts.upsert_account('main', None, True) if account_state != 'missing' else None
+    connected_account = account_state == 'connected'
+    store.tracks.upsert_track('v1', 'Song', 'Artist', '', 180)
+    provider = FakeClient(catalog=remote_catalog([
+        {'video_id': 'v1', 'title': 'Song', 'artist': 'Artist'}]))
+    c = _client(store, lambda: {iid: provider} if connected_account else {})
+    ctx = c.app.state.ctx
+    ctx.bridge._send = lambda frame: None
+    commands, launches = ctx.generated_playlists(), []
+    commands.navigate = lambda client, remote, intent, first_video_id=None: launches.append(
+        (remote, intent, first_video_id))
+    monkeypatch.setattr(ctx, 'generated_playlists', lambda: commands)
+    data = {'name': 'One launch', 'tracks': json.dumps([
+        {'video_id': 'v1', 'title': 'Song', 'artist': 'Artist'}])}
+    if response_kind in ('artist', 'mix_card'):
+        data['artist_start' if response_kind == 'artist' else 'mix_card'] = '1'
+    response = c.post('/home/generate', data=data,
+                      headers={'HX-Request': 'true'} if response_kind != 'fragment' else {})
+
+    assert response.status_code == 200
+    saved, = store.playlists.get_playlists()
+    assert not launches
+    if response_kind == 'mix_card':
+        receipt = response.json()
+        assert receipt['playlist_url'] == f'/playlist/{saved.id}'
+        assert response.headers['X-Mix-Playback'] == '1'
+        assert [entry['videoId'] for entry in receipt['entries']] == ['v1']
+    else:
+        assert 'HX-Redirect' not in response.headers
+        launch = f'window.tcPlayPlaylist({saved.id})'
+        assert response.text.count(launch) == 1
+        if response_kind == 'artist':
+            assert 'window.tcPlay(' not in response.text
+    assert saved.account_id == iid
+
+
+def test_generate_resolves_current_videos_in_selection_order(store):
     iid = store.accounts.upsert_account('main', None, True)
     store.tracks.upsert_track('preview', 'Song', 'Artist', 'Album', 180)
     store.tracks.upsert_track('second', 'Other song', 'Artist', 'Album', 190)
     recording, second = [store.tracks.track_detail(video)['recording_id'] for video in ('preview', 'second')]
-    with store.conn:
-        store.conn.execute('INSERT INTO track_sources(recording_id,video_id,title,artist,duration_s) '
-                           'VALUES (?,?,?,?,?)', (recording, 'replacement', 'Song', 'Artist', 180))
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='preview'")
+    repository = store.tracks.repository
+    with repository.catalog_transaction():
+        repository.create_entry(recording, store.tracks.identity_key_for_video('preview'),
+                                'replacement', None, 'Song', 'Artist')
+    store.tracks.observe_track_entry('replacement', 'Song', 'Artist', duration_s=180)
+    store.tracks.observe_track_entry('preview', 'Song', 'Artist', available=False)
     fc = FakeClient(catalog=remote_catalog([
         {'video_id': 'replacement', 'title': 'Song', 'artist': 'Artist'},
         {'video_id': 'second', 'title': 'Other song', 'artist': 'Artist'},
@@ -137,7 +444,11 @@ def test_generate_resolves_current_uploads_in_selection_order(store):
     ])})
 
     assert response.status_code == 200
-    assert fc.added[0][1] == ['second', 'replacement']
+    saved, = store.playlists.get_playlists()
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == ['second', 'replacement']
+    _mirror_on_worker(c, store, saved.id, {iid: fc})
+    saved = store.playlists.get_playlist(saved.id)
+    assert fc.added == [(saved.provider_playlist_id, ['second', 'replacement'])]
 
 
 @pytest.mark.parametrize("recipe", [{"model": "fresh"},
@@ -147,13 +458,14 @@ def test_fresh_creation_starts_enrichment_and_page_rejoins(store, monkeypatch, r
     from tests.conftest import only_provider
 
     iid = store.accounts.upsert_account("main", None, True)
+    store.genres.set_genres(["Rock"])
     only_provider(store, "musicbrainz")
     started, release = threading.Event(), threading.Event()
 
-    def enrich(title, artist, *, observations=None, matcher=None, credits=None):
+    def enrich(title, artist, *, recording_id=None, observations=None, credits=None):
         started.set()
         assert release.wait(timeout=10)
-        return "Rock", "1998", None, [], []
+        return ["Rock"], "1998", None, [], []
 
     monkeypatch.setattr(musicbrainz, "enrich_full", enrich)
     with _client(store, lambda: {iid: FakeClient(catalog=remote_catalog([
@@ -166,7 +478,7 @@ def test_fresh_creation_starts_enrichment_and_page_rejoins(store, monkeypatch, r
             assert response.status_code == 200
             assert started.wait(timeout=2)  # No visit to the playlist page or manual enrich click needed.
             playlist = store.playlists.get_playlists()[0]
-            assert f'data-generated-playlist="{playlist.provider_playlist_id}"' in response.text
+            assert f'data-generated-playlist="{playlist.id}"' in response.text
             assert f'window.location.assign("/playlist/{playlist.id}")' in response.text
             job = c.app.state.ctx.jobs.find_active(playlist.id)
             assert job is not None
@@ -228,7 +540,7 @@ def test_fresh_acceptance_drains_enrichment_on_early_failure(store, monkeypatch,
             assert entered.wait(10)
             assert draining.wait(10), 'The original test did not enter application shutdown'
             assert not acceptance.done()
-            assert 'run' in contexts[0].work.active
+            assert 'playlist_enrichment' in contexts[0].work.active
         finally:
             release.set()
         with pytest.raises(AssertionError, match='Controlled assertion after generation'):
@@ -247,14 +559,12 @@ def test_non_fresh_creation_does_not_start_playlist_enrichment(store):
         "tracks": json.dumps([{"video_id": "v1", "title": "Song", "artist": "Artist"}])})
     assert response.status_code == 200
     playlist = store.playlists.get_playlists()[0]
-    assert f'data-generated-playlist="{playlist.provider_playlist_id}"' in response.text
+    assert f'data-generated-playlist="{playlist.id}"' in response.text
     assert f'window.location.assign("/playlist/{playlist.id}")' in response.text
     assert not c.app.state.ctx.jobs.has_active()
 
 
-def test_save_button_opens_generating_screen(store):
-    """The Save & play button opens the cool generating screen during the click (a user gesture), so
-    the browser does not block it."""
+def test_save_button_uses_the_common_player_without_a_provider_window(store):
     iid = store.accounts.upsert_account("main", None, True)
     t = store.tracks.upsert_track("v1", "Song", "Artist", "Alb", None, 1)
     pl = store.playlists.upsert_playlist(iid, "PL", "P", 1, "h", 1.0)
@@ -268,8 +578,12 @@ def test_save_button_opens_generating_screen(store):
 
     assert r.status_code == 200 and app_js.status_code == 200
     assert "function genOpenYT(" in app_js.text
-    assert "window.open('', '_blank')" in app_js.text       # opens during the user gesture
-    assert 'renderMixLaunch(tab.document, record.context)' in app_js.text
+    # The owner restored the animated transition window. It contains only the
+    # loader; provider playback still belongs to the shared player.
+    assert "window.open('', '_blank')" in app_js.text
+    assert "document.getElementById('mix-launch-loader')" in app_js.text
+    assert "tab.location.replace(record.popupUrl)" in app_js.text
+    assert 'window.playbackController.play(entries)' in app_js.text
 
 
 def test_generated_membership_is_retained_without_suppressing_candidates(store):
@@ -359,13 +673,32 @@ def test_create_generated_playlist_stores_recipe_and_versions(store):
     r1 = playlist_generated.create_generated_playlist(store, "Fresh songs - June 21 2026", list(tracks),
                                             fc, now=1.0, account_id=iid, recipe=recipe)
     assert r1["title"] == "Fresh songs - June 21 2026 #1"          # versioned at save
-    assert store.playlist_recipes.get_recipe(r1["new_ytm"])["facets"]["genres"] == ["house"]   # recipe stored
+    assert r1['new_ytm'] is not None
+    scope = store.playlists.get_playlist(r1['pid']).playlist_scope_id
+    assert store.playlist_recipes.get_recipe(scope)["facets"]["genres"] == ["house"]
     r2 = playlist_generated.create_generated_playlist(store, "Fresh songs - June 21 2026", list(tracks),
                                             fc, now=2.0, account_id=iid, recipe=recipe)
     assert r2["title"] == "Fresh songs - June 21 2026 #2"          # next version that day
 
 
+def test_generated_selection_without_account_remains_complete_and_mirrors_on_return(store):
+    from yt_playlist.composition.generated_composition import commands
+    from tests.conftest import _track
+
+    selected = [{'video_id': 'offline', 'title': 'Offline', 'artist': 'Artist', 'duration': 200}]
+    result = commands(store, 1).create('Saved offline', selected)
+    playlist = result['pid']
+    assert result['new_ytm'] is None
+    assert [row['video_id'] for row in store.playlists.repository.mirror_state(playlist)['entries']] == ['offline']
+
+    account = store.accounts.upsert_account('main', None, True)
+    client = FakeClient(catalog={'offline': _track('offline', 'Offline', 'Artist', set_video_id='owned-offline')})
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
+    assert [row['videoId'] for row in client._tracks['PL_NEW_0']] == ['offline']
+
+
 def test_create_and_record_logs_the_save_action_only_when_something_was_added(store, monkeypatch):
+    from yt_playlist.composition import generated_composition
     from yt_playlist.rec import measurement
 
     iid = store.accounts.upsert_account("main", None, True)
@@ -374,8 +707,8 @@ def test_create_and_record_logs_the_save_action_only_when_something_was_added(st
     fc._catalog.update(remote_catalog(tracks))
     calls = []
     monkeypatch.setattr(measurement, "record_action", lambda *a, **k: calls.append((a, k)))
-    result = playlist_generated.create_and_record(store, "Shared command", tracks, fc, 1.0, iid,
-        recipe={"model": "road_trip"})
+    result = generated_composition.commands(store, 1.0).create("Shared command", tracks, client=fc,
+        account_id=iid, recipe={"model": "road_trip"})
     assert result["added"] == 1
     assert len(calls) == 1
     args, kwargs = calls[0]
@@ -387,7 +720,7 @@ def test_create_and_record_logs_the_save_action_only_when_something_was_added(st
 
 def _seed_generated_at(store, iid, created, n=3, ytm="PLG"):
     """A Generated-group playlist of n unplayed tracks whose first_seen (creation) is `created`."""
-    pid = store.playlists.upsert_playlist(iid, ytm, "Gen mix", n, "h", created)
+    pid = store.playlists.upsert_playlist(iid, ytm, "Gen mix", n, "h", created, created_at=created)
     tids = [store.tracks.upsert_track(f"{ytm}{i}", f"{ytm}T{i}", "GenArt", None, None, 1) for i in range(n)]
     store.playlists.set_playlist_tracks(pid, tids)
     store.playlists.set_playlist_group(ytm, "Generated")
@@ -413,79 +746,115 @@ def test_gc_deletes_stale_unplayed_generated(store, monkeypatch, tmp_path):
     assert act.kind == "gc_generated" and is_undoable(act.kind)
 
 
-def test_gc_keeps_young_generated(store, monkeypatch, tmp_path):
+@pytest.mark.parametrize('age', [35, 2 * 86400, 7 * 86400 - 1])
+@pytest.mark.parametrize('known_creation', [False, True])
+def test_gc_keeps_new_unplayed_generated(store, monkeypatch, tmp_path, age, known_creation):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    from yt_playlist.library import executor, playlist_undo
     iid = store.accounts.upsert_account("main", None, True)
-    day = 86400.0; now = 100 * day
-    pid, _ytm, _ = _seed_generated_at(store, iid, created=now - 2 * day)   # still inside the grace window
+    now = 100 * 86400.0
+    pid, ytm, _ = _seed_generated_at(store, iid, created=now - age)
+    if not known_creation:
+        with store.conn:
+            store.conn.execute('UPDATE playlists SET created_at=NULL WHERE id=?', (pid,))
     fc = FakeClient()
 
     assert playlist_generated.gc_generated_playlists(store, {iid: fc}, now) == []
     assert store.playlists.get_playlist(pid) is not None and fc.deleted == []
+    assert store.actions.get_actions() == []
 
 
-def test_gc_keeps_generated_played_since_creation(store, monkeypatch, tmp_path):
+@pytest.mark.parametrize('grace_days', [3, 7])
+@pytest.mark.parametrize('offset', [-1, 0, 1])
+def test_gc_waits_for_configured_creation_grace(store, grace_days, offset):
+    iid = store.accounts.upsert_account('main', None, True)
+    now = 100 * 86400.0
+    rec_params.set_param(store, 'generated_gc_days', grace_days)
+    pid, ytm, _ = _seed_generated_at(store, iid, created=now - grace_days * 86400 - offset)
+    client = FakeClient()
+
+    collected = playlist_generated.gc_generated_playlists(store, {iid: client}, now)
+
+    assert [row['ytm'] for row in collected] == ([ytm] if offset >= 0 else [])
+    assert client.deleted == ([ytm] if offset >= 0 else [])
+    assert (store.playlists.get_playlist(pid) is None) == (offset >= 0)
+
+
+@pytest.mark.parametrize('past_boundary', [0, 1])
+def test_gc_uses_configured_window_for_own_playlist_playback(store, monkeypatch, tmp_path, past_boundary):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    from yt_playlist.library import executor, playlist_undo
-    iid = store.accounts.upsert_account("main", None, True)
-    day = 86400.0; now = 100 * day
-    pid, _ytm, keys = _seed_generated_at(store, iid, created=now - 10 * day)
-    store.history.record_history_plays(iid, now - day, list(keys), source_timezone="UTC")
-
-    assert playlist_generated.gc_generated_playlists(store, {iid: FakeClient()}, now) == []
-    assert store.playlists.get_playlist(pid) is not None
-
-
-def test_gc_keeps_generated_when_at_least_half_played(store, monkeypatch, tmp_path):
-    monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    from yt_playlist.library import executor, playlist_undo
-    iid = store.accounts.upsert_account("main", None, True)
-    day = 86400.0; now = 100 * day
-    pid, _ytm, _ = _seed_generated_at(store, iid, created=now - 10 * day, n=4)
-    half = [identity_key(f"PLGT{i}", "GenArt") for i in (0, 1)]            # 2 of 4 = 50% played since creation
-    store.history.record_history_plays(iid, now - day, half, source_timezone="UTC")
-
-    assert playlist_generated.gc_generated_playlists(store, {iid: FakeClient()}, now) == []
-    assert store.playlists.get_playlist(pid) is not None
+    iid = store.accounts.upsert_account('main', None, True)
+    day, now = 86400.0, 100 * 86400.0
+    rec_params.set_param(store, 'generated_gc_days', 3)
+    pid, ytm, _ = _seed_generated_at(store, iid, created=now - 10 * day, n=4)
+    played_at = now - 3 * day - past_boundary
+    assert store.history.record_play_event(iid, identity_key('PLGT0', 'GenArt'), 'PLG0',
+                                           played_at, playlist_ytm_id=ytm)
+    assert store.charts.get_playlist_playback_stats()[pid] == (played_at, 1)
+    client = FakeClient()
+    collected = playlist_generated.gc_generated_playlists(store, {iid: client}, now)
+    assert [row['ytm'] for row in collected] == ([ytm] if past_boundary else [])
+    assert client.deleted == ([ytm] if past_boundary else [])
 
 
 def test_gc_counts_live_generated_playback_without_feeding_organic_history(store):
     iid = store.accounts.upsert_account('main', None, True)
     day, now = 86400.0, 100 * 86400.0
     pid, ytm, _ = _seed_generated_at(store, iid, created=now - 10 * day, n=4)
-    for i in (0, 1):
-        store.history.record_play_event(iid, identity_key(f'PLGT{i}', 'GenArt'), f'PLG{i}',
-                                        now - day, playlist_ytm_id=ytm)
+    store.history.record_play_event(iid, identity_key('PLGT0', 'GenArt'), 'PLG0',
+                                    now - day, playlist_ytm_id=ytm)
     assert all(at is None for at in store.charts.get_playlist_track_recency()[pid])
     assert playlist_generated.gc_generated_playlists(store, {iid: FakeClient()}, now) == []
     assert store.playlists.get_playlist(pid) is not None
 
 
-def test_gc_deletes_generated_when_under_half_played(store, monkeypatch, tmp_path):
+@pytest.mark.parametrize('context', ['OTHER_PLAYLIST', 'OTHER_RADIO', None])
+def test_gc_deletes_generated_played_only_elsewhere(store, monkeypatch, tmp_path, context):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    from yt_playlist.library import executor, playlist_undo
     iid = store.accounts.upsert_account("main", None, True)
     day = 86400.0; now = 100 * day
-    _pid, ytm, _ = _seed_generated_at(store, iid, created=now - 10 * day, n=4)
-    store.history.record_history_plays(iid, now - day, [identity_key("PLGT0", "GenArt")], source_timezone="UTC")
+    pid, ytm, keys = _seed_generated_at(store, iid, created=now - 10 * day, n=4)
+    store.history.record_history_plays(iid, now - day, list(keys), source_timezone='UTC')
+    if context:
+        elsewhere = store.playlists.upsert_playlist(iid, context, context, 4, 'other', now - day)
+        store.playlists.set_playlist_tracks(elsewhere, store.playlists.get_playlist_track_ids(pid))
+        if context == 'OTHER_RADIO':
+            store.playlists.mark_generated_playlist(context)
+    for i in range(4):
+        assert store.history.record_play_event(iid, identity_key(f'PLGT{i}', 'GenArt'), f'PLG{i}',
+                                               now - 10 + i, playlist_ytm_id=context)
     fc = FakeClient()
 
     collected = playlist_generated.gc_generated_playlists(store, {iid: fc}, now)
-    assert [c["ytm"] for c in collected] == [ytm]                          # a stray play or two doesn't save it
+    assert [c['ytm'] for c in collected] == [ytm]
+    assert fc.deleted == [ytm]
 
 
-def test_gc_ignores_plays_before_creation(store, monkeypatch, tmp_path):
+def test_gc_keeps_new_generated_with_only_precreation_plays(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    from yt_playlist.library import executor, playlist_undo
     iid = store.accounts.upsert_account("main", None, True)
     day = 86400.0; now = 100 * day
-    _pid, ytm, keys = _seed_generated_at(store, iid, created=now - 10 * day)
-    store.history.record_history_plays(iid, now - 20 * day, list(keys), source_timezone="UTC")
+    pid, ytm, _keys = _seed_generated_at(store, iid, created=now - 2 * day)
+    store.history.record_play_event(iid, identity_key('PLGT0', 'GenArt'), 'PLG0',
+                                    now - 3 * day, playlist_ytm_id=ytm)
     fc = FakeClient()
 
     collected = playlist_generated.gc_generated_playlists(store, {iid: fc}, now)
-    assert [c["ytm"] for c in collected] == [ytm]                          # a pre-creation play doesn't save it
+    assert collected == []
+    assert store.playlists.get_playlist(pid) is not None and fc.deleted == []
+
+
+def test_gc_keeps_shared_generated_playlist_played_by_its_other_account(store):
+    owner = store.accounts.upsert_account('Owner', None, True)
+    other = store.accounts.upsert_account('Other', 'other', False)
+    now = 100 * 86400
+    pid, ytm, _ = _seed_generated_at(store, owner, created=now - 10 * 86400)
+    other_pid = store.playlists.upsert_playlist(other, ytm, 'Same playlist', 3, 'h', now - 10 * 86400)
+    store.history.record_play_event(other, identity_key('PLGT0', 'GenArt'), 'PLG0', now, playlist_ytm_id=ytm)
+    assert store.charts.get_playlist_playback_stats() == {other_pid: (now, 1)}
+
+    client = FakeClient()
+    assert playlist_generated.gc_generated_playlists(store, {owner: client, other: client}, now) == []
+    assert store.playlists.get_playlist(pid) is not None and client.deleted == []
 
 
 def test_gc_ignores_non_generated_playlists(store, monkeypatch, tmp_path):

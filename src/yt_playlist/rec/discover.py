@@ -13,7 +13,11 @@ from yt_playlist.core.activity import check_stopping, WorkClosing
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.rec import rec_params
 from yt_playlist.rec.content_projection import ContentProjection as ContentProjection
-from yt_playlist.rec.scoring import discovery_album_facet_weights, discovery_facet_weight
+from yt_playlist.rec.scoring import (
+    discovery_album_facet_weights,
+    discovery_facet_weight,
+    discovery_facet_weight as _scoring_discovery_facet_weight,
+)
 from yt_playlist.rec.artist_bridges import anchor_values, rank_candidates as _rank_candidates
 
 
@@ -23,18 +27,8 @@ def fetch_artist_info(ctx, name, browse_id=None):
 
     Lives here (not in the web layer) so outward discovery can reach it without a rec -> web import; the
     artist page in web/routes/charts imports it from here. Module-level so tests can patch it."""
-    from yt_playlist.library.discovery_composition import catalog
+    from yt_playlist.composition.discovery_composition import catalog
     return catalog(ctx).artist(name, browse_id)
-
-
-def _anchors(store, V, idx, top_n=30):
-    """[(display_name, weight, unit_vector)]: your artists weighted by play × taste-centrality, so
-    the *core* of your taste anchors discovery (not one-off saves)."""
-    seeds = store.rec_query.top_played_keys(limit=12)
-    refs = store.artists.track_keys(library=True)
-    artists = [(store.artists.key(a.get('artist_id') or a['artist']), a['plays'])
-               for a in store.charts.top_artists(top_n)]
-    return anchor_values(V, idx, seeds, refs, artists)
 
 
 def repair_artist_images(ctx, artist_ids, now):
@@ -60,7 +54,7 @@ def repair_artist_images(ctx, artist_ids, now):
 
 def new_artists(ctx, limit=15, max_anchors=30):
     """Taste-pinned new artists: [{artist, score, because[anchors], fits[playlists]}], or []."""
-    from yt_playlist.library.discovery_composition import artists
+    from yt_playlist.composition.discovery_composition import artists
     return artists(ctx).query(limit, max_anchors)
 
 
@@ -69,7 +63,7 @@ def run_discovery(ctx, now, budget=25) -> dict:
     (>5 days since last scan), accumulating their unowned albums into the pool; refresh the taste-
     bridged new-artist pool; prune anything since acquired. Bounded by `budget` so each pass is cheap
     and the pools fill in over many runs rather than re-scanning everything every sync."""
-    from yt_playlist.library.discovery_composition import preparation
+    from yt_playlist.composition.discovery_composition import preparation
     return preparation(ctx.store, ctx=ctx).run(now, budget)
 
 
@@ -78,28 +72,21 @@ def _scan_artist_albums(store, artist, info, owned_albums, saved, genre, now, pe
     catalog, asks discovery_pool which to retain vs add (unshown retained, shown rotated out, slots
     filled by a uniform-random draw across the WHOLE catalog so old albums surface), then applies the
     delete/insert. Caps the artist at `per` albums in the pool."""
-    from yt_playlist.library.discovery_composition import preparation
-    return preparation(store).scan(artist, info, owned_albums, saved, genre, now, per, rng, artist_id=artist_id)
-
-
-def enforce_album_bounds(store, keep_artists, per_artist, rng) -> int:
-    """#52 (no network): bound the existing album pool. Drop albums from artists not in `keep_artists`
-    (the top-N interest set), and trim each kept artist to `per_artist` (retaining unshown first, a
-    random-varied subset among ties so the kept sample spans the catalogue). Returns albums removed."""
-    from yt_playlist.library.discovery_composition import preparation
-    return preparation(store).enforce(keep_artists, per_artist, rng)
+    from yt_playlist.composition.discovery_composition import preparation
+    return preparation(store).scan(artist, info, owned_albums, saved, now, per, rng, artist_id=artist_id)
 
 
 def cleanup_discovery_pool(store, rng=None) -> dict:
     """#52 one-time (and per-pass) cleanup with no network: bound the album pool to the top
     discovery_artist_limit artists x discovery_albums_per_artist albums, then prune tracks orphaned by
     the removed albums. Returns {albums_removed, tracks_removed}."""
-    from yt_playlist.library.discovery_composition import preparation
+    from yt_playlist.composition.discovery_composition import preparation
     return preparation(store).cleanup(rng)
 
 
 def gc_discovery(ctx, now) -> dict:
-    """Daily sweep: expire unsaved suggestions, aging unshown tracks from when they were found.
+    """Daily sweep: expire unsaved suggestions from their initial presentation.
+    Never-presented tracks, albums and artists have no age-based expiry.
     A track in a live generated playlist (generated_track_keys) is held until that playlist is
     cleaned up or promoted. Best-effort; returns the per-pool delete counts {albums, artists, tracks}."""
     store = ctx.store
@@ -114,7 +101,7 @@ def populate_radio_tracks(ctx, now, seeds=6, per_seed_limit=12) -> int:
     genre/year/audio are left null for the cold-enrichment worker to fill. Returns how many were added.
     Disabled unless radio_discovery_enabled is explicitly set to "1".
     Best-effort: no client/network -> 0."""
-    from yt_playlist.library.discovery_composition import catalog
+    from yt_playlist.composition.discovery_composition import catalog
     return catalog(ctx).radio(now, seeds, per_seed_limit)
 
 
@@ -123,7 +110,7 @@ def populate_discovered_tracks(ctx, now, budget=4) -> int:
     out-of-corpus candidates, tagged with the album's genre, then re-encode the pool's content
     vectors. Bounded by `budget` so each pass is cheap and the pool fills over many runs. Owned
     tracks are skipped. Returns how many candidate tracks were added/updated."""
-    from yt_playlist.library.discovery_composition import catalog
+    from yt_playlist.composition.discovery_composition import catalog
     return catalog(ctx).populate(now, budget)
 
 
@@ -208,9 +195,13 @@ def pick_discovered_artists(store, n, now, *, facet_leans=None):
     if not arts:
         return []
     axes = store.genres.feature_axes(a.get('genre') for a in arts)
-    family_weights = {family: discovery_facet_weight(store, family, now,
-        **({'leans': facet_leans} if facet_leans is not None else {}))
-        for family in {axes[a['genre']][0] if a.get('genre') else None for a in arts}}
+    families = {axes[a['genre']][0] if a.get('genre') else None for a in arts}
+    if discovery_facet_weight is _scoring_discovery_facet_weight:
+        family_weights = discovery_album_facet_weights(store, families, now, recent=facet_leans)
+    else:
+        family_weights = {family: discovery_facet_weight(store, family, now,
+            **({'leans': facet_leans} if facet_leans is not None else {}))
+            for family in families}
     return artist_values(arts, axes, family_weights, n)
 
 

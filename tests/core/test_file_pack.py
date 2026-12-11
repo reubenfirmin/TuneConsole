@@ -7,8 +7,8 @@ from unittest.mock import Mock, call
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.core import (fao, file_pack, group_documents, legacy_evidence,
-                              metadata_delivery_files, policy_documents)
+from yt_playlist.core import fao, file_pack
+from yt_playlist.core.migrations import legacy_metadata_delivery_files as metadata_delivery_files
 
 pytestmark = pytest.mark.usefixtures('no_database')
 
@@ -97,22 +97,10 @@ def test_ranges_work_on_compressed_fao_streams_and_keep_their_work_budget(tmp_pa
             pack.read(7, 5, hashlib.sha256(b'first').hexdigest())
 
 
-@pytest.mark.parametrize('owner', ['policy', 'group', 'metadata', 'evidence'])
-def test_document_owners_share_count_limits_and_keep_installed_encodings(tmp_path, owner):
+def test_metadata_documents_share_count_limits_and_keep_installed_encodings(tmp_path):
     values = [{'number': index} for index in range(129)]
-    if owner == 'policy':
-        references = list(policy_documents.publish_many(tmp_path, values))
-        load = lambda ref: policy_documents.read(ref[0], ref[1], size=ref[2], offset=ref[3])
-    elif owner == 'group':
-        references = list(group_documents.publish_many(tmp_path, (('definition', value) for value in values)))
-        load = lambda ref: group_documents.read(*ref, 'definition')
-    elif owner == 'metadata':
-        references = list(metadata_delivery_files.publish_encoded(tmp_path, map(metadata_delivery_files.encode, values)))
-        load = lambda ref: metadata_delivery_files.read(*ref)
-    else:
-        references = list(legacy_evidence._publish(tmp_path, 'workflow',
-            (legacy_evidence._encode('workflow', str(value['number'])) for value in values)))
-        load = lambda ref: {'number': int(legacy_evidence._read('workflow', *ref)[1])}
+    references = list(metadata_delivery_files.publish_encoded(tmp_path, map(metadata_delivery_files.encode, values)))
+    load = lambda ref: metadata_delivery_files.read(*ref)
     assert len({ref[0] for ref in references[:128]}) == 1
     assert references[128][0] != references[0][0]
     assert [load(ref) for ref in references] == values

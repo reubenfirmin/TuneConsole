@@ -5,9 +5,6 @@ never runtime observations, per-track overrides, or propagation seeds. Only
 own provider/audio measurements enter these sufficient statistics.
 """
 import json
-from yt_playlist.core.audio_vibe_contract import PREDICTION_VERSION
-
-VERSION = PREDICTION_VERSION
 MIN_SUPPORT = .04
 CAPS = {'artist_genre': .8, 'artist': .3, 'genre': .2}
 
@@ -62,4 +59,4 @@ def resolve(fallback, own, candidates):
                          if (row := prediction(key, stats, vibe)) is not None), None)
         result[vibe] = ({**estimate, 'score': baseline + estimate['support'] * (estimate['score'] - baseline)}
                         if estimate else {'score': baseline, 'support': 0., 'source': 'heuristic'})
-    return {'version': VERSION, 'fits': result}
+    return {'fits': result}

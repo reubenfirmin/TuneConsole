@@ -1,24 +1,97 @@
 <article class="taste-profile">
-  <header class="taste-profile-lead">
-    <div>
-      <h2>Taste profile</h2>
-      <p class="taste-profile-deck">Your listening history alongside the preferences shaping your recommendations.</p>
+  {% include '_partials/taste_eclecticism.html' %}
+  <section class="taste-liked-map" aria-labelledby="taste-liked-heading">
+    <div class="taste-liked-intro">
+      <h2 id="taste-liked-heading">The shape of your likes</h2>
     </div>
-    <dl class="taste-profile-facts">
-      <div><dt>Genre families</dt><dd>{{ viz.n_families }}</dd></div>
-      <div><dt>Listening styles</dt><dd>{{ viz.modes.modes|length }}</dd></div>
-      <div><dt>Genre variety</dt><dd class="taste-profile-word">{{ viz.breadth_word|capitalize if viz.genres else 'Pending' }}</dd></div>
-    </dl>
-  </header>
-
-  <section class="taste-profile-section" aria-label="Genre portrait">
-    {{ tv.genres() }}
-    {{ tv.facet_key(viz.genres) }}
+    <div class="taste-liked-panels">
+      {% for lens in ('group', 'genre') %}
+      {% set known = liked_landscape.genre_known if lens == 'genre' else liked_landscape.group_mapped %}
+      {% set rows = liked_landscape.families if lens == 'genre' else liked_landscape.groups %}
+      <div class="taste-liked-panel taste-liked-{{ lens }}"{% if lens == 'group' %} x-data="tasteLikedHeatmap()"{% endif %}>
+        <h3>{{ 'Genre families' if lens == 'genre' else 'Music groups' }}</h3>
+        {% if liked_landscape.total %}
+        <div class="taste-liked-coverage" aria-label="{{ known }} of {{ liked_landscape.total }} liked songs {{ 'have a known genre family' if lens == 'genre' else 'are placed in a music group' }}">
+          <span style="width: {{ 100 * known / liked_landscape.total }}%"></span>
+        </div>
+        <p class="taste-liked-coverage-label">{% if lens == 'group' %}{{ '{:,}'.format(known) }} of {{ '{:,}'.format(liked_landscape.total) }} likes · {{ liked_landscape.group_count }} groups{% else %}{{ '{:,}'.format(known) }} of {{ '{:,}'.format(liked_landscape.total) }} liked songs have a known genre family.{% endif %}</p>
+        {% else %}
+        <p class="taste-liked-coverage-label">No liked songs yet.</p>
+        {% endif %}
+        {% if lens == 'group' and liked_landscape.group_mapped and liked_landscape.graph.nodes %}
+        <div class="taste-liked-heatmap-layout">
+          <script type="application/json" data-taste-liked-heatmap>{{ liked_landscape.graph|tojson }}</script>
+          <div class="taste-liked-heatmap-overview">
+            <canvas class="taste-liked-heatmap-canvas" x-ref="heatmap" width="600" height="600" tabindex="0"
+                 @keydown="key($event)" @pointermove="pointer($event)" @pointerdown="beginDrag($event)"
+                 @pointerup="endDrag()" @pointercancel="endDrag()" @lostpointercapture="endDrag()"
+                 role="group" aria-label="Resemblance between liked music groups. Use arrow keys to explore comparisons."></canvas>
+          </div>
+          <div class="taste-liked-heatmap-detail" aria-live="polite">
+            <div class="taste-liked-heatmap-selection">
+              <div class="taste-liked-heatmap-selected">
+                <strong x-text="selectedName"></strong>
+                <span x-text="selectedLikes + (selectedLikes === 1 ? ' liked song' : ' liked songs')"></span>
+              </div>
+              <div class="taste-liked-heatmap-comparison" x-show="comparisonId !== selectedId" x-cloak>
+                <span>Compared with</span>
+                <strong x-text="comparisonName"></strong>
+                <span x-text="comparisonLikes + (comparisonLikes === 1 ? ' liked song' : ' liked songs')"></span>
+              </div>
+            </div>
+            <p class="taste-liked-heatmap-reading" x-text="comparisonText"></p>
+            <h4 class="taste-liked-comparisons-heading">Related groups</h4>
+            <p class="taste-liked-comparisons-empty" x-show="!comparisons.length" x-cloak>No comparisons recorded for this group yet.</p>
+            <ol class="taste-liked-comparisons" aria-label="Related music groups">
+              <template x-for="group in comparisons" :key="group.id">
+                <li>
+                  <button type="button" @click="compareTo(group.id)" :aria-pressed="comparisonId === group.id">
+                    <span class="taste-liked-comparison-name" x-text="group.name"></span>
+                    <strong x-text="group.score"></strong>
+                    <span class="taste-liked-comparison-count" x-text="group.likes + (group.likes === 1 ? ' liked song' : ' liked songs')"></span>
+                    <span class="taste-liked-comparison-bar" aria-hidden="true"><i :style="{width: group.fill, opacity: group.opacity}"></i></span>
+                  </button>
+                </li>
+              </template>
+            </ol>
+            <div class="taste-liked-heatmap-actions">
+              <button type="button" class="btn-ghost btn-sm" @click="zoom(.5)" :disabled="!canZoomIn">Zoom in</button>
+              <button type="button" class="btn-ghost btn-sm" @click="zoom(2)" :disabled="!zoomed">Zoom out</button>
+              <button type="button" class="btn-ghost btn-sm" @click="showAll()" :disabled="!zoomed">Show all</button>
+            </div>
+            <div class="taste-liked-heatmap-key">
+              <span class="taste-liked-heatmap-unknown-key">No comparison recorded</span>
+              <span class="taste-liked-heatmap-same-key">Same music group</span>
+            </div>
+          </div>
+        </div>
+        {% endif %}
+        {% if lens == 'genre' and rows %}
+        <ol class="taste-liked-bars" aria-label="Known genre family shares">
+          {% for row in rows %}
+          <li class="{{ 'taste-liked-other' if row.other else '' }}">
+            <span class="taste-liked-bar-label" title="{{ row.name }}">{{ row.name }}</span>
+            <span class="taste-liked-bar-count">{{ row.count }}</span>
+            <span class="taste-liked-bar-track" aria-label="{{ '%.1f'|format(row.share) }} percent of known genres"><span style="width: {{ row.share }}%"></span></span>
+          </li>
+          {% endfor %}
+        </ol>
+        {% elif not rows and liked_landscape.total %}
+        <p class="taste-liked-empty">{{ 'Genre families will appear as liked songs gain metadata.' if lens == 'genre' else 'Groups will appear as liked songs join the graph.' }}</p>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
   </section>
 
-  <section class="taste-profile-section" aria-label="Listening patterns">
-    {{ tv.styles() }}
+  <section class="taste-profile-section taste-layer-explanation" aria-labelledby="taste-layer-heading">
+    {{ tv.layers() }}
     {{ tv.style_tracks() }}
+  </section>
+
+  <section id="taste-genre-portrait" class="taste-profile-section" aria-label="Genre portrait" tabindex="-1">
+    {{ tv.genres() }}
+    {{ tv.facet_key(viz.genres) }}
   </section>
 
   <section class="taste-profile-section" aria-label="Era portrait">
@@ -30,12 +103,9 @@
     {{ tv.artists() }}
   </section>
 
-  <section class="taste-profile-section" aria-labelledby="taste-playlist-influence-title">
-    <h2 class="section section-flush" id="taste-playlist-influence-title">Taste influences <span class="scope-tag">saved</span></h2>
-    <div id="taste-playlist-influence" hx-get="/taste/viz/playlist-influence" hx-trigger="intersect once, taste-retry" hx-swap="innerHTML"
-         hx-on::after-request="if(event.detail.elt === this &amp;&amp; !event.detail.successful) { this.querySelector('[role=status]').textContent = 'Could not load playlist influence.'; this.querySelector('button').hidden = false; }">
-      <p class="section-note" role="status">Loading playlist influence…</p>
-      <button type="button" class="btn-ghost btn-sm" hidden onclick="htmx.trigger(this.parentElement, 'taste-retry')">Try playlist influence again</button>
-    </div>
-  </section>
+  <div id="taste-playlist-influence" hx-get="/taste/viz/playlist-influence" hx-trigger="intersect once, taste-retry" hx-swap="outerHTML"
+       hx-on::after-request="if(event.detail.elt === this &amp;&amp; !event.detail.successful) { this.querySelector('[role=status]').textContent = 'Could not load taste influences.'; this.querySelector('button').hidden = false; }">
+    <p class="section-note" role="status">Loading taste influences…</p>
+    <button type="button" class="btn-ghost btn-sm" hidden onclick="htmx.trigger(this.parentElement, 'taste-retry')">Try taste influences again</button>
+  </div>
 </article>

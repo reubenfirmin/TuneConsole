@@ -1,19 +1,17 @@
 """Route smoke test for the §1 model-health panel (/taste/recall): it must render without a template
 error both when the model is empty (no vectors/history) and when a graduation has been logged."""
-from fastapi.testclient import TestClient
 
-from yt_playlist.web.app import create_app
 from yt_playlist.rec import graduation, rec_params, scorecard
 from yt_playlist.util.matching import identity_key
 from tests.conftest import FakeClient
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
+    store.accounts.upsert_account("main", None, True)
     from yt_playlist.rec import model_health
     assert model_health.prepare(store, 1000) is not None
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0)
-    return TestClient(app, base_url="http://127.0.0.1")
+    return account_client(store, now=1000.0)[0]
 
 
 def test_health_panel_renders_when_empty(store):
@@ -36,7 +34,7 @@ def test_health_panel_separates_spotify_history_and_explains_effects(store):
     assert 'Spotify listening history' in response.text
     assert '1 timestamped plays across 1 library tracks' in response.text
     assert 'gradually update saved taste preferences' in response.text
-    assert 'Manage or remove Spotify history' in response.text
+    assert 'Import Spotify history' in response.text
 
 
 def test_health_panel_shows_graduation_counts(store):
@@ -46,7 +44,7 @@ def test_health_panel_shows_graduation_counts(store):
                              source=rec_params.get_param(store, "source_w_vibe"), source_label="vibe")
     r = _client(store).get("/taste/recall")
     assert r.status_code == 200
-    assert "Saved preference updates" in r.text and "Mood choices" in r.text
+    assert "Saved preference updates" in r.text and "More/less requests" in r.text
 
 
 def test_health_panel_explains_unknown_historical_play_provenance(store):
@@ -92,6 +90,32 @@ def test_health_checks_show_zero_scores_and_explain_samples(store, monkeypatch):
 def test_health_summary_does_not_treat_missing_variety_as_focused_taste(store):
     html = _client(store).get("/taste/model-status").text
     assert "No track similarity model has been built yet" in html
-    assert "Needs listening to genre-tagged tracks" in html
-    assert "not model quality" in html
+    assert "0 of 0 Library recordings have a genre tag" in html
+    assert "focused" not in html.lower()
     assert "/100" not in html
+
+
+def test_basket_summary_matches_full_rec_baskets(store):
+    from tests.enrichment_support import seed_enrichment
+    iid = store.accounts.upsert_account("main", None, True)
+    t1 = store.tracks.upsert_track("v1", "Song 1", "Artist A", "Album 1", 180)
+    t2 = store.tracks.upsert_track("v2", "Song 2", "Artist A", "Album 1", 200)
+    t3 = store.tracks.upsert_track("v3", "Song 3", "Artist B", "Album 2", 190)
+    t4 = store.tracks.upsert_track("v4", "Long", "Artist C", "Album 3", 99999)
+    seed_enrichment(store, t1, "Indie Rock", "2021")
+    seed_enrichment(store, t2, "Indie Rock", "2022")
+    pl = store.playlists.upsert_playlist(iid, "P1", "Mix", 2, "h", 1.0)
+    store.playlists.set_playlist_tracks(pl, [t1, t2])
+    keys = {
+        store.tracks.identity_key_for_video(v)
+        for v in ("v1", "v2", "v3", "v4")
+    }
+    eligible = store.rec_evidence.eligible_keys()
+    baskets = store.rec_evidence.rec_baskets()
+    grouped = {k for b in baskets for k in b}
+    expected = (len(baskets), {
+        'excluded': len(keys - eligible),
+        'no_group': len((keys & eligible) - grouped),
+        'awaiting_model': len(keys & grouped),
+    })
+    assert store.rec_evidence.basket_summary(keys) == expected

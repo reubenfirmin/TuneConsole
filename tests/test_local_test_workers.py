@@ -16,12 +16,6 @@ import pytest
 import local_test_workers as workers
 
 
-@pytest.fixture
-def disable_periodic_library_sync():
-    # These plugin checks construct their own isolated child lifecycles.
-    pass
-
-
 def config_for(tmp_path, args=("tests",), **options):
     return SimpleNamespace(
         rootpath=tmp_path, args=list(args),
@@ -68,7 +62,8 @@ def _mini_suite(tmp_path):
     """Both controller and workers load the real plugins with an isolated lock."""
     repo = Path(__file__).resolve().parents[1]
     (tmp_path / "pytest.ini").write_text(
-        f"[pytest]\ntestpaths = tests\npythonpath = {repo}\naddopts = -p pytest_coverage_guard\n")
+        f"[pytest]\ntestpaths = tests\npythonpath = {repo}\n"
+        "addopts = -p pytest_coverage_guard -p no:tests.browser_fixtures -p no:doctest -p no:unittest\n")
     (tmp_path / "tests").mkdir()
     lock_path = tmp_path / "owner.lock"
     (tmp_path / "conftest.py").write_text(
@@ -208,20 +203,33 @@ def test_coordinator_records_live_progress_from_every_worker(mini_suite, with_co
 @pytest.fixture(autouse=True)
 def sqlite_temporary_storage(request):
     import sqlite3
+    import stat as stat_module
     from contextlib import closing
     directory = request.config._sqlite_test_storage
+    fd_dir = Path('/proc/self/fd')
+    before_inodes = set()
+    for descriptor in fd_dir.iterdir():
+        try:
+            info = descriptor.stat()
+        except OSError:
+            continue
+        if stat_module.S_ISREG(info.st_mode):
+            before_inodes.add((info.st_dev, info.st_ino))
     with closing(sqlite3.connect('')) as connection:
         connection.execute('PRAGMA cache_size=-16')
         connection.execute('CREATE TABLE probe(value BLOB)')
         connection.executemany('INSERT INTO probe VALUES (zeroblob(65536))', [()] * 8)
         connection.commit()
         files = []
-        for descriptor in Path('/proc/self/fd').iterdir():
+        for descriptor in fd_dir.iterdir():
             try:
                 target = str(descriptor.readlink())
-            except FileNotFoundError:
+                info = descriptor.stat()
+            except OSError:
                 continue
-            if 'etilqs_' in target:
+            if (stat_module.S_ISREG(info.st_mode)
+                    and (info.st_dev, info.st_ino) not in before_inodes
+                    and ('etilqs_' in target or target.endswith(' (deleted)'))):
                 files.append(target.removesuffix(' (deleted)'))
         assert files and all(Path(path).is_relative_to(directory) for path in files), files
         usage = os.statvfs(directory)
@@ -367,6 +375,7 @@ import pytest_time_limit
 
 # Deadline accounting has independent owners. Install the actual monitor, then
 # deliver its real signal only after the parent observes both live SQL owners.
+pytest_time_limit.SessionLimit.protect_browser_transport = lambda self: None
 start_timer = pytest_time_limit.SessionLimit.start_timer
 def parent_gated_timer(self, delay, interval=0):
     start_timer(self, delay, interval)

@@ -1,4 +1,4 @@
-"""Bulk actions report outcomes that remain inspectable after navigation/reload."""
+"""Playlist actions keep their current local state across a page refresh."""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,35 +17,38 @@ def library(store):
     return client, first, second
 
 
-@pytest.mark.parametrize("failed_ids", [[0], [0, 1]])
-def test_failed_and_mixed_delete_batches_report_each_item(store, library, monkeypatch, failed_ids):
+def test_delete_batch_queues_each_unique_playlist_without_provider_write(store, library):
     client, first, second = library
-    ids = [first, second]
-    calls = []
-    def delete(self, pid):
-        calls.append(pid)
-        if pid in [ids[i] for i in failed_ids]:
-            raise ValueError("provider DELETE timeout: internal-diagnostic-879")
-        store.playlists.remove_playlist(pid)
-    monkeypatch.setattr(PlaylistOps, "delete", delete)
     response = client.post("/playlists/delete", data={"ids": f"{first},{second},{first}"})
-    result = response.json()
-    assert response.status_code == (422 if len(failed_ids) == 2 else 200)
-    assert result["status"] == ("failed" if len(failed_ids) == 2 else "partial")
-    assert [item["status"] for item in result["items"]] == (["failed", "failed"] if len(failed_ids) == 2 else ["failed", "deleted"])
-    assert calls == ids
+    assert response.status_code == 200 and response.headers["hx-refresh"] == "true"
+    hidden = store.playlists.get_hidden_playlists()
+    assert store.playlists.get_playlist(first).playlist_scope_id in hidden
+    assert store.playlists.get_playlist(second).playlist_scope_id in hidden
+    assert len([action for action in store.actions.get_actions()
+                if action.kind == "delete_playlist" and action.status == "delete_pending"]) == 2
+    page = client.get("/playlists")
+    assert page.status_code == 200
+    assert "Alpha" not in page.text and "Beta" not in page.text
+
+
+def test_delete_batch_keeps_a_failed_local_item_visible_and_queues_the_other(store, library, monkeypatch):
+    from yt_playlist.controllers import library_actions
+    from yt_playlist.library.playlist_deletion import queue_playlist_delete
+
+    client, first, second = library
+    def fail_first(source, pid, now):
+        if pid == first:
+            raise ValueError("internal-diagnostic-879")
+        return queue_playlist_delete(source, pid, now)
+    monkeypatch.setattr(library_actions, "queue_playlist_delete", fail_first)
+    response = client.post("/playlists/delete", data={"ids": f"{first},{second}"})
+    assert response.status_code == 200 and response.headers["hx-refresh"] == "true"
     assert "internal-diagnostic-879" not in response.text
-    assert [item["id"] for item in result["items"] if item["status"] == "failed"] == [ids[i] for i in failed_ids]
-    assert "hx-refresh" not in response.headers
-    for _ in range(2):
-        page = client.get(response.headers["hx-redirect"])
-        assert page.status_code == 200
-        assert "Alpha" in page.text and "Beta" in page.text
-        assert "internal-diagnostic-879" not in page.text
-        assert 'class="playlist-action-result" role="group"' in page.text
-        assert 'role="alert"' not in page.text
-        assert "Check YouTube before retrying failed items" in page.text
-    assert calls == ids  # refreshing the result never repeats a deletion
+    hidden = store.playlists.get_hidden_playlists()
+    assert store.playlists.get_playlist(first).playlist_scope_id not in hidden
+    assert store.playlists.get_playlist(second).playlist_scope_id in hidden
+    assert len([action for action in store.actions.get_actions()
+                if action.kind == "delete_playlist" and action.status == "delete_pending"]) == 1
 
 
 @pytest.mark.parametrize("skipped", [0, 1])
@@ -83,11 +86,3 @@ def test_copy_exception_is_a_failure_with_uncertainty_and_recovery_guidance(libr
     assert len(calls) == 1
 
 
-def test_cleanup_cache_failure_does_not_hide_successful_deletion(store, library, monkeypatch):
-    from yt_playlist.rec import actions
-    client, first, _ = library
-    monkeypatch.setattr(PlaylistOps, "delete", lambda self, pid: store.playlists.remove_playlist(pid))
-    monkeypatch.setattr(actions, "refresh_cleanup", lambda *args: (_ for _ in ()).throw(RuntimeError("cache failure")))
-    response = client.post("/playlists/delete", data={"ids": str(first)})
-    assert response.json()["status"] == "complete"
-    assert response.json()["items"][0]["status"] == "deleted"

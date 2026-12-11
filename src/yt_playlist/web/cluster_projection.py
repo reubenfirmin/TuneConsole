@@ -1,5 +1,5 @@
 """Cluster seed responses, independent of database retrieval."""
-from yt_playlist.repos.cluster_evidence import SeedMatches
+from yt_playlist.core.cluster_models import SeedMatches
 
 
 def search_results(matches: SeedMatches) -> list[dict]:

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Local music · TuneConsole{% endblock %}
+{% block page_class %}page-local-tracks{% endblock %}
+{% block body %}
+<header class="local-library-head">
+  <h1>Local music</h1>
+  <details class="local-folder-controls" {% if not local_folders or local_scan %}open{% endif %}>
+    <summary class="btn btn-ghost" id="local-folders-title">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path stroke-linejoin="round" d="M3 6h6l2 3h10v11H3z"/><path d="M12 14h6m-3-3v6"/>
+      </svg>
+      Manage folders
+    </summary>
+    {% with local_library_setup=true %}
+      {% include "_partials/local_music_setup.html" %}
+    {% endwith %}
+  </details>
+</header>
+<form class="local-track-search" role="search" method="get" action="/library/local">
+  <div class="local-search-controls">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <circle cx="10.5" cy="10.5" r="5.5"/><path stroke-linecap="round" d="m15 15 4 4"/>
+    </svg>
+    <input type="search" name="q" aria-label="Search local tracks" placeholder="Search local tracks" value="{{ q }}" maxlength="300">
+    <input type="hidden" name="status" value="{{ status }}">
+    <input type="hidden" name="sort" value="{{ sort }}">
+    <input type="hidden" name="direction" value="{{ direction }}">
+    <button type="submit" class="btn btn-ghost">Search</button>
+    {% if q %}<a class="btn btn-ghost" href="{{ tracks_url(q='', page=1) }}">Clear search</a>{% endif %}
+  </div>
+</form>
+{% include "_partials/local_tracks.html" %}
+<div id="local-recording-review"></div>
+{% endblock %}

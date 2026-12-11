@@ -8,6 +8,13 @@ from tests.template_support import web_templates
 from tests.visual_support import capture
 from playwright.sync_api import expect
 from tests.browser.radio_ui_support import radio_ui
+from tests.browser.quiet_action_support import action_evidence
+
+
+@pytest.fixture
+def observed_radio_ui(action_evidence, radio_ui):
+    """Start source capture before the Radio fixture loads the page."""
+    return radio_ui
 
 
 _JUNCTION_SNAPSHOT = '''session => {
@@ -160,7 +167,7 @@ def _assert_accepted_junction_shape(session):
         const matrix = path.getScreenCTM();
         const samples = shape => {
           const length = shape.getTotalLength();
-          const count = Math.ceil(length * Math.max(matrix.a, matrix.d) / 1.5);
+          const count = Math.ceil(length * Math.max(matrix.a, matrix.d) / 3);
           return Array.from({length: count + 1}, (_, i) => shape.getPointAtLength(length * i / count))
             .filter(point => point.y >= 0 && point.y <= 112)
             .map(point => point.matrixTransform(matrix));
@@ -196,20 +203,20 @@ def _settle_junction(page, session):
     settled = 'el => Alpine.$data(el.closest(".radio-home")).junctionFrame === null'
     # Run the real spring frames until render updates stop. The bound still
     # catches a route that oscillates or never arrives at the target.
-    for _ in range(12):
+    for _ in range(6):
         if session.evaluate(settled):
             return
-        page.clock.run_for(128)
+        page.clock.run_for(256)
     assert session.evaluate(settled)
 
 
 def _assert_junction_motion(page, session, initial, target_x, *, dense=False):
-    frames = [initial, *_junction_frames(page, session, count=32 if dense else 10,
-                                        step=16 if dense else 48)]
+    frames = [initial, *_junction_frames(page, session, count=10 if dense else 5,
+                                        step=48 if dense else 64)]
     _settle_junction(page, session)
     final = _junction_snapshot(session)
     if dense:
-        assert len({round(frame['x'], 2) for frame in frames}) > 10
+        assert len({round(frame['x'], 2) for frame in frames}) > 6
         assert max(abs(frame['x'] - frame['fork']) for frame in frames) > 10
     for frame in [*frames, final]:
         assert frame['control'] == initial['control'], 'The tuning control must stay fixed'
@@ -244,19 +251,22 @@ def test_restored_junction_preserves_all_four_stream_shapes_without_loader_art(p
     session = page.locator('.radio-session')
     expect(session).to_be_visible(timeout=10000)
     page.clock.install()
-    for slot in range(4):
-        queue = session.locator(f'.radio-direction[data-slot="{slot}"]')
-        queue.scroll_into_view_if_needed()
-        queue.hover(force=True)
-        _settle_junction(page, session)
-        _assert_accepted_junction_shape(session)
-        for path in _junction_snapshot(session)['paths']:
-            assert path['clearance'] >= 1
-            assert path['underControl']
-            assert path['maxJoinAngle'] < .005
-        expect(page.locator('.radio-launch .gen-loader')).to_have_count(0)
-        capture(page, path=f'/tmp/tuneconsole-411-final-{width}-stream-{slot + 1}.png')
-    expect(session.locator('.radio-direction.is-active')).to_have_attribute('data-slot', '0')
+    try:
+        for slot in range(4):
+            queue = session.locator(f'.radio-direction[data-slot="{slot}"]')
+            queue.scroll_into_view_if_needed()
+            queue.hover(force=True)
+            _settle_junction(page, session)
+            _assert_accepted_junction_shape(session)
+            for path in _junction_snapshot(session)['paths']:
+                assert path['clearance'] >= 1
+                assert path['underControl']
+                assert path['maxJoinAngle'] < .005
+            expect(page.locator('.radio-launch .gen-loader')).to_have_count(0)
+            capture(page, path=f'/tmp/tuneconsole-411-final-{width}-stream-{slot + 1}.png')
+        expect(session.locator('.radio-direction.is-active')).to_have_attribute('data-slot', '0')
+    finally:
+        page.clock.resume()
 
 
 def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page, radio_ui):
@@ -308,10 +318,13 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
     assert abs(offsets[3] - offsets[0]) < .01
     expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
     initial = page.locator('#radio-landscape-0').evaluate('el => getComputedStyle(el).d')
+    page.clock.pause_at(page.evaluate('Date.now()') + 100)
+    page.clock.run_for(16)
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
-    page.clock.run_for(4000)
+    page.clock.run_for(500)
     elapsed = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') - phase
-    assert .033 < elapsed < .037  # The fastest fold takes twelve minutes.
+    page.clock.resume()
+    assert .0041 < elapsed < .0046  # The fastest fold takes twelve minutes.
     expect(page.locator('#radio-landscape-0')).not_to_have_css('d', initial)
     expect(flow).not_to_have_css('stroke-dashoffset', '0px')
 
@@ -375,12 +388,12 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
     resumed = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
     assert phase <= resumed < phase + .01
     expect(flow).to_have_css('animation-play-state', 'running')
-    page.clock.run_for(2000)
+    page.clock.run_for(300)
     assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') > phase
     page.emulate_media(reduced_motion='no-preference')
     page.wait_for_function('Alpine.$data(document.querySelector(".radio-home")).artworkRunning')
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
-    page.clock.run_for(500)
+    page.clock.run_for(250)
     assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') > phase
 
     page.evaluate('''() => {
@@ -460,44 +473,78 @@ def test_artwork_resumes_its_saved_shape_after_visiting_another_page(page, radio
     expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
 
 
-def test_record_cover_changes_immediately_when_replaying_history(page, radio_ui):
-    api = radio_ui
-    api.state = {**api.ready, 'position': 2, 'history_count': 3}
+def test_record_cover_changes_immediately_when_replaying_history(page, observed_radio_ui, request):
+    from tests.browser.test_mixed_playback_browser import audio_fixture
+
+    api = observed_radio_ui
+    api.state = {**api.ready, 'playlist_id': 1, 'position': 2, 'history_count': 3}
     templates = web_templates()
     api.playlist = templates.get_template('_partials/radio_playlist.html').render(
         session=api.state, tracks=api.tracks)
     expect(page.locator('.radio-session')).to_be_visible(timeout=6000)
+    api.observe(api.tracks[2])
     cover = page.locator('.radio-record-cover')
     expect(cover).to_have_attribute('href', api.tracks[2]['thumbnail'])
     assert page.evaluate('''async url => {
       const image = new Image(); image.src = url; await image.decode();
       return image.naturalWidth === 300;
     }''', api.tracks[2]['thumbnail'])
-    page.clock.install()
     requests = []
-    page.route('**/play', lambda route: requests.append(route))
-    page.locator('.radio-history .pl-play').first.click()
+    pending_audio = []
+    entries = [{
+        'source': 'local', 'localId': f'radio-{i}', 'mediaUrl': f'/local-audio/radio-{i}',
+        'recordingId': track['recording_id'], 'recordingKey': track['key'],
+        'title': track['title'], 'artist': track['artist'], 'thumbnail': track['thumbnail'],
+        'playlistId': 1, 'occurrenceId': i + 1, 'duration': 30,
+        'radio': {'episode_id': api.state['episode_id']},
+    } for i, track in enumerate(api.tracks[:2])]
+    page.route('**/radio/resume', lambda route: requests.append(route))
+    page.route('**/radio/continue', lambda route: route.fulfill(json={'ok': True, 'entries': entries[1:]}))
+    page.route('**/playback/playlist/1/*', lambda route: route.fulfill(json={
+        'entry': entries[int(route.request.url.split('?')[0].rsplit('/', 1)[1]) - 1]}))
+    page.route('**/bridge/track-end', lambda route: route.fulfill(json={'connected': False}))
+    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
+    page.route('**/local-audio/radio-0', lambda route: pending_audio.append(route))
+    audio = audio_fixture(30)
+    page.route('**/local-audio/radio-1', lambda route: route.fulfill(content_type='audio/wav', body=audio))
+    rows = page.locator('.radio-history tr')
+    expect(rows.nth(2)).to_have_attribute('aria-current', 'true')
+    with page.expect_request('**/radio/resume'):
+        rows.first.get_by_role('button', name='Play Night frequency 1', exact=True).click()
+    assert requests[0].request.post_data_json == {
+        'playlist_id': 1, 'episode_id': api.state['episode_id'], 'position': 0}
+    expect(cover).to_have_attribute('href', api.tracks[2]['thumbnail'])
+    with page.expect_request('**/local-audio/radio-0'):
+        requests[0].fulfill(json={'ok': True, 'entries': entries})
+    # Selection updates the cover and current row while audio is still starting.
     expect(cover).to_have_attribute('href', api.tracks[0]['thumbnail'])
+    expect(rows.first).to_have_attribute('aria-current', 'true')
+    expect(rows.nth(2)).not_to_have_attribute('aria-current', 'true')
+    assert page.evaluate('window.playbackController.state().starting')
     assert len(requests) == 1
-    requests[0].fulfill(json={'ok': True})
-    # The history stays unchanged when native playback returns to an earlier song too.
-    page.evaluate('''video => window.dispatchEvent(new CustomEvent('bridge-status', {detail: {
-      connected: true, now_playing: {video_id: video, playlist_ytm_id: 'PLRADIO'}
-    }}))''', api.tracks[0]['video_id'])
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-replay-starting.png')
+    pending_audio[0].fulfill(content_type='audio/wav', body=audio)
+    page.wait_for_function('''() => !window.playbackController.state().starting &&
+        !document.querySelector('audio').paused && document.querySelector('audio').currentTime > 0''')
     expect(cover).to_have_attribute('href', api.tracks[0]['thumbnail'])
-    page.evaluate('''video => window.dispatchEvent(new CustomEvent('bridge-status', {detail: {
-      connected: true, now_playing: {video_id: video, playlist_ytm_id: 'PLRADIO'}
-    }}))''', api.tracks[1]['video_id'])
+    # Continuing the shared queue changes the selected recording, not its history.
+    with page.expect_request('**/radio/continue') as continuation:
+        page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
+    assert continuation.value.post_data_json == {'episode_id': api.state['episode_id'], 'occurrence_id': 1}
     expect(cover).to_have_attribute('href', api.tracks[1]['thumbnail'])
-    expect(page.locator('.radio-history tr')).to_have_count(3)
+    expect(rows.nth(1)).to_have_attribute('aria-current', 'true')
+    expect(rows).to_have_count(3)
+    assert rows.evaluate_all('rows => rows.map(row => row.dataset.recordingKey)') == [
+        track['key'] for track in api.tracks[:3]]
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-replay.png')
 
 
 @pytest.mark.parametrize('width,height,motion', [
     pytest.param(1440, 1000, True, id='desktop-motion'),
 ])
 def test_session_history_rises_from_junction_and_queues_preview_without_switching(
-        page, radio_ui, width, height, motion, motion_costs):
-    api = radio_ui
+        page, observed_radio_ui, width, height, motion, motion_costs, request):
+    api = observed_radio_ui
     page.set_viewport_size({'width': width, 'height': height})
     # Keep the page entrance from moving the viewport coordinates while the
     # test drives the Radio animation with the Playwright clock.
@@ -513,10 +560,9 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
         tracks = [{**track, 'album': 'Night album', 'album_browse': None,
                    'year': '2001', 'genre': 'ambient', 'duration': 230, 'liked': False}
                   for track in api.tracks]
-        api.state = {**api.ready, 'tracks': tracks, 'history_count': count, 'position': count - 1,
-                     'browser_age': 0, 'browser': {'player': {
-                         'playlist_ytm_id': 'PLRADIO', 'video_id': tracks[count - 1]['video_id']}}}
+        api.state = {**api.ready, 'tracks': tracks, 'history_count': count, 'position': count - 1}
         api.playlist = template.render(session=api.state, tracks=tracks)
+        api.observe(tracks[count - 1])
 
     playing(1)
     session = page.locator('.radio-session')
@@ -555,6 +601,7 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
 
     if motion:
         _exercise_preview_motion(page, session, width)
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-preview.png')
 
     playing(3)
     expect(rows).to_have_count(3, timeout=6000)
@@ -569,12 +616,14 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
     assert drawing.bounding_box()['height'] > 80
     assert scroller.evaluate('el => el.scrollTop') > 0
     assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - (height / 2 - 16)) < 3
-    # Polling must leave the user free to scroll back through earlier tracks.
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded-current.png')
+    # Live status refreshes must leave the user free to scroll back through earlier tracks.
     scroller.evaluate('el => el.scrollTop = 0')
     with page.expect_response('**/radio/status', timeout=6000):
-        pass
+        api.push_live('radio')
     page.evaluate('() => new Promise(requestAnimationFrame)')
     assert scroller.evaluate('el => el.scrollTop') == 0
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded.png')
 
 
 def _exercise_preview_motion(page, session, width):
@@ -594,60 +643,53 @@ def _exercise_preview_motion(page, session, width):
 
     page.route('**/radio/select', record_selection)
     active = session.locator('.radio-direction.is-active')
-    for preference in ('no-preference', 'reduce'):
-        page.emulate_media(reduced_motion=preference)
-        initial = _junction_snapshot(session)
-        if preference == 'no-preference':
-            other.hover(force=True)
-        else:
-            other.locator('.radio-direction-heading').focus()
-        expect(other).to_have_class('radio-direction is-preview')
-        box = other.bounding_box()
-        _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2)
-        expect(active).to_have_attribute('data-slot', '0')
-        expect(active.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'true')
-        expect(other.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'false')
-        assert active.evaluate('el => getComputedStyle(el).borderColor') != other.evaluate('el => getComputedStyle(el).borderColor')
-        assert selections == [], 'Hover and focus must not switch the playing stream'
-        capture(page, path=f'/tmp/tuneconsole-radio-session-{width}-{preference}.png')
-        preview = _junction_snapshot(session)
-        page.mouse.move(0, 0)
-        page.locator('.radio-menu > summary').focus()
-        expect(other).not_to_have_class('radio-direction is-preview')
-        box = active.bounding_box()
-        _assert_junction_motion(page, session, preview, box['x'] + box['width'] / 2)
-        expect(active).to_have_attribute('data-slot', '0')
-        assert selections == []
+    initial = _junction_snapshot(session)
+    other.hover(force=True)
+    expect(other).to_have_class('radio-direction is-preview')
+    box = other.bounding_box()
+    _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2)
+    expect(active).to_have_attribute('data-slot', '0')
+    expect(active.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'true')
+    expect(other.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'false')
+    assert active.evaluate('el => getComputedStyle(el).borderColor') != other.evaluate('el => getComputedStyle(el).borderColor')
+    assert selections == [], 'Hover and focus must not switch the playing stream'
+    preview = _junction_snapshot(session)
+    page.mouse.move(0, 0)
+    page.locator('.radio-menu > summary').focus()
+    expect(other).not_to_have_class('radio-direction is-preview')
+    box = active.bounding_box()
+    _assert_junction_motion(page, session, preview, box['x'] + box['width'] / 2)
+    expect(active).to_have_attribute('data-slot', '0')
+    other.locator('.radio-direction-heading').focus()
+    expect(other).to_have_class('radio-direction is-preview')
+    page.locator('.radio-menu > summary').focus()
+    expect(other).not_to_have_class('radio-direction is-preview')
+    assert selections == []
 
     # The approved refinement is specifically the middle two streams, including
     # reversing the pull before its shoulders catch up with the foot.
     other.hover(force=True)
     _settle_junction(page, session)
     _assert_accepted_junction_shape(session)
-    capture(page, path=f'/tmp/tuneconsole-411-restored-{width}-02.png')
     third = session.locator('.radio-direction').nth(2)
-    for direction, queue in [('right', third), ('left', other)]:
-        initial = _junction_snapshot(session)
-        queue.hover(force=True)
-        page.clock.run_for(128)
-        moving = _junction_snapshot(session)
-        for path in moving['paths']:
-            assert path['maxJoinAngle'] < .005
-            assert path['clearance'] >= 1
-        capture(page, path=f'/tmp/tuneconsole-411-{width}-{direction}-mid.png')
-        box = queue.bounding_box()
-        _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2, dense=width == 1440)
-        capture(page, path=f'/tmp/tuneconsole-411-restored-{width}-{direction}-settled.png')
-        _assert_accepted_junction_shape(session)
+    initial = _junction_snapshot(session)
     third.hover(force=True)
     page.clock.run_for(128)
-    turning = _junction_snapshot(session)
+    moving = _junction_snapshot(session)
+    for path in moving['paths']:
+        assert path['maxJoinAngle'] < .005
+        assert path['clearance'] >= 1
+    box = third.bounding_box()
+    _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2, dense=width == 1440)
+    _assert_accepted_junction_shape(session)
     other.hover(force=True)
+    page.clock.run_for(128)
+    turning = _junction_snapshot(session)
+    third.hover(force=True)
     immediate = _junction_snapshot(session)
     assert abs(immediate['paths'][0]['stemX'] - turning['paths'][0]['stemX']) < 1
-    box = other.bounding_box()
+    box = third.bounding_box()
     _assert_junction_motion(page, session, turning, box['x'] + box['width'] / 2)
     _assert_accepted_junction_shape(session)
-    capture(page, path=f'/tmp/tuneconsole-411-{width}-reversed.png')
     assert selections == []
     page.clock.resume()

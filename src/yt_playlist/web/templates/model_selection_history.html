@@ -51,7 +51,5 @@
       <div><h3>Training and restoring</h3><p>After selection, the chosen setup trains on all current data. Candidate fits run privately in bounded steps while the last published model remains available. A switch saves the exact previous vectors and configuration for restoration; restoring pauses automatic selection.</p><p>These scores measure first-play prediction accuracy. They do not establish better recommendation menus, album choices or enjoyment.</p></div>
     </div>
   </section>
-
-  {% if autotune_result %}<section class="selection-report">{% include "_partials/autotune_result.html" %}</section>{% endif %}
 </div>
 {% endblock %}

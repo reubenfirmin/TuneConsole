@@ -15,7 +15,7 @@ import time
 import numpy as np
 from pytest import MonkeyPatch
 
-from . import consumer_replay, library_replay, paired_campaign, replay_runtime, replay_storage
+from . import consumer_replay, library_replay, paired_campaign, replay_runtime, replay_storage, repo_sources
 from ..support.external_experiment import ROOT, digest, save, stamp
 
 
@@ -178,10 +178,9 @@ def snapshot_metadata(database, keys):
     if digest(database) != expected:
         raise ValueError('Frozen metadata database changed')
     with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as conn:
-        conn.execute('PRAGMA query_only=ON')
         conn.row_factory = sqlite3.Row
         rows = {}
-        for row in conn.execute('SELECT identity_key,genre,mb_year FROM catalog_tracks ORDER BY id'):
+        for row in repo_sources.replay.catalog_genres_by_recording(conn):
             if row['identity_key'] in keys:
                 rows.setdefault(row['identity_key'], {'genre': row['genre'], 'year': row['mb_year']})
     return rows, expected
@@ -190,7 +189,7 @@ def snapshot_metadata(database, keys):
 def fresh_consumers(database, *, seconds, independent_execution):
     """Observe actual consumers after real membership, metadata and captures arrive."""
     from yt_playlist.core.activity import cancellable_work, WorkClosing, WorkBudgetExceeded
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from experiments.audio_lab_tools.legacy import audio_vibe_model
     from yt_playlist.rec import (home_vibe, mode_surfaces, musical_character,
                                  musical_preparation, progressive, radio_tuning, vibe_preparation, vibe_pools)
@@ -287,7 +286,7 @@ def fresh_consumers(database, *, seconds, independent_execution):
                     preparation.fit(1793260800. + admission * 5)
                 admission += 1
                 status = preparation.status()
-                counts = (store.conn.execute('SELECT COUNT(*) FROM rec_musical_profiles').fetchone()[0],
+                counts = (repo_sources.audio.profile_count(store.conn),
                           status['library_vectors'])
                 pending = (store.prepared_content.has_pending() or musical_preparation.due(store)
                            or vibe_preparation.due(store))
@@ -302,8 +301,8 @@ def fresh_consumers(database, *, seconds, independent_execution):
                 status=preparation.status(), sources=dict(Counter(fit['source'] for profile in profiles.values()
                     for fit in profile['vibes']['fits'].values())),
                 library_members=len(store.rec_query.library_keys()),
-                samples=store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0],
-                measurements=store.conn.execute('SELECT COUNT(*) FROM measurements').fetchone()[0])
+                samples=repo_sources.replay.sample_count(store.conn),
+                measurements=repo_sources.audio.measurement_count(store.conn))
             save(target / 'report.json', report)
             print(json.dumps({'fresh_consumer_phase': name, 'drained': stage['drained'],
                               'wall_s': stage['wall_s'], 'sources': stage['sources'],
@@ -311,9 +310,7 @@ def fresh_consumers(database, *, seconds, independent_execution):
 
         try:
             store.init_schema()
-            report['initial_counts'] = {table: store.conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-                for table in ('recordings', 'sample_attributes', 'measurements', 'predictions',
-                              'recording_embeddings', 'rec_musical_profiles', 'audio_annotations')}
+            report['initial_counts'] = repo_sources.replay.initial_replay_counts(store.conn, include_profiles=True)
             if any(report['initial_counts'].values()):
                 raise ValueError('Fresh consumers unexpectedly contain existing state')
             preparation = progressive.Preparation(store)
@@ -343,8 +340,8 @@ def fresh_consumers(database, *, seconds, independent_execution):
                 if row['point'] != 'thirty':
                     store.audio_vibes.save_sample(sample, row['captured_at'])
             drain('three_excerpts')
-            report['foreign_key_errors'] = [tuple(row) for row in store.conn.execute('PRAGMA foreign_key_check')]
-            report['final_development_annotations'] = store.conn.execute('SELECT COUNT(*) FROM audio_annotations').fetchone()[0]
+            report['foreign_key_errors'] = [tuple(row) for row in repo_sources.audio.foreign_key_violations(store.conn)]
+            report['final_development_annotations'] = repo_sources.replay.annotation_count(store.conn)
             report['final_cf_vectors'] = len(store.rec_model.get_rec_vectors())
             report['complete'] = all(stage['drained'] for stage in phases.values()) and not (
                 report['foreign_key_errors'] or report['final_development_annotations'] or report['final_cf_vectors'])

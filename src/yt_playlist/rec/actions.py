@@ -1,8 +1,10 @@
 """Home action cards and the sync-status badge: things needing attention (re-auth, cleanup,
 enrichment) plus the 'last synced' freshness/staleness badge."""
+import json
 from dataclasses import dataclass, field
 
-from yt_playlist.library import analysis
+from yt_playlist.controllers.cleanup import prepare_cleanup
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.util.duration import ago as _ago
 from yt_playlist.rec import rec_params
 
@@ -57,6 +59,7 @@ class ActionItem:
     key: str = ""      # stable id for dismiss/snooze (e.g. 'enrich:12', 'cleanup:all')
     note: str = ""     # one-line orienting summary for the card (count + why); detail is the full text
     badge: str = ""    # tiny count chip shown beside the CTA (the number); detail is its tooltip
+    cta_post: bool = False
 
 
 CLEANUP_SURFACE = "cleanup"
@@ -71,7 +74,7 @@ def refresh_cleanup(store, now=None, *, summary=None) -> dict | None:
     reads the cached number. The home page never pays for the scan."""
     if summary is None:
         with store.read_snapshot() as snapshot:
-            payload = analysis.cleanup_summary(analysis.prepare_cleanup(snapshot.store)).as_payload()
+            payload = analysis.cleanup_summary(prepare_cleanup(snapshot.store)).as_payload()
             if not snapshot.publish_ordered(lambda: store.rec_proposals.put_proposals(CLEANUP_SURFACE, payload, now)):
                 return None
         return payload
@@ -82,7 +85,7 @@ def refresh_cleanup(store, now=None, *, summary=None) -> dict | None:
 
 def cleanup_page(store, now):
     """Analyze cleanup and keep the home card's cached summary honest in one call."""
-    result = analysis.analyze_cleanup(analysis.prepare_cleanup(store))
+    result = analysis.analyze_cleanup(prepare_cleanup(store))
     if not getattr(store, 'activity_paused', False):
         refresh_cleanup(store, now, summary=result.summary())
     return result
@@ -108,6 +111,7 @@ def take_action(store, now, auth_expired) -> list[ActionItem]:
             "You are signed out of YouTube Music. Open music.youtube.com and sign in; the extension "
             "picks the session back up and sync resumes.",
             "Open YouTube Music", "https://music.youtube.com", key=f"auth:{label}",
+            thumbnail="/static/nag/identities.png",
             note="Signed out - sync is paused", badge="!"))
 
     # Read the cached summary the rec worker / cleanup page materialize. Never scan on home load.
@@ -118,8 +122,26 @@ def take_action(store, now, auth_expired) -> list[ActionItem]:
             "cleanup", "low", "Playlist cleanups",
             f"{n} playlist(s) look like duplicates, overlaps, or clutter - review and tidy them up "
             "on the cleanup page.",
-            "Review", "/cleanup", thumbnails=cleanup.get("thumbnails", []), key="cleanup:all",
+            "Review", "/cleanup", thumbnail="/static/nag/spotify-import.png",
+            thumbnails=cleanup.get("thumbnails", []), key="cleanup:all",
             note="Duplicates, overlaps & clutter to review", badge=str(n)))
+
+    for action in store.actions.playlist_deletions('delete_failed'):
+        try:
+            if json.loads(action.params_json).get('retry_action_id'):
+                continue
+            entry = json.loads(action.undo_json)['deletions'][0]
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+        if entry.get('phase') != 'failed' or entry.get('confirmed_present') is not True:
+            continue
+        items.append(ActionItem(
+            'playlist_delete', 'med', f"Delete “{entry.get('title') or 'playlist'}” from YouTube",
+            'This playlist is still on YouTube. Retry its deletion.',
+            'Retry deletion', f'/actions/{action.id}/retry-deletion',
+            thumbnail='/static/nag/spotify-import.png',
+            key=f'playlist_delete:{action.id}', note='YouTube deletion did not complete',
+            cta_post=True))
 
     # Manual-enrichment nag cards were removed: the auto-enrich worker drains the library in the
     # background, so there is nothing to nag the user to enrich by hand here anymore.

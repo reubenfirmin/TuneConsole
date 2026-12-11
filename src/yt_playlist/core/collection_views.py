@@ -54,49 +54,6 @@ def playback_source(inputs, playlist_ytm_id, album_browse_id):
     return None
 
 
-def collection_albums(inputs):
-    albums = {}
-    for row in inputs['tracks']:
-        album = albums.setdefault(row['album_id'], {
-            'album': row['album'], 'artist': row['artist'], 'browse': row['browse'],
-            'thumb': None, 'songs': 0, 'plays': 0, '_pls': set()})
-        album['songs'] += 1
-        album['plays'] += inputs['plays'].get(row['key'], 0)
-        album['thumb'] = album['thumb'] or row['thumb']
-        album['_pls'].update(filter(None, (row['pls'] or '').split(',')))
-    for album in albums.values():
-        album['n_pls'] = len(album.pop('_pls'))
-    return sorted(albums.values(), key=lambda album: (-album['plays'], album['album'].lower()))
-
-
-def collection_artists(inputs):
-    artists = {}
-
-    def artist_row(row):
-        return artists.setdefault(row['artist_id'] or ('unidentified', row['artist']), {
-            'artist': row['artist'], 'artist_id': row['artist_id'], 'browse': row['browse'],
-            'plays': 0, 'thumbnail': None, '_songs': set(), '_albums': set(), '_pls': set()})
-
-    for row in inputs['tracks']:
-        artist = artist_row(row)
-        if row['key'] not in artist['_songs']:
-            artist['plays'] += inputs['plays'].get(row['key'], 0)
-        artist['_songs'].add(row['key'])
-        if row['album_browse']:
-            artist['_albums'].add(row['album_id'])
-        artist['thumbnail'] = artist['thumbnail'] or row['thumb']
-        artist['_pls'].update(filter(None, (row['pls'] or '').split(',')))
-    for row in inputs['saved']:
-        artist = artist_row(row)
-        artist['_albums'].add(row['album_id'])
-        artist['thumbnail'] = artist['thumbnail'] or row['thumbnail']
-    for artist in artists.values():
-        artist['songs'] = len(artist.pop('_songs'))
-        artist['n_albums'] = len(artist.pop('_albums'))
-        artist['n_pls'] = len(artist.pop('_pls'))
-    return sorted(artists.values(), key=lambda artist: (-artist['plays'], artist['artist'].lower()))
-
-
 def artist_albums(inputs):
     albums = {row['id']: {**row, 'songs': 0, 'plays': 0, '_pls': set()} for row in inputs['albums']}
     if inputs['singles']:

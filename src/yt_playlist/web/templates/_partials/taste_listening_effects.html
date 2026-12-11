@@ -1,0 +1,104 @@
+{% macro song(track) %}
+{% from '_partials/thumbnails.html' import track_thumbnail %}
+{{ track_thumbnail(track.thumbnail, track.title, recording_id=track.recording_id, video_id=track.video_id, css='listening-song-art') }}
+<span class="listening-song-name"><strong>{{ track.title }}</strong><span>{{ track.artist }}</span></span>
+{% endmacro %}
+
+{% macro window(reading, title, subtitle, tracks, identity, exclude_keys=[]) %}
+{% set preview = reading.songs|rejectattr('key', 'in', exclude_keys)|list %}
+<article class="listening-window" aria-labelledby="listening-{{ identity }}-title">
+  <header class="listening-window-head">
+    <div><h3 id="listening-{{ identity }}-title">{{ title }}</h3><p>{{ subtitle }}</p></div>
+    <div class="listening-count"><strong>{{ reading.heard }}</strong><span>{{ 'listen' if reading.heard == 1 else 'listens' }}</span></div>
+  </header>
+  {% if preview %}
+    {% if identity == 'today' and exclude_keys %}<p class="listening-preview-label">Earlier today</p>{% endif %}
+    <ul class="listening-heard" aria-label="Songs heard {{ 'in this session' if identity == 'now' else 'earlier today' if exclude_keys else 'today' }}">
+      {% for row in preview[:3] %}<li>{{ song(tracks[row.key]) }}</li>{% endfor %}
+    </ul>
+    {% if reading.songs|length > preview[:3]|length %}<p class="learning-context listening-more">All {{ reading.songs|length }} songs in listening details</p>{% endif %}
+  {% elif reading.songs %}
+    <p class="learning-context listening-overlap">Today's songs are also in Now.</p>
+  {% else %}
+    <p class="learning-context">{{ 'No listening in an active session.' if identity == 'now' else 'No listening recorded today.' }}</p>
+  {% endif %}
+
+  {% if reading.songs %}
+  <details class="listening-use-details">
+    <summary>Listening details <span>({{ reading.songs|length }})</span></summary>
+    <p>Repeated plays count as listens; each song contributes once to the adjustment.</p>
+    <ul>{% for row in reading.songs %}<li><div class="listening-detail-song">{{ song(tracks[row.key]) }}</div><p>{{ row.note }}</p></li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+</article>
+{% endmacro %}
+
+{% macro comparisons(readings) %}
+<article class="listening-changes" aria-labelledby="listening-changes-title">
+  <h3 id="listening-changes-title">Recommendation changes</h3>
+  {% for reading, title, identity in [(readings.now, 'Now', 'now'), (readings.session, 'Today', 'today')] %}
+  <section id="listening-{{ identity }}-comparison" class="listening-effects" aria-label="Effect on {{ title|lower }} recommendations">
+    {{ effects(reading, title, readings.tracks, identity) }}
+  </section>
+  {% endfor %}
+  <div id="listening-comparison-status" class="listening-comparison-status" aria-live="polite">
+    <span class="listening-comparison-pending">Comparing recommendations…</span>
+    <button type="button" class="listening-comparison-retry" onclick="const panel=document.getElementById('listening-comparison'); cancelReadFragment(panel); htmx.trigger(panel, 'taste-retry')">Show recommendation changes</button>
+  </div>
+</article>
+{% endmacro %}
+
+{% macro effects(reading, title, tracks, identity) %}
+    <h4>{{ title }}</h4>
+    {% if not reading.songs %}
+      <p class="learning-context">{{ 'No listening in an active session.' if identity == 'now' else 'No listening recorded today.' }}</p>
+    {% elif reading.compared %}
+    {% if reading.mixes.rows or reading.moves.up or reading.moves.down %}
+    <div class="listening-effects-content">
+    {% if reading.mixes.rows %}
+    <section class="listening-mix-comparison" aria-label="Music for mixes with {{ title }} listening">
+    <h5>Music for mixes</h5>
+      <div class="listening-bar-key"><span>Before</span><span>After</span></div>
+      <ul class="listening-mix-effects" aria-label="Changes in mix-selection weight">
+      {% for row in reading.mixes.rows %}
+        <li>
+          <div class="listening-mix-name">{{ row.label }}</div>
+          {% if row['keys'] %}<div class="listening-mix-examples">{% for key in row['keys'] %}<span>{{ song(tracks[key]) }}</span>{% endfor %}</div>{% endif %}
+          <div class="listening-bar listening-bar--before"><span>Before</span><i style="--bar-width: {{ row.before_width }}%"></i><strong>{{ '%.2f'|format(row.before) }}%</strong></div>
+          <div class="listening-bar listening-bar--after"><span>After</span><i style="--bar-width: {{ row.after_width }}%"></i><strong>{{ '%.2f'|format(row.after) }}%</strong></div>
+        </li>
+      {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+
+    {% if reading.moves.up or reading.moves.down %}
+    <div class="listening-move-sections">
+      {% for direction, label in [('up', 'Moving up'), ('down', 'Moving down')] %}
+      {% if reading.moves[direction] %}
+      <section class="listening-move-section" aria-label="{{ label }} with {{ title }} listening">
+        <h5>{{ label }}</h5>
+        <ul class="listening-song-moves">
+          {% for row in reading.moves[direction] %}
+          <li>
+            <div class="listening-move-song">{{ song(tracks[row.key]) }}</div>
+            <div class="listening-move-detail"><span>#{{ row.before }} to #{{ row.after }}</span>
+              <small>{% if direction == 'up' %}{% if row.cause == 'score' %}{{ row.reason }} raises this song's relative score{% else %}Other songs fall more with {{ row.reason|lower }}{% endif %}{% else %}{% if row.cause == 'score' %}{{ row.reason }} lowers this song's relative score{% else %}Other songs gain more from {{ row.reason|lower }}{% endif %}{% endif %}</small></div>
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+    </div>
+    {% else %}
+      <p class="learning-context">{% if not reading.enabled %}Listening adjustment is off.
+        {% elif reading.mixes.superseded %}Now takes priority for mixes; no additional song-ranking changes from Today.
+        {% elif reading.unfinished %}No recommendation changes yet; {{ reading.unfinished }} {{ 'play needs' if reading.unfinished == 1 else 'plays need' }} a confirmed finish.
+        {% elif reading.unmatched %}No recommendation changes yet; {{ reading.unmatched }} {{ 'song is' if reading.unmatched == 1 else 'songs are' }} not matched to similar music yet.
+        {% else %}No recommendation changes from this listening.{% endif %}</p>
+    {% endif %}
+    {% endif %}
+{% endmacro %}

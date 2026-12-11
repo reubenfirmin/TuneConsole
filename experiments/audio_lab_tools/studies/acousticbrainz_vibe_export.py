@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.rec import acousticbrainz_vibes as model, audio_vibe_arc, audio_vibe_specialists
-from yt_playlist.rec.vibe_recording_rules import version
+from yt_playlist.controllers.vibe_prediction import configured
+from yt_playlist.rec import acousticbrainz_vibes as model, audio_vibe_arc
 
 from ..support.external_experiment import digest, save
 from ..training import external_training as ridge
@@ -20,7 +20,9 @@ def fit_seed(examples, dataset_sha256, groups):
             for vibe, y in labels.items()}
     shared = next(iter(fits.values()))
     return {'format': 1, 'fields': model.FIELDS, 'arc_version': audio_vibe_arc.VERSION,
-            'specialists': audio_vibe_specialists.identity(), 'dataset_sha256': dataset_sha256,
+            'specialists': {vibe: {'mode': mode, 'sha256': specialist['sha256']}
+                           for vibe, mode, specialist, _ in configured().capture().specialists},
+            'dataset_sha256': dataset_sha256,
             'training_recordings': len(examples), 'mean': shared['mean'].tolist(), 'scale': shared['scale'].tolist(),
             'alphas': {name: fit['alpha'] for name, fit in fits.items()},
             'coefficients': {name: [float(fit['intercept'][0]), *fit['weights'][:, 0].tolist()]
@@ -53,7 +55,7 @@ def main():
     plan = json.loads((first / 'plan.json').read_text())
     results = json.loads((first / 'comparison.json').read_text())
     dataset_sha = digest(dataset)
-    if (plan['measurement_version'] != version() or results['dataset_sha256'] != dataset_sha
+    if (results['dataset_sha256'] != dataset_sha
             or tuple(plan['inputs']['classifiers']) != model.FIELDS):
         raise ValueError('Frozen paired data differs from the specialist targets or classifier contract')
     examples = json.loads(dataset.read_text())['examples']

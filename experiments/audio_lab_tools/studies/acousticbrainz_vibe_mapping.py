@@ -11,9 +11,12 @@ import zipfile
 import numpy as np
 
 from yt_playlist.controllers import vibe_prediction
-from yt_playlist.core import metadata_native, metadata_runtime, sample_files
+from yt_playlist.repos import sample_files
+from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import metadata_native
 from yt_playlist.rec import (audio_vibe_arc, audio_vibe_runtime, audio_vibe_specialists, home_vibe,
-                             musical_profiles)
+                             musical_profiles, vibe_recording_rules)
+from yt_playlist.repos import research_vibe_evidence as queries
 
 from ..evaluation import mapped_vibe_metrics
 from ..support.external_experiment import ROOT, digest, save, stamp
@@ -29,18 +32,11 @@ FOLDS = 5
 
 
 def provider_inputs(conn, recording):
-    sources = [dict(row) for row in conn.execute('''
-        SELECT s.source_key,s.provider,s.scope,s.entity_id FROM rec_musical_links l
-        JOIN rec_musical_sources s USING(source_key)
-        WHERE l.recording_id=? ORDER BY s.source_key LIMIT 64
-    ''', (recording,)) if row['scope'] == 'recording']
+    sources = queries.recording_provider_sources(conn, recording)
     for source in sources:
         source['observations'] = metadata_native.source_values(conn, source.pop('source_key'))
     choices = defaultdict(set)
-    for field, value in conn.execute('SELECT ' + metadata_runtime.field_expression('c') + ',json_quote('
-            + metadata_runtime.value_expression('c') + ') FROM metadata_runtime_choices c '
-            'JOIN catalog_entries e ON e.id=c.entry_id WHERE e.recording_id=? AND c.kind<>0 AND c.field<>3',
-            (recording,)):
+    for field, value in queries.recording_provider_choices(conn, recording):
         choices[field].add(value)
     return sources, {field: json.loads(next(iter(values))) if len(values) == 1 else None
                      for field, values in choices.items()}
@@ -80,14 +76,7 @@ def former_fill_in(sources, overrides):
 
 def direct_scores(conn, recording, predictor):
     # Reuse the excerpts that backed the selected direct scores in the snapshot.
-    rows = conn.execute('''
-        SELECT DISTINCT s.* FROM recording_vibes v
-        JOIN measurement_samples m USING(measurement_id)
-        JOIN sample_attributes s ON s.id=m.sample_id
-        WHERE v.recording_id=? AND v.source='audio_measurement'
-          AND s.recording_id=v.recording_id AND s.file_status='ready'
-        ORDER BY s.point
-    ''', (recording,)).fetchall()
+    rows = queries.direct_measurement_samples(conn, recording)
     if len(rows) != 3 or len({(row['run_id'], row['video_id']) for row in rows}) != 1:
         return None
     samples = [sample_files.read(row['filename'], digest=row['content_digest'],
@@ -99,21 +88,10 @@ def direct_scores(conn, recording, predictor):
 
 
 def capture(conn, predictor):
-    population = conn.execute('''
-        SELECT r.id,r.mb_recording_id,min(v.artist_key) AS artist_key,
-            EXISTS(SELECT 1 FROM recording_identifiers i WHERE i.recording_id=r.id
-                AND i.scheme='musicbrainz' AND i.entity_type='recording' AND i.source='musicbrainz'
-                AND i.status<>'conflicting' AND lower(i.value)=lower(r.mb_recording_id)) AS corroborated
-        FROM recordings r JOIN recording_vibes v ON v.recording_id=r.id
-        WHERE v.source='audio_measurement' GROUP BY r.id ORDER BY r.id
-    ''').fetchall()
+    population = queries.measured_mapping_population(conn)
     counts, excluded, examples = Counter(direct_recordings=len(population)), {}, []
     for recording, mbid, artist_key, corroborated in population:
-        linked = conn.execute('''
-            SELECT lower(s.entity_id) FROM rec_musical_links l JOIN rec_musical_sources s USING(source_key)
-            WHERE l.recording_id=? AND s.provider='acousticbrainz' AND s.scope='recording'
-        ''', (recording,)).fetchall()
-        linked = {row[0] for row in linked}
+        linked = queries.linked_acousticbrainz_ids(conn, recording)
         if not linked:
             excluded[recording] = 'no_acousticbrainz_link'
             continue
@@ -126,10 +104,7 @@ def capture(conn, predictor):
             excluded[recording] = 'no_matching_musicbrainz_observation'
             continue
         artists = set(json.loads(artist_key or '[]'))
-        artists.update(row[0] for row in conn.execute('''
-            SELECT a.artist_id FROM entry_artists a JOIN catalog_entries e ON e.id=a.entry_id
-            WHERE e.recording_id=?
-        ''', (recording,)))
+        artists.update(queries.mapping_artist_ids(conn, recording))
         if not artists:
             excluded[recording] = 'missing_artist_credit'
             continue
@@ -212,7 +187,7 @@ def main(argv=None):
     if models.keys() != set(VIBES):
         raise ValueError('All six active specialist artifacts are required to rescore saved audio')
     sources = {Path(module.__file__).resolve().relative_to(ROOT) for module in (
-        vibe_recording_rules, vibe_prediction, metadata_native, metadata_runtime, sample_files,
+        vibe_recording_rules, vibe_prediction, metadata_native, metadata_runtime, sample_files, queries,
         mapped_vibe_metrics, ridge, audio_vibe_arc, audio_vibe_runtime, audio_vibe_specialists,
         home_vibe, musical_profiles, *(module for _, module in audio_vibe_specialists.SPECIALISTS))}
     sources.add(Path(__file__).resolve().relative_to(ROOT))
@@ -220,7 +195,7 @@ def main(argv=None):
         for source in sorted(sources):
             archive.write(ROOT / source, source)
     save(output / 'plan.json', {'created_at': stamp(), 'baseline_id': args.baseline_id, 'inputs': INPUTS,
-         'specialists': models, 'measurement_version': vibe_recording_rules.version(),
+         'specialists': models,
          'comparator': 'Production provider fill-in with audio hidden and original overrides',
          'outer_folds': FOLDS, 'seed': ridge.SEED, 'alphas': ridge.ALPHAS,
          'source_sha256': digest(output / 'source.zip')})

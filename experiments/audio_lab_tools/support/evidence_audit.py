@@ -11,7 +11,10 @@ from threading import RLock
 from types import SimpleNamespace
 
 from experiments.audio_lab_tools.studies.provider_pilot import connect, digest, save
-from yt_playlist.core import profile_files, vibe_provenance
+from tests.library_image.schema_coordinates import read_schema
+from yt_playlist.composition import vibe_provenance
+from yt_playlist.repos import profile_files
+from yt_playlist.repos import research_vibe_evidence as queries
 
 ROOT = Path(__file__).resolve().parents[3]
 OUTPUT = ROOT / 'experiments/audio_lab/local/evidence-586'
@@ -23,7 +26,7 @@ CHECKS = [
     'tests/rec/test_choice_evidence.py::test_mix_playback_resolves_recipe_from_exact_external_queue',
     'tests/rec/test_vibe_prediction.py::test_replays_are_one_recording_partial_runs_do_not_replace_complete_and_annotations_never_seed',
     'tests/rec/test_vibe_prediction.py::test_changed_measurement_and_subgenre_retract_old_cohort_and_notify_without_content_refit',
-    'tests/rec/test_vibe_prediction.py::test_model_version_change_recomputes_all_evidence_in_pages',
+    'tests/repos/test_recording_vibes.py::test_cyclic_grooming_reuses_unchanged_measurements',
     'tests/rec/test_vibe_prediction.py::test_artist_tags_never_become_recording_measurements_or_propagation_seeds',
 ]
 FOLLOWUP_CHECKS = [
@@ -39,30 +42,23 @@ def contributors(conn, prediction_id, *, limit):
     inputs = provenance['inputs'] if provenance else []
     if not inputs:
         return []
-    marks = ','.join('?' for _ in inputs)
-    return [dict(row) for row in conn.execute(f'''
-        SELECT m.id,m.recording_id,m.source,v.value AS model_version,m.input_digest
-        FROM measurements m JOIN vibe_versions v ON v.id=m.model_version_id
-        WHERE m.id IN ({marks}) ORDER BY m.recording_id,m.id LIMIT ?''', (*inputs, limit))]
+    return queries.contributor_measurements(conn, inputs, limit)
 
 
 def snapshot(db, output):
     from yt_playlist.repos.vibe_predictions import VibePredictionsRepo
     from yt_playlist.controllers.vibe_predictions import overlay_profiles
-    from yt_playlist.rec.vibe_score_policy import score_patterns
 
     counts, versions, cases = Counter(), Counter(), {}
     with closing(connect(db)) as conn:
-        schema = conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0]
+        schema = read_schema(conn)['schema']
         # Use the same relational overlay as the track route, on the already
         # pinned, query-only connection. This facade cannot initialize a Store
         # or run migrations against the account.
         overlay = VibePredictionsRepo(SimpleNamespace(conn=conn, _lock=RLock()))
-        patterns = score_patterns()
-        for row in conn.execute('''SELECT id,identity_key,title,artist FROM recordings
-                WHERE musical_profile_version IS NOT NULL ORDER BY id'''):
+        for row in queries.profiled_recordings(conn):
             profile = json.loads(profile_files.read(conn, 'recording', row['identity_key']))
-            overlay_profiles({row['identity_key']: profile}, overlay.overlay_rows([row['identity_key']], patterns=patterns))
+            overlay_profiles({row['identity_key']: profile}, overlay.overlay_rows([row['identity_key']]))
             counts['profiles'] += 1
             versions[profile['version']] += 1
             flags = {f"vibe:{fit['source']}" for fit in profile.get('vibes', {}).get('fits', {}).values()}
@@ -78,9 +74,7 @@ def snapshot(db, output):
                 sources = []
                 expected = set(profile.get('source_versions', []))
                 found = set()
-                for source in conn.execute('''SELECT p.source_key,p.musical_profile_digest AS digest
-                        FROM rec_musical_links l JOIN rec_musical_sources p ON p.source_key=l.source_key
-                        WHERE l.recording_id=? ORDER BY p.source_key''', (row['id'],)):
+                for source in queries.recording_profile_sources(conn, row['id']):
                     if source['digest'] in expected:
                         sources.append(json.loads(profile_files.read(conn, 'source', source['source_key'])))
                         found.add(source['digest'])
@@ -88,32 +82,17 @@ def snapshot(db, output):
                 cases[flag] = {'key': row['identity_key'], 'title': row['title'], 'artist': row['artist'],
                                'profile': profile, 'sources': sources, 'truncated': missing}
         for case in cases.values():
-            case['current_vibes'] = [dict(row) for row in conn.execute('''
-                SELECT v.*,version.value AS model_version,m.input_digest,p.policy_version,p.lineage_complete
-                FROM vibe_recording_fits v JOIN recordings r ON r.id=v.recording_id
-                LEFT JOIN measurements m ON m.id=v.measurement_id
-                LEFT JOIN vibe_versions version ON version.id=m.model_version_id
-                LEFT JOIN vibe_predictions p ON p.id=v.prediction_id WHERE r.identity_key=? ORDER BY v.vibe''', (case['key'],))]
+            case['current_vibes'] = queries.current_fit_lineage(conn, case['key'])
             for fit in case['current_vibes']:
-                fit['sample_ids'] = [row[0] for row in conn.execute(
-                    'SELECT sample_id FROM measurement_samples WHERE measurement_id=? ORDER BY sample_id',
-                    (fit['measurement_id'],))]
+                fit['sample_ids'] = queries.measurement_samples(conn, fit['measurement_id'])
                 fit['contributors'] = contributors(conn, fit['prediction_id'], limit=32)
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        lineage = {name: conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
-                   for name in ('recording_vibes', 'measurements', 'measurement_samples', 'predictions',
-                                'play_events', 'play_event_sources', 'listening_observations') if name in tables}
+        lineage = queries.lineage_counts(conn)
         lineage_examples = []
-        for prediction in conn.execute('''
-                SELECT p.id AS prediction_id,p.recording_id,p.vibe,p.kind,p.policy_version,p.lineage_complete
-                FROM predictions state JOIN vibe_predictions p ON p.id=state.id
-                WHERE state.provenance_state='ready' ORDER BY p.id DESC'''):
+        for prediction in queries.predictions_with_lineage(conn):
             for measurement in contributors(conn, prediction['prediction_id'], limit=24 - len(lineage_examples)):
                 measurement['measurement_id'] = measurement.pop('id')
                 measurement['contributor_recording_id'] = measurement.pop('recording_id')
-                measurement['sample_count'] = conn.execute(
-                    'SELECT COUNT(*) FROM measurement_samples WHERE measurement_id=?',
-                    (measurement['measurement_id'],)).fetchone()[0]
+                measurement['sample_count'] = queries.measurement_sample_count(conn, measurement['measurement_id'])
                 lineage_examples.append({**prediction, **measurement})
             if len(lineage_examples) == 24:
                 break

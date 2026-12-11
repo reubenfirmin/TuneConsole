@@ -4,28 +4,19 @@ Published ranks and explanations are immutable. Serving joins current membership
 so deletion hides expired discoveries on every surface without rewriting rankings.
 The retained legacy codec is checked separately, without reviving its old writer.
 """
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import replace
-import json
 import logging
 from pathlib import Path
 import re
-import sqlite3
-import threading
 from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import bundle_plan, fao, json_cache
-from yt_playlist.core.activity import Activity, WorkBudgetExceeded, WorkClosing
+from yt_playlist.core import bundle_plan, fao
+from yt_playlist.core.activity import Activity, WorkBudgetExceeded
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.rec import bundle_storage, measurement
-from yt_playlist.repos import discovery_cache
-from yt_playlist.repos.rec_proposals import RecProposalsRepo
-from yt_playlist.core import discovery_cache_policy, discovery_provenance
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.repos import discovery_provenance
 from tests.prepared_fixture_support import prepared_template
 from tests.recommendation_support import publish_bundles
 from tests.store_fixture_support import (
@@ -33,11 +24,6 @@ from tests.store_fixture_support import (
     use_native_sql_calls, without_query_timing)
 
 DAY = 86400
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Repository cleanup never starts the application web workers."""
 
 
 @pytest.fixture(autouse=True)
@@ -99,8 +85,8 @@ def populate(store, count=4):
     with atomic_write(store):
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
             [(rid, item['key'], item['title'], item['artist']) for rid, item in subjects])
-        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist,orig_title,orig_artist) '
-            'VALUES (?,?,?,?,?,?,?)', [(rid, rid, video(item), item['title'], item['artist'],
+        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist,orig_title,orig_artist,source_type) '
+            "VALUES (?,?,?,?,?,?,?,'youtube')", [(rid, rid, video(item), item['title'], item['artist'],
                                       item['title'], item['artist']) for rid, item in subjects])
         store.conn.executemany("UPDATE track_sources SET library_origin='fixture',library_added_at=NULL WHERE id=? AND library_origin IS NULL",
                                [(rid,) for rid, item in subjects if item['key'] != key])
@@ -110,15 +96,13 @@ def populate(store, count=4):
                            (first_id, first_id))
         origin = discovery_provenance.origin(store.conn, 'old-album')
         discovery_provenance.retain(store.conn, first_id, origin, 'gone-video', 0)
+        discovery_provenance.impression(store.conn, 'track', first_id, 'initial-presentation', 0)
     bundles = {'all': {'fresh': items, 'wheelhouse': [{'key': 'owned', 'title': 'Owned', 'artist': 'Other artist'}]},
                '1': {'fresh': items}, '_meta': {'full_pools': True, 'comfort_pool': 12},
                '_radio': {'members': {'1': [key, 'keep-1']}}}
-    # Cleanup owns membership fencing, not policy/model calculation. Supply a
-    # completed policy input but keep policy identities, native SQL publication,
-    # explanation files and every serving slot real.
+    # Cleanup owns membership fencing. Keep native SQL publication, explanation
+    # files and every serving slot real.
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(measurement, 'serving_policy',
-                      lambda *args, **kwargs: ('cleanup-policy', {'fixture': 'cleanup'}))
         # Cross real explanation-file boundaries without constructing thousands
         # of unrelated candidates. Production encoding/publication stays real.
         patch.setattr(bundle_plan, 'EXPLANATION_BYTES', 2048)
@@ -132,34 +116,17 @@ def stage_successor(store):
     # every committed surface here adds no cleanup state and rewrites the same
     # explanations through unrelated publication paths.
     item = deepcopy(store._fixture_bundle_payload['all']['fresh'][0])
-    item['pool_policy'] = store.recommendations.pool('home', 'all', 'fresh')['policy_version']
     bundle = {'all': {'fresh': [item]}}
     head = store.recommendations.head('home')
-    plan = bundle_storage.prepare(store.conn, bundle, None,
-        external_key='cleanup-unpublished', policy_version=head['policy_version'],
+    plan = store.recommendations.prepare_bundle(bundle, None,
+        external_key='cleanup-unpublished',
         input_revision=store.prepared_content.serial(), created_at=2)
-    build = store.recommendations.claim(plan)
-    store.recommendations.stage(plan, build)
-    assert store.recommendations.head('home') == head
-    assert store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
-                              (build.generation_id,)).fetchone()[0] == 'ready'
-    return build
-
-
-def replace_fresh(store, items):
-    """Replace only the fresh head; other published surfaces retain their owner."""
-    head = store.recommendations.head('fresh')
-    policy = store.recommendations.pool('fresh', 'all', 'fresh')['policy_version']
-    with store.read_snapshot() as snapshot:
-        plan = bundle_storage.prepare(snapshot.store.conn, {},
-            [{**item, 'pool_policy': policy} for item in items], external_key='cleanup-new-fresh',
-            policy_version=head['policy_version'], input_revision=snapshot.store.prepared_content.serial(), created_at=2)
-        plan = replace(plan, slots=tuple(slot for slot in plan.slots if slot.surface == 'fresh'),
-                       outputs=tuple(output for output in plan.outputs if output.surface == 'fresh'))
-        snapshot.release_reader()
-        build = store.recommendations.claim(plan)
+    with store.recommendations.build(plan) as build:
         store.recommendations.stage(plan, build)
-        assert snapshot.publish_ordered(lambda: store.recommendations.publish(build, 2))
+        assert store.recommendations.head('home') == head
+        assert store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
+                                  (build.generation_id,)).fetchone()[0] == 'building'
+    return build
 
 
 def cleanup(store):
@@ -178,7 +145,7 @@ def _published_state(store):
         head = store.recommendations.head(surface)
         generation = head['id']
         slots = [tuple(row) for row in store.conn.execute(
-            'SELECT m.mode_key,m.purpose,p.content_digest,p.policy_version,c.* '
+            'SELECT m.mode_key,m.purpose,p.content_digest,c.* '
             'FROM recommendation_surface_pools m JOIN recommendation_pools p ON p.id=m.pool_id '
             'LEFT JOIN recommendation_candidates c ON c.pool_id=p.id '
             'WHERE m.generation_id=? AND m.surface=? ORDER BY m.mode_key,m.purpose,c.rank',
@@ -219,87 +186,8 @@ def observed_state(store):
         return _published_state(reader), {slot: served(reader, *slot) for slot in SLOTS}
 
 
-@pytest.mark.parametrize('staged', [False, True])
-def test_cleanup_prepares_after_reader_close_and_allows_foreground_writes(
-        database, monkeypatch, staged):
-    key, bundles = populate(database)
-    successor = stage_successor(database) if staged else None
-    before, before_visible = observed_state(database)
-    expected_keys = [item['key'] for item in bundles['all']['fresh']]
-    for slot in SLOTS:
-        expected = (['owned'] if slot[2] == 'wheelhouse' else [key, 'keep-1']
-                    if slot[0] == 'radio' else expected_keys)
-        assert [row['key'] for row in before_visible[slot]] == expected
-        policy = database.recommendations.pool(*slot)['policy_version']
-        assert all(row['pool_policy'] == policy for row in before_visible[slot])
-        if slot[2] == 'fresh':
-            assert [row['reason'] for row in before_visible[slot]] == [
-                item['reason'] for item in bundles['all']['fresh']]
-    entered, release = threading.Event(), threading.Event()
-    original_snapshot, original_prepare = database.read_snapshot, discovery_cache_policy.prepare
-    connections = []
-
-    @contextmanager
-    def tracked_snapshot(**kwargs):
-        with original_snapshot(**kwargs) as snapshot:
-            assert snapshot.store.conn is not database.conn
-            connections.append(snapshot.store.conn)
-            yield snapshot
-
-    def prepare(rows, gone):
-        assert connections
-        for conn in connections:
-            with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-                conn.execute('SELECT 1')
-        assert not database._lock.held_by_current_thread
-        assert not database.conn.in_transaction
-        entered.set()
-        assert release.wait(5), 'Foreground write was blocked during cache preparation'
-        return original_prepare(rows, gone)
-
-    monkeypatch.setattr(database, 'read_snapshot', tracked_snapshot)
-    monkeypatch.setattr(discovery_cache_policy, 'prepare', prepare)
-    with ThreadPoolExecutor(2) as pool:
-        work = pool.submit(cleanup, database)
-        try:
-            assert entered.wait(5)
-
-            def foreground():
-                database.settings.set_setting('interactive', 'saved')
-                return database.settings.get_setting('interactive')
-
-            assert pool.submit(foreground).result(2) == 'saved'
-        finally:
-            release.set()
-        result = work.result(15)
-    assert result == {'albums': 0, 'artists': 0, 'tracks': 1}
-    assert database.discovery.get_discovered_tracks() == []
-    after, after_visible = observed_state(database)
-    assert after_visible == {slot: [row for row in rows if row['key'] != key]
-                             for slot, rows in before_visible.items()}
-    # Current policy IDs, metadata, explanation bytes, other lanes and framing
-    # survive exactly; even the expired recording's historical rank is retained.
-    assert after == before
-    assert database.recommendations.framing('home')['comfort_pool'] == 12
-    assert database.recommendations.framing('home')['full_pools'] == 1
-    outputs = before['home']['outputs']
-    assert any(row['first_rank'] is not None and row['first_rank'] > 0 for row, _encoded in outputs)
-    output_bytes = sum(len(fao.read(row['filename']).bytes) for row, _encoded in outputs)
-    assert output_bytes > 0
-    assert all(row['byte_size'] < 128 * 1024 for row, _encoded in outputs)
-    if successor:
-        assert database.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
-                                      (successor.generation_id,)).fetchone()[0] == 'ready'
-    assert not database.conn.in_transaction
-
-
 def test_cleanup_does_not_read_or_rewrite_published_ranks_or_files(database, monkeypatch):
-    """Native cleanup cost is independent of the immutable publication's size.
-
-    The 8,000-candidate document transformation is owned by the codec cases
-    below. Here an attempted bulk read or file access fails, even for this small
-    native publication, rather than paying to construct unrelated large menus.
-    """
+    """Cleanup must leave immutable ranks and explanation files untouched."""
     key, _bundles = populate(database)
     before, before_visible = observed_state(database)
     statements = []
@@ -343,108 +231,104 @@ def test_cleanup_does_not_read_or_rewrite_published_ranks_or_files(database, mon
     assert database.discovery.discovered_tracks_by_keys([key]) == {}
 
 
-@pytest.mark.parametrize('change', ['cache', 'library', 'rediscovered'])
+@pytest.mark.parametrize('change', ['library', 'rediscovered'])
 @pytest.mark.parametrize('staged', [False, True])
-def test_stale_preparation_cannot_delete_membership_or_overwrite_newer_cache(
+def test_stale_snapshot_cannot_delete_membership(
         database, monkeypatch, change, staged):
-    key, bundles = populate(database)
+    key, _bundles = populate(database)
     if staged:
         stage_successor(database)
     before = published_state(database)
-    original = discovery_cache_policy.prepare
+    original_snapshot = database.read_snapshot
     mutations = []
 
-    def prepare(rows, gone):
-        prepared = original(rows, gone)
-        mutations.append(change)
-        if change == 'cache':
-            replace_fresh(database, [bundles['all']['fresh'][0],
-                          {'key': 'new-cache', 'title': 'New cache', 'artist': 'Other artist'}])
-        elif change == 'library':
-            database.tracks.upsert_track('owned-video', 'Owned', 'Other artist', None, 200)
-        else:
-            database.discovery.upsert_discovered_track(
-                key, 'gone-video', 'Gone', 'Artist', None, None, 'House', '2000', 'radio:new-source', 99 * DAY)
-        return prepared
+    @contextmanager
+    def competing_snapshot(**kwargs):
+        with original_snapshot(**kwargs) as snapshot:
+            if not mutations:
+                release = snapshot.release_reader
 
-    monkeypatch.setattr(discovery_cache_policy, 'prepare', prepare)
+                def release_and_change():
+                    release()
+                    if mutations:
+                        return
+                    mutations.append(change)
+                    if change == 'library':
+                        database.tracks.upsert_track('owned-video', 'Owned', 'Other artist', None, 200)
+                    else:
+                        database.discovery.upsert_discovered_track(
+                            key, 'gone-video', 'Gone', 'Artist', None, None, 'House', '2000',
+                            'radio:new-source', 99 * DAY)
+
+                snapshot.release_reader = release_and_change
+            yield snapshot
+
+    monkeypatch.setattr(database, 'read_snapshot', competing_snapshot)
     with pytest.raises(WorkBudgetExceeded, match='inputs changed'):
         cleanup(database)
     assert mutations == [change]
     assert set(database.discovery.discovered_tracks_by_keys([key])) == {key}
     assert 'old-album' in {row['source_token'] for row in database.discovery.discovery_sources_for_track(key)}
-    if change == 'cache':
-        assert [row['key'] for row in served(database, 'fresh', 'all', 'fresh')] == [key, 'new-cache']
-        assert database.recommendations.head('fresh')['id'] != before['fresh']['head']['id']
-        after = published_state(database)
-        assert after['home'] == before['home'] and after['radio'] == before['radio']
-    else:
-        assert published_state(database) == before
+    assert published_state(database) == before
     assert not database.conn.in_transaction
 
-    monkeypatch.setattr(discovery_cache_policy, 'prepare', original)
+    monkeypatch.setattr(database, 'read_snapshot', original_snapshot)
     result = cleanup(database)
-    if change == 'rediscovered':
-        assert result == {'albums': 0, 'artists': 0, 'tracks': 0}
-        assert set(database.discovery.discovered_tracks_by_keys([key])) == {key}
-        assert published_state(database) == before
-    else:
-        assert result == {'albums': 0, 'artists': 0, 'tracks': 1}
-        assert database.discovery.get_discovered_tracks() == []
-        if change == 'cache':
-            assert [row['key'] for row in served(database, 'fresh', 'all', 'fresh')] == ['new-cache']
+    # Rediscovery changes the snapshot, but not the initial-presentation deadline.
+    assert result == {'albums': 0, 'artists': 0, 'tracks': 1}
+    assert database.discovery.get_discovered_tracks() == []
 
 
 def test_concurrent_successor_staging_keeps_cleanup_inputs_valid(database, monkeypatch):
     key, _bundles = populate(database)
     before = published_state(database)
-    original = discovery_cache_policy.prepare
-    successors = []
+    original_snapshot = database.read_snapshot
+    successors, staged = [], []
 
-    def prepare(rows, gone):
-        prepared = original(rows, gone)
-        successors.append(stage_successor(database))
-        return prepared
+    @contextmanager
+    def competing_snapshot(**kwargs):
+        with original_snapshot(**kwargs) as snapshot:
+            if not staged:
+                release = snapshot.release_reader
 
-    monkeypatch.setattr(discovery_cache_policy, 'prepare', prepare)
+                def release_and_stage():
+                    release()
+                    if staged:
+                        return
+                    staged.append(True)
+                    successors.append(stage_successor(database))
+
+                snapshot.release_reader = release_and_stage
+            yield snapshot
+
+    monkeypatch.setattr(database, 'read_snapshot', competing_snapshot)
     result = cleanup(database)
     assert result == {'albums': 0, 'artists': 0, 'tracks': 1}
     assert database.discovery.discovered_tracks_by_keys([key]) == {}
     assert published_state(database) == before
     assert len(successors) == 1
     assert database.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
-                                (successors[0].generation_id,)).fetchone()[0] == 'ready'
+                                (successors[0].generation_id,)).fetchone()[0] == 'building'
     assert key not in {row['key'] for row in served(database, 'fresh', 'all', 'fresh')}
     assert not database.conn.in_transaction
 
 
-@pytest.mark.parametrize('failure', ['publish', 'cancel', 'invalid'])
+@pytest.mark.parametrize('failure', ['remember', 'delete'])
 def test_cleanup_failure_preserves_sources_membership_and_rankings(database, monkeypatch, failure):
     key, _bundles = populate(database)
     before = published_state(database)
     sources = database.discovery.discovery_sources_for_track(key)
-    if failure == 'publish':
-        original = discovery_cache.publish
+    target = ('remember_source_tokens' if failure == 'remember' else 'delete_pool_entries')
+    original = getattr(database.discovery.repository, target)
 
-        def publish(conn, prepared):
-            original(conn, prepared)
-            raise ValueError('injected failure after cache writes')
+    def fail_after_write(*args):
+        if failure == 'delete':
+            raise ValueError('injected failure before delete')
+        original(*args)
+        raise ValueError('injected failure after ' + failure)
 
-        monkeypatch.setattr(discovery_cache, 'publish', publish)
-        error = ValueError
-    elif failure == 'cancel':
-        def prepare(*args):
-            raise WorkClosing('injected shutdown during pruning')
-
-        monkeypatch.setattr(discovery_cache_policy, 'prepare', prepare)
-        error = WorkClosing
-    else:
-        def read(*args, **kwargs):
-            raise ValueError('injected invalid cache inventory')
-
-        monkeypatch.setattr(RecProposalsRepo, 'cache_rows', read)
-        error = ValueError
-    with pytest.raises(error, match='injected'):
+    monkeypatch.setattr(database.discovery.repository, target, fail_after_write)
+    with pytest.raises(ValueError, match='injected'):
         cleanup(database)
     assert published_state(database) == before
     assert database.discovery.discovery_sources_for_track(key) == sources
@@ -469,54 +353,16 @@ def test_cleanup_retry_finishes_after_earlier_repository_commits(database, monke
     assert database.discovery.discovered_tracks_by_keys([key]) == {}
 
 
-@pytest.fixture(scope='module')
-def legacy_cache_input():
-    # Both codec inputs consume this same complete document. Keep its cold
-    # construction in the replacement group without rebuilding it per format.
-    items = [{'key': 'gone' if n == 0 else f'keep-{n}', 'title': f'Track {n}',
-              'description': 'album context and independent listening evidence ' * 20,
-              'pool_policy': 'retained-policy'} for n in range(8000)]
-    bundles = {'all': {'fresh': items, 'wheelhouse': [{'key': 'owned'}]},
-               '1': {'fresh': items}, '_meta': {'full_pools': True, 'comfort_pool': 12},
-               '_radio': {'1': ['gone', 'keep-1']}}
-    plain = json.dumps(bundles)
-    assert len(plain.encode()) > 10 * 1024 * 1024
-    return items, bundles, plain
-
-
-@pytest.mark.parametrize('encoded', [False, True])
-def test_legacy_cache_pruning_preserves_all_other_fields_and_compression(encoded, legacy_cache_input):
-    """Retain the old complete-document assertions at the explicit codec boundary."""
-    items, bundles, plain = legacy_cache_input
-    source = {'mode_bundles': bundles, 'fresh_pool': items}
-    rows = [{'surface': surface, 'payload': encode_proposals(surface, value) if encoded else
-             plain if surface == 'mode_bundles' else json.dumps(value)}
-            for surface, value in source.items()]
-    prepared = {surface: raw for raw, surface in discovery_cache_policy.prepare(rows, {'gone'})}
-    expected = items[1:]
-    cleaned = {**bundles, 'all': {**bundles['all'], 'fresh': expected}, '1': {'fresh': expected}}
-    assert json_cache.decode(prepared['mode_bundles']) == cleaned
-    assert json_cache.decode(prepared['fresh_pool']) == expected
-    assert json_cache.decode(prepared['mode_bundles'], keys={'all', '_meta'}) == {
-        'all': cleaned['all'], '_meta': bundles['_meta']}
-    # Retained descriptions alone bound the uncompressed document from below.
-    # Exact decoded equality above proves every field survived; serializing
-    # both large expected documents again adds no compression evidence.
-    retained_text_bytes = sum(len(item['description'].encode()) for item in expected)
-    for surface, raw in prepared.items():
-        envelope = json.loads(raw)
-        assert envelope[json_cache.MARKER] == json_cache.FORMAT
-        assert envelope['policies'] == [{'pool_policy': 'retained-policy'}]
-        assert len(raw.encode()) < retained_text_bytes
-
-
 @pytest.mark.parametrize('playlist_retry', [False, True])
 def test_stale_discovery_retry_does_not_repeat_the_daily_generated_playlist_sweep(
         database, monkeypatch, caplog, playlist_retry):
-    from yt_playlist.library import playlist_generated, playlist_gc_retry
+    import threading
+    from yt_playlist.core.worker_coordinator import Again
+    from yt_playlist.library import playlist_gc_retry
+    from yt_playlist.library import generated_acquisition as playlist_generated
     from yt_playlist.rec import discover, rec_worker
 
-    clock, waits, collections, discoveries, client_discoveries = [0], [], [], [], []
+    clock, collections, discoveries, client_discoveries = [0], [], [], []
     account = database.accounts.upsert_account('cleanup', None, True)
     if playlist_retry:
         database.playlists.set_cleanup_attempt(account, 'DUE', {
@@ -524,16 +370,7 @@ def test_stale_discovery_retry_does_not_repeat_the_daily_generated_playlist_swee
             'last_attempt_at': 0, 'next_retry_at': 60})
         assert playlist_gc_retry.next_retry_at(database) == 60
 
-    class Stop:
-        def wait(self, seconds):
-            waits.append(seconds)
-            clock[0] += seconds
-            return len(discoveries) >= 3
-
-        def is_set(self):
-            return False
-
-    def collect(store, clients, now, *, retry_only=False):
+    def collect(store, clients, now, *, retry_only=False, now_fn=None, protected_playlists=()):
         assert clients.keys() == {account}
         collections.append((now, retry_only))
         if retry_only:
@@ -552,26 +389,64 @@ def test_stale_discovery_retry_does_not_repeat_the_daily_generated_playlist_swee
         return {'tracks': 0}
 
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(rec_worker, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(playlist_generated, 'gc_generated_playlists', collect)
     monkeypatch.setattr(discover, 'gc_discovery', sweep)
     worker = rec_worker.RecWorker.__new__(rec_worker.RecWorker)
     worker.ctx = SimpleNamespace(store=database, client_provider=clients,
                                  now_fn=lambda: clock[0], logger=logging.getLogger(__name__))
-    worker.work, worker._stop = Activity(), Stop()
+    worker.work, worker._stop = Activity(), threading.Event()
+    worker._lock, worker._ticker_started, worker.enabled, worker._scheduled = threading.Lock(), False, True, set()
+    worker.discovery_tick_s, worker.groom_interval_s = 1800, 60
     worker.gc_initial_s, worker.gc_tick_s = 0, DAY
-    worker._gc_loop()
+    worker.projections = SimpleNamespace(poll=lambda: None)
+    turns = {}
+    monkeypatch.setattr(worker.work, 'schedule', lambda name, target, **kw: turns.setdefault(name, target))
+    worker.start_ticker()
+
+    # Initial tick at t=0: generated sweep runs; discovery defers with Again(60).
+    turns['rec: generated collection']()
+    retry = turns['rec: discovery collection']()
+    assert isinstance(retry, Again) and retry.after == 60
+
+    # At t=60: retry turns run independently without repeating the daily generated sweep.
+    clock[0] = 60
+    assert turns['rec: discovery collection']() is None
+    turns['rec: generated retries']()
+
+    # Next daily tick at t=DAY: daily sweeps run again; retries stay quiet when nothing is due.
+    clock[0] = DAY
+    turns['rec: generated collection']()
+    turns['rec: generated retries']()
+    clock[0] = DAY + 60
+    assert turns['rec: discovery collection']() is None
+
     assert discoveries == [0, 60, DAY + 60]
     expected = [(0, False), (60, True), (DAY, False)] if playlist_retry else [(0, False), (DAY, False)]
     assert collections == expected
     assert client_discoveries == [now for now, _retry_only in expected]
     assert playlist_gc_retry.next_retry_at(database) is None
-    if playlist_retry:
-        # Publishing/clearing the durable retry can leave recovery work. Its
-        # minute wakeups must also avoid unrelated collection/provider calls.
-        assert waits[:2] == [0, 60]
-        assert all(60 <= delay <= DAY for delay in waits[1:])
-    else:
-        assert waits == [0, 60, DAY - 60, 60, DAY - 60]
     deferred = [record for record in caplog.records if 'discovery pool deferred' in record.message]
     assert len(deferred) == 1 and deferred[0].exc_info is None
+
+
+def test_cleanup_snapshot_runs_under_active_request_read_on_worker_coordinator(database):
+    from yt_playlist.core.db_context import RequestRead
+
+    populate(database)
+    work = Activity()
+    work.coordinator.writer = database
+    work.coordinator.start()
+    try:
+        def run():
+            with RequestRead(database).entered():
+                # Touch the pooled reader before cleanup_snapshot() so release_request_read()
+                # has an active pooled reader to release during finalize(admit).
+                database.conn.execute('SELECT 1').fetchone()
+                return cleanup(database)
+
+        result = work.start_worker(run, name='discovery_cleanup').result(timeout=10)
+    finally:
+        work.close_admission()
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+    assert result['tracks'] == 1

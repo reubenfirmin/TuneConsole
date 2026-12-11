@@ -1,6 +1,6 @@
 """Read playback continuity and local-day boundaries from listener evidence."""
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.core.listening import machine_timezone
+from yt_playlist.repos.listening_writes import machine_timezone
 from yt_playlist.rec import layers
 
 

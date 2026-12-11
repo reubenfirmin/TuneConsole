@@ -5,10 +5,10 @@ import math
 
 from .evidence_ledger import canonical
 
-FORMAT = 'native-metadata-observations-1'
-FIELDS = frozenset(('tags', 'bpm', 'danceability', 'mood_party', 'mood_aggressive',
+FIELDS = frozenset(('tags', 'genre_lookup', 'work_relations', 'song_credits', 'year', 'bpm', 'danceability', 'mood_party', 'mood_aggressive',
                     'music_key', 'music_scale', 'mood_happy', 'mood_sad', 'mood_relaxed',
-                    'mood_acoustic', 'instrumental', 'loudness', 'dynamic_complexity'))
+                    'mood_acoustic', 'instrumental', 'loudness', 'dynamic_complexity',
+                    'genre_dortmund', 'genre_rosamerica', 'genre_tzanetakis', 'genre_electronic'))
 MAX_OBSERVATIONS = 64
 MODEL_SCOPES = frozenset(('recording', 'artist', 'release'))
 
@@ -55,32 +55,6 @@ def source_key(provider, scope, entity):
     return json.dumps([provider, scope, entity], separators=(',', ':'), ensure_ascii=False)
 
 
-def legacy_rows(subject, provider, prepared, run_id, now):
-    rows = []
-    for payload in prepared:
-        payload = dict(payload)
-        value = json.dumps(payload.pop('value'), sort_keys=True, allow_nan=False)
-        field = payload.pop('field')
-        payload['delivery_id'] = run_id
-        provenance = json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False)
-        delivery = json.dumps([run_id, subject['entry_id'], provider, field, value, provenance], separators=(',', ':'))
-        key = hashlib.sha256(delivery.encode()).hexdigest()
-        rows.append((subject['entry_id'], subject['recording_id'], field, provider, value, now, provenance, key))
-    return rows
-
-
-def installed_head(previous, legacy, body):
-    if previous.get('run_id') is not None and previous.get('at') is not None:
-        raw = previous.get('raw')
-        return {'run_id': previous['run_id'], 'accepted_at': previous['at'],
-                'result_hash': result_hash(raw) if isinstance(raw, list) else None}
-    if legacy is None:
-        return None
-    raw = body.get('observations') if isinstance(body, dict) and body.get('format') == FORMAT else None
-    return {'run_id': legacy['delivery_key'], 'accepted_at': legacy['observed_at'],
-            'result_hash': result_hash(raw) if isinstance(raw, list) else None}
-
-
 def runtime_update(subject, provider, source, previous, head, values, run_id, now):
     normalized = {payload['field']: profile_value(payload) for payload in values}
     digest = result_hash(values)
@@ -92,9 +66,64 @@ def runtime_update(subject, provider, source, previous, head, values, run_id, no
             raise ValueError('A native metadata run cannot change its result')
     elif head is not None and now <= head['accepted_at']:
         return None
-    current = {**previous.get('observations', {}), **normalized}
-    changed = source is None or current != previous.get('observations', {})
+    retained = fold_observations(previous, values, run_id, now)
+    current = retained['observations']
+    changed = source is None or current != previous.get('observations', {}) or retained['history'] != previous.get('history', [])
+    field_sources, history = (retained['field_sources'], retained['history']) if changed else ({}, [])
     return {'revision': (source['revision'] + 1 if source else 1) if changed else None,
             'document': {'observations': current, 'raw': values, 'entry_id': subject['entry_id'],
-                'recording_id': subject['recording_id'], 'provider': provider, 'run_id': run_id, 'at': now} if changed else None,
+                'recording_id': subject['recording_id'], 'provider': provider, 'run_id': run_id, 'at': now,
+                'field_sources': field_sources, 'history': history,
+                'attributions': retained['attributions']} if changed else None,
             'head': None if replay else {'run_id': run_id, 'accepted_at': now, 'result_hash': digest}}
+
+
+def fold_observations(previous, values, run_id, now):
+    """Retain every distinct offer in one response, including repeated fields."""
+    attributions = dict(previous.get('attributions', {}))
+    for payload in previous.get('raw', ()):
+        if previous.get('observations', {}).get(payload['field']) == profile_value(payload):
+            attributions.setdefault(payload['field'], {
+                key: item for key, item in payload.items() if key not in ('field', 'value')})
+    retained = {**previous, 'observations': dict(previous.get('observations', {})),
+                'field_sources': dict(previous.get('field_sources', {})),
+                'attributions': attributions,
+                'history': list(previous.get('history', ())) }
+    for payload in values:
+        field = payload['field']
+        value = profile_value(payload)
+        if retained['observations'].get(field) == value:
+            continue
+        current = {**retained['observations'], field: value}
+        field_sources, history = provenance_update(retained, current, run_id, now)
+        retained = {**retained, 'observations': current, 'field_sources': field_sources,
+                    'history': history, 'run_id': run_id, 'at': now, 'raw': [payload]}
+        retained['attributions'][field] = {key: item for key, item in payload.items() if key not in ('field', 'value')}
+    return retained
+
+
+def provenance_update(previous, current, run_id, now):
+    """Retain replaced measurements with their original source attribution."""
+    prior_values = previous.get('observations', {})
+    field_sources = dict(previous.get('field_sources', {}))
+    history = list(previous.get('history', ()))
+    for field, value in current.items():
+        if field not in prior_values or prior_values[field] != value:
+            if field in prior_values:
+                old = prior_values[field]
+                origin = field_sources.get(field)
+                if origin is None:
+                    raw = previous.get('raw')
+                    matches_latest = isinstance(raw, list) and any(
+                        payload.get('field') == field and profile_value(payload) == old for payload in raw)
+                    origin = [previous.get('run_id'), previous.get('at')] if matches_latest else [None, None]
+                details = old.get('provenance', {})
+                key = [field, old.get('value'), details.get('kind'), details.get('unit')]
+                prior = next((item for item in history if item[:4] == key), None)
+                if prior is None:
+                    attribution = previous.get('attributions', {}).get(field)
+                    history.append([*key, *origin, *origin, 1] + ([attribution] if attribution else []))
+                else:
+                    prior[6:9] = [*origin, prior[8] + 1]
+            field_sources[field] = [run_id, now]
+    return field_sources, history

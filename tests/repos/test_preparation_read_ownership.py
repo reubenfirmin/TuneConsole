@@ -1,7 +1,7 @@
 """Repository reads and album policy cannot consume another writer's draft."""
 from concurrent.futures import ThreadPoolExecutor
 
-from yt_playlist.core import discovery_checkpoints
+from yt_playlist.repos import discovery_checkpoints
 from yt_playlist.rec import album_choices
 
 

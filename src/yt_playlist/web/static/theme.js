@@ -80,3 +80,11 @@ window.themePalette = function (spec) {
   for (const k in spec) out[k] = window.themeColor(spec[k]);
   return out;
 };
+
+// Re-open any resolved CSS colour to apply a custom alpha (used by canvas renderers).
+window.themeAlpha = function (color, alpha) {
+  const match = toRgba(color).match(/^rgba?\(([^)]+)\)$/i);
+  if (!match) return color;
+  const parts = match[1].split(/[\s,/]+/).filter(Boolean);
+  return parts.length >= 3 ? 'rgba(' + parts[0] + ',' + parts[1] + ',' + parts[2] + ',' + alpha + ')' : color;
+};

@@ -1,4 +1,10 @@
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.rec import choice_evidence, home_preferences
+
+
+def _drain(store):
+    while drain(store):
+        pass
 
 
 def listen(store, format, day, episode):
@@ -7,6 +13,7 @@ def listen(store, format, day, episode):
         context={}, opportunity_id=f'{format}-{day}-{episode}', episode_id=episode)
     choice_evidence.respond(store, oid, 'choice', at + 1, option_id='option')
     choice_evidence.respond(store, oid, 'start', at + 2, option_id='option')
+    _drain(store)
     return oid
 
 
@@ -46,6 +53,7 @@ def test_passive_autoplay_failed_launches_and_withdrawn_choices_cannot_switch_ho
         withdrawn = listen(store, 'radio', day, 'withdrawn')
         choice_evidence.respond(store, withdrawn, 'withdraw', at + 3,
             details={'action_id': f'{withdrawn}:choice:option'})
+    _drain(store)
     usage = choice_evidence.compile_report(store, 4 * 86400)['home_format']
     assert all(days == 0 for days in usage['days'].values())
     assert home_preferences.default_format(store) == 'albums'

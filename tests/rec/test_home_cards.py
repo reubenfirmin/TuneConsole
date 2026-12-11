@@ -8,18 +8,12 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.repository_mock_support import no_database, transient_repository_store
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.rec import home_cards, measurement, mode_surfaces, stored_home
+from yt_playlist.rec import home_cards, measurement, stored_home, mode_inputs as mode_surfaces
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Home policy tests do not construct the web application."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 class Jobs:
@@ -46,7 +40,10 @@ def proto(lane="wheelhouse"):
 
 @pytest.fixture
 def home_store(no_database):
+    connection = Mock()
+    connection.execute.return_value.fetchall.return_value = []
     return transient_repository_store(
+        values={'conn': connection},
         rec_ledger={'card_views': 0},
         rec_proposals={'group_checkpoint': None},
         taste_groups={'head_generation': None},
@@ -85,17 +82,12 @@ def test_other_genre_fallback_returns_usable_mix_without_track_exposure(home_sto
     monkeypatch.setattr(measurement, "record_offers", no_track_exposure)
     home_store.discovery.mark_offered.side_effect = AssertionError("No tracks were served")
     version_policy = {'confirmed_memberships': {'a|b': ['work']}, 'destination_recordings': [],
-                      'allow_multiple': True, 'policy_revision': '3', 'membership_revision': '7'}
+                      'membership_revision': '7'}
     result = home.cards(home_cards.CardsRequest(1000, version_policy=version_policy))
     assert "usual mixes" in result.genre_warning
     assert any(search.get("avoid") == {"jazz"} for search in searches)
     assert [track['key'] for track in result.protos[0]['tracks']] == ['a|b']
     assert result.protos[0]['recipe']['version_policy'] == version_policy
-    from yt_playlist.controllers.home_preparation import menu_values
-    prepared = menu_values(result)
-    assert prepared['protos'][0]['recipe']['version_policy'] == version_policy
-    prepared['protos'][0]['recipe']['version_policy']['confirmed_memberships'].clear()
-    assert version_policy['confirmed_memberships'] == {'a|b': ['work']}
     no_track_exposure.assert_not_called()
     home_store.discovery.mark_offered.assert_not_called()
     assert home.jobs.admitted == []
@@ -111,9 +103,7 @@ def test_chosen_genres_reach_ranker_and_stay_on_final_recipe(home_store, monkeyp
     def assemble(store, now, epoch, groups, include, avoid, batch):
         filters = {'include': include, 'avoid': avoid}
         calls.append((now, epoch, filters))
-        return {'cards': [{**proto(), 'mode_id': None, 'ranker': 'musical-group', 'group_id': 'group',
-                           'group_version': 'version', 'group_generation': 'generation'}],
-                'context': {'group_generation': 'generation'}}
+        return {'cards': [{**proto(), 'mode_id': None, 'ranker': 'musical-group', 'group_id': 'group'}]}
 
     monkeypatch.setattr(home_cards, "_group_cards", assemble)
     monkeypatch.setattr(home_cards, "_order_by_journey", lambda store, tracks, journey, seed, data=None: tracks)
@@ -122,8 +112,43 @@ def test_chosen_genres_reach_ranker_and_stay_on_final_recipe(home_store, monkeyp
     assert result.requested_genres == ["jazz"]
     assert result.protos[0]["recipe"]["genre_request"] == {"kind": "chosen_genres", "include": ["jazz"]}
     assert result.protos[0]["recipe"]["ranker"] == "musical-group"
-    assert result.protos[0]["recipe"]["group_version"] == "version"
-    home_store.modes.log_impressions.assert_not_called()
+    assert result.protos[0]["recipe"]["group_id"] == "group"
+
+
+def test_home_reuses_group_selection_until_recording_version_inputs_change(home_store, monkeypatch):
+    home = service(home_store)
+    home.selection_data = {'preparation': {'checkpoint': ('prepared-groups',)}}
+    cached = {}
+
+    def memoized_read(key, select):
+        if key not in cached:
+            cached[key] = select()
+        return cached[key]
+
+    home_store.memoized_read.side_effect = memoized_read
+    rank = Mock(return_value=None)
+    monkeypatch.setattr(home_cards, '_group_cards', rank)
+    versions = {'confirmed_memberships': {}, 'destination_recordings': [],
+                'membership_revision': '1'}
+
+    def load_menu():
+        return home.cards(home_cards.CardsRequest(1000, version_policy=dict(versions)))
+
+    load_menu()
+    load_menu()
+    assert rank.call_count == 1
+    versions['membership_revision'] = '2'
+    versions['confirmed_memberships'] = {'a|b': ['work'], 'a edit|b': ['work']}
+    load_menu()
+    load_menu()
+    assert rank.call_count == 2
+    assert rank.call_args.kwargs['version_policy']['confirmed_memberships'] == versions['confirmed_memberships']
+    versions['membership_revision'] = '3'
+    versions['confirmed_memberships'] = {}
+    load_menu()
+    load_menu()
+    assert rank.call_count == 3
+    assert rank.call_args.kwargs['version_policy']['membership_revision'] == '3'
 
 
 def test_pool_failure_and_polling_do_not_admit_jobs_or_record_offers(home_store):
@@ -148,14 +173,11 @@ def test_catalog_excludes_only_displayed_wheelhouse_tracks(store, monkeypatch):
     for i in range(25):
         title, artist = f"Song {i}", f"Artist {i}"
         seed_catalog_track(store, f'song {i}|artist {i}', title, artist, video_id=f'v{i}')
-    from yt_playlist.rec import measurement
     shared = [{'key': f'song {i}|artist {i}'} for i in range(25)]
     with store.read_snapshot() as snapshot:
-        policies = measurement.PoolPolicies(snapshot.store, 999)
-        pool = policies.stamp(shared, 'wheelhouse')
         assert mode_surfaces._publish_typed_bundles(store, snapshot,
-            {'all': {'wheelhouse': pool, 'explore': pool}, '_meta': {'unmodeled': True}},
-            [], policies, {}, 999)
+            {'all': {'wheelhouse': shared, 'explore': shared}, '_meta': {'unmodeled': True}},
+            [], {}, 999)
 
     result = service(store).cards(home_cards.CardsRequest(1000))
     by_lane = {p["lane"]: p["tracks"] for p in result.protos}

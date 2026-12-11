@@ -156,6 +156,18 @@ Set `TUNECONSOLE_VISUAL_REVIEW=1` to retain optional review screenshots. Pixel
 assertions and browser failure artifacts retain their normal capture behavior.
 Phone viewports and mobile emulation are out of scope.
 
+### Audio collection
+
+[Audio browser checks](browser/test_audio_vibes_browser.py) cover sampling,
+cards, judgments and prepared inference inputs. Record which clocks, media
+recorders or deliveries a check controls. Native capture acceptance needs
+actual media capture and inference plus inspection of the delivered and
+persisted sample. Controlled scheduling or card checks cannot establish that
+result. Check packaged bytes, restart/redelivery and multiple-tab ownership
+when those behaviors are under test; skipped or interrupted journeys remain
+unverified. The current timing and ownership rules belong to the
+[extension contract](../extension/README.md#audio-collection).
+
 ## Benchmarks and investigations
 
 `tests/bench_*.py` are opt-in recurring acceptance checks:
@@ -188,17 +200,10 @@ Normal runs have no donor mount. Ordinary pytest and GitHub CI do not invoke
 this backend or require its tools, image or mount.
 
 The host needs Btrfs tools, rootless Podman and the cached Playwright Python base
-image named in `scripts/library-tests.Containerfile`. Prepare and mount once:
-
-```sh
-python3 scripts/test-library-image-poc.py --prepare-image
-sudo bash scripts/test-library-image-poc-mount.sh
-```
-
-The mount helper is for the user to inspect and run under the privileged-command
-policy in AGENTS.md. It mounts the 4 GiB sparse image file inside `build/`.
-Prepared baselines and their writable snapshots use Btrfs compression. Build the
-local dependency image from `uv.lock` during setup and when the lockfile changes.
+image named in `scripts/library-tests.Containerfile`. Mount a Btrfs volume at
+`build/library-image-poc/volume` (owned by your user with `user_subvol_rm_allowed`),
+and build the local dependency image from `uv.lock` during setup and when the
+lockfile changes:
 
 ```sh
 ./scripts/test-library.py build-runtime
@@ -236,6 +241,9 @@ actual-library helpers and benchmark adapters reuse that path in managed runs:
 
 Python checks can import `tests.library_image.fixtures.managed_database()`.
 Use `run --baseline ID` or `run --schema VERSION` to select a prepared generation.
+For checks that must open actual local audio files, add
+`--media-root /home/rfirmin/music` before `--`. The folder is mounted read-only
+at the same path inside the test container; the database remains a private snapshot.
 `--schema` uses the installed `schema_changes` version when present and falls
 back to `schema_migrations` for captures with only that ledger. Preparation,
 listing and run reports show both ledger versions and the selected `schema`.
@@ -274,7 +282,5 @@ export/recovery and explicit paired-copy experiments retain those operations
 because the copy or restore is part of what they measure. Do not replace their
 subjects with an already restored library.
 
-The separate `scripts/test-library-image-poc.py` measures first-write extent
-sharing with representative sidecars. Its disposable `proof-*` directories use
-the same stable artifact cleanup command. When finished with the local volume,
-the user can unmount it with `sudo umount -- build/library-image-poc/volume`.
+When finished with the local volume, the user can unmount it with
+`sudo umount -- build/library-image-poc/volume`.

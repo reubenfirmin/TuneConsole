@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from tempfile import TemporaryDirectory
 import tomllib
 
 import pytest
@@ -86,3 +87,33 @@ def test_locked_wheel_builds_and_runs_on_supported_flatpak_runtime(packaged_flat
     build = build_version("1.2.3")
     run(sys.executable, ROOT / "packaging/flatpak/smoke.py", "1.2.3", "--build-dir", build,
         "--data-dir", tmp_path / "app-data", timeout=180)
+
+
+def test_installed_mcp_guide_command_connects_to_packaged_app(packaged_flatpak, gpg_home):
+    """Follow the guide's copied command from an isolated installed Flatpak."""
+    tmp_path, env, run, build_version = packaged_flatpak
+    version = "1.2.3"
+    build = build_version(version)
+    public_key = tmp_path / "mcp-review-public.gpg"
+    identity = "TuneConsole Disposable MCP Review"
+    run("gpg", "--homedir", gpg_home, "--batch", "--pinentry-mode", "loopback",
+        "--passphrase", "", "--quick-generate-key", identity, "ed25519", "sign", "1d")
+    run("gpg", "--homedir", gpg_home, "--batch", "--output", public_key,
+        "--export", identity)
+    repository = tmp_path / "mcp-review-repo"
+    bundle = tmp_path / "mcp-review.flatpak"
+    run("flatpak", "build-export", "--gpg-homedir=" + str(gpg_home),
+        "--gpg-sign=" + identity, repository, build, "master")
+    bundle_tools = runpy.run_path(ROOT / "packaging/flatpak/bundle.py")
+    bundle_tools["build"](repository, bundle, public_key, repo_url=repository.as_uri())
+    isolated = tmp_path / "mcp-flatpak-installation"
+    env["FLATPAK_USER_DIR"] = str(isolated)
+    assert not run("flatpak", "list", "--user", "--app", "--columns=application").stdout.strip()
+    run("flatpak", "install", "--user", "--noninteractive", "--no-deps",
+        "--no-related", "--bundle", bundle)
+    location = Path(run("flatpak", "info", "--user", "--show-location", APP).stdout.strip())
+    assert location.is_relative_to(isolated)
+    with TemporaryDirectory(prefix="tc-mcp-flatpak-runtime-", dir="/tmp") as socket_directory:
+        env["XDG_RUNTIME_DIR"] = socket_directory
+        run("dbus-run-session", "--", sys.executable, ROOT / "packaging/flatpak/smoke.py",
+            version, timeout=180)

@@ -1,13 +1,12 @@
 {% extends "base.html" %}{% from "_macros.html" import library_icon %}{% from "_partials/ticker.html" import ticker_chart %}
 {% from "_partials/song_menu_button.html" import song_menu %}
+{% from '_partials/thumbnails.html' import track_thumbnail %}
 {% block title %}Charts · TuneConsole{% endblock %}{% block page_class %}page-charts{% endblock %}
-{% block page_styles %}
+{% block page_assets %}
 {% if listening_charts_enabled %}
-<link rel="stylesheet" href="/static/listening-analytics.css?v={{ asset_v }}">
-<script src="/static/listening-analytics.js?v={{ asset_v }}"></script>
+<script defer src="/static/listening-analytics.js?v={{ asset_v }}"></script>
 {% if listening_edition.available %}
-<link rel="stylesheet" href="/static/listening-editorial.css?v={{ asset_v }}">
-<script src="/static/listening-editorial.js?v={{ asset_v }}"></script>
+<script defer src="/static/listening-editorial.js?v={{ asset_v }}"></script>
 {% endif %}
 {% endif %}
 {% endblock %}
@@ -26,10 +25,9 @@
   } }" @popstate.window="view = new URLSearchParams(location.search).get('view') || '{{ chart_view }}'">
 <div class="page-head library-page-head">
   <div class="library-page-title">{{ library_icon('charts') }}<h1>Charts</h1></div>
-  <p x-show="view === 'analytics'" x-cloak>Listening activity, discovery, formats and feedback.</p>
-  <p x-show="!['home','analytics'].includes(view)">Ranked by days heard. Repeated plays of the same song on one day count once per account.</p>
+  <p x-show="!['home','analytics','songs','artists','genres','years','albums','playlists'].includes(view)" x-cloak>Ranked by days heard. Repeated plays of the same song on one day count once per account.</p>
   <div class="library-head-actions card--toolbar toolbar">
-    <span class="seg chart-views" aria-label="Chart view">
+    <div class="section-nav chart-views" aria-label="Chart view">
       {% if listening_edition.available %}
       <button type="button" :class="{ on: view === 'home' }" @click="choose('home')">Home</button>
       {% endif %}
@@ -42,16 +40,17 @@
       {% if listening_charts_enabled and (listening_available or chart_view == 'analytics') %}
       <button type="button" :class="{ on: view === 'analytics' }" @click="choose('analytics')">Listening analytics</button>
       {% endif %}
-    </span>
+    </div>
+    <span id="listening-history-actions" class="chart-context-actions" x-show="view === 'analytics'" x-cloak></span>
     <span class="chart-context-actions" x-show="!['home','analytics'].includes(view)">
-      <span class="chart-context-label">History</span>
-      <span class="seg chart-window" title="Limit to listening days in this window of your sync history">
+      <span class="chart-context-label" x-show="!['songs','artists','genres','years','albums','playlists'].includes(view)" x-cloak>History</span>
+      <span class="seg chart-window" :title="view === 'playlists' ? 'Limit to playlist plays in this window' : 'Limit to listening days in this window of your sync history'">
         <a :href="'/charts?window=all&amp;view=' + view" class="{{ 'on' if window == 'all' }}">All time</a>
         <a :href="'/charts?window=90d&amp;view=' + view" class="{{ 'on' if window == '90d' }}">90d</a>
         <a :href="'/charts?window=30d&amp;view=' + view" class="{{ 'on' if window == '30d' }}">30d</a>
         <a :href="'/charts?window=7d&amp;view=' + view" class="{{ 'on' if window == '7d' }}">7d</a>
       </span>
-      <button type="button" class="chart-help-button" @click="keyOpen = true">How to read</button>
+      <button type="button" class="chart-help-button" x-show="!['songs','artists','genres','years','albums','playlists'].includes(view)" x-cloak @click="keyOpen = true">How to read</button>
     </span>
   </div>
 </div>
@@ -96,12 +95,12 @@
   <div class="card card--data chart-panel" x-show="view === 'songs'">
     {% if songs %}{% set smax = songs[0].plays %}
     <table class="chart">
-      <thead><tr><th class="rank">#</th><th class="col-thumb"></th><th>Song</th><th>Artist</th><th class="barhead">relative listening days</th><th class="num">Days heard</th><th class="col-action"></th></tr></thead>
+      <thead><tr><th class="rank">#</th><th class="col-thumb"></th><th>Song</th><th>Artist</th><th class="barhead">Listening days</th><th class="num">Days heard</th><th class="col-action"></th></tr></thead>
       <tbody>
       {% for s in songs %}
         <tr>
           <td class="rank">{{ loop.index }}</td>
-          <td>{% if s.thumbnail %}<img class="album-thumb" src="{{ s.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</td>
+          <td>{{ track_thumbnail(s.thumbnail, s.title, recording_id=s.recording_id, video_id=s.video_id) }}</td>
           <td>{% if s.video_id %}<a class="ptitle" href="{{ track_url(s) }}">{{ s.title }}</a>{% else %}{{ s.title }}{% endif %}</td>
           <td>{% from '_partials/artist_links.html' import artist_credit with context %}{{ artist_credit(s) }}</td>
           <td class="barcell"><span class="ticker-candle top-song-candle" aria-hidden="true">
@@ -116,10 +115,10 @@
     {% else %}<p class="empty flush">No play history yet. Sync a few times to build it up.</p>{% endif %}
   </div>
 
-  <div class="card card--data chart-panel" x-show="view === 'artists'" x-cloak>{{ ticker_chart(tickers.artist, 'artist') }}</div>
-  <div class="card card--data chart-panel" x-show="view === 'genres'" x-cloak>{{ ticker_chart(tickers.genre, 'genre') }}</div>
-  <div class="card card--data chart-panel" x-show="view === 'years'" x-cloak>{{ ticker_chart(tickers.year, 'year') }}</div>
-  <div class="card card--data chart-panel" x-show="view === 'albums'" x-cloak>{{ ticker_chart(tickers.album, 'album') }}</div>
-  <div class="card card--data chart-panel" x-show="view === 'playlists'" x-cloak>{{ ticker_chart(tickers.playlist, 'playlist') }}</div>
+  <div class="card card--data chart-panel" x-show="view === 'artists'" x-cloak>{{ ticker_chart(tickers.artist, 'artist', show_percentage=false) }}</div>
+  <div class="card card--data chart-panel" x-show="view === 'genres'" x-cloak>{{ ticker_chart(tickers.genre, 'genre', show_percentage=false) }}</div>
+  <div class="card card--data chart-panel" x-show="view === 'years'" x-cloak>{{ ticker_chart(tickers.year, 'year', show_percentage=false) }}</div>
+  <div class="card card--data chart-panel" x-show="view === 'albums'" x-cloak>{{ ticker_chart(tickers.album, 'album', show_percentage=false) }}</div>
+  <div class="card card--data chart-panel" x-show="view === 'playlists'" x-cloak>{{ ticker_chart(tickers.playlist, 'playlist', show_percentage=false) }}</div>
 </div>
 {% endblock %}

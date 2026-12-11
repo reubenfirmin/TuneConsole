@@ -3,18 +3,17 @@ import json
 
 import pytest
 
-from yt_playlist.core import json_cache, policy_config
-from yt_playlist.rec import home_prepared, mode_inputs, mode_surfaces, candidate_refresh
-from yt_playlist.repos import policy_storage
+from yt_playlist.core import json_cache
+from yt_playlist.composition import mode_composition
+from yt_playlist.rec import home_prepared, mode_inputs, candidate_refresh, mode_inputs as mode_surfaces
 from yt_playlist.core.proposal_codec import encode_proposals
 from tests.publication_support import plan, publish, stage
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects
 
 
-def _bundles(policy='prepared'):
+def _bundles():
     items = [{'key': f'song-{n}', 'video_id': f'video-{n}', 'title': f'Song {n}',
-              'artist': 'Artist', 'reason': 'repeated evidence ' * 60,
-              'pool_policy': policy} for n in range(100)]
+              'artist': 'Artist', 'reason': 'repeated evidence ' * 60} for n in range(100)]
     return {'all': {'wheelhouse': items, 'fresh': items[:10]},
             '_meta': {'full_pools': True, 'comfort_pool': 0},
             '1': {'wheelhouse': items[:40]}, '_radio': {'members': {'1': [i['key'] for i in items]}}}
@@ -45,7 +44,9 @@ def test_small_menu_compression_preserves_profiles_and_bounds_expansion():
     value = _bundles()
     for item in value['all']['wheelhouse']:
         item['musical'] = {'digest': item['key'], 'dimensions': {'energy': {'value': .5}}}
-    encoded = json_cache.encode(value, shared_profiles=False)
+    payload = json.dumps(value, separators=(',', ':'))
+    encoded = json.dumps({json_cache.MARKER: json_cache.LEGACY_FORMAT, 'json': json_cache._pack(payload)},
+                         separators=(',', ':'))
     assert json_cache.decode(encoded) == value
     with pytest.raises(ValueError, match='byte budget'):
         json_cache.decode(encoded, max_bytes=4096)
@@ -199,29 +200,18 @@ def test_decode_and_compression_run_outside_serving_lock(store, monkeypatch):
     assert json_cache.decode(encoded, keys={'all'})['all'] == _bundles()['all']
 
 
-def test_compressed_proposals_protect_policy_references_during_retention(store):
-    store.rec_ledger.record_serving_policy('prepared', {'ranker': 'retained'}, 1)
-    store.rec_ledger.record_serving_policy('unused', {'ranker': 'retired'}, 1)
-    publish(store, plan(store, 'protected-policy', policy='prepared'))
-    assert 'prepared' in policy_storage.retained_closure(store.conn, 10000)['recommendation_policies']
-    store.rec_ledger._prune_policy_batch(10000)
-    assert store.rec_ledger.policy_configuration('prepared') == {'ranker': 'retained'}
-    assert store.rec_ledger.policy_configuration('unused') is None
-
-
 @pytest.mark.parametrize('outcome', ['success', 'failure', 'stale'])
 def test_encoded_bundles_commit_before_the_settings_acknowledgement(store, outcome):
     old = publish(store, plan(store, 'old', value={'unicode': 'café 🎵'}))
-    build = stage(store, plan(store, 'new', value={'unicode': 'nueva canción'}))
+    new_plan = plan(store, 'new', value={'unicode': 'nueva canción'})
+    build = stage(store, new_plan)
     store.settings.set_setting('input', 'old')
-    row, base = policy_config.pack({'ranker': 'new'}, 10)
     with store.read_snapshot() as snapshot:
         assert snapshot.store.settings.get_setting('input') == 'old'
         if outcome == 'stale':
             store.settings.set_setting('input', 'changed')
         def finish():
-            store.rec_ledger.publish_prepared_policies([row], [base])
-            store.recommendations.publish(build, 10)
+            store.recommendations.publish(new_plan, build, 10)
             if outcome == 'failure':
                 raise RuntimeError('injected publication failure')
             store.settings.publish_values({'published-input': 'new'})
@@ -229,27 +219,21 @@ def test_encoded_bundles_commit_before_the_settings_acknowledgement(store, outco
             with pytest.raises(RuntimeError, match='injected publication'):
                 snapshot.publish_ordered(finish)
         else:
-            assert snapshot.publish_ordered(finish) is (outcome == 'success')
+            assert snapshot.publish_ordered(finish, validate_inputs=True) is (outcome == 'success')
     assert not store.conn.in_transaction
     if outcome != 'stale':
         assert store.recommendations.output('home', 'fixture') == {'unicode': 'nueva canción'}
         assert store.settings.get_setting('published-input') == ('new' if outcome == 'success' else None)
-        assert store.rec_ledger.policy_configuration(row[0]) == {'ranker': 'new'}
     else:
         assert store.recommendations.output('home', 'fixture') == {'unicode': 'café 🎵'}
         assert store.settings.get_setting('published-input') is None
-        assert store.rec_ledger.policy_configuration(row[0]) is None
 
 
 def test_bundle_preparation_encodes_before_guarded_publication(store, monkeypatch):
     bundles = _bundles()
     seed_bundle_subjects(store, bundles)
-    store.rec_ledger.record_serving_policy('prepared', {'ranker': 'prepared'}, 1)
-    def calculate(reader, now, policies):
-        prepared = {key: value if key.startswith('_') else {
-            lane: policies.stamp(items, lane) for lane, items in value.items()}
-            for key, value in bundles.items()}
-        return prepared, policies.stamp(bundles['all']['fresh'], 'fresh')
+    def calculate(reader, now):
+        return bundles, bundles['all']['fresh']
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', calculate)
     monkeypatch.setattr(candidate_refresh, 'prepared_settings', lambda *args: {'prepared': 'yes'})
     files = store.recommendations.files
@@ -261,7 +245,7 @@ def test_bundle_preparation_encodes_before_guarded_publication(store, monkeypatc
         writes.append(True)
         return original(*args, **kwargs)
     monkeypatch.setattr(files, 'publish_reserved', write)
-    result = mode_surfaces.prepare_bundles(store, 10)
+    result = mode_composition.prepare_bundles(store, 10)
     assert [item['key'] for item in result['all']['wheelhouse']] == [item['key'] for item in bundles['all']['wheelhouse']]
     assert writes and len(store.recommendations.page('home', 'all', 'wheelhouse')) == 100
     assert store.settings.get_setting('prepared') == 'yes'
@@ -272,7 +256,7 @@ def test_fingerprint_is_stable_across_subset_reads_and_changes_with_new_content(
     seed_bundle_subjects(store, bundles)
     publish_bundles(store, bundles, 1)
     def generation():
-        return home_prepared._proposal_generation(store)
+        return store.recommendations.head('home')['id']
     before = generation()
     assert generation() == before
     bundles['all']['wheelhouse'].reverse()

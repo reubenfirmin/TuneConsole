@@ -4,22 +4,15 @@ from contextlib import closing
 import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
-from yt_playlist.rec import vibe_joint_state
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Individual model rollouts do not construct an HTTP application."""
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture
 def specialist_store(tmp_path, monkeypatch, native_sql_calls):
     # The original subjects have one Psybient artist and two recordings.
     # Keep real SQL, file publication and all model refreshes. Snapshot races,
-    # connection admission and joint-model fitting have their own lifecycle tests.
-    monkeypatch.setattr(vibe_joint_state, 'QUALIFICATIONS', {})
+    # connection admission have their own lifecycle tests.
     with bounded_consumer_schema((('psybient', 'Psybient'),), snapshot_guards=False) as schema:
         assert not schema.execute('PRAGMA foreign_key_check').fetchone()
         store = Store(tmp_path / 'specialist.db')
@@ -30,13 +23,6 @@ def specialist_store(tmp_path, monkeypatch, native_sql_calls):
             conn.execute('PRAGMA wal_autocheckpoint=0')
             with mock_snapshot_coordinator(store, monkeypatch):
                 yield store
-
-
-def qualify_related_predictions(monkeypatch, vibe):
-    """Run the real related-recording model for one specialist in the fixture."""
-    monkeypatch.setattr(vibe_joint_state, 'VIBES', (vibe,))
-    monkeypatch.setattr(vibe_joint_state, 'QUALIFICATIONS',
-                        {vibe_joint_state.config_identity(): 'controlled-fixture'})
 
 
 def assert_only_playback_annotations(statements):
@@ -50,3 +36,8 @@ def assert_only_playback_annotations(statements):
         saves_playback = (sql.startswith('INSERT INTO audio_annotations(run_key,kind,video_id,title,artist,created_at)')
                           and ",'playback'," in sql)
         assert reads_playback or saves_playback or sql == 'UPDATE audio_annotations SET video_id=video_id WHERE 0', sql
+
+
+def scored_fits(values, *, exclude=()):
+    """Compare complete scores and lineage for the requested channels."""
+    return {vibe: fit for vibe, fit in values.items() if vibe not in exclude}

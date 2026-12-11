@@ -6,8 +6,8 @@ import pytest
 
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.config import AccountConfig
-from yt_playlist.core.migrations import runner
-from yt_playlist.core.store import Store
+from yt_playlist.core.migrations import regular, runner
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture
@@ -28,10 +28,10 @@ def admitted_installed(request, tmp_path, _admitted_installed_schema):
         # restore owns the source's complete TEMP revision guards as well as
         # SQL/files. Rebinding an empty tracker would install them twice.
         assert store._snapshot_revisions.conn is store.conn
-        history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')]
-        assert max(row[0] for row in history) == version
+        history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')]
+        assert len(history) == len(regular.CHANGES)
         yield store, version
-        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')] == history
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')] == history
         with closing(sqlite3.connect(store._db_path.as_uri() + '?mode=ro', uri=True)) as reader:
             reader.row_factory = sqlite3.Row
             runner.validate_version(reader, version)
@@ -51,9 +51,9 @@ def installed(request, tmp_path, _pristine_installed_schema):
     store = Store(path)
     try:
         store.init_schema()
-        history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')]
+        history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')]
         yield store, request.param
-        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')] == history
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')] == history
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as reader:
             reader.row_factory = sqlite3.Row
             runner.validate_version(reader, request.param)
@@ -83,9 +83,9 @@ def consumer_installed(request, tmp_path, monkeypatch, _bounded_installed_schema
         store._bind_repositories()
         assert store.conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal'
         assert store._snapshot_revisions.conn is store.conn
-        history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')]
+        history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')]
         yield store, version
-        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')] == history
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')] == history
         with closing(sqlite3.connect(store._db_path.as_uri() + '?mode=ro', uri=True)) as reader:
             reader.row_factory = sqlite3.Row
             runner.validate_version(reader, version)
@@ -104,7 +104,7 @@ def test_admitted_publication_inputs_keep_pinned_reads_and_real_write_guards(
         assert snapshot.store.settings.get_setting('private-publication-input') == 'original'
         store.settings.set_setting('private-publication-input', 'changed')
         assert snapshot.store.settings.get_setting('private-publication-input') == 'original'
-        assert not snapshot.publish(lambda: pytest.fail('Published a changed input'))
+        assert not snapshot.publish(lambda: pytest.fail('Published a changed input'), validate_inputs=True)
     with store.read_snapshot() as snapshot:
         assert snapshot.store.settings.get_setting('private-publication-input') == 'changed'
         assert snapshot.publish(lambda: None)
@@ -137,7 +137,7 @@ def test_playlist_sync_and_curation_keep_memberships_accounts_and_revisions(inst
     store, _ = installed
     accounts = [store.accounts.upsert_account('Main', None, True),
                 store.accounts.upsert_account('Other', None, False)]
-    song = store.tracks.upsert_track('upload', 'Song', 'Artist', None, 123)
+    song = store.tracks.upsert_track('video', 'Song', 'Artist', None, 123)
     memberships = [store.playlists.upsert_playlist(account, 'LM', 'Liked Music', 0, '', 1)
                    for account in accounts]
     assert len(set(memberships)) == 2
@@ -177,14 +177,14 @@ def test_playlist_sync_and_curation_keep_memberships_accounts_and_revisions(inst
 def test_ratings_and_raw_player_events_keep_upsert_order_and_inserted_ids(installed):
     store, _ = installed
     account = store.accounts.upsert_account('Main', None, True)
-    store.tracks.upsert_track('upload', 'Song', 'Artist', None, 123)
-    store.tracks.record_item_rating(account, 'upload', 'LIKE', source='api', now=10)
-    store.tracks.record_item_rating(account, 'upload', 'DISLIKE', source='sync', now=9)
-    store.tracks.record_item_rating(account, 'upload', 'LIKE', source='sync', now=11)
-    assert store.tracks.retained_rating_statuses(account, ['upload']) == {'upload': 'LIKE'}
+    store.tracks.upsert_track('video', 'Song', 'Artist', None, 123)
+    store.tracks.record_item_rating(account, 'video', 'LIKE', source='api', now=10)
+    store.tracks.record_item_rating(account, 'video', 'DISLIKE', source='sync', now=9)
+    store.tracks.record_item_rating(account, 'video', 'LIKE', source='sync', now=11)
+    assert store.tracks.retained_rating_statuses(account, ['video']) == {'video': 'LIKE'}
     row, = store.conn.execute('SELECT source,observed_at FROM item_ratings').fetchall()
     assert tuple(row) == ('api', 10)
-    ids = [store.player_events.record_player_event(account, 'next', 'upload', 3, 123, None, '{}', at)
+    ids = [store.player_events.record_player_event(account, 'next', 'video', 3, 123, None, '{}', at)
            for at in (12, 13)]
     assert ids[1] > ids[0]
     assert [row[0] for row in store.conn.execute(

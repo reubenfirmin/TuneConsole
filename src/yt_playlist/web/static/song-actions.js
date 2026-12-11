@@ -11,11 +11,11 @@ document.addEventListener('click', event => {
 });
 
 // Refresh every visible copy without replacing rows, player state, or the page.
-function applySongMetadata(videoId, metadata) {
+function applySongMetadata(id, metadata, field = 'video_id') {
   const { title, artist = '', genre = '', year = '' } = metadata;
   for (const button of document.querySelectorAll('[data-song]')) {
     const song = JSON.parse(button.dataset.song);
-    if (song.video_id !== videoId) continue;
+    if (song[field] !== id) continue;
     button.dataset.song = JSON.stringify({ ...song, title, artist });
     button.setAttribute('aria-label', 'More actions for ' + title);
     const row = button.closest('tr, .gen-row, .rt-row, .tile');
@@ -47,33 +47,21 @@ function applySongMetadata(videoId, metadata) {
     }
     for (const node of row.querySelectorAll('.ydisplay')) node.textContent = year || '—';
     for (const node of row.querySelectorAll('.genre-display-wrap')) {
-      const label = document.createElement('span');
-      label.className = genre ? 'gtag' : 'muted ghint';
-      if (genre) {
-        const text = document.createElement('span');
-        text.className = 'gtag-label';
-        text.textContent = genre;
-        label.title = genre;
-        label.append(text);
-      } else label.textContent = '—';
-      node.replaceChildren(label);
+      node.replaceChildren(window.tcGenreBadge(genre));
       if (node.closest('td[title]')) node.closest('td').title = genre;
     }
     const caption = row.querySelector('.tile-cap-sub');
     if (caption) caption.textContent = [artist, song.album].filter(Boolean).join(' · ');
     const input = row.querySelector('input[name="track"]');
     if (input) input.value = JSON.stringify({ ...JSON.parse(input.value), title, artist });
-    const play = row.querySelector('.gen-track-play');
-    if (play) {
-      play.title = 'Play ' + title;
-      play.setAttribute('aria-label', 'Play ' + title + ' on YouTube Music');
-    }
     row.dataset.title = row.matches('tr') ? title.toLowerCase() : title;
     row.dataset.artist = row.matches('tr') ? artist.toLowerCase() : artist;
     row.dataset.genre = genre.toLowerCase();
     row.dataset.year = String(year || 0);
   }
-  window.dispatchEvent(new CustomEvent('song-metadata-updated', { detail: { videoId, title, artist } }));
+  window.dispatchEvent(new CustomEvent('song-metadata-updated', { detail: {
+    ...(field === 'recording_id' ? {recordingId: id} : {videoId: id}), title, artist
+  } }));
 }
 
 function genreLookupStatus(event) {
@@ -86,8 +74,16 @@ function genreLookupStatus(event) {
   return 'Looking up genres…';
 }
 
-function metadataValues(track) {
-  return { title: track.title, artist: track.artist ?? '', genre: track.genre ?? '', year: String(track.year ?? '') };
+function metadataTarget(song) {
+  const field = song.local_metadata && song.local_id ? 'local_id' :
+    song.recording_id ? 'recording_id' : song.local_id ? 'local_id' : 'video_id';
+  const id = song[field];
+  return { field, id, key: `${field}:${id}` };
+}
+
+function metadataValues(track, local = false) {
+  return { title: track.title, artist: track.artist ?? '', genre: track.genre ?? '', year: String(track.year ?? ''),
+    ...(local ? { album: track.album ?? '' } : {}) };
 }
 
 function songActions() {
@@ -98,9 +94,9 @@ function songActions() {
   const stopLookup = () => { stopStream(); lookupController?.abort(); lookupController = null; };
   const metadataSaves = new Map();
   const metadataEdits = new Map();
-  function markMetadataEdit(videoId, pending) {
+  function markMetadataEdit({field, id}, pending) {
     for (const button of document.querySelectorAll('[data-song]')) {
-      if (JSON.parse(button.dataset.song).video_id !== videoId) continue;
+      if (JSON.parse(button.dataset.song)[field] !== id) continue;
       let notice = button.querySelector('.song-edit-status');
       if (!pending) { notice?.remove(); button.removeAttribute('aria-description'); continue; }
       if (notice) continue;
@@ -113,9 +109,9 @@ function songActions() {
     }
   }
   return {
-    song: {}, context: {}, mode: 'create', name: '', query: '', selected: '',
+    song: {}, context: {}, mode: 'create', name: '', query: '', selected: '', conflictPlaylist: '',
     playlists: [], multipleIdentities: false, loading: false, busy: false, error: '', result: null,
-    artworkFailed: false, readOnly: document.documentElement.dataset.libraryWritesPaused === 'true',
+    readOnly: document.documentElement.dataset.libraryWritesPaused === 'true',
     metadata: { title: '', artist: '', genre: '', year: '' }, initialMetadata: {}, originals: {},
     metadataLoaded: false, metadataPending: false, metadataNeedsCheck: false,
     trackId: null, genreOptions: [], genres: [],
@@ -139,8 +135,7 @@ function songActions() {
       trigger = detail.trigger;
       owner = Alpine.$data(trigger);
       this.song = detail.song;
-      this.metadataPending = metadataEdits.has(this.song.video_id);
-      this.artworkFailed = false;
+      this.metadataPending = metadataEdits.has(metadataTarget(this.song).key);
       this.context = detail.context;
       if (['create', 'add', 'metadata'].includes(detail.action)) {
         this.openDialog(detail.action);
@@ -178,21 +173,31 @@ function songActions() {
         trigger?.focus();
       }
     },
-    play() {
+    async play() {
       this.closeMenu();
-      tcPlay(this.context.play_url ||
-        'https://music.youtube.com/watch?v=' + encodeURIComponent(this.song.video_id));
+      try {
+        if (this.context.playlist && this.context.pid)
+          await tcPlayPlaylist(this.context.pid, this.context.play_index);
+        else if (this.context.play_url) await tcPlay(this.context.play_url);
+        else await tcPlaySong(this.song);
+      } catch (error) { console.debug('[Song playback] request not confirmed', error); }
     },
     similar() {
       this.closeMenu();
       const pid = this.context.playlist ? owner.pid : this.context.pid;
       const query = pid ? '?pid=' + encodeURIComponent(pid) : '';
-      htmx.ajax('GET', '/track/' + encodeURIComponent(this.song.video_id) + '/similar' + query,
+      htmx.ajax('GET', trackUrl(this.song).split('?')[0] + '/similar' + query,
         { target: '#similar-modal', swap: 'innerHTML' });
+    },
+    reviewLocal() {
+      this.closeMenu();
+      htmx.ajax('GET', `/library/local/${encodeURIComponent(this.context.local_id)}/review`, {
+        target: '#local-recording-review', swap: 'innerHTML',
+      });
     },
     localAction(action) {
       this.closeMenu();
-      owner[action](this.song.video_id, this.song.title);
+      owner[action](this.song.video_id, this.song.title, this.context.occurrence_id);
     },
     async mood(direction) {
       this.closeMenu();
@@ -223,9 +228,9 @@ function songActions() {
       this.closeMenu();
       this.mode = mode;
       this.name = this.song.title;
-      this.query = ''; this.selected = ''; this.playlists = [];
+      this.query = ''; this.selected = ''; this.playlists = []; this.conflictPlaylist = '';
       this.error = ''; this.result = null; this.busy = false;
-      this.metadata = metadataValues(this.song);
+      this.metadata = metadataValues(this.song, !!(this.song.recording_id || this.song.local_id));
       this.originals = {}; this.metadataLoaded = false; this.trackId = null;
       this.metadataNeedsCheck = false;
       this.genreOptions = []; this.genres = []; this.lookupStatus = ''; this.lookupRunning = false;
@@ -236,13 +241,14 @@ function songActions() {
       this.focusDialog(focus);
       if (mode === 'create') return;
       try {
-        const videoId = this.song.video_id;
         // Reopening the same song waits for its pending write before reading defaults.
         if (mode === 'metadata') {
-          await metadataSaves.get(videoId);
-          if (current === request) await this.readMetadata(videoId, current, metadataEdits.get(videoId));
+          const target = metadataTarget(this.song);
+          await metadataSaves.get(target.key);
+          if (current === request) await this.readMetadata(target, current, metadataEdits.get(target.key));
         } else {
-          const data = await this.json('/songs/playlists?video_id=' + encodeURIComponent(videoId));
+          const target = metadataTarget(this.song);
+          const data = await this.json('/songs/playlists?' + new URLSearchParams({[target.field]: target.id}));
           if (current !== request) return;
           this.playlists = data.playlists;
           this.multipleIdentities = data.multiple_identities;
@@ -256,8 +262,10 @@ function songActions() {
         }
       }
     },
-    async readMetadata(videoId, current, edit, { acknowledged = false, closeOnMatch = false } = {}) {
-      const query = new URLSearchParams({video_id: videoId});
+    async readMetadata(target, current, edit, { acknowledged = false, closeOnMatch = false } = {}) {
+      const {field, id, key} = target;
+      const local = field !== 'video_id';
+      const query = new URLSearchParams({[field]: id});
       if (!acknowledged && edit?.changes.genre !== undefined) query.set('proposed_genre', edit.changes.genre);
       let data;
       try {
@@ -267,16 +275,19 @@ function songActions() {
       }
       if (!closeOnMatch && current !== request) return;
       const track = data?.metadata;
-      const values = metadataValues(track ?? (edit?.song ?? this.song));
+      const values = metadataValues(track ?? (edit?.song ?? this.song), local);
       const pending = Object.fromEntries(Object.entries(edit?.changes ?? {}).filter(([field, value]) =>
         !track || (field === 'genre' ? !data.genre_matches : values[field] !== value)));
       const confirmed = edit && track && (acknowledged || !Object.keys(pending).length);
       if (edit) {
-        if (confirmed) metadataEdits.delete(videoId);
-        else metadataEdits.set(videoId, edit);
-        if (this.song.video_id === videoId) this.metadataPending = !confirmed;
-        markMetadataEdit(videoId, !confirmed);
-        if (track) applySongMetadata(videoId, { ...track, ...values });
+        if (confirmed) metadataEdits.delete(key);
+        else metadataEdits.set(key, edit);
+        if (this.song[field] === id) this.metadataPending = !confirmed;
+        markMetadataEdit(target, !confirmed);
+        if (track && field === 'local_id') {
+          window.dispatchEvent(new CustomEvent('local-song-metadata-updated', {detail: {localId: id, ...values}}));
+          htmx.trigger(document.body, 'local-tracks-changed');
+        } else if (track) applySongMetadata(id, { ...track, ...values }, field);
       }
       if (current !== request) return;
       if (confirmed && closeOnMatch) {
@@ -288,7 +299,7 @@ function songActions() {
       if (data) {
         this.initialMetadata = values;
         this.metadata = { ...values, ...(confirmed ? {} : pending) };
-        this.originals = { title: track?.orig_title, artist: track?.orig_artist };
+        this.originals = { title: track?.orig_title, artist: track?.orig_artist, album: track?.orig_album };
         this.trackId = track?.track_id;
         this.genreOptions = data.genre_options; this.genres = data.genres;
         this.error = edit && !confirmed ? 'This edit was not confirmed. Review your changes before saving again.' : '';
@@ -337,7 +348,8 @@ function songActions() {
           stopStream();
           if (event.error) { stopLookup(); this.lookupRunning = false; return; }
           try {
-            const data = await this.json('/songs/metadata?video_id=' + encodeURIComponent(this.song.video_id),
+            const target = metadataTarget(this.song);
+            const data = await this.json('/songs/metadata?' + new URLSearchParams({[target.field]: target.id}),
               undefined, controller.signal);
             if (active()) {
               this.genreOptions = data.genre_options;
@@ -423,7 +435,7 @@ function songActions() {
           signal
         });
         const data = await response.json();
-        if (response.ok) return data;
+        if (response.ok || (response.status === 409 && data?.code === 'version_conflict')) return data;
         if ([400, 422].includes(response.status) && Object.hasOwn(messages, data?.code)) validation = messages[data.code];
         throw new Error('Song request returned ' + response.status);
       } catch (error) {
@@ -434,19 +446,20 @@ function songActions() {
       }
     },
     saveMetadata() {
-      if (!this.metadataLoaded || this.busy || metadataSaves.has(this.song.video_id)) return;
-      const { video_id: videoId } = this.song;
+      const target = metadataTarget(this.song);
+      const {key} = target;
+      if (!this.metadataLoaded || this.busy || metadataSaves.has(key)) return;
       const checkOnly = this.metadataNeedsCheck;
       const draft = { ...this.metadata };
       const changes = Object.fromEntries(Object.entries(draft)
         .filter(([field, value]) => value !== this.initialMetadata[field])
         .map(([field, value]) => [field, value.trim()])
         .filter(([field, value]) => value !== this.initialMetadata[field]));
-      const edit = checkOnly ? metadataEdits.get(videoId) : { song: { ...this.song }, draft, changes };
+      const edit = checkOnly ? metadataEdits.get(key) : { song: { ...this.song }, draft, changes };
       if (!checkOnly && !Object.keys(changes).length) {
-        metadataEdits.delete(videoId);
+        metadataEdits.delete(key);
         this.metadataPending = false;
-        markMetadataEdit(videoId, false);
+        markMetadataEdit(target, false);
         this.closeDialog();
         return;
       }
@@ -456,26 +469,35 @@ function songActions() {
       this.busy = true; this.error = '';
       const save = async () => {
         try {
-          const acknowledged = !checkOnly && await this.json('/songs/metadata', { song: edit.song, ...edit.changes })
+          const song = target.field === 'local_id' ? {local_id: target.id} : edit.song;
+          const acknowledged = !checkOnly && await this.json('/songs/metadata', { song, ...edit.changes })
             .then(() => true, () => false);
-          await this.readMetadata(videoId, current, edit, { acknowledged, closeOnMatch: true });
+          await this.readMetadata(target, current, edit, { acknowledged, closeOnMatch: true });
         } finally {
-          metadataSaves.delete(videoId);
+          metadataSaves.delete(key);
           if (current === request) this.busy = false;
         }
       };
-      metadataSaves.set(videoId, save());
+      metadataSaves.set(key, save());
     },
-    async submit() {
+    async submit(override = false) {
       if (this.busy || this.loading || this.result) return;
       if (this.mode === 'metadata') { this.saveMetadata(); return; }
       const current = request;
       const song = { ...this.song };
       const creating = this.mode === 'create';
       const body = creating ? { song, name: this.name.trim() } : { song, playlist_id: Number(this.selected) };
+      if (!creating && override === true && this.conflictPlaylist === this.selected) body.allow_version_conflict = true;
       this.busy = true; this.error = '';
       try {
         const result = await this.json(creating ? '/songs/create-playlist' : '/songs/add-to-playlist', body);
+        if (result.code === 'version_conflict') {
+          if (current === request && Number(this.selected) === body.playlist_id) {
+            this.conflictPlaylist = this.selected;
+            this.error = result.detail;
+          }
+          return;
+        }
         if (current === request) {
           this.result = result;
           this.focusDialog('resultLink');
@@ -492,14 +514,31 @@ function songActions() {
     }
   };
 }
-function toggleTrackLike(source, videoId, liked) {
-  const request = new CustomEvent('track-like-requested', {
-    detail: { videoId, liked }, cancelable: true,
-  });
-  // The global player handles its current song; every other song uses the library API.
-  if (window.dispatchEvent(request)) {
-    htmx.ajax('POST', '/track/like', {
-      source, values: { video_id: videoId, on: liked ? '1' : '' }, swap: 'none',
-    }).catch(() => {}); // the completion event rolls back the heart after an unconfirmed request
+let catalogReviewWasOpen = false;
+document.addEventListener('htmx:beforeSwap', (event) => {
+  if (event.detail.target?.id === 'local-recording-association') {
+    catalogReviewWasOpen = !!event.detail.target.querySelector('.catalog-review-versions[open]');
   }
-}
+});
+document.addEventListener('htmx:afterSwap', () => {
+  if (!catalogReviewWasOpen) return;
+  document.querySelector('#local-recording-association .catalog-review-versions')?.setAttribute('open', '');
+  catalogReviewWasOpen = false;
+});
+
+document.addEventListener('htmx:afterSwap', (event) => {
+  if (event.detail.target?.id !== 'local-recording-association') return;
+  const association = document.getElementById('local-recording-association');
+  const dialog = association?.closest('dialog.local-recording-review');
+  if (!dialog) return;
+  const selected = event.detail.xhr?.getResponseHeader('X-Local-Recording-Selected');
+  if (selected) dialog.dataset.selectedRecording = selected;
+  // Confirmation schedules verification. Close only after the saved choice
+  // becomes an identified recording, including a later polling response.
+  if (dialog.dataset.selectedRecording
+      && association.dataset.identifiedRecording === dialog.dataset.selectedRecording) {
+    dialog.close();
+    dialog.remove();
+    htmx.trigger(document.body, 'local-tracks-changed');
+  }
+});

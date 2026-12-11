@@ -33,7 +33,7 @@ def tracks():
     return Tracks(repo, create_autospec(MetadataChoices, instance=True, spec_set=True),
                   create_autospec(Artists, instance=True, spec_set=True),
                   create_autospec(Albums, instance=True, spec_set=True),
-                  create_autospec(RecordingKeys, instance=True, spec_set=True), Mock())
+                  create_autospec(RecordingKeys, instance=True, spec_set=True), Mock(), record_metadata=Mock())
 
 
 @pytest.mark.parametrize(('changes', 'same'), [
@@ -46,33 +46,34 @@ def test_playback_preference_requires_matching_version_artist_and_duration(track
     requested = {'video_id': 'original', 'title': 'Song', 'artist': 'Artist', 'duration': 180}
     accepted = {**requested, 'video_id': 'actual', **changes}
     tracks.repository.entry_for_source.return_value = {'recording_id': 3}
-    tracks.remember_playback_upload(requested, accepted, evidence={'playlist': 'PL'}, now=10)
+    tracks.remember_playback_source(requested, accepted, evidence={'playlist': 'PL'}, now=10)
     if same:
         tracks.associate_item.assert_called_once_with('actual', 3, source='youtube_playback_substitution',
             evidence={'playlist': 'PL', 'requested_video_id': 'original'}, now=10, same_recording=True)
-        tracks.repository.prefer_playback_upload.assert_called_once_with('original', 'actual')
+        tracks.repository.prefer_playback_source.assert_called_once_with('original', 'actual')
     else:
         tracks.associate_item.assert_not_called()
-        tracks.repository.prefer_playback_upload.assert_not_called()
+        tracks.repository.prefer_playback_source.assert_not_called()
 
 
-def test_same_upload_does_not_change_the_preference(tracks):
-    tracks.remember_playback_upload({'video_id': 'v'}, {'video_id': 'v'}, evidence={}, now=10)
+def test_same_video_does_not_change_the_preference(tracks):
+    tracks.remember_playback_source({'video_id': 'v'}, {'video_id': 'v'}, evidence={}, now=10)
     tracks.associate_item.assert_not_called()
-    tracks.repository.prefer_playback_upload.assert_not_called()
+    tracks.repository.prefer_playback_source.assert_not_called()
 
 
 def test_recording_match_rejects_ambiguous_or_different_versions(tracks):
     exact = {'identity_key': 'first', 'title': 'Song (Live)', 'artist': 'Artist'}
     studio = {**exact, 'identity_key': 'studio', 'title': 'Song'}
-    tracks.repository.recording_match_rows.return_value = [studio, exact]
+    rows = [studio, exact]
+    tracks.repository.recording_matching_inputs.return_value = (rows, [])
     assert tracks.match_recording('Song (Live)', 'Artist') == 'first'
-    tracks.repository.recording_match_rows.assert_called_once_with(identity_key('Song (Live)', 'Artist'))
-    tracks.repository.recording_match_rows.return_value.append({**exact, 'identity_key': 'second'})
+    tracks.repository.recording_matching_inputs.assert_called_once_with()
+    rows.append({**exact, 'identity_key': 'second'})
     assert tracks.match_recording('Song (Live)', 'Artist') is None
 
 
-def test_known_duration_requires_exact_text_and_uses_longest_upload(tracks):
+def test_known_duration_requires_exact_text_and_uses_longest_video(tracks):
     tracks.repository.duration_match_rows.return_value = [
         {'title': ' Song ', 'artist': 'ARTIST', 'duration_s': 181},
         {'title': 'Song', 'artist': 'Artist', 'duration_s': 180},
@@ -88,7 +89,7 @@ def test_known_duration_requires_exact_text_and_uses_longest_upload(tracks):
     ('sync', 10, 'DISLIKE', None, False),
     ('sync', 11, 'LIKE', ('LIKE', 'api', 10), False),
     ('sync', 11, 'INDIFFERENT', ('INDIFFERENT', 'sync', 11), False),
-    ('action', 10, 'DISLIKE', ('DISLIKE', 'action', 10), False),
+    ('action', 10, 'DISLIKE', ('DISLIKE', 'action', 10), True),
     ('api', 9, 'DISLIKE', None, False),
     ('api', 10, 'DISLIKE', ('DISLIKE', 'api', 10), True),
     ('api', 11, 'LIKE', ('LIKE', 'api', 11), False),
@@ -143,7 +144,7 @@ def test_combined_ratings_keep_dislike_precedence_and_earliest_action(tracks):
 
 
 @pytest.mark.parametrize(('source', 'at', 'unban_at', 'expected'), [
-    ('sync', 30, 10, 'INDIFFERENT'), ('action', 30, 10, 'INDIFFERENT'),
+    ('sync', 30, 10, 'INDIFFERENT'), ('action', 30, 10, 'DISLIKE'), ('action', 10, 10, 'INDIFFERENT'),
     ('api', 10, 10, 'INDIFFERENT'), ('api', 11, 10, 'DISLIKE'),
     ('api', 10, None, 'DISLIKE'), ('sync', 10, None, 'INDIFFERENT'),
 ])
@@ -241,7 +242,6 @@ def catalog_inputs(tracks, *, evidence=True, sources=None):
     tracks.repository.catalog_metadata_inputs.side_effect = lambda entry, fields: {
         'evidence': evidence, 'sources': {field: (sources or {}).get(field) for field in fields}}
     tracks.repository.artwork_inputs.return_value = None
-    tracks.metadata_choices.capture_fields.return_value = (20, {'title': 21, 'artist': 22, 'album': 23})
 
 
 def test_catalog_ingestion_calls_other_components_only_after_its_identity_transaction(tracks):
@@ -265,7 +265,7 @@ def test_catalog_ingestion_calls_other_components_only_after_its_identity_transa
                       tracks.albums.link, tracks.keys.resolve_listening):
         operation.side_effect = independent
     assert tracks.upsert_track('video', 'Song', 'Artist', 'Album', 180, album_browse_id='release', created_at=10) == 7
-    tracks.artists.observe.assert_called_once_with(7, 'Artist', None, browse_id=None, now=10, metadata_delivery_id=20)
+    tracks.artists.observe.assert_called_once_with(7, 'Artist', None, browse_id=None, now=10)
     tracks.albums.link.assert_called_once_with(7, 'release', title='Album', artist='Artist')
     tracks.repository.add_library_membership.assert_called_once_with(7, 10)
 
@@ -275,8 +275,7 @@ def test_catalog_refresh_retains_selected_provider_fields_and_original_reset_val
         'orig_artist': 'youtube', 'album': 'user', 'duration_s': 'youtube'})
     tracks.upsert_track('video', 'Changed title', 'Changed credit', 'Changed album', 181, created_at=10)
     tracks.metadata_choices.select_fields.assert_called_once_with(
-        7, {'duration_s': 181}, 'youtube', now=10, observations={'title': 21, 'artist': 22, 'album': 23})
-    tracks.metadata_choices.capture_fields.assert_called_once()
+        7, {'duration_s': 181}, 'youtube', now=10)
 
 
 def test_explicit_observation_does_not_acquire_library_membership(tracks):
@@ -284,7 +283,8 @@ def test_explicit_observation_does_not_acquire_library_membership(tracks):
     tracks.repository.entry_key.return_value = 'song|artist'
     assert tracks.observe_track('video', 'Song', 'Artist', now=10) == 'song|artist'
     tracks.repository.add_library_membership.assert_not_called()
-    tracks.metadata_choices.capture_fields.assert_not_called()
+    tracks.metadata_choices.select_fields.assert_called_once_with(
+        7, {'title': 'Song', 'artist': 'Artist', 'orig_title': 'Song', 'orig_artist': 'Artist'}, 'youtube', now=10)
 
 
 @pytest.mark.parametrize('bound', [False, True])
@@ -297,7 +297,7 @@ def test_refresh_retries_a_retained_preferred_alias_without_admitting_an_unrelat
         ['imported|credit', 'song|artist'] if bound else ['song|artist'])
 
 
-def test_upload_correction_delegates_to_its_workflow(tracks):
+def test_video_correction_delegates_to_its_workflow(tracks):
     tracks.associate_youtube_item('video', 10, source='review', evidence={'matched': True}, now=100, same_recording=True)
     tracks.associate_item.assert_called_once_with('video', 10, source='review', evidence={'matched': True}, now=100, same_recording=True)
 

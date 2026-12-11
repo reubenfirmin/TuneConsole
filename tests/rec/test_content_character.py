@@ -8,19 +8,16 @@ from tests.conftest import seed_catalog_track
 from tests.rec.test_musical_profiles import source
 from tests.rec.test_progressive import drain
 from yt_playlist.controllers.musical_profiles import MusicalProfiles
-from yt_playlist.library.suggestion_composition import suggestions
+from yt_playlist.composition.suggestion_composition import suggestions
 from yt_playlist.rec import (
-    artist_model, content_character, content_model, embed, model_refresh, musical_profiles, vibe_joint_state,
+    artist_model, content_character, content_model, embed, model_refresh, musical_profiles,
 )
 from yt_playlist.rec.progressive import Preparation
-from yt_playlist.rec.vibe_score_policy import joint_suffix, serving_prefix
 
 
 def _estimated(profile, scope, support=.6, *, qualified=True):
-    stamp = serving_prefix() + 'test-model'
-    fit_stamp = stamp + '/' + joint_suffix(vibe_joint_state.config_identity()) if qualified else stamp
-    profile['vibes'] = {'inputs_version': stamp, 'intensity_fits': {'energize': {
-        'source': scope, 'score': .9, 'support': support, 'inputs_version': fit_stamp}}}
+    profile['vibes'] = {'intensity_fits': {'energize': {
+        'source': scope, 'score': .9, 'support': support}}}
     return profile
 
 
@@ -36,7 +33,8 @@ def test_content_admits_original_and_qualified_missing_intensity_once():
     assert content_character.evidence(conflicted)[0]['tempo'][1] < track['tempo'][1] / 2
     inherited = musical_profiles.resolve([source(scope='release', tags=[{'name': 'Ambient'}])])
     assert content_character.evidence(inherited) == ({}, {})
-    assert content_character.evidence(_estimated(inherited, 'artist', qualified=False)) == ({}, {})
+    assert content_character.evidence(_estimated(inherited, 'artist', qualified=False)) == (
+        {'intensity': (.9, .3)}, {})
     merged = musical_profiles.resolve([source(tags=[{'name': 'Ambient'}]), raw])
     assert content_character.evidence(merged)[0]['relaxed'] == track['relaxed']
 
@@ -87,7 +85,9 @@ def test_sparse_character_preserves_support_in_published_track_and_artist_neighb
     videos = [item['video_id'] for item in items]
     assert videos.index('inferred-high') < videos.index('inferred-low')
 
-    artists = dict(artist_model.artist_neighbors(store, 'Seed artist'))
+    ranked = artist_model.ranked_artist_neighbors(store, ['Seed artist'])
+    public = store.artists.public_keys(n.key for n in ranked)
+    artists = {public[n.key]: n.score for n in ranked}
     assert 0 < artists['weak artist'] < artists['strong artist']
     assert 'inferred artist' not in artists
 
@@ -100,7 +100,9 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
     seed_catalog_track(store, nearer, 'Near', 'Artist B', video_id='near', genre='Techno')
     store.discovery.upsert_discovered_track(cold, 'cold', 'Cold', 'Artist C', '', None,
                                             'Techno', None, None, 1)
-    cold_rid = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (cold,)).fetchone()[0]
+    cold_entry = store.tracks.track_ids_for_videos(['cold'])['cold']
+    store.tracks.set_track_genre(cold_entry, 'Techno')
+    cold_rid = store.tracks.catalog_subject(cold_entry)['recording_id']
     evidence = {seed: .2, nearer: .9, cold: .2}
 
     def recording_inputs(_profiles, keys, *, source_scopes=None):
@@ -125,7 +127,8 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
 
     previous_artist = artist_vector()
     assert similar() == 'cold'
-    assert artist_model.artist_neighbors(store, 'Artist A', topn=1)[0][0] == 'artist c'
+    top = artist_model.ranked_artist_neighbors(store, ['Artist A'], topn=1)[0]
+    assert store.artists.public_keys([top.key])[top.key] == 'artist c'
     before = store.rec_query.track_audio_features()
     evidence.update({seed: .9, cold: .1})
     for subject in (rid, cold_rid):
@@ -137,10 +140,13 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
         assert dict(updated[pool])[key] != dict(first[pool])[key]
     assert similar() == 'near'
     assert store.rec_query.track_audio_features() == before
-    assert preparation.full_due(2000)
-    assert model_refresh.rebuild(store, 2000)
+    from yt_playlist.rec.progressive import AGED_EVIDENCE_SECONDS
+    aged = 1000 + AGED_EVIDENCE_SECONDS
+    assert preparation.full_due(aged)
+    assert model_refresh.rebuild(store, aged)
     assert artist_vector() != previous_artist
-    assert artist_model.artist_neighbors(store, 'Artist A', topn=1)[0][0] == 'artist b'
+    top = artist_model.ranked_artist_neighbors(store, ['Artist A'], topn=1)[0]
+    assert store.artists.public_keys([top.key])[top.key] == 'artist b'
 
     del evidence[seed]
     store.prepared_content.requeue_recording(rid)

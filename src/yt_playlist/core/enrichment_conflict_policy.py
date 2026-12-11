@@ -1,12 +1,12 @@
 """Validate user selections independently of conflict persistence."""
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
-from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
 from yt_playlist.core import metadata_values
 
 
 def current_candidates(document, updated_at, now):
-    return [candidate for candidate in document.get('candidates', [])
-            if candidate.get('at', updated_at) > now - ALTERNATIVE_SECONDS]
+    # A conflict remains evidence of disagreement until a decision resolves it.
+    # The time of a provider response is provenance, not an expiry deadline.
+    return list(document.get('candidates', []))
 
 
 def prepare_candidates(field, candidates):
@@ -25,15 +25,32 @@ def prepare_candidates(field, candidates):
     return field, prepared
 
 
-def retain_candidates(previous, offered, refreshed):
+def retain_candidates(previous, offered):
     providers = {candidate['provider'] for candidate in offered}
-    return [candidate for candidate in previous if refreshed is not None
-            and candidate['provider'] not in refreshed and candidate['provider'] not in providers]
+    # A provider returning no value cannot retract a documented disagreement.
+    return [candidate for candidate in previous if candidate['provider'] not in providers]
+
+
+def candidate_history(previous, current, prior_history=()):
+    """Keep superseded offers as compact provenance, separate from active votes."""
+    history = [list(item) for item in prior_history]
+    active = {(candidate['provider'], str(candidate['value'])) for candidate in current}
+    for candidate in previous:
+        if (candidate['provider'], str(candidate['value'])) in active:
+            continue
+        provider, value, at = candidate['provider'], candidate['value'], candidate.get('at')
+        prior = next((item for item in history if item[0] == provider and item[1] == value), None)
+        if prior is None:
+            history.append([provider, value, at, at, 1])
+        else:
+            prior[3], prior[4] = at, prior[4] + 1
+    return history
 
 
 def refreshed_status(previous_status, previous, current):
-    if previous_status == 2 or previous_status == 1 and (
-            {str(candidate['value']) for candidate in current} - {str(candidate['value']) for candidate in previous}):
+    # A deliberate choice remains settled when a provider later disagrees.
+    # Automatic convergence may reopen when fresh evidence diverges.
+    if previous_status == 2:
         return 0
     return previous_status
 

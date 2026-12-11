@@ -1,19 +1,17 @@
 """#63: date cards use the actual library's release years, without listening history."""
 from contextlib import ExitStack
+import json
+import uuid
 
 import numpy as np
 import pytest
 
-from yt_playlist.core.store import Store
-from yt_playlist.rec import candidate_refresh, group_home, measurement, mode_surfaces as ms, ppr, surfaces, vibe_pools
+from yt_playlist.composition import mode_composition
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import candidate_refresh, group_home, mode_inputs, ppr, surfaces, vibe_pools, mode_selection as ms
 from yt_playlist.util.matching import identity_key
 from tests.group_support import publish_keyed
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Date selection tests do not construct an HTTP application."""
 
 
 def _library(store, monkeypatch, years, *, modes=1):
@@ -39,8 +37,8 @@ def _library(store, monkeypatch, years, *, modes=1):
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
             [(rid, key, title, artist) for rid, _, _, title, artist, _, _, key, _ in rows])
         store.conn.executemany('INSERT INTO track_sources(id,video_id,recording_id,title,artist,'
-            'orig_title,orig_artist,album,duration_s,mb_year) VALUES (?,?,?,?,?,?,?,?,?,?)',
-            [(entry, video, rid, title, artist, title, artist, album, 200, year)
+            'orig_title,orig_artist,album,duration_s,mb_year,source_type) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+            [(entry, video, rid, title, artist, title, artist, album, 200, year, 'youtube')
              for rid, entry, video, title, artist, album, year, _, _ in rows])
         store.conn.executemany("UPDATE track_sources SET library_origin='fixture',library_added_at=NULL WHERE id=? AND library_origin IS NULL",
             [(row[1],) for row in rows])
@@ -54,31 +52,57 @@ def _library(store, monkeypatch, years, *, modes=1):
     store.playlists.set_playlist_tracks(pid, tracks)
     store.rec_model.replace_rec_content_vectors(vectors)
     membership = publish_keyed(store, [
-        (genre, [key for key, selected in membership.items() if selected == mid], character)
+        (genre, [row[7] for row in rows if row[8] == mid], character)
         for mid, (genre, character) in enumerate((('House', .1), ('Techno', .9))[:modes], 1)])
+    # This date-card fixture needs more independently selectable groups than
+    # Home lanes. Split each coherent source region into three current groups;
+    # the ranked pool remains shared and contains the entire Library.
+    with store.conn:
+        for mid in range(1, modes + 1):
+            base = membership[next(row[7] for row in rows if row[8] == mid)]
+            source = store.conn.execute('SELECT current_definition FROM taste_groups WHERE external_key=?',
+                                        (base,)).fetchone()[0]
+            for part in (1, 2):
+                definition = json.loads(source)
+                definition['name'] = f"{definition['name']} {part + 1}"
+                group = uuid.uuid4().hex
+                created = store.conn.execute('INSERT INTO taste_groups(external_key,created_at,current_definition) '
+                    'VALUES(?,?,?)', (group, 1, json.dumps(definition)))
+                keys = [row[7] for row in rows if row[8] == mid and
+                        int(row[3].split()[-1]) // 3 % 3 == part]
+                store.conn.executemany('UPDATE group_members SET group_id=? WHERE recording_id='
+                    '(SELECT id FROM recordings WHERE identity_key=?)',
+                    [(created.lastrowid, key) for key in keys])
+                membership.update((key, group) for key in keys)
     _temporal_fallback(monkeypatch)
     return membership
 
 
 def _temporal_fallback(monkeypatch):
-    # Dates, vectors, per-band capacity, typed publication and assembly stay
-    # real. Independent scorer/PPR/vibe producers do not supply date buckets.
-    for name in ("for_you", "explore_for_you", "comfort_listening"):
-        monkeypatch.setattr(surfaces, name, lambda *args, **kwargs: [])
-    monkeypatch.setattr(surfaces, "cold_candidates", lambda *args, **kwargs: [])
+    # Date bands, publication and group assembly stay real. The independent
+    # ranker supplies every Library recording in a stable order.
+    def ranked(store, now, limit, *, listening):
+        rows = store.conn.execute('SELECT video_id,title,artist,album,genre,mb_year '
+                                  'FROM catalog_tracks ORDER BY id')
+        tracks = [surfaces.ForYouItem(title, artist, album, video, None, 0,
+            'Catalog ranking', key=identity_key(title, artist), genre=genre,
+            year=int(year) if year and str(year).isdecimal() else None)
+            for video, title, artist, album, genre, year in rows]
+        assert len(tracks) <= limit
+        return {'wheelhouse': tracks, 'explore': tracks, 'comfort': [], 'fresh': []}
+
+    monkeypatch.setattr(mode_inputs, '_rank_pools', ranked)
     monkeypatch.setattr(ppr, 'build_transition', lambda *args, **kwargs: ppr.transition_from_baskets([]))
     monkeypatch.setattr(vibe_pools, 'prepare', lambda *args, **kwargs: None)
     # Date selection does not consume model/listening fingerprints. Keep real
-    # policy rows, files and generation references; their fingerprint producers
-    # have independent owners in test_serving_policy and test_candidate_refresh.
-    monkeypatch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                        ('temporal-fixture', {'ranker': 'temporal-fixture'}))
+    # files and publication references; their producers have independent owners.
     monkeypatch.setattr(candidate_refresh, 'prepared_settings', lambda *args, **kwargs:
                         {'rec_candidate_preferences': 'temporal-fixture'})
 
 
 def _date_cards(store, epoch):
-    return group_home.assemble(store, 1000, epoch, group_home.inputs(store, 1000))
+    return [card for card in group_home.assemble(store, 1000, epoch, group_home.inputs(store, 1000))
+            if card['lane'] == 'temporal']
 
 
 @pytest.fixture(scope='module')
@@ -96,7 +120,7 @@ def temporal_templates(_pristine_current_schema):
                 def build(source):
                     with pytest.MonkeyPatch.context() as patch:
                         membership = _library(source, patch, key[0], modes=2)
-                        payload = ms.prepare_bundles(source, now=1000) if prepared else None
+                        payload = mode_composition.prepare_bundles(source, now=1000) if prepared else None
                     return membership, payload
 
                 templates[key] = resources.enter_context(
@@ -110,7 +134,7 @@ def temporal_templates(_pristine_current_schema):
 def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, years):
     store = temporal_store
     membership = _library(store, monkeypatch, list(years) * 40, modes=2)
-    payload = ms.prepare_bundles(store, now=1000)
+    payload = mode_composition.prepare_bundles(store, now=1000)
     cuts = payload["_meta"]["year_cuts"]
     assert years[0] <= cuts[0] < years[1] <= cuts[1] < years[2]
     with store.read_view() as reader:
@@ -128,7 +152,7 @@ def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, 
         assert card["lane"] == "temporal" and card["label"] == label
         assert len(card["tracks"]) == ms.PROTO_SIZE
         assert {track["year"] for track in card["tracks"]} == {year}
-        assert {membership[track["key"]] for track in card["tracks"]} == {card["group_version"]}
+        assert {membership[track["key"]] for track in card["tracks"]} == {card["group_id"]}
         assert {track["serving_context"]["recommendation_generation_id"]
                 for track in card["tracks"]} == {head["id"]}
     assert store.history.play_events_since(0) == []
@@ -138,12 +162,12 @@ def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, 
 def test_credible_date_bands_survive_a_bucket_full_of_older_tracks(temporal_store, monkeypatch, epoch, year):
     store = temporal_store
     membership = _library(store, monkeypatch, [1970] * 40 + [1995] * 40 + [2020] * 40, modes=2)
-    ms.prepare_bundles(store, now=1000)
+    mode_composition.prepare_bundles(store, now=1000)
     cards = _date_cards(store, epoch)
     assert len(cards) == 1, f"The full library has 40 releases per mode from {year}"
     assert {track["year"] for track in cards[0]["tracks"]} == {year}
     assert len(cards[0]["tracks"]) == ms.PROTO_SIZE
-    assert {membership[track["key"]] for track in cards[0]["tracks"]} == {cards[0]["group_version"]}
+    assert {membership[track["key"]] for track in cards[0]["tracks"]} == {cards[0]["group_id"]}
 
 
 @pytest.fixture(scope='module')
@@ -177,17 +201,13 @@ def test_each_date_band_keeps_candidates_past_newer_and_unknown_releases(tempora
         assert reader.recommendations.head('home') is None
     from yt_playlist.rec import rec_params
     rec_params.set_param(store, 'modes_cand_per_mode', cap)
-    payload = ms.prepare_bundles(store, now=1000)
+    payload = mode_composition.prepare_bundles(store, now=1000)
 
-    # Each rotating card gets the configured candidate depth; unknown years cannot spend it.
-    assert len(set(membership.values())) == 2
-    for version in set(membership.values()):
-        candidates = payload[version]['temporal']
-        assert len(candidates) == 3 * cap
-        for year in (1970, 1995, 2020):
-            assert sum(track['year'] == year for track in candidates) == cap
-        assert {membership[track['key']] for track in candidates} == {version}
-    assert len(payload['all']['temporal']) == 480
+    # One shared pool keeps the complete catalog; date and current membership
+    # are applied when Home assembles the card.
+    assert len(set(membership.values())) == 6
+    assert len(payload['all']['explore']) == 480
+    assert 'temporal' not in payload['all']
 
     for epoch, year in enumerate((1970, 1995, 2020)):
         cards = _date_cards(store, epoch)
@@ -196,7 +216,7 @@ def test_each_date_band_keeps_candidates_past_newer_and_unknown_releases(tempora
         assert len(card['tracks']) == ms.PROTO_SIZE
         assert {track['year'] for track in card['tracks']} == {year}
         assert len({track['artist'] for track in card['tracks']}) >= 6
-        assert {membership[track['key']] for track in card['tracks']} == {card['group_version']}
+        assert {membership[track['key']] for track in card['tracks']} == {card['group_id']}
     assert store.history.play_events_since(0) == []
 
 
@@ -204,8 +224,8 @@ def test_each_date_band_keeps_candidates_past_newer_and_unknown_releases(tempora
 def test_missing_years_do_not_make_a_sparse_library_credible(temporal_store, monkeypatch):
     store = temporal_store
     _library(store, monkeypatch, [1990] * 29 + [None] * 50)
-    payload = ms.prepare_bundles(store, now=1000)
-    assert len(payload["all"]["temporal"]) == 79
+    payload = mode_composition.prepare_bundles(store, now=1000)
+    assert len(payload["all"]["explore"]) == 79
     assert payload["_meta"]["year_cuts"] is None
     assert all(_date_cards(store, epoch) == [] for epoch in range(3))
 
@@ -213,7 +233,7 @@ def test_missing_years_do_not_make_a_sparse_library_credible(temporal_store, mon
 def test_single_year_catalog_omits_empty_bands_and_unknown_dates(temporal_store, monkeypatch):
     store = temporal_store
     _library(store, monkeypatch, [2024] * 40 + [None] * 20)
-    payload = ms.prepare_bundles(store, now=1000)
+    payload = mode_composition.prepare_bundles(store, now=1000)
     assert payload["_meta"]["year_cuts"] == [2024, 2024]
     cards = _date_cards(store, 0)
     assert len(cards) == 1 and len(cards[0]["tracks"]) == ms.PROTO_SIZE
@@ -230,7 +250,7 @@ def test_temporal_template_restores_private_catalog_vectors_payload_and_files(
     membership, payload = template.restore(store)
     other_membership, other_payload = template.restore(file_backed_store)
     assert len(membership) == len(other_membership) == 240
-    assert len(set(membership.values())) == 2
+    assert len(set(membership.values())) == 6
     assert (membership, payload) == (other_membership, other_payload) == template.result
     assert template.source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
     sql = 'SELECT id,video_id,title,artist,genre,mb_year FROM catalog_tracks ORDER BY id'

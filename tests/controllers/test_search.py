@@ -19,7 +19,8 @@ def search():
 
 
 def track(key, *, video=None):
-    return {'key': key, 'title': key, 'artist': 'Ritmo', 'vid': video or key, 'thumb': None}
+    return {'key': key, 'recording_id': sum((i + 1) * ord(c) for i, c in enumerate(key)),
+            'title': key, 'artist': 'Ritmo', 'vid': video or key, 'thumb': None}
 
 
 def section(result, kind):
@@ -40,18 +41,18 @@ def test_artist_pivot_preserves_identity_and_constructs_associated_links(search)
         {'artist_id': 7, 'artist': 'Ritmo', 'n': 1, 'thumb': 'art'},
     ]
     repository.artist_tracks.return_value = [track('song', video='a/b?c')]
-    repository.artist_albums.return_value = [{'album': 'LP', 'browse': 'a&b', 'thumb': None}]
+    repository.artist_albums.return_value = [{'id': 3, 'album': 'LP', 'browse': 'a&b', 'thumb': None}]
     repository.artist_playlists.return_value = [{'pid': 9, 'ytm': 'PLmix', 'title': 'Mix', 'thumb': None}]
     result = search.omni_search('  ritmo  ')
     assert result['primary_artist'] == {'artist_id': 2, 'name': 'Ritmo', 'thumbnail': None}
     assert [(row['artist_id'], row['href'], row['sub']) for row in section(result, 'artist')] == [
         (2, '/artist?artist_id=2', '3 tracks'), (7, '/artist?artist_id=7', '1 track')]
-    assert section(result, 'songs')[0]['href'] == '/track/a%2Fb%3Fc'
+    assert section(result, 'songs')[0]['href'] == f"/track/recording/{track('song')['recording_id']}"
     assert section(result, 'albums_by')[0]['href'] == '/album?browse=a%26b'
     assert section(result, 'playlists_featuring')[0]['href'] == '/playlist/9'
     assert not section(result, 'songs')[0]['external']
-    assert section(result, 'albums_by')[0]['play_url'] == 'https://music.youtube.com/browse/a%26b'
-    assert section(result, 'playlists_featuring')[0]['play_url'] == 'https://music.youtube.com/playlist?list=PLmix'
+    assert section(result, 'albums_by')[0]['playback_request'] == {'kind': 'album', 'id': 3}
+    assert section(result, 'playlists_featuring')[0]['playback_request'] == {'kind': 'playlist', 'id': 9}
     repository.artist_tracks.assert_called_once_with(2, limit=50)
     repository.artist_playlists.assert_called_once_with(2, excluded_group='Generated', limit=50)
 
@@ -102,7 +103,7 @@ def test_section_hierarchy_is_stable_for_query_types_and_missing_sections(search
     repository = search.repository
     repository.artist_matches.return_value = [{'artist_id': 2, 'artist': 'Shpongle', 'n': 3, 'thumb': None}]
     repository.song_matches.return_value = [track('song title')]
-    repository.artist_albums.return_value = [{'album': 'Release', 'browse': 'MPRErelease', 'thumb': None}]
+    repository.artist_albums.return_value = [{'id': 3, 'album': 'Release', 'browse': 'MPRErelease', 'thumb': None}]
     repository.playlist_matches.return_value = [{'pid': 3, 'ytm': 'PLmix', 'title': 'Evening mix', 'thumb': None}]
     if missing:
         getattr(repository, {'artist': 'artist_matches', 'song': 'song_matches',

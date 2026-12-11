@@ -5,7 +5,7 @@ import pytest
 
 from tests.taste_support import _client
 from yt_playlist.rec import progressive
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 
 
 @pytest.mark.parametrize('reason', ['matrix-memory-budget', 'corpus-memory-budget', 'fit-time-budget'])

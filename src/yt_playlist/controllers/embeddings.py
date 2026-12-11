@@ -4,18 +4,19 @@ import sqlite3
 import time
 import uuid
 
-from yt_playlist.core import embeddings
+from yt_playlist.core import file_collection
+from yt_playlist.repos import embeddings
+from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class Embeddings:
     def __init__(self, repository, files):
         self.repository, self.files = repository, files
+        self.pending_collection = False
 
     def retained(self):
         return self.files.retained()
-
-    def discard_history_models(self):
-        return self.repository.delete_spaces(('collaborative',), None)
 
     def assert_reader(self):
         return self.repository.assert_reader()
@@ -69,6 +70,7 @@ class Embeddings:
             files = self.files.write(kind, size, values)
         return embeddings.Publication(name, model_version, tuple(admitted), tuple(retracted), replace, now, size, files)
 
+    @finalizer
     def publish(self, publications):
         return self.repository.publish(publications)
 
@@ -81,10 +83,34 @@ class Embeddings:
             publication = self.prepare(name, rows, replace=True, model_version=embeddings.version(name, settings))
             self.publish([publication])
 
-    def collect(self, now, *, limit=16):
+    def collect(self, now, *, limit=None, slice_limit=256, max_seconds=1.0):
+        cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
         removed = 0
-        with self.files.garbage(now - 30*86400, limit=limit) as candidates:
-            for kind, reference, path, info in candidates:
-                if not self.repository.file_required(kind, reference):
-                    removed += self.files.remove(path, info)
-        return removed
+        if limit is not None:
+            with self.files.garbage(cutoff, limit=limit) as candidates:
+                for kind, reference, path, info in candidates:
+                    if not self.repository.file_required(kind, reference):
+                        removed += self.files.remove(path, info)
+            return removed
+        deadline = time.monotonic() + max_seconds
+        self.pending_collection = False
+        while True:
+            state = {'more': False, 'blocked': False}
+            try:
+                with self.files.garbage(cutoff, limit=slice_limit, state=state) as candidates:
+                    for kind, reference, path, info in candidates:
+                        check_cancellable_work()
+                        if not self.repository.file_required(kind, reference):
+                            removed += self.files.remove(path, info)
+            except WorkBudgetExceeded:
+                self.pending_collection = True
+                return removed
+            if state['blocked']:
+                self.pending_collection = True
+                return removed
+            if not state['more']:
+                self.pending_collection = False
+                return removed
+            if time.monotonic() >= deadline:
+                self.pending_collection = True
+                return removed

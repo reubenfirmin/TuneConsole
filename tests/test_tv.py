@@ -1,7 +1,7 @@
 """TV inherits prepared musical choices and resolves only bounded visual editions."""
 import json
 from contextlib import closing
-from tests.enrichment_support import complete_entries, complete_discovered
+from tests.enrichment_support import complete_discovered, complete_entries, complete_library_entries
 from tests.derived_rating_support import seed_dislike, seed_like
 
 import numpy as np
@@ -10,11 +10,11 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient, seed_catalog_track
 from tests.onboarding_support import publish_live_mix_inputs, publish_personal_mix
-from tests.recommendation_support import seed_publication_subjects
+from tests.recommendation_support import mark_video_unavailable, seed_publication_subjects
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, native_sql_calls,
     mock_snapshot_coordinator, reuse_reporting_reader, without_query_timing)
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import account_growth, mix_tuning, tv
 from yt_playlist.web.app import create_app
 
@@ -91,22 +91,19 @@ def completed_video_catalog(store, monkeypatch):
     Track metadata ingestion is covered by the track controller's own tests.
     """
     from yt_playlist.util.matching import identity_key
+    upsert = store.tracks.upsert_track
 
     def install(items):
         rows = [{**item, 'key': identity_key(item['title'], item['artist']),
                  'duration_s': item['duration']} for item in items]
-        seed_publication_subjects(store, rows)
-        with store.conn:
-            # Prepared visual editions are unowned until the generated TV
-            # playlist publishes them; they must retain generated quarantine.
-            store.conn.executemany('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id='
-                '(SELECT id FROM track_sources WHERE video_id=?)', [(row['video_id'],) for row in rows])
-        entries = {row['video_id']: store.conn.execute(
-            'SELECT id FROM track_sources WHERE video_id=?', (row['video_id'],)).fetchone()[0]
-            for row in rows}
+        # Prepared visual editions stay unowned until launch publishes them.
+        seed_publication_subjects(store, rows, unowned=[row['key'] for row in rows])
+        entries = store.tracks.track_ids_for_videos([row['video_id'] for row in rows])
 
         def ingested(video, title='', artist='', album=None, duration_s=None, **kwargs):
             assert video in entries, video
+            if kwargs.get('available') is not None:
+                return upsert(video, title, artist, album, duration_s, **kwargs)
             return entries[video]
 
         monkeypatch.setattr(store.tracks, 'upsert_track', ingested)
@@ -142,15 +139,12 @@ def tv_journey_inputs(store):
 
 
 @pytest.fixture
-def prepared_tv_predecessors(monkeypatch):
+def prepared_tv_predecessors():
     # These TV HTTP cases consume prerequisite readiness. The real preparation
     # path remains in test_home_keeps_tv_entry_with_prepared_queue_after_the_early_journey
     # and test_growth_journey.test_early_pool_then_small_discover_interlude_precede_four_playable_mixes.
-    from yt_playlist.rec import growth_readiness
-
-    def prepared():
-        for name in ('foundation', 'albums', 'discover'):
-            monkeypatch.setattr(growth_readiness, name, lambda *args, **kwargs: True)
+    def prepared(database):
+        database.onboarding_progress.record(1, usable=('first', 'foundation', 'albums', 'discover'))
     return prepared
 
 
@@ -164,15 +158,21 @@ def prepare_tv_formats(store, *, mixes=4):
     tracks = publish_personal_mix(store, count=mixes, tracks_per_card=1)
     publish_live_mix_inputs(store, count=mixes, fresh_reserve=reserve)
     store.settings.set_setting('radio_seed_offer', json.dumps({
-        'menu_id': 'prepared-radio', 'tracks': tracks[:4]}))
-    complete_entries(store, [row[0] for row in store.conn.execute('SELECT id FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL)')], 1000)
-    complete_discovered(store, [row[0] for row in store.conn.execute(
-        'SELECT identity_key FROM discovered_tracks')], 1000)
+        'menu_id': 'prepared-radio', 'tracks': tracks[:4], 'artist_diversity': 1}))
+    complete_library_entries(store, 1000)
+    complete_discovered(store, store.discovery.discovered_track_keys(), 1000)
+    from yt_playlist.library import onboarding_evidence
+    onboarding_evidence.metadata(store, 1000)
+    store.onboarding_progress.record(1000, facts={'radio_candidates': len(tracks[:4])})
     return tracks
 
 
 def test_home_keeps_tv_entry_with_prepared_queue_after_the_early_journey(store, tv_journey_inputs):
+    import asyncio
+
+    from httpx import ASGITransport, AsyncClient
     from tests.test_tv_stream import video
+
     iid = store.accounts.upsert_account('TV account', None, True)
     store.settings.set_setting('last_sync_at', '1')
     store.settings.set_setting('home_format', 'mixes')
@@ -180,19 +180,25 @@ def test_home_keeps_tv_entry_with_prepared_queue_after_the_early_journey(store, 
     store.rec_proposals.put_proposals(tv.SURFACE, {
         'schema': tv.SCHEMA, 'key': 'independent-tv', 'at': 1, 'attempted': [],
         'items': [video(i) for i in range(tv.QUEUE_SIZE)]}, 1)
+    from yt_playlist.library.onboarding_evidence import television
+    television(store, 1000, tv.cached(store)['items'])
     state = account_growth.view(store, 1000)
     assert state['ready_formats']['mixes'] and state['ready_formats']['radio']
     assert state['ready_areas']['tv'] and len(tv.queue(store, 1000)) == tv.QUEUE_SIZE
     app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000, background_work=False)
-    with TestClient(app, base_url='http://127.0.0.1') as client:
-        html = client.get('/').text
-        assert 'data-dash="tv"' in html and '>TV<span' in html
-        assert 'Adjust TV parameters' in html
-        panel = client.get('/?panel=tv&fragment=1')
-        assert panel.status_code == 200
-        assert 'class="tv-home tv-session"' in panel.text
-        assert 'id="tv-params-title"' in panel.text
-        assert client.get('/home/tv').json()['ready'] is True
+
+    async def check_pages():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
+            html = (await client.get('/')).text
+            assert 'data-dash="tv"' in html and '>TV<span' in html
+            assert 'Adjust TV parameters' in html
+            panel = await client.get('/?panel=tv&fragment=1')
+            assert panel.status_code == 200
+            assert 'class="tv-home tv-session"' in panel.text
+            assert 'id="tv-params-title"' in panel.text
+            assert (await client.get('/home/tv')).json()['ready'] is True
+
+    asyncio.run(check_pages())
 
 
 @pytest.mark.parametrize('failed', [False, True])
@@ -328,7 +334,7 @@ def test_resolver_requires_a_matching_credit_before_preferring_live_footage(cred
     assert client.lookups == [expected]
 
 
-def test_worker_keeps_the_liked_recording_attached_to_a_credited_upload(store):
+def test_worker_keeps_the_liked_recording_attached_to_a_credited_video(store):
     seed, = publish_personal_mix(store, count=1, tracks_per_card=1)
     seed_like(store, seed['key'], 1000)
     client = Videos([
@@ -375,10 +381,10 @@ def test_pool_uses_likes_unowned_artist_tracks_and_discovery_without_exposure(st
     monkeypatch.setattr(home_cards.HomeCards, 'cards', forbidden)
     picked = tv.seed_tracks(store, 1000)
     assert [t['group'] for t in picked[:6]] == list(tv.GROUPS) * 2
-    # The shared fixture publishes four separate mix ranks. TV interleaves those
-    # ranks instead of concatenating every song from the first mix first.
+    # The shared fixture publishes three Library ranks and one Fresh rank. Only
+    # Library likes belong in this lane; TV interleaves the three eligible ranks.
     assert [t['key'] for t in picked if t['group'] == 'liked'] == [
-        seeds[index]['key'] for index in (0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)]
+        seeds[index]['key'] for index in (0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11)]
     assert all(t['artist'] == 'Artist' for t in picked if t['group'] == 'your_artists')
     assert not set(t['key'] for t in picked if t['group'] != 'liked') & store.rec_query.library_keys()
 
@@ -501,7 +507,11 @@ def test_tv_search_guards_recording_eligibility_but_accepts_playback_ticks(store
     assert tv.prepare(store, client, now)
     first_pool = tv.cached(store)
     if skipped:
-        assert first_pool is None
+        assert first_pool is not None
+        assert seeds[0]['key'] not in {item['source_key'] for item in first_pool['items']}
+        assert {item['source_key'] for item in first_pool['items']} == {
+            seed['key'] for seed in seeds[1:tv.MAX_SEEDS]}
+        assert set(first_pool['attempted']) == {seed['key'] for seed in seeds[:tv.MAX_SEEDS]}
         return
     first_seeds = {seed['key'] for seed in seeds[:tv.MAX_SEEDS]}
     assert first_pool is not None
@@ -522,17 +532,20 @@ def test_tv_search_guards_recording_eligibility_but_accepts_playback_ticks(store
 
 def test_search_cannot_publish_after_source_removal(store, monkeypatch):
     client = Videos()
-    previous = prepare_pool(store, client)
+    seeds = publish_personal_mix(store, now=1)
+    previous = prepare_pool(store, client, seeds=seeds)
     monkeypatch.setattr(tv, 'MAX_AGE', 1)
     assert tv.seed_tracks(store, 2)
     search = client.search
     def remove_source(*args, **kwargs):
-        with store.conn.atomic():
-            store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id LIKE 'prepared-%'")
+        for seed in seeds:
+            mark_video_unavailable(store, seed['video_id'], now=2)
+        client.search = search
         return search(*args, **kwargs)
     client.search = remove_source
     assert tv.prepare(store, client, 2)
-    assert tv.cached(store) == previous
+    assert tv.cached(store)['items'] == []
+    assert not tv.queue(store, 2)
 
 
 def test_search_cannot_overwrite_newer_tv_pool(store, monkeypatch):
@@ -567,7 +580,7 @@ def test_expired_pool_remains_playable_during_unsuccessful_refresh(store):
 
 @pytest.mark.parametrize('refresh', ['empty-seeds', 'empty-results', 'failed-search'])
 def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_sources(store, monkeypatch, refresh):
-    from yt_playlist.core import tv_output_retention
+    from yt_playlist.repos import tv_output_retention
 
     client = Videos([row(i, title=f'Prepared {i} Visualizer') for i in range(16)])
     previous = prepare_pool(store, client, now=1000)
@@ -613,12 +626,13 @@ def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_s
     assert not tv.queue(store, 1002)
 
 
-@pytest.mark.parametrize('change', ['feedback', 'upload'])
+@pytest.mark.parametrize('change', ['feedback', 'source_unavailable'])
 def test_failed_search_cannot_publish_saved_tv_after_inputs_change(store, monkeypatch, change):
-    from yt_playlist.core import tv_output_retention
+    from yt_playlist.repos import tv_output_retention
 
     client = Videos([row(i, title=f'Prepared {i} Visualizer') for i in range(4)])
-    previous = prepare_pool(store, client, now=1000)
+    seeds = publish_personal_mix(store, now=1000)
+    previous = prepare_pool(store, client, now=1000, seeds=seeds)
     store.playlist_recipes.set_recipe('saved-tv', {
         'lane': 'tv', 'media': 'video', 'videos': previous['items']}, 1000)
     with store.conn.atomic():
@@ -628,14 +642,20 @@ def test_failed_search_cannot_publish_saved_tv_after_inputs_change(store, monkey
         if change == 'feedback':
             seed_dislike(store, previous['items'][0]['source_key'], until=None, now=1001)
         else:
-            with store.conn.atomic():
-                store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id LIKE 'prepared-%'")
+            for seed in seeds:
+                mark_video_unavailable(store, seed['video_id'], now=1001)
         raise ConnectionError('changed while offline')
     monkeypatch.setattr(client, 'search', offline)
     with pytest.raises(ConnectionError, match='changed while offline'):
         tv.prepare(store, client, 1001)
-    assert tv.cached(store) is None
-    assert not tv.queue(store, 1001)
+    if change == 'feedback':
+        cached_pool = tv.cached(store)
+        assert cached_pool is not None
+        assert previous['items'][0]['source_key'] not in {item['source_key'] for item in cached_pool['items']}
+        assert previous['items'][0]['source_key'] not in {item['source_key'] for item in tv.queue(store, 1001)}
+    else:
+        assert tv.cached(store) is None
+        assert not tv.queue(store, 1001)
     assert store.rec_proposals.get_proposals('tv_preparation')['failed']
 
 
@@ -702,20 +722,19 @@ def test_refill_continues_across_menu_changes_and_keeps_prepared_videos(store, m
 @pytest.fixture
 def tv_launch_web(store, monkeypatch, prepared_tv_predecessors, completed_video_catalog):
     from tests.test_tv_stream import video
-    from yt_playlist.rec import onboarding_outputs
 
     iid = store.accounts.upsert_account('main', None, True)
     store.settings.set_setting('last_sync_at', '1')
-    prepared_tv_predecessors()
+    prepared_tv_predecessors(store)
     # TV consumes completed Mix tapes readiness. The real prerequisite journey
     # is tested above; this workflow keeps TV eligibility and writes real.
-    monkeypatch.setattr(onboarding_outputs, 'mixes_ready', lambda *args, **kwargs: True)
+    store.onboarding_progress.record(1, usable=('listening', 'radio'))
     seeds = [{'key': f'prepared {index}|artist', 'title': f'Prepared {index}',
               'artist': 'Artist', 'video_id': f'prepared-{index}', 'genre': 'house'}
              for index in range(4)]
     seed_publication_subjects(store, seeds)
     store.settings.set_setting('radio_seed_offer', json.dumps({
-        'menu_id': 'prepared-radio', 'tracks': seeds}))
+        'menu_id': 'prepared-radio', 'tracks': seeds, 'artist_diversity': 1}))
     complete_entries(store, list(store.tracks.track_ids_for_videos(
         [seed['video_id'] for seed in seeds]).values()), 1000)
     # HTTP serving consumes completed resolution. Resolver and bounded worker
@@ -731,6 +750,8 @@ def tv_launch_web(store, monkeypatch, prepared_tv_predecessors, completed_video_
     extras = [{**video(10 + i), 'artist': f'Other artist {i // 3}',
                'source_artist': f'Other artist {i // 3}'} for i in range(9)]
     store.rec_proposals.put_proposals(tv.SURFACE, {**pool, 'items': [*pool['items'], *extras]}, 1)
+    from yt_playlist.library.onboarding_evidence import television
+    television(store, 1, tv.cached(store)['items'])
     client._catalog.update({item['video_id']: {
         'videoId': item['video_id'], 'title': item['title'], 'artists': [{'name': item['artist']}],
         'duration_seconds': item['duration']} for item in [*items, *extras]})
@@ -784,8 +805,10 @@ def test_precalculated_serving_parameters_generation_and_sidebar_launch(store, t
                                     'state': 'bogus'}).status_code == 400
     assert web.post(event_url, data={'kind': 'player_error', 'video_id': 'not-in-playlist',
                                     'state': '5'}).status_code == 400
+    from tests.test_rating_capture import eventually
     assert web.post(event_url, data={'kind': 'play', 'video_id': video}).json() == {'ok': True}
     assert web.post(event_url, data={'kind': 'play', 'video_id': video}).json() == {'ok': True}
+    eventually(lambda: store.playback_feedback.pending() == 0)
     plays = store.history.play_events_since(0)
     assert len(plays) == 1 and plays[0]['playlist_ytm_id'] == playlist.provider_playlist_id
     assert 1 in store.charts.get_playlist_track_recency(include_generated=True)[playlist.id]
@@ -805,11 +828,11 @@ def test_precalculated_serving_parameters_generation_and_sidebar_launch(store, t
     assert 'current TV choices' in web.get('/home/tv').json()['message']
 
 
-def test_launch_skips_unavailable_upload_and_reports_an_unplayable_pool(store, tv_launch_web):
+def test_launch_skips_unavailable_video_and_reports_an_unplayable_pool(store, tv_launch_web):
     web, client = tv_launch_web
     first = tv.queue(store, 1)[0]['video_id']
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE video_id=?', (first,))
+    track = store.tracks.track_detail(first)
+    store.tracks.observe_track_entry(first, track['title'], track['artist'], available=False)
 
     reply = web.post('/home/tv/play').json()
     playlist = store.playlists.get_playlist(reply['playlist_id'])
@@ -817,23 +840,23 @@ def test_launch_skips_unavailable_upload_and_reports_an_unplayable_pool(store, t
     assert sent == [item['video_id'] for item in reply['items']]
     assert len(sent) == tv.QUEUE_SIZE and first not in sent
 
-    with store.conn:
-        store.conn.executemany('UPDATE track_sources SET available=0 WHERE video_id=?',
-                               [(item['video_id'],) for item in tv.cached(store)['items']])
+    for item in tv.cached(store)['items']:
+        store.tracks.observe_track_entry(item['video_id'], item['title'], item['artist'], available=False)
     assert web.get('/home/tv').json()['ready'] is False
     assert web.post('/home/tv/play').status_code == 202
     assert len(client.created) == 1
 
 
-def test_missing_pool_requests_background_preparation_and_keeps_playback_locked(store, monkeypatch):
+def test_missing_pool_status_stays_passive_and_keeps_playback_locked(store, monkeypatch):
     app = create_app(store, lambda: {}, now_fn=lambda: 1)
     requests = []
     monkeypatch.setattr(app.state.ctx.rec_worker, 'trigger_tv_refresh', lambda: requests.append('tv'))
     with TestClient(app, base_url='http://127.0.0.1') as web:
         assert not web.get('/home/tv').json()['ready']
+        assert not requests
         response = web.post('/home/tv/play')
         assert response.status_code == 409
-        assert requests == ['tv']  # The readable status requests preparation; locked playback does not.
+        assert not requests
         assert tv.draw_number(store) == 0
 
 
@@ -881,8 +904,10 @@ def test_handoff_waits_for_extension_confirmation_and_never_assumes_success(stor
         return 200, json.dumps({'ok': True, 'paused': True})
     monkeypatch.setattr(app.state.ctx.bridge, 'request_control', command)
     with TestClient(app, base_url='http://127.0.0.1') as web:
+        prior_play = app.state.ctx.bridge.begin_playback_intent()
         assert web.post('/home/tv/takeover').json() == {'ok': True}
         assert frames == [{'type': 'pause-for-tv'}]
+        assert not app.state.ctx.bridge.playback_intent_current(prior_play)
         async def unconfirmed(*args, **kwargs): return 200, '{"ok": true}'
         monkeypatch.setattr(app.state.ctx.bridge, 'request_control', unconfirmed)
         assert web.post('/home/tv/takeover').status_code == 409
@@ -900,11 +925,11 @@ def tv_length_routes(monkeypatch, tv_http_routes, native_sql_calls):
 
 def test_tv_length_cap_can_admit_long_video_without_changing_music_limit(
         store, prepared_tv_predecessors, completed_video_catalog, tv_length_routes):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
     from tests.test_tv_stream import video
     iid = store.accounts.upsert_account('main', None, True)
     prepare_tv_formats(store)
-    prepared_tv_predecessors()
+    prepared_tv_predecessors(store)
     # Resolver matching has separate owners; length admission consumes a full
     # completed queue containing only long visual editions.
     videos = [video(i, duration=2100) for i in range(tv.QUEUE_SIZE)]
@@ -918,6 +943,8 @@ def test_tv_length_cap_can_admit_long_video_without_changing_music_limit(
     store.settings.set_setting(tv.SETTING, '40')
     items = tv.queue(store, 1)
     assert len(items) == tv.QUEUE_SIZE and all(item['duration'] == 2100 for item in items)
+    from yt_playlist.library.onboarding_evidence import television
+    television(store, 1, items)
     completed_video_catalog(items)
     with pytest.raises(ValueError, match='maximum track length'):
         create_generated_playlist(store, 'Music', items, client, 1, iid)
@@ -962,11 +989,14 @@ def test_tv_tab_waits_for_real_mixes_and_follows_long_play(tv_home_store, prepar
                     base_url='http://127.0.0.1') as web:
         assert 'TV' not in [label.strip() for label in Tabs(web.get('/').text).labels]
         from tests.test_tv_stream import video
-        prepared_tv_predecessors()
+        prepared_tv_predecessors(store)
         prepare_tv_formats(store)
         store.rec_proposals.put_proposals(tv.SURFACE, {
             'schema': tv.SCHEMA, 'key': 'ready-tv-tab', 'at': 1, 'attempted': [],
             'items': [video(i) for i in range(tv.QUEUE_SIZE)]}, 1)
+        from yt_playlist.library import onboarding_evidence
+        onboarding_evidence.metadata(store, 1)
+        onboarding_evidence.television(store, 1, tv.cached(store)['items'])
         assert account_growth.view(store, 1)['ready_areas']['tv']
         markup = web.get('/').text
         labels = [label.strip() for label in Tabs(markup).labels]

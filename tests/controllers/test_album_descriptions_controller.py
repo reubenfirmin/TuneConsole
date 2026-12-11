@@ -1,11 +1,12 @@
 from contextlib import contextmanager
 import json
-from unittest.mock import Mock, create_autospec
+from unittest.mock import create_autospec
 
 import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.album_descriptions import AlbumDescriptions
+from yt_playlist.core.paid_description_policy import prompt_key, request_key
 from yt_playlist.repos.album_descriptions import AlbumDescriptionsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -26,14 +27,9 @@ def descriptions():
         finally:
             writing = False
 
-    def outside_transaction(value):
-        def operation(*args):
-            assert not writing, 'Policy publication must run outside the request transaction'
-            return value
-        return operation
-
     repository.transaction.side_effect = transaction
     repository.canonical_album.side_effect = lambda identity: identity
+    repository.successful_result.return_value = None
     repository.request_for.return_value = None
     repository.request.return_value = None
     repository.active_request.return_value = None
@@ -46,9 +42,7 @@ def descriptions():
 
     repository.complete.side_effect = complete
     repository.mark_sent.return_value = True
-    policies = Mock()
-    policies.publish.side_effect = outside_transaction(None)
-    return AlbumDescriptions(repository, policies)
+    return AlbumDescriptions(repository)
 
 
 def ready_record():
@@ -81,21 +75,23 @@ def test_summary_reads_completed_and_pending_paid_requests(descriptions):
     descriptions.repository.summary.assert_called_once_with('ready', ('pending', 'claimed', 'sent'))
 
 
-def test_reservation_counts_the_attempt_after_independent_policy_publication(descriptions):
-    result = descriptions.claim(3, {'model': 'exact-model'}, 'credential', 20, 86401)
+def test_reservation_counts_the_attempt_with_its_prompt_key(descriptions):
+    configuration = {'model': 'exact-model'}
+    result = descriptions.claim(3, configuration, 'credential', 20, 86401)
     assert result['status'] == 'reserved' and result['request_id'] == 7 and result['attempt'] == 1
     arguments = descriptions.repository.reserve.call_args
+    prompt = prompt_key(configuration)
+    assert arguments.args[:3] == (3, prompt, request_key(3, prompt))
     assert arguments.args[3:6] == (None, 1, result['token'])
     assert arguments.args[6:] == ('credential', 86461, 1, 86401)
     assert arguments.kwargs == {'initial_status': 'pending', 'claimed_status': 'claimed'}
-    descriptions.policies.publish.assert_called_once_with([
-        (descriptions.policy_version({'model': 'exact-model'}), json.dumps({'model': 'exact-model'}), 86401)])
 
 
 def test_saved_success_is_read_even_when_the_limit_is_zero(descriptions):
-    descriptions.repository.request_for.return_value = 7
-    descriptions.repository.request.return_value = request(status='ready')
-    assert descriptions.claim(3, {}, 'new-key', 0, 100) == {'status': 'cached', 'record': ready_record()}
+    descriptions.repository.successful_result.return_value = json.dumps(ready_record())
+    assert descriptions.claim(3, {'model': 'changed'}, 'new-key', 0, 100) == {
+        'status': 'cached', 'record': ready_record()}
+    descriptions.repository.request_for.assert_not_called()
     descriptions.repository.reserve.assert_not_called()
 
 

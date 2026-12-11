@@ -11,13 +11,13 @@ from experiments.audio_lab_tools.studies import external_checkpoint as checkpoin
 from experiments.audio_lab_tools.evaluation import external_ranking as ranking
 from experiments.audio_lab_tools.evaluation import external_transfer
 from experiments.audio_lab_tools.support.external_experiment import digest, save
-from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, qualified_candidate, track
+from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, track
 from tests.repos.test_recording_vibes import normalized_vibe_schema, versioned_store
-from yt_playlist.core import vibe_models, vibe_provenance
+from yt_playlist.composition import vibe_models, vibe_provenance
 
 
 def test_freeze_preserves_source_database_and_detects_changed_inputs(
-        versioned_store, tmp_path, monkeypatch, qualified_candidate):
+        versioned_store, tmp_path, monkeypatch):
     store = versioned_store
     track(store, 'original')
     track(store, 'target')
@@ -48,12 +48,13 @@ def test_freeze_preserves_source_database_and_detects_changed_inputs(
                     if row['recording_id'] == recordings['original'] and row['vibe'] == 'relax')
     target = next(row for row in library['predictions']
                   if row['recording_id'] == recordings['target'] and row['vibe'] == 'relax')
-    assert target['lineage_complete'] and isinstance(target['policy_version'], str)
+    assert target['lineage_complete'] and 'policy_version' not in target
     assert [row['measurement_id'] for row in library['prediction_inputs']
             if row['prediction_id'] == target['id']] == [original['measurement_id']]
     assert any(row['prediction_id'] == target['id'] for row in library['prediction_artists'])
     measurement = next(row for row in library['measurements'] if row['id'] == original['measurement_id'])
-    assert measurement['model_version'] == original['inputs_version']
+    assert measurement['recording_id'] == original['recording_id']
+    assert 'model_version' not in measurement and 'inputs_version' not in original
     assert checkpoint.freeze(database) == frozen
     groups_path = out / 'checkpoint-1/inputs/external-groups.json'
     groups = json.loads(groups_path.read_text())

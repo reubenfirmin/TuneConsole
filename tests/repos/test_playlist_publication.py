@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def seed(store, remote='PL', identity=None):
@@ -39,8 +39,8 @@ def test_metadata_and_order_publish_in_one_transaction(tmp_path, monkeypatch, co
     path = tmp_path / 'publication.db'
     store = consumer_store(path)
     try:
-        iid, pid, ids = seed(store)
-        revision = store.playlists.playlist_revision(iid, 'PL')
+        iid, pid, ids = seed(store, remote='LM')
+        revision = store.playlists.playlist_revision(iid, 'LM')
         original = store.playlists.repository._set_playlist_tracks
         with sqlite3.connect(path) as reader:
             def observed(playlist_id, track_ids):
@@ -55,7 +55,7 @@ def test_metadata_and_order_publish_in_one_transaction(tmp_path, monkeypatch, co
                 original(playlist_id, track_ids)
             monkeypatch.setattr(store.playlists.repository, '_set_playlist_tracks', observed)
             assert store.playlists.publish_playlist_snapshot(
-                iid, 'PL', 'New title', [ids[2], ids[0]], 200, expected_revision=revision) == pid
+                iid, 'LM', 'New title', [ids[2], ids[0]], 200, expected_revision=revision) == pid
             assert reader.execute('SELECT title,track_count,last_seen FROM playlists WHERE id=?',
                                   (pid,)).fetchone() == ('New title', 2, 200)
             assert reader.execute('SELECT s.video_id FROM playlist_items p JOIN track_sources s '
@@ -66,19 +66,19 @@ def test_metadata_and_order_publish_in_one_transaction(tmp_path, monkeypatch, co
 
 
 def test_failed_publication_rolls_back_metadata_membership_and_revision(store):
-    iid, pid, ids = seed(store)
+    iid, pid, ids = seed(store, remote='LM')
     before = store.playlists.get_playlist(pid)
-    revision = store.playlists.playlist_revision(iid, 'PL')
+    revision = store.playlists.playlist_revision(iid, 'LM')
     with store.conn:
         store.conn.execute("CREATE TEMP TRIGGER reject_snapshot BEFORE INSERT ON playlist_items "
                            "WHEN NEW.track_source_id=(SELECT id FROM track_sources WHERE video_id='c') "
                            "BEGIN SELECT RAISE(ABORT,'injected failure'); END")
     with pytest.raises(sqlite3.IntegrityError, match='injected failure'):
-        store.playlists.publish_playlist_snapshot(iid, 'PL', 'New title', ids, 200,
+        store.playlists.publish_playlist_snapshot(iid, 'LM', 'New title', ids, 200,
                                                   expected_revision=revision)
     assert store.playlists.get_playlist(pid) == before
     assert store.playlists.get_playlist_track_ids(pid) == ids[:2]
-    assert store.playlists.playlist_revision(iid, 'PL') == revision
+    assert store.playlists.playlist_revision(iid, 'LM') == revision
     assert not store.conn.execute('SELECT 1 FROM track_sources WHERE library_origin IS NOT NULL AND id=?', (ids[2],)).fetchone()
 
 
@@ -115,7 +115,7 @@ def test_explicit_membership_writers_advance_the_same_owner(store):
     unresolved = store.tracks.upsert_track(None, 'Unresolved', 'Artist', 'Album', 200)
     for source in (ids[2], unresolved):
         operations = (
-            ('INSERT INTO playlist_items VALUES (?,?,?)', (pid, source, 2)),
+            ('INSERT INTO playlist_items(playlist_id,track_source_id,position) VALUES (?,?,?)', (pid, source, 2)),
             ('UPDATE playlist_items SET position=5 WHERE playlist_id=? AND track_source_id=?', (pid, source)),
             ('DELETE FROM playlist_items WHERE playlist_id=? AND track_source_id=?', (pid, source)),
         )

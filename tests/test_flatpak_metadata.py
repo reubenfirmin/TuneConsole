@@ -63,6 +63,9 @@ def test_real_signed_repository_reports_stamped_version_for_both_architectures(t
 
     gpg = ["gpg", "--homedir", keys, "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
     repo = tmp_path / "flatpak-repo"
+    if shutil.which("ostree"):
+        run("ostree", f"--repo={repo}", "init", "--mode=archive")
+        run("ostree", f"--repo={repo}", "config", "set", "core.min-free-space-percent", "0")
     run(*gpg, "--quick-generate-key", "Metadata Test <metadata@example.invalid>", "rsa2048", "sign", "1d")
     fingerprint = next(line.split(":")[9] for line in run(*gpg, "--with-colons", "--list-keys").decode().splitlines()
                        if line.startswith("fpr:"))
@@ -89,7 +92,7 @@ def test_real_signed_repository_reports_stamped_version_for_both_architectures(t
         (build / "metadata").write_text(
             f"[Application]\nname=com.tuneconsole.TuneConsole\nruntime=org.freedesktop.Platform/{arch}/25.08\n")
         run("flatpak", "build-finish", build)
-        run("flatpak", "build-export", f"--arch={arch}", f"--gpg-homedir={keys}",
+        run("flatpak", "build-export", "--disable-sandbox", f"--arch={arch}", f"--gpg-homedir={keys}",
             f"--gpg-sign={fingerprint}", repo, build)
     run("flatpak", "build-update-repo", "--no-summary-index",
         f"--gpg-homedir={keys}", f"--gpg-sign={fingerprint}", repo)

@@ -1,7 +1,6 @@
 """Automatic recovery keeps durable evidence and never guesses remote absence."""
 import json
 import logging
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,9 +12,9 @@ from tests.test_saved_album_snapshot import _production_client
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.core import fao
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import generated_acquisition, playlist_backups, playlist_deletion, playlist_gc_retry
-from yt_playlist.library.playlist_generated import gc_generated_playlists
+from yt_playlist.library.generated_acquisition import gc_generated_playlists
 from yt_playlist.util.action_kinds import DELETE_PLAYLIST, GC_GENERATED
 
 NOW = 20 * 86400
@@ -92,8 +91,10 @@ def test_saved_failure_confirmed_absent_completes_original_without_another_delet
     aid, backup, original = failed_attempt(case)
     reopen(case)
     original_client, bridge = case.client, None
+    del original_client._tracks["SOURCE"]
     if isinstance(response, tuple):
-        case.client, bridge = _production_client([response])
+        case.client, bridge = _production_client([response, response])
+        case.client.get_library_playlists = lambda limit=None: []
     else:
         case.client.read_failure = response
 
@@ -107,9 +108,9 @@ def test_saved_failure_confirmed_absent_completes_original_without_another_delet
     assert len(case.store.actions.get_actions()) == 1
     assert original_client.writes == []
     if bridge:
-        assert len(bridge.calls) == 1
-        url, body = bridge.calls[0]
-        assert '/browse?' in url and body['browseId'] == 'VLSOURCE'
+        assert len(bridge.calls) == 2
+        assert all('/browse?' in url and body['browseId'] == 'VLSOURCE'
+                   for url, body in bridge.calls)
     assert backup.read_bytes() == original
     assert playlist_gc_retry.states(case.store) == {}
 
@@ -234,8 +235,8 @@ def test_backoff_survives_reopen_and_repeated_failure_has_only_one_trace(case, c
         pytest.fail('Idle retry must not enumerate playlists or listening history')
 
     with monkeypatch.context() as idle:
-        idle.setattr(case.store.charts, 'get_playlist_track_recency', unexpected_scan)
-        idle.setattr(case.store.playlists, 'get_playlists', unexpected_scan)
+        idle.setattr(case.store.charts, 'recently_played_playlist_scopes', unexpected_scan)
+        idle.setattr(case.store.playlists, 'get_quarantined_playlists', unexpected_scan)
         idle.setattr(case.store.settings, 'get_settings_with_prefix', unexpected_scan)
         assert collect(case, retry_only=True) == []
     failed_attempt(case)
@@ -252,11 +253,11 @@ def test_backoff_survives_reopen_and_repeated_failure_has_only_one_trace(case, c
     caplog.clear()
 
     with monkeypatch.context() as idle:
-        idle.setattr(case.store.charts, 'get_playlist_track_recency', unexpected_scan)
-        idle.setattr(case.store.playlists, 'get_playlists', unexpected_scan)
+        idle.setattr(case.store.charts, 'recently_played_playlist_scopes', unexpected_scan)
+        idle.setattr(case.store.playlists, 'get_quarantined_playlists', unexpected_scan)
         idle.setattr(case.store.settings, 'get_settings_with_prefix', unexpected_scan)
         assert collect(case, deadline - 1, retry_only=True) == []
-    assert case.client.reads == [] and caplog.records == []
+    assert case.client.reads == [] and not [r for r in caplog.records if r.name == playlist_gc_retry.__name__]
     assert collect(case, deadline, retry_only=True) == []
     repeated, = [r for r in caplog.records if r.name == playlist_gc_retry.__name__]
     assert not repeated.exc_info
@@ -296,19 +297,22 @@ def test_unknown_retry_survives_sync_removal_then_resolves_read_only(case, produ
         case.client, bridge = _production_client([
             {'responseContext': {}, 'trackingParams': 'private', 'unknown': {}},
             {'error': {'code': 404}},
+            {'error': {'code': 404}},
         ])
+        case.client.get_library_playlists = lambda limit=None: []
 
     assert collect(case, NOW + 3600, retry_only=True) == []
     assert case.store.actions.get_action(aid).status == "delete_pending"
     assert playlist_gc_retry.states(case.store)
     if not production:
         case.client.read_failure = {"error": {"code": 404}}
+        del case.client._tracks["SOURCE"]
     assert len(collect(case, NOW + 3600 + 7200, retry_only=True)) == 1
     assert case.store.actions.get_action(aid).status == "executed"
     assert playlist_gc_retry.states(case.store) == {}
     assert original_client.writes == [] and backup.read_bytes() == original
     if bridge:
-        assert len(bridge.calls) == 2
+        assert len(bridge.calls) == 3
         assert all('/browse?' in url and body['browseId'] == 'VLSOURCE' for url, body in bridge.calls)
 
 
@@ -371,19 +375,19 @@ def test_automatic_gc_cannot_retry_a_failed_manual_deletion(case):
     assert len(case.store.actions.get_actions()) == 1
 
 
-@pytest.mark.parametrize("reason", ["adopted", "played", "young"])
+@pytest.mark.parametrize("reason", ["adopted", "played", "new"])
 def test_retry_rechecks_current_eligibility_before_any_remote_read(case, reason):
     failed_attempt(case)
     case.client.read_failure = TimeoutError("Unavailable")
     collect(case)
     if reason == "adopted":
         case.store.playlists.adopt_generated_playlist("SOURCE")
-    elif reason == "played":
-        keys = case.store.playlists.get_playlist_track_keys(case.pid)
-        case.store.history.record_history_plays(case.iid, NOW + 1, list(keys), source_timezone="UTC")
-    else:
+    elif reason == "new":
         with case.store.conn:
-            case.store.conn.execute("UPDATE playlists SET first_seen=? WHERE id=?", (NOW, case.pid))
+            case.store.conn.execute('UPDATE playlists SET created_at=? WHERE id=?', (NOW, case.pid))
+    else:
+        key = case.store.tracks.identity_key_for_video("a")
+        case.store.history.record_play_event(case.iid, key, "a", NOW + 1, playlist_ytm_id="SOURCE")
     case.client.reads.clear()
 
     assert collect(case, NOW + 3600, retry_only=True) == []
@@ -392,57 +396,66 @@ def test_retry_rechecks_current_eligibility_before_any_remote_read(case, reason)
 
 
 @pytest.mark.parametrize("source", ["sync", "generated_playback"])
-def test_listening_completed_during_admission_prevents_automatic_delete(case, monkeypatch, source):
-    original_claim = generated_acquisition.claim_deletion_target
-    admitted = []
+def test_admission_rechecks_playback_of_the_playlist_itself(case, monkeypatch, source):
+    get_playlists = case.store.playlists.get_quarantined_playlists
+    selected = []
 
-    @contextmanager
-    def claim_after_listening(store, account_id, remote_id):
-        with original_claim(store, account_id, remote_id):
-            keys = store.playlists.get_playlist_track_keys(case.pid)
-            if source == "sync":
-                store.history.record_history_plays(
-                    account_id, NOW + 1, list(keys), source_timezone="UTC")
-            else:
-                for key, video_id in zip(sorted(keys), ("a", "b")):
-                    store.history.record_play_event(account_id, key, video_id, NOW + 1,
-                                                    playlist_ytm_id=remote_id)
-            admitted.append((account_id, remote_id))
-            yield
+    def playlists_before_listening():
+        playlists = get_playlists()
+        if source == "sync":
+            keys = case.store.playlists.get_playlist_track_keys(case.pid)
+            case.store.history.record_history_plays(
+                case.iid, NOW + 1, list(keys), source_timezone="UTC")
+        else:
+            key = case.store.tracks.identity_key_for_video("a")
+            case.store.history.record_play_event(case.iid, key, "a", NOW + 1, playlist_ytm_id="SOURCE")
+        selected.extend(playlist.id for playlist in playlists)
+        return playlists
 
-    monkeypatch.setattr(generated_acquisition, "claim_deletion_target", claim_after_listening)
+    monkeypatch.setattr(case.store.playlists, "get_quarantined_playlists", playlists_before_listening)
 
-    assert collect(case, NOW + 2) == []
+    collected = collect(case, NOW + 2)
+    assert selected == [case.pid]
+    if source == "sync":
+        assert [row["ytm"] for row in collected] == ["SOURCE"]
+        assert case.client.writes == ["SOURCE"]
+        assert case.store.playlists.get_playlist(case.pid) is None
+    else:
+        assert collected == []
+        assert case.client.reads == [] and case.client.writes == []
+        assert case.store.playlists.get_playlist(case.pid) is not None
+        assert case.store.actions.get_actions() == []
 
-    assert admitted == [(case.iid, "SOURCE")]
-    assert case.client.reads == [] and case.client.writes == []
-    assert case.store.playlists.get_playlist(case.pid) is not None
-    assert case.store.actions.get_actions() == []
 
-
-@pytest.mark.parametrize("reason", ["played", "adopted", "young", "removed"])
+@pytest.mark.parametrize("reason", ["played", "adopted", "removed", "active", "new"])
 def test_eligibility_changed_during_backup_prevents_automatic_delete(case, monkeypatch, reason):
     backup = generated_acquisition.backup_playlist
     retained = []
+    clock = [NOW]
+    protected = set()
 
     def backup_then_change(*args, **kwargs):
         path = backup(*args, **kwargs)
         retained.append(Path(path))
         if reason == "played":
-            keys = case.store.playlists.get_playlist_track_keys(case.pid)
-            case.store.history.record_history_plays(case.iid, NOW, list(keys), source_timezone="UTC")
+            clock[0] += 1
+            key = case.store.tracks.identity_key_for_video("a")
+            case.store.history.record_play_event(
+                case.iid, key, "a", clock[0], playlist_ytm_id="SOURCE")
         elif reason == "adopted":
             case.store.playlists.adopt_generated_playlist("SOURCE")
-        elif reason == "young":
+        elif reason == "active":
+            protected.add('SOURCE')
+        elif reason == "new":
             with case.store.conn:
-                case.store.conn.execute("UPDATE playlists SET first_seen=? WHERE id=?", (NOW, case.pid))
+                case.store.conn.execute('UPDATE playlists SET created_at=? WHERE id=?', (NOW, case.pid))
         else:
             case.store.playlists.remove_playlist(case.pid)
         return path
 
     monkeypatch.setattr(generated_acquisition, "backup_playlist", backup_then_change)
 
-    assert collect(case) == []
+    assert collect(case, now_fn=lambda: clock[0], protected_playlists=lambda: protected) == []
 
     assert case.client.writes == []
     assert len(retained) == 1 and retained[0].is_file()
@@ -450,12 +463,19 @@ def test_eligibility_changed_during_backup_prevents_automatic_delete(case, monke
     assert case.store.actions.get_actions() == []
     assert playlist_gc_retry.states(case.store) == {}
 
+    if reason == 'active':
+        protected.clear()
+        monkeypatch.setattr(generated_acquisition, 'backup_playlist', backup)
+        assert [result['ytm'] for result in collect(case, protected_playlists=lambda: protected)] == ['SOURCE']
+        assert case.client.writes == ['SOURCE']
+
 
 def test_explicit_read_only_recheck_can_resolve_during_automatic_backoff(case):
     aid, backup, original = failed_attempt(case)
     case.client.read_failure = TimeoutError("Unavailable")
     collect(case)
     case.client.read_failure = {"error": {"code": 404}}
+    del case.client._tracks["SOURCE"]
 
     result = playlist_deletion.reconcile_deletion(case.store, aid, {case.iid: case.client}, NOW + 1)
 
@@ -519,20 +539,14 @@ def test_explicit_manual_retry_keeps_existing_semantics_despite_automatic_backof
 
 def test_worker_wakes_for_due_retry_and_keeps_discovery_on_daily_cadence(case, monkeypatch):
     from yt_playlist.rec import discover, rec_worker
-    from yt_playlist.library import playlist_generated
+    from yt_playlist.library import generated_acquisition as playlist_generated
 
-    clock, waits, calls, discoveries = [0], [], [], []
+    clock, calls, discoveries = [0], [], []
+    work = Activity()
+    work.coordinator.writer = case.store
+    work.coordinator.clock = lambda: clock[0]
 
-    class Stop:
-        def wait(self, seconds):
-            waits.append(seconds)
-            clock[0] += seconds
-            return len(calls) >= 3
-
-        def is_set(self):
-            return False
-
-    def collection(store, clients, now, *, retry_only=False):
+    def collection(store, clients, now, *, retry_only=False, now_fn=None, protected_playlists):
         calls.append((now, retry_only))
         if len(calls) == 1:
             playlist_gc_retry.begin(store, store.playlists.get_playlist(case.pid), now, None)
@@ -543,14 +557,31 @@ def test_worker_wakes_for_due_retry_and_keeps_discovery_on_daily_cadence(case, m
     monkeypatch.setattr(rec_worker, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(playlist_generated, "gc_generated_playlists", collection)
     monkeypatch.setattr(discover, "gc_discovery", lambda ctx, now: discoveries.append(now) or {})
-    worker = rec_worker.RecWorker.__new__(rec_worker.RecWorker)
-    worker.ctx = SimpleNamespace(store=case.store, client_provider=lambda: {case.iid: case.client},
-                                 now_fn=lambda: NOW + clock[0], logger=logging.getLogger(__name__))
-    worker.work, worker._stop = Activity(), Stop()
-    worker.gc_initial_s, worker.gc_tick_s = 0, 86400
+    ctx = SimpleNamespace(store=case.store, work=work,
+        client_provider=lambda: {case.iid: case.client}, now_fn=lambda: NOW + clock[0],
+        logger=logging.getLogger(__name__))
+    worker = rec_worker.RecWorker(ctx, gc_initial_s=0, gc_tick_s=86400)
+    periodic = worker._periodic
 
-    worker._gc_loop()
+    def selected_periodic(name, target, interval, delay):
+        if name in {'generated collection', 'generated retries', 'discovery collection'}:
+            periodic(name, target, interval, delay)
 
-    assert calls == [(NOW, False), (NOW + 3600, True), (NOW + 86400, False)]
-    assert discoveries == [NOW, NOW + 86400]
-    assert waits == [0, 3600, 82800, 86400]
+    monkeypatch.setattr(worker, '_periodic', selected_periodic)
+    worker.start_ticker()
+
+    try:
+        for seconds in (0, 60, 3540, 3600, 86400):
+            with work.coordinator._condition:
+                clock[0] = seconds
+                work.coordinator._condition.notify_all()
+                assert work.coordinator._condition.wait_for(
+                    lambda: not any(work.coordinator._reading.values()) and not any(
+                        turn.due <= seconds for turn in work.coordinator._turns.values()), 5)
+        assert calls == [(NOW, False), (NOW + 3600, True), (NOW + 86400, False)]
+        assert discoveries == [NOW, NOW + 86400]
+    finally:
+        worker.shutdown()
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+        worker.preparation.close()

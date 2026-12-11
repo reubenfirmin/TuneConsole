@@ -23,5 +23,7 @@ def test_build_transition_empty_store(store):
     assert keys == [] and W is None and idx == {}
 
 
-def test_mode_rankings_noop_without_modes(store):
-    assert ppr.mode_rankings(store) == {}
+def test_rankings_from_members_noop_without_graph():
+    assert ppr.rankings_from_members(
+        {'group-1': ['track|artist']}, ([], None, {}), alpha=0.85, iters=50, tol=0.0, depth=10
+    ) == {}

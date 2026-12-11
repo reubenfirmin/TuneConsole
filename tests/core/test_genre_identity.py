@@ -3,18 +3,13 @@ import pytest
 
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core import genre_identity, metadata_values
+from yt_playlist.core import metadata_values
+from yt_playlist.repos import genre_identity
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Genre SQL tests do not construct the web application."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +25,7 @@ def test_exact_key_name_and_alias_must_agree(store):
                      [('one', 'First'), ('two', 'Second')])
     conn.execute("INSERT INTO genre_alias VALUES ('first','First','two','custom')")
     assert genre_identity.resolve(conn, 'First') == (None, 'ambiguous_genre')
-    value = metadata_values.prepare(conn, 'genre', 'First')
+    value = genre_identity.prepare_metadata_value(conn, 'genre', 'First')
     assert value.text == 'First'
     assert value.genre_key is None and value.resolution_reason == 'ambiguous_genre'
     with pytest.raises(ValueError, match='Ambiguous'):
@@ -60,20 +55,22 @@ def test_custom_addition_is_explicit_and_reuses_registered_alias(store):
 
 def test_batched_axes_preserve_alias_collisions_redirects_and_unknowns(store):
     conn = store.conn
-    conn.executemany("INSERT INTO genre_catalog(key,name,source) VALUES (?,?,'custom')",
-                     [('one', 'First'), ('two', 'Second'), ('old', 'Retired')])
-    conn.execute("INSERT INTO genre_alias VALUES ('first','First','two','custom')")
-    conn.execute("UPDATE genre_catalog SET redirect_key='two' WHERE key='old'")
+    with conn:
+        conn.executemany("INSERT INTO genre_catalog(key,name,source) VALUES (?,?,'custom')",
+                         [('one', 'First'), ('two', 'Second'), ('old', 'Retired')])
+        conn.execute("INSERT INTO genre_alias VALUES ('first','First','two','custom')")
+        conn.execute("UPDATE genre_catalog SET redirect_key='two' WHERE key='old'")
     labels = ['First', 'Second', 'Retired', 'old', 'one', 'Techno', 'Novel unknown style']
     expected = {label: (genre_identity.family(conn, label), genre_identity.resolve(conn, label)[0])
                 for label in labels}
     queries = []
     conn.set_trace_callback(queries.append)
     try:
-        assert store.genres.feature_axes(labels + labels + ['', None]) == expected
+        with store._lock:
+            assert store.genres.feature_axes(labels + labels + ['', None]) == expected
     finally:
         conn.set_trace_callback(None)
-    assert len(queries) <= 2
+    assert 1 <= len(queries) <= 2
 
 
 def test_large_label_batch_does_not_rescan_all_aliases_for_each_label(store):
@@ -98,7 +95,8 @@ def test_large_label_batch_does_not_rescan_all_aliases_for_each_label(store):
 
     conn.set_progress_handler(bound_work, 1000)
     try:
-        assert store.genres.feature_axes(labels) == expected
+        with store._lock:
+            assert store.genres.feature_axes(labels) == expected
     finally:
         conn.set_progress_handler(None, 0)
 

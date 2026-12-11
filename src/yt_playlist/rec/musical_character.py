@@ -5,15 +5,14 @@ The exact profile version and digest travel with each served recording.
 """
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.rec import musical_profiles, vibe_intensity
-from yt_playlist.rec.vibe_score_policy import compatible_profile_vibes
 
 VERSION = musical_profiles.VERSION
 
 
 def compact(profile, *, provenance=True):
-    if not profile or profile.get('schema') != 1 or profile.get('version') != VERSION:
+    if not profile or profile.get('schema') != 1:
         return None
-    vibes = compatible_profile_vibes(profile.get('vibes') or {})
+    vibes = profile.get('vibes') or {}
     if not provenance:
         return {'dimensions': profile['dimensions'], 'vibes': vibes}
     return {'version': profile['version'], 'digest': musical_profiles.digest(profile),
@@ -25,12 +24,14 @@ def compact(profile, *, provenance=True):
 
 def load(store, keys):
     keys = list(dict.fromkeys(keys))
-    result = {}
-    for offset in range(0, len(keys), 512):
+    if not keys:
+        return {}
+    check_cancellable_work()
+    profiles = {}
+    for start in range(0, len(keys), 512):
         check_cancellable_work()
-        result.update({key: compact(profile) for key, profile in
-                       store.musical_profiles.by_keys(keys[offset:offset + 512]).items()})
-    return result
+        profiles.update(store.musical_profiles.by_keys(keys[start:start + 512]))
+    return {key: compact(profile) for key, profile in profiles.items()}
 
 
 def dimension(item, name):
@@ -40,7 +41,7 @@ def dimension(item, name):
 def _intensity_fit(item):
     """Select the same usable learned input for scoring and served provenance."""
     vibes = (item.get('musical') or {}).get('vibes') or {}
-    fits = compatible_profile_vibes(vibes).get('intensity_fits') or {}
+    fits = vibes.get('intensity_fits') or {}
     combined = vibe_intensity.ensemble(fits)
     return (combined['selected'], combined) if combined else None
 
@@ -57,6 +58,35 @@ def intensity_evidence(item):
 def intensity(item):
     value, _support = intensity_evidence(item)
     return .5 if value is None else value
+
+
+def intensity_confidence(item):
+    """Reliability of the same specialist axis that supplied intensity."""
+    from yt_playlist.core.vibe_confidence import fit_confidence
+
+    chosen = _intensity_fit(item)
+    if chosen is None:
+        return None
+    combined = chosen[1]
+    return fit_confidence(combined['components'][combined['selected']])
+
+
+def chill_evidence(item):
+    """Positive Relax or reliable low activation/force, without hiding either high axis."""
+    from yt_playlist.core.vibe_confidence import directional_score
+
+    vibes = (item.get('musical') or {}).get('vibes') or {}
+    relax = (vibes.get('fits') or {}).get('relax') or {}
+    positive = directional_score(relax) if vibe_intensity.usable(relax) else None
+    chosen = _intensity_fit(item)
+    lows = ([directional_score(fit, low=True) for fit in chosen[1]['components'].values()]
+            if chosen is not None else [])
+    # Every known activation/force axis must support the negative claim. A
+    # missing axis is absent evidence; an axis with unknown confidence cannot
+    # lend certainty to a low score.
+    negative = min(lows) if lows and all(value is not None for value in lows) else None
+    available = [value for value in (positive, negative) if value is not None]
+    return max(available) if available else None
 
 
 def provenance(item):

@@ -2,12 +2,13 @@
 import pytest
 
 from yt_playlist.core import metadata_values as values
+from yt_playlist.repos import genre_identity
 
 
 @pytest.mark.parametrize('field', (*values.RECORDING_FIELDS, *values.ITEM_FIELDS))
 def test_null_and_blank_are_different_for_every_supported_field(store, field):
-    assert values.prepare(store.conn, field, None).kind == 'null'
-    blank = values.prepare(store.conn, field, '')
+    assert genre_identity.prepare_metadata_value(store.conn, field, None).kind == 'null'
+    blank = genre_identity.prepare_metadata_value(store.conn, field, '')
     assert blank.kind == 'blank' and blank.selected() == ''
 
 
@@ -22,7 +23,7 @@ def test_null_and_blank_are_different_for_every_supported_field(store, field):
 ])
 def test_invalid_type_unit_domain_or_attribute_is_rejected(store, field, value, unit):
     with pytest.raises(ValueError):
-        values.prepare(store.conn, field, value, unit=unit)
+        genre_identity.prepare_metadata_value(store.conn, field, value, unit=unit)
 
 
 @pytest.mark.parametrize('field,value,unit', [
@@ -32,13 +33,13 @@ def test_invalid_type_unit_domain_or_attribute_is_rejected(store, field, value, 
     ('loudness', .82, 'essentia.average_loudness'), ('dynamic_complexity', 4.2, 'essentia.dynamic_complexity'),
 ])
 def test_supported_numbers_keep_their_values_and_units(store, field, value, unit):
-    prepared = values.prepare(store.conn, field, value, unit=unit)
+    prepared = genre_identity.prepare_metadata_value(store.conn, field, value, unit=unit)
     assert prepared.number == value and prepared.unit == unit and prepared.selected() == value
 
 
 def test_retired_energy_cannot_be_written_as_metadata(store):
     with pytest.raises(ValueError, match='Unsupported catalog metadata field: energy'):
-        values.prepare(store.conn, 'energy', .5, unit='fraction')
+        genre_identity.prepare_metadata_value(store.conn, 'energy', .5, unit='fraction')
     assert 'energy' not in values.RUNTIME_CODES
 
 
@@ -47,9 +48,9 @@ def test_genre_is_bound_only_to_an_established_unambiguous_name_or_alias(store):
         store.conn.execute("INSERT INTO genre_catalog(key,name,source) VALUES ('specific','Specific','test')")
         store.conn.execute("INSERT INTO genre_alias(label_key,label,genre_key,source) VALUES ('alias','Alias','specific','test')")
     for text in ('specific', 'Specific', 'Alias'):
-        result = values.prepare(store.conn, 'genre', text)
+        result = genre_identity.prepare_metadata_value(store.conn, 'genre', text)
         assert result.genre_key == 'specific' and result.text == text and result.resolution_reason is None
-    unknown = values.prepare(store.conn, 'genre', 'Unrecognized spelling')
+    unknown = genre_identity.prepare_metadata_value(store.conn, 'genre', 'Unrecognized spelling')
     assert unknown.genre_key is None and unknown.resolution_reason == 'unknown_genre'
     assert unknown.selected() == 'Unrecognized spelling'
 

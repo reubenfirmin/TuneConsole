@@ -9,8 +9,9 @@ import pytest
 
 from experiments.audio_lab_tools.training import robust_vibes, train_vibes as trainer
 from tests.test_audio_vibe_model import examples, excerpts
-from tests.test_audio_vibes import sample
-from yt_playlist.core import audio_embedding, sample_files
+from tests.test_audio_vibes import legacy_sample, sample
+from yt_playlist.core import audio_embedding
+from yt_playlist.repos import sample_files
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model, audio_vibe_prediction as heuristic
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes.audio_vibes import Sample
@@ -34,12 +35,11 @@ def embedding_examples():
 
 def test_embedding_is_durable_and_legacy_retry_keeps_content_address(store, monkeypatch):
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
-    legacy = Sample.model_validate_json(json.dumps(sample())).model_dump(mode='json')
-    legacy.pop('embedding')
+    legacy = legacy_sample()
     store.audio_vibes.save_sample(legacy, 1.)
     value = with_embedding(sample(point='middle', run_id=legacy['run_id']))
     with TestClient(create_app(store, lambda: {}), base_url='http://127.0.0.1') as client:
-        assert client.post('/audio-vibes/samples', json=legacy).status_code == 200
+        assert client.post('/audio-vibes/samples', json=legacy).status_code == 422
         response = client.post('/audio-vibes/samples', json=value)
         assert response.status_code == 200, response.text
         assert client.post('/audio-vibes/samples', json=value).status_code == 200
@@ -51,7 +51,7 @@ def test_embedding_is_durable_and_legacy_retry_keeps_content_address(store, monk
 
 
 @pytest.mark.parametrize('mutation', ['length', 'nonfinite', 'boolean', 'pooling', 'layer', 'extra',
-                                     'patches', 'provenance', 'model', 'trait_coverage'])
+                                     'patches', 'provenance', 'model', 'legacy_traits'])
 def test_api_rejects_incompatible_embedding_contract(store, monkeypatch, mutation):
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
     value = with_embedding(sample())
@@ -73,21 +73,21 @@ def test_api_rejects_incompatible_embedding_contract(store, monkeypatch, mutatio
     elif mutation == 'model':
         value['model'] = 'different-model'
     else:
-        value['traits']['relaxed']['per_patch'] = [value['traits']['relaxed']['score']]
+        value['traits'] = legacy_sample()['traits']
     with TestClient(create_app(store, lambda: {}), base_url='http://127.0.0.1') as client:
         response = client.post('/audio-vibes/samples', content=json.dumps(value),
                                headers={'content-type': 'application/json'})
         assert response.status_code == 422
-    assert store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0] == 0
+    assert not store.audio_vibes.samples(value['run_id'])
 
 
 def test_partial_embeddings_join_independent_feedback_and_skip_newer_legacy_captures(store, tmp_path):
-    answer = sample()
+    answer = legacy_sample()
     store.audio_vibes.save_playback(answer['run_id'], answer['video_id'], 'Song', 'Artist', 1)
     store.audio_vibes.save_feedback(answer['run_id'], [], ['cruise', 'concentrate'], heuristic.TAXONOMY_VERSION, None, 2)
-    older = sample()
-    measured = with_embedding(sample(), -.5)
-    newer = sample()
+    older = legacy_sample()
+    measured = with_embedding(legacy_sample(), -.5)
+    newer = legacy_sample()
     for value, now in ((older, 3), (measured, 4), (newer, 5)):
         store.audio_vibes.save_sample(value, now)
     database = tmp_path / 'embedding-snapshot.db'

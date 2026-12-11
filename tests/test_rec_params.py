@@ -67,7 +67,7 @@ def test_registry_defaults_constants_and_groups():
         "ppr_alpha": .85, "ppr_iters": 50, "ppr_tol": 1e-6,
         "ppr_rank_depth": 200, "ppr_ab_share": .5,
         "play_transient_w": .30, "like_transient_w": .45,
-        "facet_gain": .35, "recent_play_limit": 50, "facet_mult_min": .35,
+        "facet_gain": .35, "facet_mult_min": .35,
         "facet_mult_max": 2.5, "mood_alpha": .35, "dislike_suppress_days": 365,
         "theme_threshold": 1.2, "graduate_up": 1.05, "graduate_down": .95,
         "source_w_vibe": 1., "source_w_like": 1., "source_w_like_synced": .4,
@@ -78,6 +78,9 @@ def test_registry_defaults_constants_and_groups():
         assert spec.default == rec_params.get_param(store, name) == default, name
     assert "graduation_enabled" not in rec_params.PARAMS_BY_NAME
     assert "source_w_dislike" not in rec_params.PARAMS_BY_NAME
+    assert "bandit_exploration" not in rec_params.PARAMS_BY_NAME
+    assert "bandit_size_power" not in rec_params.PARAMS_BY_NAME
+    assert "bandit_window_d" in rec_params.PARAMS_BY_NAME
     assert rec_params.PARAMS_BY_NAME["theme_threshold"].group == "graduation"
     cleanup = rec_params.PARAMS_BY_NAME["discovery_gc_days"]
     assert cleanup.group == "discovery" and cleanup.integer is True

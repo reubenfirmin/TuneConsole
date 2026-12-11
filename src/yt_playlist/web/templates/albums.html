@@ -1,11 +1,11 @@
 {% extends "base.html" %}{% from "_macros.html" import library_icon, sort_indicator %}{% from "_album_actions.html" import album_save_control %}{% block title %}Albums · TuneConsole{% endblock %}{% block page_class %}page-albums{% endblock %}{% block body %}
 {% from '_partials/artist_links.html' import artist_credit with context %}
+{% from '_partials/thumbnails.html' import album_thumbnail %}
 <div class="page-head library-page-head">
   <div class="library-page-title">{{ library_icon('albums') }}<h1>Albums</h1></div>
-  <p>Albums across your playlists, or the ones you've saved in your YouTube library.</p>
   <div class="library-head-actions albums-head-actions card--toolbar toolbar">
-    <span class="seg" aria-label="Album source">
-      <a href="/albums?view=playlists" class="{{ 'on' if view == 'playlists' }}">In my playlists</a>
+    <span class="seg" role="group" aria-label="Album collection">
+      <a href="/albums?view=playlists" class="{{ 'on' if view == 'playlists' }}">In my library</a>
       <a href="/albums?view=saved" class="{{ 'on' if view == 'saved' }}">Saved in YouTube</a>
     </span>
   </div>
@@ -19,16 +19,16 @@
   <table class="album-index" x-data="rowSort()">
     <thead><tr>
       <th class="col-avatar"></th>
-      <th class="sorth" tabindex="0" role="button" @click="sortBy('album')" @keydown.enter.space.prevent="sortBy('album')">Album{{ sort_indicator('album') }}</th>
-      <th class="sorth" tabindex="0" role="button" @click="sortBy('artist')" @keydown.enter.space.prevent="sortBy('artist')">Artist{{ sort_indicator('artist') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('year')" @keydown.enter.space.prevent="sortBy('year')">Year{{ sort_indicator('year') }}</th>
+      <th class="sorth" tabindex="0" role="button" @click="sortBy('album')" @keydown.enter.prevent="sortBy('album')" @keydown.space.prevent="sortBy('album')">Album{{ sort_indicator('album') }}</th>
+      <th class="sorth" tabindex="0" role="button" @click="sortBy('artist')" @keydown.enter.prevent="sortBy('artist')" @keydown.space.prevent="sortBy('artist')">Artist{{ sort_indicator('artist') }}</th>
+      <th class="sorth num" tabindex="0" role="button" @click="sortBy('year')" @keydown.enter.prevent="sortBy('year')" @keydown.space.prevent="sortBy('year')">Year{{ sort_indicator('year') }}</th>
       <th class="album-save">Saved in</th>
     </tr></thead>
     <tbody x-ref="body">
     {% for a in saved %}
       <tr class="srow" data-album="{{ a.title|lower }}" data-artist="{{ a.artist|lower }}"
           data-year="{{ a.year or 0 }}">
-        <td>{% if a.thumbnail %}<img class="album-thumb art-album" src="{{ a.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</td>
+        <td>{{ album_thumbnail(a.thumbnail, a.title, browse_id=a.browse or '', album_id=a.album_id) }}</td>
         <td>{% if a.browse %}<a class="ptitle" href="{{ album_url(a.browse) }}">{{ a.title }}</a>{% else %}<span class="ptitle">{{ a.title }}</span>{% endif %}</td>
         <td>{{ artist_credit(a, album=true) }}</td>
         <td class="num mono">{{ a.year or '' }}</td>
@@ -47,25 +47,25 @@
   <table class="album-index" x-data="rowSort()">
     <thead><tr>
       <th class="col-avatar"></th>
-      <th class="sorth" tabindex="0" role="button" @click="sortBy('album')" @keydown.enter.space.prevent="sortBy('album')">Album{{ sort_indicator('album') }}</th>
-      <th class="sorth" tabindex="0" role="button" @click="sortBy('artist')" @keydown.enter.space.prevent="sortBy('artist')">Artist{{ sort_indicator('artist') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('songs')" @keydown.enter.space.prevent="sortBy('songs')">Songs{{ sort_indicator('songs') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('pls')" @keydown.enter.space.prevent="sortBy('pls')">Playlists{{ sort_indicator('pls') }}</th>
-      <th class="sorth num" tabindex="0" role="button" @click="sortBy('plays')" @keydown.enter.space.prevent="sortBy('plays')">Plays{{ sort_indicator('plays') }}</th>
+      <th class="sorth" tabindex="0" role="button" @click="sortBy('album')" @keydown.enter.prevent="sortBy('album')" @keydown.space.prevent="sortBy('album')">Album{{ sort_indicator('album') }}</th>
+      <th class="sorth" tabindex="0" role="button" @click="sortBy('artist')" @keydown.enter.prevent="sortBy('artist')" @keydown.space.prevent="sortBy('artist')">Artist{{ sort_indicator('artist') }}</th>
+      <th class="sorth num" tabindex="0" role="button" @click="sortBy('songs')" @keydown.enter.prevent="sortBy('songs')" @keydown.space.prevent="sortBy('songs')">Songs{{ sort_indicator('songs') }}</th>
+      <th class="sorth num" tabindex="0" role="button" @click="sortBy('pls')" @keydown.enter.prevent="sortBy('pls')" @keydown.space.prevent="sortBy('pls')">Playlists{{ sort_indicator('pls') }}</th>
+      <th class="sorth num" tabindex="0" role="button" @click="sortBy('plays')" @keydown.enter.prevent="sortBy('plays')" @keydown.space.prevent="sortBy('plays')">Plays{{ sort_indicator('plays') }}</th>
     </tr></thead>
-    <tbody x-ref="body">
+    <tbody x-ignore>
     {% for a in albums %}
       <tr class="srow" data-album="{{ a.album|lower }}" data-artist="{{ a.artist|lower }}"
           data-songs="{{ a.songs }}" data-pls="{{ a.n_pls }}" data-plays="{{ a.plays }}">
-        <td>{% if a.thumb %}<img class="album-thumb art-album" src="{{ a.thumb }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</td>
+        <td>{{ album_thumbnail(a.thumb, a.album, browse_id=a.browse or '', album_id=a.album_id) }}</td>
         <td>{% if a.browse %}<a class="ptitle" href="{{ album_url(a.browse) }}">{{ a.album }}</a>{% else %}<span class="ptitle">{{ a.album }}</span>{% endif %}</td>
-        <td>{{ artist_credit(a, album=true) }}</td>
+        <td>{% if a.artist_href %}<a href="{{ a.artist_href }}">{{ a.artist }}</a>{% else %}{{ artist_credit(a, album=true) }}{% endif %}</td>
         <td class="num mono">{{ a.songs }}</td>
         <td class="num mono">{{ a.n_pls }}</td>
         <td class="num mono">{{ a.plays or '' }}</td>
       </tr>
     {% else %}
-      <tr><td colspan="6" class="empty">No albums yet. Sync first.</td></tr>
+      <tr><td colspan="6" class="empty">No albums in your library yet.</td></tr>
     {% endfor %}
     </tbody>
   </table>

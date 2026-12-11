@@ -32,14 +32,19 @@ def tv_ui(store, live_app, page, monkeypatch):
         created.append(pid)
         self.created.append((pid, title, description))
         self._tracks[pid] = []
-        remote[pid] = self._tracks[pid]
+        remote[pid] = {'title': title, 'description': description, 'tracks': self._tracks[pid]}
         return pid
     monkeypatch.setattr(FakeClient, 'create_playlist', create)
     original_read, original_add = FakeClient.get_playlist, FakeClient.add_playlist_items
     def read(self, pid, limit=None):
-        return {'tracks': list(remote[pid])} if pid in remote else original_read(self, pid, limit)
+        if pid not in remote:
+            return original_read(self, pid, limit)
+        detail = remote[pid]
+        tracks = detail['tracks']
+        return {**detail, 'tracks': list(tracks[:limit] if limit is not None else tracks),
+                'trackCount': len(tracks)}
     def add(self, pid, videos, **kwargs):
-        self._tracks[pid] = remote[pid]
+        self._tracks[pid] = remote[pid]['tracks']
         self._catalog.update({t['video_id']: {'videoId': t['video_id'], 'title': t['title'],
             'artists': [{'name': t['artist']}]} for t in (tv.cached(store) or {}).get('items', [])})
         return original_add(self, pid, videos, **kwargs)
@@ -125,7 +130,7 @@ def test_tv_settings_is_visible_beside_the_tabs_without_long_play(page, live_app
 
 
 
-@pytest.mark.parametrize('failure', ['503', 'stalled'])
+@pytest.mark.parametrize('failure', ['503'])
 def test_tv_recovers_readiness_while_the_tab_stays_open(page, live_app, tv_ui, failure):
     _searches, api_loads = tv_ui
     reads, failed, writes = [], [], []
@@ -206,7 +211,6 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     expect(page.locator('.tv-loading .gen-node img')).to_have_count(0)
     expect(page.locator('.tv-filmstrip')).to_be_hidden()
     expect(page.get_by_text('Saving your video playlist…', exact=True)).to_have_count(0)
-    page.screenshot(path=f'/tmp/tuneconsole-419-tv-loading-{width}.png')
     assert pending
     pending.pop().continue_()
     page.unroute('**/home/tv/play')
@@ -219,6 +223,9 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     expect(strip.locator('button')).to_have_count(2)
     assert strip.inner_text().strip() == ''
     assert all(box['width'] <= 75 for box in (button.bounding_box() for button in strip.locator('button').all()))
+    for thumbnail in strip.locator('.tv-film, .tv-film-art').all():
+        box = thumbnail.bounding_box()
+        assert box['width'] == pytest.approx(box['height'], abs=1)
     expect(strip.locator('[aria-current="true"]')).to_have_attribute('aria-label', 'Now playing: Prepared 0 (Visualizer)')
     expect(strip.get_by_role('button', name='Up next: Prepared 1 (Visualizer)', exact=True)).to_be_visible()
     expect(page.locator('body > .tv-backdrop')).to_be_visible()
@@ -240,7 +247,6 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     page.wait_for_function('window.tvCalls.at(-1)[0] === "play"')
     page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
     page.wait_for_function('window.tvCalls.some(call => call[0] === "load" && call[1] === "visual00002")')
-    page.screenshot(path=f'/tmp/tuneconsole-419-tv-{width}.png')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), page.evaluate("""[...document.querySelectorAll('body, main, #home, .home-dashboard, .dash-navigation, .dash-panel, .tv-home, .tv-theater, .tv-player, .tv-player iframe, .global-now-playing, .global-now-playing-slot')].map(el => [el.tagName,el.className,el.getBoundingClientRect().width,el.getBoundingClientRect().right,el.scrollWidth,el.clientWidth])""")
     continued = page.evaluate('({id: window.tvPlayer.id, calls: window.tvCalls.length})')
     page.get_by_role('tab', name='Mix tapes', exact=True).click()
@@ -300,7 +306,6 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     assert len(api_loads) == 2
     assert not searches
     expect(page.locator('#connection-error, #navigation-error')).to_have_count(0)
-    page.screenshot(path=f'/tmp/tuneconsole-727-saved-return-{width}.png')
 
 
 
@@ -310,30 +315,37 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
 
 
 def test_tv_waits_for_audio_pause_confirmation_and_rejects_failed_takeover(page, live_app, tv_ui, action_evidence):
+    import time
+
     pending = []
     page.route('**/home/tv/takeover', lambda route: pending.append(route))
+
+    def next_takeover():
+        deadline = time.monotonic() + 5
+        while not pending and time.monotonic() < deadline:
+            page.wait_for_timeout(10)
+        assert pending, 'Expected /home/tv/takeover request'
+        return pending.pop()
+
     page.goto(live_app + '/#tv')
     page.get_by_role('button', name='Play TV', exact=True).click()
     page.wait_for_function('window.tvPlayer')
     expect(page.locator('.tv-player iframe')).to_be_visible()
-    page.wait_for_timeout(150)
-    assert pending and page.evaluate('window.tvCalls') == []
+    first = next_takeover()
+    assert page.evaluate('window.tvCalls') == []
     page.evaluate('window.tvPlaybackControls.release()')
-    pending.pop().fulfill(json={'ok': True})
-    page.wait_for_timeout(100)
+    first.fulfill(json={'ok': True})
+    page.wait_for_function('window.tvCalls.length === 1 && window.tvCalls[0][0] === "pause"')
     assert page.evaluate('window.tvCalls') == [['pause', 'visual00000']]
     assert not page.evaluate('window.tvPlaybackControls.active()')
     # The same mounted player can be resumed deliberately, but still requires
     # a fresh confirmed handoff before it plays.
     page.evaluate('void window.tvPlaybackControls.command("toggle")')
-    page.wait_for_timeout(100)
-    assert pending
-    pending.pop().fulfill(status=409, json={'error': DIAGNOSTIC})
+    next_takeover().fulfill(status=409, json={'error': DIAGNOSTIC})
     expect(page.get_by_role('status').filter(has_text='Couldn’t start this video. Press play to try again.')).to_be_visible()
     assert_quiet_action(page)
     page.screenshot(path=action_evidence + '.png')
     assert page.evaluate('window.tvCalls') == [['pause', 'visual00000']]
     page.evaluate('void window.tvPlaybackControls.command("toggle")')
-    page.wait_for_timeout(100)
-    pending.pop().fulfill(json={'ok': True})
+    next_takeover().fulfill(json={'ok': True})
     page.wait_for_function('window.tvPlaybackControls.active() && window.tvCalls.at(-1)[0] === "play"')

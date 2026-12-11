@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import threading
 
-from . import group_documents, policy_documents
+from . import fao, group_documents
 from .activity import WorkBudgetExceeded, check_cancellable_work
 from .db_writes import atomic_write
 from .evidence_ledger import _mkdir
@@ -16,7 +16,7 @@ def source(store):
 def admission(store, *, blocking=True):
     """Serialize this domain across processes without holding the serving lock."""
     store = source(store)
-    with store._lock:
+    with getattr(store, '_evidence_state_lock', store._lock):
         if not hasattr(store, '_group_root_admission'):
             store._group_root_admission = threading.RLock()
             store._group_root_depth = threading.local()
@@ -36,7 +36,7 @@ def admission(store, *, blocking=True):
         root = group_documents.root_for_database(store._db_path, store._evidence_key)
         _mkdir(root)
         with (root / '.evidence.lock').open('a+b') as stream:
-            unlock = policy_documents._try_file_lock(stream, exclusive=True)
+            unlock = fao._try_file_lock(stream, exclusive=True)
             if unlock is None:
                 raise WorkBudgetExceeded('Listening evidence publication is owned by another process')
             store._group_root_depth.value = 1

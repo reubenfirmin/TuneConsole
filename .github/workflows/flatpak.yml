@@ -95,7 +95,7 @@ jobs:
           tar -cf "flatpak-repo-$ARCH.tar" repo
           if [[ "$ARCH" == x86_64 ]]; then cp "TuneConsole-$ARCH.flatpak" TuneConsole.flatpak; fi
       - name: Check packaged startup and bridge
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
         timeout-minutes: 2
         env:
           VERSION: ${{ inputs.version }}

@@ -1,11 +1,12 @@
 """Architecture documentation is complete, connected and safe to serve read-only."""
 import json
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from yt_playlist.controllers.model_admin import graph
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 from yt_playlist.web.app import create_app
 
 
@@ -20,7 +21,7 @@ def test_inventory_has_definitions_sources_and_closed_connections():
     assert set(inventory['feature_areas']) == {node['app_area'] for node in nodes.values() if node['area'] == 'feature'}
     assert len(nodes) == len(inventory['nodes'])
     assert period_titles == {'now': 'NOW', 'session': 'TODAY', 'recent': 'RECENT',
-                             'durable': 'PERMANENT', 'structural': 'Outside the stack'}
+                             'durable': 'PERMANENT', 'structural': 'Not tied to listening time'}
     for node in nodes.values():
         assert node['summary'].strip(), node['id']
         if node['area'] == 'feature':
@@ -40,13 +41,25 @@ def test_inventory_has_definitions_sources_and_closed_connections():
         assert any(link['id'] == edge['target'] for link in nodes[edge['source']]['outgoing'])
 
 
+def test_serving_dependencies_are_acyclic_and_vibe_choices_feed_later_learning():
+    inventory = graph()
+    dependencies = {node['id']: set() for node in inventory['nodes']}
+    edges = {(edge['source'], edge['target']): edge for edge in inventory['edges']}
+    assert edges['mixtapes', 'recurring-now']['feedback']
+    assert not edges['recurring-now', 'now']['feedback']
+    for edge in inventory['edges']:
+        if not edge['feedback']:
+            dependencies[edge['target']].add(edge['source'])
+    assert set(TopologicalSorter(dependencies).static_order()) == set(dependencies)
+
+
 def test_taste_horizons_show_direct_evidence_and_consumers():
     inventory = graph()
     horizons = ('now', 'session', 'recent', 'durable')
     assert tuple(period['id'] for period in inventory['periods'][:4]) == horizons
     nodes = {node['id']: node for node in inventory['nodes']}
     for name in ('prepared-mix-listening', 'mix-tape-preparation', 'mixtapes'):
-        assert nodes[name]['layers'] == ('now', 'session')
+        assert nodes[name]['layers'] == ('now', 'session', 'recent')
     edges = {(edge['source'], edge['target']) for edge in inventory['edges']}
     for layer in horizons:
         assert ('listening-evidence', layer) in edges
@@ -61,9 +74,9 @@ def test_taste_horizons_show_direct_evidence_and_consumers():
     assert ('listening-evidence', 'mix-tape-preparation') in edges
     assert {target for source, target in edges if source == 'session'} == {'now', 'taste-page'}
     assert {target for source, target in edges if source == 'recent'} == {
-        'now', 'stories', 'prepared-artist-selections', 'taste-page'}
+        'now', 'stories', 'prepared-artist-selections', 'prepared-mix-listening', 'taste-page'}
     assert {target for source, target in edges if source == 'durable'} == {
-        'now', 'taste-page', 'mix-tape-preparation', 'fresh-ranker'}
+        'now', 'taste-page', 'mix-tape-preparation', 'fresh-ranker', 'completion'}
     assert {'album-ranker', 'on-air-ranker', 'personalized-track-scoring',
             'prepared-artist-selections', 'taste-page',
             'group-choice'} <= {target for source, target in edges if source == 'now'}
@@ -121,7 +134,14 @@ def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypat
         assert (head, 'joint-vibe') not in edges
     assert ('acousticbrainz-vibes', 'musical-profile') in edges
     assert ('acousticbrainz-vibes', 'vibe-intensity') not in edges
+    assert ('acousticbrainz-vibes', 'taste-page') in edges
+    assert ('joint-vibe', 'taste-page') in edges
     assert all(('ab-' + key, 'metadata') not in edges for key, _ in ACOUSTIC_HEADS)
+    for key in ('genre_dortmund', 'genre_rosamerica', 'genre_tzanetakis', 'genre_electronic'):
+        assert ('acousticbrainz-match', 'ab-' + key) in edges
+        assert ('ab-' + key, 'ab-genres') in edges
+    assert ('ab-genres', 'metadata') in edges
+    assert ('metadata', 'acousticbrainz-match') not in edges
     assert ('metadata', 'musical-profile') in edges
     for target in ('content', 'artist-content'):
         assert ('musical-profile', target) in edges
@@ -130,7 +150,12 @@ def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypat
         assert {source for source, target in edges if target == 'vibe-' + key} == {'musicnn'}
         assert 'Artifact provenance' in nodes['vibe-' + key]['maintenance']
         assert ('vibe-' + key, 'musical-profile') in edges
+        assert ('vibe-' + key, 'recording-likeness') in edges
+        assert ('vibe-' + key, 'sparse-neighbors') in edges
+        assert 'Retrieve bounded nearby measured Vibe fit buckets' in edges[
+            'vibe-' + key, 'sparse-neighbors']['detail']
         assert ('vibe-' + key, 'acousticbrainz-vibes') in edges
+        assert 'higher scoring range' in edges['vibe-' + key, 'taste-page']['detail']
     for vibe, module in RUNTIME_SPECIALISTS:
         supported = []
         for mode in ('active', 'shadow', 'off'):
@@ -164,7 +189,7 @@ def test_track_cooccurrence_serving_consumers_share_one_selector():
     assert {target for source, target in edges if source == selector} == {
         'contexts', 'cold-projection', 'now', 'session', 'recent', 'track-neighbor-ranker',
         'cluster-expansion', 'cluster-connections', 'personalized-track-scoring', 'album-ranker', 'prepared-mix-listening',
-        'artist-discovery-ranker',
+        'artist-discovery-ranker', 'guest-taste-snapshot',
     }
 
 
@@ -174,9 +199,10 @@ def test_seeded_exploration_map_traces_ranks_before_their_consumers():
     edges = {(edge['source'], edge['target']): edge for edge in inventory['edges']}
     assert 'journeys' not in nodes
     assert {source for source, target in edges if target == 'similar-songs'} == {'track-neighbor-ranker'}
+    assert {target for source, target in edges if source == 'track-neighbor-ranker'} == {'similar-songs'}
     assert {source for source, target in edges if target == 'clusters'} == {
         'cluster-expansion', 'cluster-connections', 'taxonomy', 'playlist-sequencing',
-        'metadata', 'discovered-track-pool'}
+        'metadata', 'discovered-track-pool', 'version-groups'}
     for target in ('track-neighbor-ranker', 'cluster-expansion', 'cluster-connections'):
         assert ('track-cooccurrence', target) in edges
     assert ('metadata', 'track-neighbor-ranker') in edges
@@ -213,6 +239,8 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
         assert {source for source, target in edges if target == consumer} == sources
 
     assert not edges['mix-tape-preparation', 'mixtapes'].get('condition')
+    assert {target for source, target in edges if source == 'version-groups'} == {
+        'mix-tape-preparation', 'on-air-ranker', 'road-trip-ranker', 'road-trip-allocation', 'clusters', 'completion'}
     assert 'published-menus' not in nodes
     assert edges['provider-radio', 'discovery-intake']['condition'] == 'radio_discovery_enabled (default off)'
     for consumer in ('prepared-track-selections', 'tv-video-preparation'):
@@ -246,8 +274,9 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
     assert ('musical-profile', 'vibe-intensity') in edges
     assert ('vibe-intensity', 'musical-profile') not in edges
     intensity = edges['vibe-intensity', 'on-air-ranker']['detail']
-    assert 'current supported intensity scores' in intensity
-    assert 'tuned automatic continuation' in intensity
+    assert 'high Relax or confidently low Energize/Release' in intensity
+    assert 'separate raw-intensity veto' in intensity
+    assert 'initial choices, Apply, fill, continuation, exploration and fallbacks' in intensity
     assert 'search bands' in edges['vibe-intensity', 'prepared-radio-pools']['detail']
     assert {target for source, target in edges if source == 'personalized-track-scoring'} == {
         'ranked-library-pools', 'fresh-ranker', 'road-trip-ranker'}
@@ -268,6 +297,10 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
     assert edges['discovered-artists', 'discovered-albums']['feedback']
     assert nodes['revisit']['title'] == 'Revisit'
     assert nodes['artist-discovery']['app_area'] == nodes['track-discovery']['app_area'] == 'Discovery & exploration'
+    version_notes = nodes['version-groups']['technical_notes']
+    assert 'non-HTTP server errors and gated access' in version_notes
+    assert 'HTTP failures other than 404, provider unavailability and transport failures retain the pending provider lookup.' in version_notes
+    assert 'Other server errors, gated access and transport failures retain the pending provider lookup.' not in version_notes
 
 
 def test_resource_renders_inventory_and_navigation_without_preparation(store, monkeypatch):
@@ -278,6 +311,10 @@ def test_resource_renders_inventory_and_navigation_without_preparation(store, mo
         response = client.get('/model-admin')
     assert response.status_code == 200
     assert 'href="/model-admin"' in response.text
+    assert 'aria-label="Audit sections"' in response.text
+    assert 'href="/schema-admin"' in response.text
+    assert 'href="/network"' in response.text
+    assert 'href="/actions"' in response.text
     assert 'model-admin.js' in response.text
     encoded = response.text.split('<script type="application/json" id="mm-data">', 1)[1].split('</script>', 1)[0]
     inventory = json.loads(encoded)
@@ -295,4 +332,210 @@ def test_release_hides_model_map_and_omits_its_route(store, monkeypatch):
         assert home.status_code == 200
         assert 'href="/model-admin"' not in home.text
         assert 'href="/taste"' in home.text
+        assert '>Audit</a>' in home.text
+        network = client.get('/network').text
+        tabs = network.split('aria-label="Audit sections"', 1)[1].split('</nav>', 1)[0]
+        assert 'href="/model-admin"' not in tabs
+        assert 'href="/schema-admin"' not in tabs
+        assert 'href="/network"' in tabs
+        assert 'href="/actions"' in tabs
         assert client.get('/model-admin').status_code == 404
+
+
+def test_model_catalog_documentation_and_connections():
+    inventory = graph()
+    nodes = {node['id']: node for node in inventory['nodes']}
+    by_title = {node['title']: node for node in inventory['nodes']}
+    edges = {(edge['source'], edge['target']): edge for edge in inventory['edges']}
+
+    def text_of(node):
+        parts = [node.get('summary', ''), node.get('ui_location', ''), node.get('output', ''),
+                 node.get('inputs', ''), node.get('maintenance', ''), node.get('temporal', ''),
+                 node.get('caveat', ''), node.get('technical_notes', '')]
+        for step in node.get('example', ()):
+            if isinstance(step, tuple):
+                parts.extend(str(item) for item in step)
+            else:
+                parts.append(str(step))
+        for group in ('incoming', 'outgoing'):
+            for link in node.get(group, ()):
+                parts.append(link.get('detail', ''))
+                parts.append(link.get('condition', '') or '')
+        return '\n'.join(parts)
+
+    expected_copy = {
+        'Metadata reconciliation': (
+            'Filename formats can capture {version} separately from {title}',
+            "MusicBrainz's recording disambiguation can corroborate a version omitted from its title",
+            'Catalog association compares complete provider-backed performer identities',
+            'Work claims retain work scope',
+            'Identified remixes, covers, live performances, medleys and partial performances are excluded using relationship attributes, title qualifiers and recording disambiguation',
+            "MusicBrainz's retained work relationships, title, artist and disambiguation, including a completed absence",
+            'Deferred priority songs yield to due ordinary work',
+            'The worker also grooms every addressable open conflict',
+        ),
+        'Discovered-track pool': (
+            'returning or reloading does not add another count',
+            'without adding to the shown count',
+            'CSS-hidden preparing sessions and unseen queues do not count',
+        ),
+        'Group placement proposals': (
+            'Balance takes precedence over perfect coherence',
+            'Every completed pass publishes its captured evidence',
+            'Later listens, playlist edits and measurements feed subsequent scheduled passes',
+            'Publication checks that recording IDs remain canonical and group writes remain valid',
+            'Current membership and group sizes prioritize whole-group joins and large-group splits before individual fit improvements',
+        ),
+        'Likeness groups': (
+            'Balancing is its dominant requirement',
+            'Complete measurements and perfect coherence are not prerequisites',
+            'Scheduled recommendation grooming admits bounded group work through the single WorkerCoordinator at startup and every 15 minutes',
+            'Every completed pass publishes; later listens and metadata feed subsequent passes',
+            'Canonical Library recordings, current sparse neighbor edges',
+        ),
+        'Confirmed song versions': (
+            'Give related versions one place',
+            'Explicit album segments such as Continuous DJ Mix by Anthony Pappa classify source mix context',
+            'Listener classifications and contradictory-label handling retain precedence',
+            'malformed video details, duration and credit sections',
+            'Missing catalog access, non-outage per-recording provider failures',
+            'an hourly retry while the forward sweep processes later independent recordings',
+            'both survive restarts',
+            'so a credits 404 can finish as a miss',
+            'while temporary failures retain pending work and allow independent source and artist investigations',
+            'The YouTube access object preserves explicit SDK HTTP statuses',
+        ),
+        'Taste dashboard & controls': (
+            'A compact card pairs a canvas heatmap with readable names',
+            'Orange heat marks dense neighborhoods of supported relationships',
+            'isolated strong pairs stay gray',
+            'order the matrix and related groups by supported resemblance',
+            'stripes distinguish missing comparisons',
+            'select Taste Model, then Vibes',
+        ),
+        'Mix Tape assembly': (
+            'Home reads on its own query-only connection and treats expired temporary tuning as neutral',
+            'Needs attention reads notices and reminder dates directly',
+        ),
+        'Vibe artist evidence rule': (
+            'Completed scores publish while inputs continue changing',
+            'later passes incorporate newer evidence',
+            'Publication checks canonical recording owners, and vectors require their original encoder',
+            'Changed direct audio scores refresh affected artists',
+            'reuses a read-only evidence index',
+            'compare its last two saved pre-audio predictions',
+            'The content worker resumes interrupted passes and queues another pass at startup and every fifteen minutes',
+            'Store their weighted mean without a catalog prior or confidence shrinkage',
+        ),
+        'On Air ranker': (
+            'Automatic starter suggestions exclude recordings heard at least twice during the past seven days',
+            'including generated playback and exact local or YouTube listens',
+            'Recheck saved offers against current listening; an explicitly requested song remains playable',
+            'Energy controls the mix balance',
+            'The middle means Both: calm and energetic songs',
+            'it is never a minimum song score or a target score',
+            'allocate familiar, unplayed Library and unheard unowned opportunities before drawing an intensity band',
+            'Choose a band with a smooth preference',
+            'one rested alternative preserves its ordinary chance',
+            'compare bounded alternatives from nearby groups',
+            "Having more songs does not increase a band's chance",
+            'Keep the chosen song and its skipped-prefix exclusions through queue recovery',
+        ),
+        'On Air intensity': (
+            'Energize and Release specialist measurements from captured audio',
+            'Relax alone can supply positive evidence for Chill',
+            'missing activation scores never count as measured zeroes',
+            'Apply, background fill, automatic continuation, exploration and fallback selection',
+            'confidence*(1-score)',
+            'without a confidence cutoff',
+            'A strong Energize or Release score still rules out a song beyond the session range, even with high Relax',
+        ),
+        'Charts, listening insights & trends': (
+            'when this installation first ran Discovery',
+            'Completed runs in the worker execution ledger include passes that found no songs',
+            'retained app-generated discoveries preserve earlier local activity when the ledger began later',
+            'independently of imported listening history',
+            'Songs remain in those charts after joining the Library',
+        ),
+        'Library enrichment & corrections': (
+            'prefers the library input when both apply',
+        ),
+        'Listening patterns': (
+            'More than one sound can fit the same situation',
+        ),
+        'Listening evidence': (
+            'check the displayed playlist occurrence when available',
+            'verify playback progress and audio from the selected native media',
+            'a new native start of the same video can earn credit after the same checks',
+        ),
+        'Daily embedding selection': (
+            '30-day',
+            'Date-only observations qualify when their entire local day fits within the window',
+            'Generated-only playback does not count',
+            'Use first-time plays in the 30-day holdout as evaluation targets.',
+            'New configuration promoted',
+        ),
+        'Co-membership evidence': (
+            'the same account and local calendar day',
+            'Group eligible exact plays and date-only observations by account and local calendar day.',
+        ),
+        'Track co-occurrence · SVD': (
+            'listening-day baskets',
+            'co-membership baskets',
+        ),
+        'Track co-occurrence · Item2Vec': (
+            'eligible exact plays and date-only observations',
+            'local calendar day',
+        ),
+        'Into recently & discovery stories': (
+            'Home reads the prepared story groups.',
+            'Confirmed views give other subjects a turn in the next edition.',
+        ),
+        'Visible story impressions': (
+            'Fetching the Home fragment leaves the counts unchanged.',
+            'Refreshes within the six-hour edition keep using the same impression snapshot.',
+        ),
+        'Wikipedia summaries': (
+            "uses Wikipedia's article categories to resolve same-name artists",
+            'It skips ambiguous matches.',
+        ),
+        'Revisit preparation': (
+            'the coldest playlists qualify without a fixed rest cutoff',
+            "the median of each distinct track's latest ordinary play. Unheard tracks count as cold",
+            'Saved albums and familiar songs use dated listening',
+            'including generated playback. Quiet playlists use ordinary listening.',
+            'Use ordinary and generated plays for album and song rest.',
+            "Rank playlists by their tracks' latest ordinary plays.",
+        ),
+    }
+    for title, phrases in expected_copy.items():
+        haystack = text_of(by_title[title])
+        for phrase in phrases:
+            assert phrase in haystack, (title, phrase)
+
+    assert {'src/yt_playlist/controllers/playback_commands.py', 'extension/content.js'} <= set(
+        nodes['listening-evidence']['sources'])
+    assert 'Score only the bounded retrieved candidate pairs' in edges[
+        'recording-likeness', 'sparse-neighbors']['detail']
+    assert 'context and optional training weights, then scores later organic plays' in edges[
+        'listening-evidence', 'model-maintenance']['detail']
+    assert 'playlist and listening baskets reconstructed before each cutoff' in edges[
+        'relationship-baskets', 'model-maintenance']['detail']
+    assert 'comparison and promotion policy' in edges['daily-selection', 'model-maintenance']['detail']
+    for identity, required_inputs in (
+        ('groups', ('listening-evidence', 'curated-collections')),
+        ('enrichment', ('listening-evidence', 'curated-collections', 'discovered-track-pool')),
+        ('taste-page', ('vibe-relax', 'vibe-focus', 'vibe-cruise', 'vibe-energize', 'vibe-uplift', 'vibe-release',
+                        'joint-vibe', 'acousticbrainz-vibes', 'listening-evidence', 'curated-collections',
+                        'discovered-track-pool', 'recurring-now')),
+        ('recurring-now', ('choice-response', 'listening-evidence', 'metadata', 'taxonomy', 'musical-profile', 'groups')),
+        ('stories', ('listening-evidence', 'recent', 'taxonomy', 'wikipedia-summaries', 'story-impressions')),
+        ('wikipedia-summaries', ('metadata',)),
+        ('daily-selection', ('listening-evidence', 'relationship-baskets', 'track-svd', 'item2vec')),
+    ):
+        actual_inputs = {link['id'] for link in nodes[identity]['incoming']}
+        assert set(required_inputs) <= actual_inputs, (identity, required_inputs, actual_inputs)
+    assert 'using the current queue' in edges['version-groups', 'on-air-ranker']['detail']
+    assert nodes['on-air']['ui_location'] == 'Open Home and select On air.'
+    assert 'track-cooccurrence' in {link['id'] for link in nodes['daily-selection']['outgoing']}
+    assert 'artist-svd' not in {link['id'] for link in nodes['cold-projection']['incoming']}

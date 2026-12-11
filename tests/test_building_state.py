@@ -27,7 +27,7 @@ def test_discover_serves_cached_with_no_poll_when_idle(store):
 
     app = _app(store)
     store.discovery.upsert_discovered_album("B", "X", "LP", "2024", None, now=1.0)
-    assert home_prepared.prepare(store, 1.0) is not None
+    assert home_prepared.prepare_discovery(store, 1.0) is not None
     c = TestClient(app, base_url="http://127.0.0.1")
     html = c.get("/home/discover").text
     assert "LP" in html

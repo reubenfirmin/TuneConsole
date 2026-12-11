@@ -17,7 +17,7 @@
      choose starting songs and find similar music to build a playlist.</p>
 </div>
 {% else %}
-<div class="cluster-page" x-data="clusterCanvas()" @cluster-saved.window="reset()">
+<div class="cluster-page" x-data='clusterCanvas({{ genre_family_labels|tojson }})' @cluster-saved.window="reset()">
 
   {# Bottom-right canvas switcher: appears once there is more than one saved canvas (e.g. after an
      "Explore in your catalog" deep-link opens a new one). Click a chip to switch; reset clears the
@@ -55,7 +55,7 @@
         <div class="cg-box" :class="{ on: allowedFamilies.length }" @click="genreOpen = true; $refs.gq.focus()">
           <span class="cg-icon">⌕</span>
           <template x-for="f in allowedFamilies" :key="f">
-            <span class="cg-chip" @click.stop="removeFamily(f)" x-text="f" title="Remove"></span>
+            <span class="cg-chip" @click.stop="removeFamily(f)" x-text="genreLabel(f)" title="Remove"></span>
           </template>
           <input type="text" x-ref="gq" x-model="genreQuery" @focus="genreOpen = true"
                  @input="genreOpen = true; genreSel = -1"
@@ -70,7 +70,7 @@
         <ul class="cg-suggest" x-show="genreOpen && genreSuggest().length" x-cloak>
           <template x-for="(f, idx) in genreSuggest()" :key="f.kind + f.name">
             <li :class="{ sel: genreSel === idx }" @mouseenter="genreSel = idx" @click="pickFamily(f.name)">
-              <span class="cg-name" x-text="f.name"></span>
+              <span class="cg-name" x-text="genreLabel(f.name)"></span>
               <span class="cg-kind" :class="f.kind" x-text="f.kind === 'family' ? 'family' : 'genre'"></span>
               <span class="cg-n" x-text="f.n"></span>
             </li>
@@ -100,9 +100,9 @@
       <div class="cn-seeds">
         <template x-for="(s, i) in centralSeeds()" :key="s.kind + s.label + JSON.stringify(s.keys)">
           <span class="cn-seed cse-seed">
-            <span><small x-text="s.kind"></small><span x-text="s.label"></span></span>
+            <span><small x-text="s.kind"></small><span x-text="s.kind === 'genre' ? genreLabel(s.label) : s.label"></span></span>
             <button type="button" @click="removeSeed(i)" :disabled="seedBusy"
-                    :aria-label="'Remove ' + s.label" title="Remove starting point">✕</button>
+                    :aria-label="'Remove ' + (s.kind === 'genre' ? genreLabel(s.label) : s.label)" title="Remove starting point">✕</button>
           </span>
         </template>
       </div>
@@ -127,7 +127,7 @@
       </div>
       <div class="cn-seeds">
         <template x-for="s in centralSeeds()" :key="s.kind + s.label + JSON.stringify(s.keys)">
-          <span class="cn-seed" :title="s.kind + ': ' + s.label" x-text="s.label"></span>
+          <span class="cn-seed" :title="s.kind + ': ' + (s.kind === 'genre' ? genreLabel(s.label) : s.label)" x-text="s.kind === 'genre' ? genreLabel(s.label) : s.label"></span>
         </template>
       </div>
       <span class="cc-status" x-show="seedBusy" role="status">Updating songs…</span>
@@ -140,9 +140,10 @@
          @mouseleave="_overOverlay = false; hovered = null">
       <template x-if="hoveredNode()">
         <div class="ca-row">
-          <a class="cn-btn" x-show="hoveredNode().vid" :href="trackUrl({video_id: hoveredNode().vid, title: hoveredNode().label, artist: hoveredNode().sub})" title="Track details">Details</a>
-          <button type="button" class="cn-btn play" x-show="hoveredNode().vid && hoveredNode().state !== 'pruned'"
-                  @click="play(hoveredNode())" title="Play on YouTube Music">▶</button>
+          <a class="cn-btn" x-show="hoveredNode().recordingId || hoveredNode().vid"
+             :href="trackUrl({recording_id: hoveredNode().recordingId, video_id: hoveredNode().vid, title: hoveredNode().label, artist: hoveredNode().sub})" title="Track details">Details</a>
+          <button type="button" class="cn-btn play" x-show="(hoveredNode().recordingId || hoveredNode().vid) && hoveredNode().state !== 'pruned'"
+                  @click="play(hoveredNode())" title="Play">▶</button>
           <button type="button" class="cn-btn boost" x-show="hoveredNode().kind === 'track' && hoveredNode().state !== 'pruned'"
                   :class="{ on: isBoosted(hoveredNode()) }" @click="toggleBoost(hoveredNode())"
                   title="Find more songs like this">🔥</button>
@@ -218,6 +219,7 @@
       </div>
     </div>
     <input type="hidden" name="journey" :value="journey">
+    <input type="hidden" name="membership_revision" :value="membershipRevision">
     <input type="text" name="name" x-model="playlistName" @input="persist()" placeholder="Cluster name" required>
     <input type="hidden" name="keep_keys" :value="JSON.stringify(saveKeys())">
     <input type="hidden" name="central_keys" :value="JSON.stringify(centralSongKeys())">
@@ -225,11 +227,12 @@
     <input type="hidden" name="allow_families" :value="JSON.stringify(allowedFamilies)">
     <!-- #48: full canvas snapshot, set at submit (not reactively) so reopening restores the exact graph -->
     <input type="hidden" name="state" x-ref="clusterStateField">
-    <button type="submit" class="cta" @click="$refs.clusterStateField.value = clusterStateJSON(); openYTTab()">
-      <span class="cta-txt">▶ Save &amp; play on YouTube</span>
+    <button type="submit" class="cta" @click="$refs.clusterStateField.value = clusterStateJSON()">
+      <span class="cta-txt">Save playlist</span>
       <span class="cta-spin" aria-hidden="true"></span>
     </button>
   </form>
+  <p class="section-note" x-show="versionNotice" x-text="versionNotice"></p>
   <div id="cluster-save-result"></div>
 </div>
 {% endif %}

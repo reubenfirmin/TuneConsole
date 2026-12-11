@@ -4,8 +4,9 @@ from dataclasses import dataclass
 import json
 
 from yt_playlist.core.db_writes import atomic_write
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.rec_model_policy import SESSION_IDLE_S, session_identity, steering_remaining
-from yt_playlist.core.recommendation_requests import HOME_GENRE, HOME_VIBE
+from yt_playlist.repos.recommendation_requests import HOME_GENRE, HOME_VIBE
 from yt_playlist.rec import rec_params
 
 TTL_S = SESSION_IDLE_S
@@ -42,6 +43,20 @@ def genre_active(store, request):
     return (request.get('epoch') == card_epoch(store)
             or (bool(store.settings.get_setting('home_mix_vibe'))
                 and (request.get('held_by_vibe') or request.get('suspended_by_vibe', False))))
+
+
+def genre_request(store, now):
+    """Read current controls without cleaning storage or entering the writer queue."""
+    expired = expiry(store, now)
+    if expired['ordinary']:
+        return {}
+    request = store.rec_proposals.get_proposals('home_genre_request') or {}
+    if expired['vibe'] and (request.get('held_by_vibe') or request.get('suspended_by_vibe')):
+        # The expired Vibe releases its still-live genre selection. Expose the
+        # same state that coordinator cleanup will persist, without a GET write.
+        request = {**request, 'epoch': card_epoch(store), 'held_by_vibe': False,
+                   'suspended_by_vibe': False}
+    return request
 
 
 def _hold_genres(store, now):
@@ -88,12 +103,36 @@ def expiry_values(ordinary, vibe, now):
             'resume_genres': ordinary != 0, 'has_vibe_clock': vibe is not None}
 
 
+def expiry(store, now):
+    """Calculate expiry from listening evidence; never perform maintenance on a read.
+
+    Foreground readers must see expired controls as neutral even while a worker
+    holds the writer. The scheduled groom and explicit control mutations own the
+    eventual cleanup. Do not add an idle-writer shortcut or wait for cleanup here.
+    """
+    from yt_playlist.library.listening_window import active_session
+    session = None
+    loaded = False
+
+    def current_session():
+        nonlocal session, loaded
+        if not loaded:
+            session, loaded = active_session(store, now), True
+        return session
+
+    ordinary, vibe = (_left(store, key, now, current_session)
+                      for key in (UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING))
+    return {'ordinary': ordinary == 0, 'vibe': vibe == 0 or (vibe is None and ordinary == 0),
+            'resume_genres': ordinary != 0, 'has_vibe_clock': vibe is not None}
+
+
 def remaining(store, now, *, get_session=None) -> float:
     values = [_left(store, key, now, get_session) for key in (UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING)]
-    return min((value for value in values if value is not None), default=0.0)
+    # An expired clock awaiting worker cleanup cannot hide a newer adjustment.
+    return min((value for value in values if value is not None and value > 0), default=0.0)
 
 
-def reset(store, *, keep_vibe=False) -> None:
+def reset(store, *, keep_vibe=False, selected_at=None) -> None:
     """Clear manual choices, keeping play history, feedback and learned weights."""
     with atomic_write(store):
         store.rec_model.clear_all_leans()
@@ -101,6 +140,9 @@ def reset(store, *, keep_vibe=False) -> None:
         rec_params.reset_param(store, "breadth_bias")
         store.rec_proposals.put_proposals("home_genre_request", {}, 0.0)
         if not keep_vibe:
+            if selected_at is not None:
+                from yt_playlist.rec import recurring_vibe_selections
+                recurring_vibe_selections.record(store, '', store.settings.get_setting('home_mix_vibe'), selected_at)
             store.settings.delete_setting("home_mix_vibe")
             store.settings.delete_setting(VIBE_UPDATED_AT_SETTING)
             store.settings.delete_setting(VIBE_UPDATED_AT_SETTING + '_session')
@@ -108,27 +150,19 @@ def reset(store, *, keep_vibe=False) -> None:
         store.settings.delete_setting(UPDATED_AT_SETTING + '_session')
 
 
-def expire(store, now, *, reader=None) -> bool:
-    # Maintenance readers inherit an already-expired, committed tuning state.
-    # They must never try to mutate their pinned read-only snapshot.
-    if getattr(store, "_read_only", False) or getattr(store, 'activity_paused', False):
-        return False
-    if reader is not None and not _expiry_due(reader, now):
-        return False
-    if not store._lock.acquire(blocking=False):
-        # A committed, unexpired state needs no writer. Only an expired clock
-        # warrants waiting for maintenance, then rechecking a newer adjustment.
-        with store.read_view() as reader:
-            if not _expiry_due(reader, now):
-                return False
-        store._lock.acquire()
-    try:
+@finalizer
+def expire(store, now) -> bool:
+    """Coordinator-owned cleanup, also used inside an explicit control mutation.
+
+    Reading expiry is a separate pure operation. A caller reaching this function
+    from a query-only request is an ownership bug, never permission to borrow the
+    writer, disable query_only, or silently skip the mutation.
+    """
+    with store._lock:
         changed = False
         # Older saved vibes shared the ordinary deadline. Preserve that deadline
         # until the first explicit vibe change gives them their own clock.
-        ordinary, vibe = (_left(store, key, now) for key in (UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING))
-        decision = {'ordinary': ordinary == 0, 'vibe': vibe == 0 or (vibe is None and ordinary == 0),
-                    'resume_genres': ordinary != 0, 'has_vibe_clock': vibe is not None}
+        decision = expiry(store, now)
         if not decision['ordinary'] and not decision['vibe']:
             return False
         with atomic_write(store):
@@ -143,12 +177,6 @@ def expire(store, now, *, reader=None) -> bool:
                 reset(store, keep_vibe=True)
                 changed = True
         return changed
-    finally:
-        store._lock.release()
-
-
-def _expiry_due(reader, now):
-    return any(_left(reader, key, now) == 0 for key in (UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING))
 
 
 @contextmanager

@@ -4,7 +4,9 @@ import pytest
 
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.core import fao
-from yt_playlist.library import executor, playlist_undo, sync, playlist_generated
+from yt_playlist.library import executor, playlist_undo
+from tests import sync_support as sync
+from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION, PROMOTED_DESCRIPTION
 
 
@@ -45,13 +47,15 @@ def test_recovery_preserves_policy_groups_and_remote_markers(store, tmp_path, mo
         if adopted:
             store.playlists.adopt_generated_playlist('SOURCE')
             client.metadata['SOURCE']['description'] = PROMOTED_DESCRIPTION
+    saved = store.playlists.device_playlist(pid)
     if operation == 'gc':
         assert playlist_generated.gc_generated_playlists(store, {iid: client}, 40 * 86400, grace_days=1)
     else:
         executor.delete_playlist(store, pid, client, 40 * 86400)
     action = store.actions.get_actions()[0]
     snapshot = json.loads(fao.read(json.loads(action.undo_json)['backup']).bytes)
-    assert snapshot['snapshot_version'] == 2
+    assert snapshot['snapshot_version'] == 3
+    assert snapshot['local_playlist'] == saved
     assert snapshot['group'] == 'Road trips'
     playlist_undo.undo_action(store, action.id, {iid: client}, 40 * 86400 + 1)
     new_id = client.created[0][0]

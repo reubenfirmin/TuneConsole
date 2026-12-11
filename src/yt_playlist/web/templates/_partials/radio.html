@@ -1,8 +1,9 @@
+{% from '_partials/thumbnails.html' import track_thumbnail %}
 <div class="radio-home" x-ref="fieldContent" x-data="radioHome({{ radio_bootstrap|default({})|tojson|forceescape }})" x-effect="setVisible(panel === 'radio')"
      :class="{'is-artwork-paused': !artworkRunning}"
      @bridge-status.window="syncRecordPlayback($event.detail)"
-     @playback-requested.window="previewRecord($event.detail)"
-     @playback-settled.window="settleRecord($event.detail)"
+     @playback-state.window="syncPlayback($event.detail)"
+     @radio-state.window="if ($event.detail.episode_id === state.episode_id) applyState($event.detail)"
      @resize.window.debounce.100ms="fitSpace()" @scroll.window.throttle.100ms="measureQueues()">
   {% include "_partials/radio_field.html" %}
   <div class="gen-stage radio-launch" x-ref="launch" x-show="launching" x-cloak role="status" aria-live="polite" aria-label="Starting radio">
@@ -10,24 +11,25 @@
       {% with loader_radio=true %}{% include "_partials/launch_loader.html" %}{% endwith %}
     </template>
   </div>
-  <p class="radio-seed-empty" x-show="showSeeds && !seeds.length" x-cloak role="status">Starter songs aren’t available yet.</p>
-  <div class="radio-seeds" x-ref="seeds" x-show="showSeeds && seeds.length" :aria-busy="busy || loading">
-    <template x-for="song in seeds" :key="song.video_id">
-      <div class="radio-seed">
+  <div class="radio-seed-wait" x-show="showSeeds && !seeds.length" x-cloak>
+    <p x-show="seedRequest || loading" role="status">Finding starter songs…</p>
+    <button type="button" x-show="!seedRequest && !loading" @click="seedRetryAt = 0; loadSeeds()">Find starter songs</button>
+  </div>
+  <div class="radio-seeds" x-ref="seeds" x-show="showSeeds && visibleSeeds.length" :aria-busy="busy || loading">
+    <template x-for="song in visibleSeeds" :key="song.recording_id || song.key">
+      <div class="radio-seed" data-discovery-kind="track" :data-discovery-recording-id="song.recording_id" data-discovery-surface="on-air-starter"
+           :data-discovery-offer="seedMenu ? 'on-air-starter:' + seedMenu : null">
       <button type="button" class="radio-seed-start" :disabled="busy" @click="start(song)"
-              :data-choice-opportunity="seedMenu" :data-choice-option="song.video_id"
+              :data-choice-opportunity="seedMenu" :data-choice-option="song.video_id || song.key"
               :aria-label="'Start radio with ' + song.title + ' by ' + song.artist">
-        <span class="radio-seed-art">
-          <svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="24"/><circle cx="32" cy="32" r="8"/></svg>
-          <template x-if="song.thumbnail"><img :src="song.thumbnail" alt="" referrerpolicy="no-referrer" loading="lazy" @error="$el.remove()"></template>
-        </span>
+        {% call track_thumbnail('song.thumbnail', 'song.title', css='radio-seed-art', dynamic=true) %}{% endcall %}
         <span class="radio-seed-launch" aria-hidden="true">
           <span class="radio-seed-play"><svg viewBox="0 0 24 24"><path d="M8 4.5a1 1 0 0 1 1.5-.86l11 6.5a1 1 0 0 1 0 1.72l-11 6.5A1 1 0 0 1 8 17.5z"/></svg></span>
           <span>Start radio</span>
         </span>
       </button>
         <span class="radio-seed-info">
-          <a :href="trackUrl(song)"><strong x-text="song.title" :title="song.title"></strong></a>
+          <a :href="song.href || trackUrl(song)"><strong x-text="song.title" :title="song.title"></strong></a>
           <span x-text="song.artist" :title="song.artist"></span>
         </span>
       </div>
@@ -35,7 +37,7 @@
   </div>
   <div class="radio-session" x-ref="session" x-show="state.active && state.playlist_id && !sessionStarting" x-cloak
        :class="{'is-preparing': launching}" :aria-hidden="launching.toString()" :aria-busy="launching.toString()">
-    <div class="radio-playlist" x-ref="playlist">{% if radio_bootstrap and radio_bootstrap.state.active and radio_bootstrap.state.playlist_id %}{% with session=radio_bootstrap.state, tracks=radio_tracks %}{% include "_partials/radio_playlist.html" %}{% endwith %}{% endif %}</div>
+    <div class="radio-playlist" x-ref="playlist" @click="playHistory($event)">{% if radio_bootstrap and radio_bootstrap.state.active and radio_bootstrap.state.playlist_id %}{% with session=radio_bootstrap.state, tracks=radio_tracks %}{% include "_partials/radio_playlist.html" %}{% endwith %}{% endif %}</div>
     <div class="radio-junction-space">
       <button class="radio-tune" x-ref="tuningControl" type="button" @click="openTuning()" aria-label="Tune streams"
               :class="{'is-applying': tuningWorking}" :title="tuningWorking ? 'Applying stream tuning…' : 'Tune streams'"
@@ -70,44 +72,52 @@
     <div class="radio-directions" x-ref="directions" aria-label="Possible radio directions" @scroll.passive="measureQueues()"
          @mouseleave="hoveredSlot = null" @focusout="if (!$el.contains($event.relatedTarget)) focusedSlot = null">
       <template x-for="branch in displayDirections" :key="branch.slot">
-        <section class="radio-direction" :class="{'is-active': branch.active, 'is-filling': branch.preparing, 'is-preview': !branch.preparing && previewSlot === branch.slot && !branch.active}"
-                 :data-slot="branch.slot" :style="'--queue-color: ' + queueColor(branch.slot)"
+        <section class="radio-direction" :class="[branch.active ? 'is-active' : '', branch.preparing ? 'is-filling' : '',
+                 branch.preparing && !branch.active && branch.tracks.length ? 'is-invalidated' : '',
+                 !branch.active && !branch.preparing && (previewSlot === branch.slot || selectedSlot === branch.slot) ? 'is-preview' : '']"
+                 :data-slot="branch.slot" :style="'--queue-color: ' + (branch.preparing && !branch.active && branch.tracks.length ? 'var(--radio-pending-ink)' : queueColor(branch.slot))"
                  @mouseenter="if (!branch.preparing) hoveredSlot = branch.slot" @focusin="focusedSlot = branch.slot">
           <button type="button" class="radio-direction-heading" @click="select(branch)"
                   :disabled="busy || branch.preparing || !state.active || !branch.tracks.length"
-                  :aria-pressed="branch.active" :aria-label="branch.preparing ? 'Stream ' + (branch.slot + 1) + ', filling in' : pendingSong?.slot === branch.slot ? 'Starting ' + pendingSong.title + ' in stream ' + (branch.slot + 1) : (branch.active ? 'Active stream ' : 'Change to this stream, ') + (branch.slot + 1) + (branch.tracks[0] ? ', starting with ' + branch.tracks[0].title : '')">
+                  :data-choice-opportunity="!branch.preparing && branch.tracks.length && recordedMenu === directionExposure ? recordedMenu : null"
+                  :data-choice-option="branch.id"
+                  :aria-busy="selectedSlot === branch.slot"
+                  :aria-pressed="branch.active" :aria-label="branch.preparing ? 'Stream ' + (branch.slot + 1) + ', tuning' : isPendingBranch(branch) ? 'Starting ' + pendingSong.title + ' in stream ' + (branch.slot + 1) : (branch.active ? 'Active stream ' : 'Change to this stream, ') + (branch.slot + 1) + (branch.tracks[0] ? ', starting with ' + branch.tracks[0].title : '')">
             <svg class="radio-queue-drawing" viewBox="0 0 300 90" preserveAspectRatio="none" aria-hidden="true">
               <path d="M-20 26C52-24 90 82 170 37S265 5 320 30M-20 34C52-16 90 90 170 45S265 13 320 38M-20 42C52-8 90 98 170 53S265 21 320 46M-20 50C52 0 90 106 170 61S265 29 320 54M-20 58C52 8 90 114 170 69S265 37 320 62"/>
               <circle cx="252" cy="22" r="11"/><path d="M22 12h12m-6-6v12m236 56h12m-6-6v12"/>
             </svg>
-            <span class="radio-queue-art" aria-hidden="true" x-show="pendingSong?.slot !== branch.slot">
-              <template x-for="(song, index) in branch.tracks.slice(0, 3)" :key="song.video_id">
+            <span class="radio-queue-art" aria-hidden="true" x-show="!isPendingBranch(branch)">
+              <template x-for="(song, index) in branch.tracks.slice(0, 3)" :key="song.recording_id || song.key">
                 <span :style="'--cover: ' + index"><svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="23"/><circle cx="32" cy="32" r="7"/></svg>
                   <template x-if="song.thumbnail"><img :src="song.thumbnail" alt="" referrerpolicy="no-referrer" @error="$el.remove()"></template>
                 </span>
               </template>
             </span>
-            <span class="radio-song-pending" role="status" aria-live="polite" x-show="pendingSong?.slot === branch.slot" x-cloak>
+            <span class="radio-song-pending" role="status" aria-live="polite" x-show="isPendingBranch(branch)" x-cloak>
               <svg class="radio-song-spinner" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" pathLength="100" stroke-dasharray="65 35"/></svg>
               <span><strong x-text="pendingSong?.slot === branch.slot ? pendingSong.title : ''"></strong>
                 <small x-text="pendingSong?.slot === branch.slot ? 'Starting · ' + pendingSong.artist : ''"></small></span>
             </span>
             <span class="radio-queue-number" x-text="String(branch.slot + 1).padStart(2, '0')"></span>
-            <span class="radio-queue-status" x-text="branch.preparing ? 'Filling in…' : pendingSong?.slot === branch.slot ? 'Starting…' : branch.active ? 'Up next' : 'Change to this stream'"></span>
+            <span class="radio-queue-status" x-text="branch.preparing ? '' : isPendingBranch(branch) ? 'Starting…' : selectedSlot === branch.slot ? 'Switching…' : branch.active ? 'Up next' : 'Change to this stream'"></span>
           </button>
-          <p class="radio-selection-error" role="status" x-show="selectionMessage && (selectionSlot ?? activeSlot) === branch.slot" x-cloak x-text="selectionMessage"></p>
+          <div class="radio-direction-tuning" x-show="branch.preparing && !branch.tracks.length" x-cloak aria-hidden="true">
+            {% include '_partials/radio_pending_waves.html' %}
+          </div>
           <ol class="radio-direction-tracks">
-            <template x-for="(song, index) in branch.tracks" :key="song.video_id">
+            <template x-for="(song, index) in branch.tracks" :key="song.key">
               <li class="radio-proposed-track" :class="{'is-pending': isPendingSong(branch, song), 'is-skipping': isSkippingSong(branch, song)}"
-                  :data-video-id="song.video_id"
+                  :data-video-id="song.video_id" data-discovery-kind="track" :data-discovery-recording-id="song.recording_id" data-discovery-surface="on-air-stream"
+                  :data-discovery-offer="branch.id ? 'on-air-stream:' + branch.id : null"
                   :title="(isSkippingSong(branch, song) ? 'Will be skipped · ' : '') + song.title + ' · ' + song.artist"
                   :aria-description="isSkippingSong(branch, song) ? 'Will be skipped when ' + pendingSong.title + ' starts' : null">
                 <button type="button" class="radio-proposed-art" @click="select(branch, song)"
-                        :disabled="busy || !state.active || !songAvailable(branch, song)"
+                        :disabled="busy || branch.preparing || !state.active || !songAvailable(branch, song)"
                         :aria-busy="isPendingSong(branch, song) ? 'true' : 'false'"
-                        :aria-label="(isPendingSong(branch, song) ? 'Starting ' : 'Play ') + song.title + ' by ' + song.artist + ' in stream ' + (branch.slot + 1)">
-                  <svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="24"/><circle cx="32" cy="32" r="8"/></svg>
-                  <template x-if="song.thumbnail"><img :src="song.thumbnail" alt="" referrerpolicy="no-referrer" loading="lazy" @error="$el.remove()"></template>
+                        :aria-label="(pendingSong?.failed && pendingSong.videoId === songId(song) ? 'Retry playing ' :
+                          isPendingSong(branch, song) ? 'Starting ' : 'Play ') + song.title + ' by ' + song.artist + ' in stream ' + (branch.slot + 1)">
+                  {% call track_thumbnail('song.thumbnail', 'song.title', css='radio-proposed-image', dynamic=true) %}{% endcall %}
                   <span class="radio-proposed-play" aria-hidden="true" x-show="!isPendingSong(branch, song)"><svg viewBox="0 0 24 24"><path d="M8 4.5a1 1 0 0 1 1.5-.86l11 6.5a1 1 0 0 1 0 1.72l-11 6.5A1 1 0 0 1 8 17.5z"/></svg></span>
                   <span class="radio-proposed-pending" aria-hidden="true" x-show="isPendingSong(branch, song)" x-cloak><svg class="radio-song-spinner" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" pathLength="100" stroke-dasharray="65 35"/></svg></span>
                 </button>
@@ -120,19 +130,26 @@
                 <span class="radio-saved-dot" x-show="branch.active && index === 0 && pendingSong?.slot !== branch.slot" title="Up next" aria-label="Up next"></span>
               </li>
             </template>
+            {# A short stream alone is not pending. Only the owning worker's
+               explicit flag reserves song-height space until its result lands. #}
+            <template x-for="index in (branch.more_pending && !branch.preparing ? Math.max(0, 6 - branch.tracks.length) : 0)" :key="'pending-' + index">
+              <li class="radio-proposed-track radio-proposed-placeholder" aria-hidden="true">
+                {% include '_partials/radio_pending_waves.html' %}
+              </li>
+            </template>
           </ol>
           <p class="radio-direction-fill" x-show="branch.more_pending" x-cloak>Adding songs…</p>
           <div class="radio-decay" x-show="!branch.preparing" :class="{'is-playing': branch.active}" role="progressbar"
                :aria-label="branch.active ? 'Playing stream ' + (branch.slot + 1) : 'Stream ' + (branch.slot + 1) + ' refreshes after song changes'"
-               aria-valuemin="0" :aria-valuemax="branch.decay_total || 3"
-               :aria-valuenow="branch.decay_remaining ?? 3"
-               :aria-valuetext="branch.active ? 'Playing' : (branch.decay_remaining ?? 3) + ' song changes until refresh'">
-            <svg viewBox="0 0 300 12" preserveAspectRatio="none" aria-hidden="true">
+               aria-valuemin="0" :aria-valuemax="branch.decay_total || 5"
+               :aria-valuenow="branch.decay_remaining ?? 5"
+               :aria-valuetext="branch.active ? 'Playing' : (branch.decay_remaining ?? 5) + ' song changes until refresh'">
+            <svg viewBox="0 0 300 12" preserveAspectRatio="none" aria-hidden="true"
+                 :style="'--decay-position:' + (2 + 296 * Math.min(1, (branch.decay_remaining ?? 5) / (branch.decay_total || 5))) + 'px'">
               <path class="radio-decay-bed" d="M2 6H298"/>
-              <path class="radio-decay-ticks" d="M2 4v4m98-3v2m98-2v2m100-3v4"/>
-              <path class="radio-decay-ink" pathLength="100" d="M2 6H298"
-                    :style="'stroke-dashoffset:' + (100 * (1 - Math.min(1, (branch.decay_remaining ?? 3) / (branch.decay_total || 3))))"/>
-              <circle class="radio-decay-tip" cy="6" r="2" :cx="2 + 296 * Math.min(1, (branch.decay_remaining ?? 3) / (branch.decay_total || 3))"/>
+              <path class="radio-decay-ticks" d="M2 4v4m59.2-3v2m59.2-2v2m59.2-2v2m59.2-2v2m59.2-3v4"/>
+              <rect class="radio-decay-ink" x="2" y="5.25" height="1.5" rx=".75"/>
+              <circle class="radio-decay-tip" cy="6" r="2"/>
             </svg>
           </div>
         </section>

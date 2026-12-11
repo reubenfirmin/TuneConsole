@@ -14,7 +14,7 @@ from tests.store_fixture_support import (
     native_sql_calls, without_query_timing,
 )
 from yt_playlist.core import migrations, sqlite_database as store_module
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
 from yt_playlist.providers import musicbrainz
@@ -22,11 +22,6 @@ from yt_playlist.providers.base import EnrichmentResult
 from yt_playlist.providers.waterfall import run_waterfall
 from yt_playlist.util import net
 from yt_playlist.util.matching import identity_key
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Enrichment retries do not construct the HTTP application lifecycle."""
 
 
 @pytest.fixture(scope='module')
@@ -79,7 +74,8 @@ def tracks(store, count):
     seed_publication_subjects(store, [dict(key=identity_key(f'Song {i}', 'Artist'),
         video_id=f'v{i}', title=f'Song {i}', artist='Artist', duration_s=200,
         created_at=10-i) for i in range(count)])
-    return [row[0] for row in store.conn.execute('SELECT id FROM track_sources ORDER BY id')]
+    sources = store.tracks.track_ids_for_videos(f'v{i}' for i in range(count))
+    return [sources[f'v{i}'] for i in range(count)]
 
 
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
@@ -123,7 +119,8 @@ def test_more_failures_than_one_batch_do_not_starve_healthy_tracks_and_recovery_
             startup.setattr(migrations, 'migrate', admitted)
             startup.setattr(store_module, 'Revisions', lambda conn: None)
             store.init_schema()
-        admitted.assert_called_once_with(store.conn)
+        assert admitted.call_count == 1
+        assert admitted.call_args.args == (store.conn,)
         assert store._snapshot_revisions is None
         with mock_snapshot_coordinator(store, monkeypatch):
             monkeypatch.setattr(store.enrichment_queue, 'read_snapshot', store.read_snapshot)
@@ -145,9 +142,11 @@ def test_throttle_cooldown_honors_retry_after_across_batches(store, monkeypatch,
     ids = tracks(store, 4)
     clock = [1000.0]
     requests = []
+    lookup_states = []
 
     def request(req, **kwargs):
         requests.append(req.full_url)
+        lookup_states.append(w.activity.get('state'))
         if clock[0] < 1120:
             raise urllib.error.HTTPError(req.full_url, 429, "slow down",
                                          {"Retry-After": retry_after}, None)
@@ -160,6 +159,7 @@ def test_throttle_cooldown_honors_retry_after_across_batches(store, monkeypatch,
     w = worker(store, clock, [musicbrainz, healthy])
     assert w.drain_once(limit=4) == 0
     assert len(requests) == 1 and len(healthy.calls) == 4
+    assert store.enrichment_reports.recent_enrichment_count(clock[0]) == 4
     cooldown = store.enrichment_state.integration_cooldown('musicbrainz')
     assert cooldown["retry_at"] == 1120 and cooldown['failures'] == 1
     clock[0] = 1119
@@ -176,6 +176,7 @@ def test_throttle_cooldown_honors_retry_after_across_batches(store, monkeypatch,
     clock[0] = 1120
     assert w.drain_once(limit=4) == 4
     assert len(requests) == 5
+    assert lookup_states[0] == 'running' and 'retrying' in lookup_states[1:]
     assert len(healthy.calls) == 4
     assert store.enrichment_state.enrichment_cooldowns() == {}
 
@@ -194,6 +195,39 @@ def test_backoff_is_bounded_and_partial_provider_evidence_is_retained(store):
     # A completed pass starts a new cycle on the next stale sweep.
     store.enrichment_queue.mark_recordings_enriched([track["recording_id"]], 200000)
     assert store.enrichment_state.enrichment_provider_state(track["recording_id"]) == {}
+
+
+@pytest.mark.parametrize('previously_checked', [False, True])
+def test_deferred_queued_priority_job_yields_to_backlog_and_recovers_after_restart(store, previously_checked):
+    ids = tracks(store, 3)
+    first = store.tracks.catalog_subject(ids[0])
+    if previously_checked:
+        store.enrichment_queue.mark_recordings_enriched([first['recording_id']], 100)
+    store.enrichment_state.record_enrichment_attempt(first['identity_key'], 'deezer',
+        {'year': '2000'}, now=999, video_id=first['video_id'])
+    store.enrichment_state.record_enrichment_attempt(first['identity_key'], 'musicbrainz',
+        {}, retry=True, now=1000, video_id=first['video_id'], error='temporarily unavailable')
+    store.enrichment_state.repository.queue_provider_jobs(first['recording_id'], ['musicbrainz'])
+    clock = [1001.]
+    providers = [Provider('musicbrainz'), Provider('deezer')]
+    w = worker(store, clock, providers)
+    w.prioritize([first['identity_key']])
+    assert w.drain_once(limit=1) == 1
+    assert [p.calls for p in providers] == [['Song 1'], ['Song 1']]
+    # A newly constructed worker must honor the same saved deadline while the
+    # later independent recording progresses through the ordinary entry point.
+    w = worker(store, clock, providers)
+    w.prioritize([first['identity_key']])
+    assert w.drain_once(limit=1) == 1
+    assert [p.calls for p in providers] == [['Song 1', 'Song 2'], ['Song 1', 'Song 2']]
+    assert w.drain_once(limit=1) == 0
+    pending = store.enrichment_state.enrichment_provider_state(first['recording_id'])['musicbrainz']
+    assert pending['queued'] == 1 and pending['retry_at'] == 1030
+    clock[0] = 1030
+    assert w.drain_once(limit=1) == 1
+    assert providers[0].calls == ['Song 1', 'Song 2', 'Song 0']
+    assert providers[1].calls == ['Song 1', 'Song 2']
+    assert store.enrichment_reports.queue_remaining() == 0
 
 
 def test_retry_after_invalid_header_uses_default_backoff():

@@ -1,8 +1,23 @@
-"""Deezer's already-fetched genre/year reach shared findings and retain metadata scope."""
+"""Deezer's album genre stays release-scoped while track facts reach the catalog."""
 import pytest
 
 from yt_playlist.providers import deezer, waterfall
 from yt_playlist.providers.base import EnrichmentResult
+from tests.metadata_provenance_support import provider_result
+
+
+def test_provider_year_findings_keep_current_and_historical_source_identity(store):
+    first = store.tracks.upsert_track('first', 'Song', 'Artist', None, 200)
+    second = store.tracks.upsert_track('second', 'Song', 'Artist', None, 200)
+    recording = store.tracks.catalog_subject(first)['recording_id']
+    store.tracks.associate_youtube_item('second', recording, source='user', evidence={'verified': True}, now=1)
+    provider_result(store, second, 'deezer', {'year': '2000', 'bpm': 120}, now=10, run_id='first-check')
+    provider_result(store, first, 'deezer', {'year': '2001', 'bpm': 121}, now=20, run_id='second-check')
+    reports = store.enrichment_reports.repository
+    assert reports.provider_findings(first, 'year') == [{'provider': 'deezer', 'value': '2001'}]
+    assert reports.provider_findings(second, 'year') == [{'provider': 'deezer', 'value': '2000'}]
+    for entry in (first, second):
+        assert {row['value'] for row in reports.provider_findings(entry, 'bpm')} == {'120', '121'}
 
 
 @pytest.fixture
@@ -20,13 +35,15 @@ def requests(monkeypatch):
             return {"id": 99, "genres": {"data": [{"name": "Electronic"}]}, "release_date": "2001-02-03"}
         raise AssertionError(url)
 
-    monkeypatch.setattr(deezer, "_get_json", get_json)
+    monkeypatch.setattr(deezer._iao, "get", get_json)
     return calls
 
 
 def test_probe_exposes_existing_facts_without_extra_requests(requests):
     result = deezer.probe({"title": "Song", "artist": "Artist"})
-    assert result.fields == {"bpm": 128, "year": "2000", "genre": "Electronic"}
+    assert result.fields == {"bpm": 128, "year": "2000"}
+    assert [(row.scope, row.entity_id, row.value) for row in result.observations] == [
+        ('release', '99', [{'name': 'Electronic'}])]
     assert len(requests) == 3
 
 
@@ -55,12 +72,14 @@ def test_deezer_only_facts_reach_shared_sink_and_preserve_choices(store, request
         events.append, registry={"musicbrainz": EmptyProvider(), "deezer": deezer})
     assert completed
     assert len(requests) == 3
-    assert store.tracks.get_track_enrichment(entry) == (("Chosen genre", "1990") if chosen else ("Electronic", "2000"))
+    assert store.tracks.get_track_enrichment(entry) == (("Chosen genre", "1990") if chosen else ("", "2000"))
     fields = store.enrichment_state.enrichment_attempts("song|artist")["deezer"]["fields"]
-    assert fields["genre"] == "Electronic" and fields["year"] == "2000"
-    logged = {row["field"]: (row["value"], row["field_scope"]) for row in store.conn.execute(
-        "SELECT field,value,field_scope FROM enrichment_log WHERE provider='deezer'")}
-    assert logged["genre"] == ("Electronic", "recording")
-    assert logged["year"] == ("2000", "release")
-    assert logged["bpm"] == ("128.0", "recording")
+    assert 'genre' not in fields and fields["year"] == "2000"
+    reports = store.enrichment_reports.repository
+    assert not [row for row in reports.provider_findings(entry, 'genre', include_scope=True)
+                if row['provider'] == 'deezer']
+    for field, value, scope in [("year", "2000", "release"), ("bpm", "128.0", "recording")]:
+        logged = reports.provider_findings(entry, field, include_scope=True)
+        assert [row for row in logged if row["provider"] == "deezer"] == [
+            {"provider": "deezer", "value": value, "field_scope": scope}]
     assert store.tracks.get_track_audio(entry)[0] == 128

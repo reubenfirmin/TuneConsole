@@ -1,4 +1,3 @@
-import asyncio
 from contextlib import ExitStack, contextmanager
 import io
 import json
@@ -22,7 +21,7 @@ from yt_playlist.web.app import create_app
 
 @pytest.fixture(scope='module')
 def _pristine_current_schema(request):
-    # Upload/matching/report consumers use Techno history and the House menu
+    # Import/matching/report consumers use Techno history and the House menu
     # supplied by their dashboard fixture. Taxonomy/admission have other owners.
     with bounded_consumer_schema((('techno', 'Techno'), ('house', 'House')),
                                  snapshot_guards=getattr(request, 'param', True)) as schema:
@@ -48,6 +47,7 @@ def spotify_routes(monkeypatch, home_page_bytecode, without_metadata_providers):
 
     monkeypatch.setattr(webapp, 'build_all', lambda ctx: [module.build(ctx)
         for module in (app_update, audio_vibes, home, setup)])
+    monkeypatch.setattr("yt_playlist.providers.spotify.track_metadata", lambda uri: None)
     monkeypatch.setattr(webapp, 'build_bridge_route', lambda ctx: APIRouter())
     monkeypatch.setattr(webapp, '_install_idle_shutdown', lambda *args: None)
     templates = webapp.Jinja2Templates
@@ -90,6 +90,7 @@ def _library_payload():
 def _managed_clients():
     with ExitStack() as resources:
         def open_client(*args, **kwargs):
+            kwargs.setdefault('base_url', 'http://127.0.0.1:8123')
             client = TestClient(*args, **kwargs)
             resources.callback(client.close)
             return resources.enter_context(client)
@@ -133,52 +134,89 @@ def _wait_for_library_job(web, timeout=30.0):
 
 
 def _select_library(web, payload=None):
-    response = web.post("/import/spotify-library/v6", files={
+    response = web.post("/import/spotify-library", files={
         "file": ("spotify-account-data.zip", payload or _library_payload(), "application/zip")})
     assert response.status_code == 200
     return re.search(r'name="selection_token" value="([^"]+)"', response.text)[1], response
 
 
-def _prepare_library(web, store, identity, *, payload=None, indices=(0,), albums=True):
+def _import_library(web, store, identity, *, payload=None, indices=(0,), albums=True):
     token, _ = _select_library(web, payload)
-    response = web.post("/import/spotify-library/prepare", data={
+    response = web.post("/import/spotify-library/start", data={
         "selection_token": token, "identity_id": str(identity),
         "playlist_index": [str(index) for index in indices],
         "include_albums": "on" if albums else ""})
     assert response.status_code == 200
     job = _wait_for_library_job(web)
-    assert job["status"] == "preview", job
-    return job["preview_token"]
+    assert job["status"] == "done", job
+    return job
 
 
-def test_setup_offers_local_export_upload_without_oauth(store, spotify_clients):
+def test_setup_offers_local_export_import_without_oauth(store, spotify_clients):
     body = _client(store, spotify_clients).get("/setup?tab=import").text
+    assert "Previous imports" in body and "Import from" in body
     assert "Import Spotify listening history" in body
     assert "Extended streaming history" in body
     assert "Account data" in body
-    assert "playlists, saved songs, albums, and artists" in body
     assert "Import Spotify playlists and albums" in body
-    assert "Be prepared to wait several days" in body
+    assert "This can take several days" in body
     assert "Playlist1.json" in body and "YourLibrary.json" in body
-    assert 'hx-post="/import/spotify-library/v6"' in body
-    assert "Restart TuneConsole" in body
-    assert 'hx-post="/import/spotify/v2"' in body
+    assert 'hx-post="/import/spotify-library"' in body
+    assert 'hx-post="/import/spotify"' in body
     assert "Client ID" not in body and "/spotify/connect" not in body
 
 
-def test_upload_imports_history_and_replaces_form_with_report(store, spotify_clients):
+def test_file_import_adds_history_and_replaces_form_with_report(store, spotify_clients):
     client = _client(store, spotify_clients)
-    response = client.post("/import/spotify/v2", files={
+    response = client.post("/import/spotify", files={
         "file": ("my_spotify_data.zip", _payload(), "application/zip")})
     assert response.status_code == 200
     assert "Spotify import complete" in response.text
     assert response.headers["HX-Retarget"] == "#spotify-import-block"
     assert store.settings.get_setting("spotify_imported_at") == "1000.0"
+    summary = client.get('/setup/import-summary')
+    assert summary.status_code == 200
+    assert re.search(r'<td>\s*1\s*</td>', summary.text)
+    assert 'matched play' not in summary.text
+
+
+def test_previous_imports_show_comparable_matched_counts_without_inventing_artists(store, spotify_clients):
+    client = _client(store, spotify_clients)
+    iid = store.accounts.get_accounts()[0].id
+    event = ('shared', None, 1700000000)
+    store.history.import_listening_events(iid, [event], source='spotify_export')
+    store.history.import_listening_events(iid, [event], source='takeout')
+    store.settings.set_setting('spotify_imported_at', '1700000000')
+    store.settings.set_setting('takeout_imported_at', '1700000000')
+    summary = client.get('/setup/import-summary').text
+    assert len(re.findall(r'<td>\s*1\s*</td>', summary)) == 2
+    assert 'matched play' not in summary
+    assert '<th scope="col">Last import</th>' in summary
+    assert summary.count('2023-11-14') == 2
+    assert 'artists added to Discovery' not in summary
+
+
+@pytest.mark.parametrize('stats,expected', [
+    ({'events': 12}, '&mdash;'),
+    ({'events': 12, 'artists': None}, '&mdash;'),
+    ({'events': 12, 'artists': 0}, '0'),
+    ({'events': 12, 'artists': 1234}, '1,234'),
+], ids=['older-backend', 'unavailable', 'known-zero', 'known-count'])
+def test_import_summary_handles_absent_artist_count_without_hiding_zero(
+        store, spotify_clients, monkeypatch, stats, expected):
+    client = _client(store, spotify_clients)
+    monkeypatch.setattr(store.history, 'takeout_history_stats', lambda: stats)
+    response = client.get('/setup/import-summary')
+    assert response.status_code == 200
+    row = re.search(r'<th scope="row">YouTube listening history</th>(.*?)</tr>', response.text, re.S)
+    cells = re.findall(r'<td[^>]*>(.*?)</td>', row.group(1), re.S)
+    assert cells[0].strip() == '12'
+    assert re.sub(r'<[^>]+>', '', cells[1]).strip() == expected
 
 
 @pytest.mark.parametrize('_pristine_current_schema', [False], indirect=True, ids=['uncontended'])
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
-def test_history_upload_updates_recent_taste_and_preserves_saved_preferences(store, monkeypatch, spotify_clients):
+def test_history_import_updates_recent_taste_and_preserves_saved_preferences(store, monkeypatch, spotify_clients):
     now = 1704103200.0  # The export's timestamp, so its play participates in recent taste.
     store.accounts.upsert_account('main', None, True)
     tid = store.tracks.upsert_track('yt', 'Song', 'Artist', None, 180)
@@ -198,14 +236,14 @@ def test_history_upload_updates_recent_taste_and_preserves_saved_preferences(sto
 
     monkeypatch.setattr(app.state.ctx.templates, 'TemplateResponse', template_response)
     refreshes = []
-    monkeypatch.setattr(app.state.ctx.rec_worker, 'trigger', lambda: refreshes.append(True))
+    monkeypatch.setattr(app.state.ctx.rec_worker, '_schedule', lambda **kw: refreshes.append(kw))
     client = spotify_clients(app, base_url='http://127.0.0.1:8123')
 
-    # File upload alone is sufficient; no additional permission or certification fields.
-    response = client.post('/import/spotify/v2', files={
+    # Choosing a file alone is sufficient; no additional permission or certification fields.
+    response = client.post('/import/spotify', files={
         'file': ('history.zip', _payload(), 'application/zip')})
     assert response.status_code == 200 and 'Spotify import complete' in response.text
-    assert refreshes == [True]
+    assert refreshes == []
     recent_leans = transient.play_facet_leans(store, now)
     assert recent_leans
     assert client.get('/').status_code == 200
@@ -215,21 +253,20 @@ def test_history_upload_updates_recent_taste_and_preserves_saved_preferences(sto
     weights = store.rec_model.get_weights(now=now)
     assert weights['genre:techno'] == 1.5
 
-    client.post('/import/spotify/v2', files={'file': ('history.zip', _payload(), 'application/zip')})
+    client.post('/import/spotify', files={'file': ('history.zip', _payload(), 'application/zip')})
     assert client.get('/').status_code == 200
     assert store.history.spotify_history_stats()['events'] == 1
     assert transient.play_facet_leans(store, now) == recent_leans
     assert store.rec_model.get_weights(now=now) == weights
-    assert refreshes == [True]
+    assert refreshes == []
 
-    removed = client.post('/import/spotify/remove')
-    assert 'Saved taste preferences were kept' in removed.text
-    assert refreshes == [True, True]
-    assert transient.play_facet_leans(store, now) == {}
+    assert client.post('/import/spotify/remove').status_code == 404
+    assert refreshes == []
+    assert transient.play_facet_leans(store, now) == recent_leans
     assert store.rec_model.get_weights(now=now) == weights
 
 
-def test_unreadable_upload_keeps_form_for_retry(store, spotify_clients):
+def test_unreadable_file_keeps_form_for_retry(store, spotify_clients):
     response = _client(store, spotify_clients).post("/import/spotify", files={
         "file": ("wrong.zip", b"not a spotify export", "application/zip")})
     assert response.status_code == 200
@@ -237,25 +274,13 @@ def test_unreadable_upload_keeps_form_for_retry(store, spotify_clients):
     assert "HX-Retarget" not in response.headers
 
 
-def test_history_removal_is_available_after_upload_and_on_reload(store, spotify_clients):
+def test_history_removal_is_unavailable_after_import_and_on_reload(store, spotify_clients):
     client = _client(store, spotify_clients)
     response = client.post('/import/spotify', files={'file':('history.zip',_payload(),'application/zip')})
-    assert 'Remove Spotify history' in response.text
-    assert 'Remove Spotify history' in client.get('/setup?tab=import').text
-    iid = store.accounts.get_accounts()[0].id
-    event = store.history.play_events_since(0)[0]
-    store.history.import_listening_events(iid,[(event['identity_key'],None,event['played_at'])],source='takeout')
-    response = client.post('/import/spotify/remove')
-    assert response.status_code == 200
-    assert response.headers['HX-Retarget'] == '#spotify-import-block'
-    assert 'Spotify history removed' in response.text
-    assert store.history.spotify_history_stats()['events'] == 0
-    assert len(store.history.play_events_since(0)) == 1
-    assert store.settings.get_setting('spotify_imported_at') is None
+    assert 'Remove Spotify history' not in response.text
     assert 'Remove Spotify history' not in client.get('/setup?tab=import').text
-    status = client.get('/import/history/status?source=spotify',headers={'accept':'application/json'}).json()
-    assert status['done'] and status['outcome'] == 'complete'
-    assert 'removed' in status['message']
+    assert client.post('/import/spotify/remove').status_code == 404
+    assert store.history.spotify_history_stats()['events'] == 1
 
 
 def test_report_explains_quality_filters_without_exposing_private_fields(store, spotify_clients):
@@ -274,326 +299,221 @@ def test_report_explains_quality_filters_without_exposing_private_fields(store, 
     assert 'PRIVATE_SENTINEL' not in '\n'.join(store.conn.iterdump())
 
 
-@pytest.mark.parametrize('source_timezone', ['UTC', 'America/Costa_Rica'])
-def test_daily_only_spotify_history_can_be_removed(store, source_timezone, spotify_clients):
-    from yt_playlist.core import listening
-    client = _client(store, spotify_clients)
-    iid = store.accounts.get_accounts()[0].id
-    with store.conn:
-        listening.calendar(store.conn, iid, 'UTC')
-        listening.observe_day(store.conn, iid, 'old-song', '2024-01-01', 'spotify', source_timezone, 100)
-    assert store.history.spotify_history_stats()['events'] == 0
-    assert store.history.spotify_history_stats()['days'] == int(source_timezone == 'UTC')
-    assert store.history.spotify_history_stats()['unresolved_days'] == int(source_timezone != 'UTC')
-    assert 'Remove Spotify history' in client.get('/setup?tab=import').text
-    assert client.post('/import/spotify/remove').status_code == 200
-    assert store.history.spotify_history_stats()['days'] == 0
-    assert store.history.spotify_history_stats()['unresolved_days'] == 0
-    assert 'Remove Spotify history' not in client.get('/setup?tab=import').text
 
-
-@pytest.mark.parametrize('_pristine_current_schema', [False], indirect=True, ids=['uncontended'])
-@pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
-def test_account_data_requires_selection_preview_and_confirmation_before_writes(store, spotify_clients):
-    identity = store.accounts.upsert_account("main", None, True)
-    client = FakeClient(search_results=[_track("yt-song", "Song", "Artist")],
-                        catalog={"yt-song": _track("yt-song", "Song", "Artist")})
-    web = spotify_clients(create_app(store, lambda: {identity: client}, now_fn=lambda: 1000.0,
-                                    background_work=False),
-                     base_url="http://127.0.0.1:8123")
-
-    token, response = _select_library(web)
-    assert response.headers["HX-Retarget"] == "#spotify-library-import-block"
-    assert "Choose what to import" in response.text
-    assert "YouTube Music destination" in response.text
-    assert client.created == []
-    assert store.settings.get_setting("spotify_library_import_job") is None
-    prepared = web.post("/import/spotify-library/prepare", data={
-        "selection_token": token, "identity_id": str(identity), "playlist_index": "0",
-        "include_albums": "on"})
-    assert prepared.status_code == 200
-    ready = _wait_for_library_job(web)
-    assert ready["status"] == "preview"
-    assert client.created == [] and store.playlists.get_playlists() == []
-    preview = web.get(f"/import/spotify-library/preview/{ready['preview_token']}")
-    assert "Confident match" in preview.text and "Unmatched" in preview.text
-    assert "Missing song" in preview.text and "Source: Spotify" in preview.text
-    confirmed = web.post("/import/spotify-library/confirm", data={"preview_token": ready["preview_token"]},
-                         follow_redirects=False)
-    assert confirmed.status_code == 303
-
+def test_select_then_import_saves_actual_results_and_original_failures(store, spotify_clients):
+    iid = store.accounts.upsert_account("main", None, True)
+    song = _track("yt-song", "Song", "Artist")
+    remote = FakeClient(search_results=[song], catalog={"yt-song": song})
+    web = spotify_clients(create_app(store, lambda: {iid: remote}, now_fn=lambda: 1000,
+                                    background_work=False))
+    token, selected = _select_library(web)
+    assert "Choose what to import" in selected.text
+    assert remote.created == [] and store.playlists.get_playlists() == []
+    response = web.post("/import/spotify-library/start", data={
+        "selection_token": token, "identity_id": iid, "playlist_index": "0", "include_albums": "on"})
+    assert response.status_code == 200
     job = _wait_for_library_job(web)
-    assert job["status"] == "done"
-    assert job["report_schema"] == 6
-    assert {k: v for k, v in job["report"].items() if k != "details"} == {
-        "playlists_found": 1, "playlists_imported": 1, "playlists_skipped": 0, "playlists_failed": 0,
-        "tracks_imported": 1, "tracks_unmatched": 1,
-        "albums_found": 1, "albums_imported": 0, "albums_skipped": 0,
-        "albums_unmatched": 1, "albums_as_playlists": 0,
-    }
-    assert job["report"]["details"]["playlists"][0]["name"] == "Imported mix"
-    assert job["report"]["details"]["playlists"][0]["status"] == "imported"
-    assert client.created[0][1] == "Imported mix"
-    assert store.settings.get_setting("spotify_library_imported_at") == "1000.0"
-
-    status = web.get("/import/spotify-library/status", headers={"HX-Request": "true"})
-    assert status.headers["HX-Redirect"] == "/#notices"
-    assert "View latest Spotify import report" in status.text
-
-    import_page = web.get("/setup?tab=import")
-    assert import_page.text.count("View latest Spotify import report") == 1
-    assert "The report is ready with everything added" not in import_page.text
-
-    assert "Spotify import complete" in web.get("/").text
-    store.settings.set_setting("last_sync_at", "999.0")
-    dashboard = web.get("/")
-    assert "Spotify import complete" in dashboard.text
-    assert "Review what was added, skipped, and unmatched" in dashboard.text
-    assert 'href="/import/spotify-library/report"' in dashboard.text
-    assert "Created in YouTube Music" not in dashboard.text
-    # Setup keeps the completed report visible without opening the mature dashboard.
-    assert 'id="onboarding-feed"' in dashboard.text
-    assert 'class="dash-nav"' not in dashboard.text
-    from tests.home_fixture_support import returning_listener
-    from tests.onboarding_support import publish_personal_mix
-    publish_personal_mix(store, now=1000, tracks_per_card=1)
-    returning_listener(store, 'mixes', now=1000)
-    dashboard = web.get("/")
-    assert "Spotify import complete" in dashboard.text
-    assert 'class="dash-nav"' in dashboard.text
-    assert "panel: 'notices'" in dashboard.text
-
+    assert job["status"] == "done" and job["report"]["tracks_imported"] == 1
+    assert remote.added == [(remote.created[0][0], ["yt-song"])]
     report = web.get("/import/spotify-library/report")
-    assert report.status_code == 200
-    assert "What TuneConsole found in the export" in report.text
-    assert "distinct YouTube Music lookups" not in report.text
-    assert ">Complete<" not in report.text
-    assert "1 imported" in report.text and "1 added" in report.text
-    assert "Created in YouTube Music</dt><dd>1" in report.text
-    assert "Could not be matched</dt><dd>1" in report.text
-    assert "Item-by-item audit" in report.text
-    assert "Imported mix" in report.text
-    assert "Created in YouTube Music" in report.text
-    assert "Unmatched albums" in report.text and "Missing album" in report.text
-    assert 'href="https://open.spotify.com/album/missingalbum"' in report.text
-    assert job["report"]["details"]["unmatched_tracks"] == []
-    assert "Missing song" not in store.settings.get_setting("spotify_library_import_job")
-    assert "Retries do not create duplicates" in report.text
-
-    dismissed = web.post("/import/spotify-library/dismiss")
-    assert dismissed.status_code == 200
-    saved = json.loads(store.settings.get_setting("spotify_library_import_job"))
-    assert saved["dismissed"] is True and saved["report"]["tracks_imported"] == 1
-    assert "Spotify import complete" not in web.get("/").text
+    assert "Spotify import results" in report.text
+    assert "Imported mix" in report.text and "Missing album" in report.text
+    assert 'href="/cleanup"' in report.text
+    assert 'href="/import/spotify-library/unimported.csv"' in report.text
+    download = web.get("/import/spotify-library/unimported.csv")
+    assert "Missing song" in download.text and "Missing artist" in download.text
+    assert "Missing album" in download.text
+    assert "https://open.spotify.com/track/missing" in download.text
+    assert "attachment;" in download.headers["content-disposition"]
+    assert job["report"]["details"]["unmatched_tracks"][0]["title"] == "Missing song"
+    assert web.post("/import/spotify-library/dismiss").status_code == 200
     assert web.get("/import/spotify-library/report").status_code == 200
 
 
-def test_account_data_upload_returns_before_youtube_matching_finishes(store, spotify_clients):
-    identity = store.accounts.upsert_account("main", None, True)
+def test_matching_is_background_and_single_use(store, spotify_clients):
+    from yt_playlist.composition.spotify_transfer_composition import commands
+
+    iid = store.accounts.upsert_account("main", None, True)
     entered, release = threading.Event(), threading.Event()
+    song = _track("yt-song", "Song", "Artist")
 
-    class SlowClient(FakeClient):
-        def search(self, query, filter="songs"):
+    class HeldClient(FakeClient):
+        def search(self, query, filter="songs", *, ignore_spelling=False):
             entered.set()
-            release.wait(2)
-            return super().search(query, filter=filter)
+            assert release.wait(5)
+            return super().search(query, filter, ignore_spelling=ignore_spelling)
 
-    client = SlowClient(search_results=[_track("yt-song", "Song", "Artist")])
-    web = spotify_clients(create_app(store, lambda: {identity: client}, now_fn=lambda: 1000.0),
-                     base_url="http://127.0.0.1:8123")
+    remote = HeldClient(search_results=[song], catalog={"yt-song": song})
+    web = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
+    token, _ = _select_library(web)
+    data = {"selection_token": token, "identity_id": iid, "playlist_index": "0"}
+    ctx = web.app.state.ctx
     try:
-        token, _ = _select_library(web)
-        response = web.post("/import/spotify-library/prepare", data={
-            "selection_token": token, "identity_id": str(identity), "playlist_index": "0"})
-        assert response.status_code == 200
-        assert "running in the background" in response.text
-        assert "could take about 5 minutes" in response.text
-        assert entered.wait(1)
-        assert json.loads(store.settings.get_setting("spotify_library_import_job"))["status"] == "running"
+        assert web.post("/import/spotify-library/start", data=data).status_code == 200
+        assert entered.wait(2)
+        assert commands(ctx).reports.running
+        assert "spotify_transfer" in ctx.work.active
+        assert remote.created == []
+        assert web.post("/import/spotify-library/delete-report", follow_redirects=False).status_code == 409
+        assert web.post("/import/spotify-library/start", data=data).status_code == 410
     finally:
         release.set()
-    assert _wait_for_library_job(web)["status"] == "preview"
-    assert client.created == []
-
-
-def test_technical_log_is_explained_as_the_wrong_spotify_package(store, spotify_clients):
-    identity = store.accounts.upsert_account("main", None, True)
-    web = spotify_clients(create_app(store, lambda: {identity: FakeClient()}, now_fn=lambda: 1.0),
-                     base_url="http://127.0.0.1:8123")
-    wrong = io.BytesIO()
-    with zipfile.ZipFile(wrong, "w") as archive:
-        archive.writestr("Spotify Technical Log Information/Download.json", "[]")
-
-    response = web.post("/import/spotify-library/v4", files={
-        "file": ("technical.zip", wrong.getvalue(), "application/zip")})
-
-    assert "Technical Log Information" in response.text
-    assert "HX-Retarget" not in response.headers
-
-
-def test_playlist_selection_and_preview_bind_the_destination_and_recording(store, spotify_clients):
-    first = store.accounts.upsert_account("first", None, True)
-    second = store.accounts.upsert_account("second", None, False)
-    first_client = FakeClient(search_results=[_track("wrong-account", "Song", "Artist")])
-    second_client = FakeClient(search_results=[_track("chosen-recording", "Song", "Artist")])
-    web = spotify_clients(create_app(store, lambda: {first: first_client, second: second_client}, now_fn=lambda: 1000),
-                     base_url="http://127.0.0.1:8123")
-    payload = io.BytesIO()
-    with zipfile.ZipFile(payload, "w") as archive:
-        archive.writestr("Playlist1.json", json.dumps({"playlists": [
-            {"name": name, "items": [{"track": {"trackName": "Song", "artistName": "Artist"}}]}
-            for name in ("Excluded", "Selected")] }))
-    token = _prepare_library(web, store, second, payload=payload.getvalue(), indices=(1,), albums=False)
-    preview = web.get(f"/import/spotify-library/preview/{token}")
-    assert "Selected" in preview.text and "Excluded" not in preview.text
-    assert "Destination: <strong>second</strong>" in preview.text
-    assert "chosen-recording" in preview.text
-    second_client._search_results = [_track("changed-after-preview", "Song", "Artist")]
-    response = web.post("/import/spotify-library/confirm", data={
-        "preview_token": token, "identity_id": str(first)}, follow_redirects=False)
-    assert response.status_code == 303
     assert _wait_for_library_job(web)["status"] == "done"
-    assert first_client.created == []
-    assert second_client.added == [(second_client.created[0][0], ["chosen-recording"])]
+    assert not commands(ctx).reports.running
+    assert len(remote.created) == 1
+
+
+def test_destination_and_selection_bind_import(store, spotify_clients):
+    from tests.test_spotify_library_import import _playlists_zip
+    first = store.accounts.upsert_account("First", None, True)
+    second = store.accounts.upsert_account("Destination", None, False)
+    song = _track("yt-One", "One", "Artist")
+    a, b = FakeClient(), FakeClient(search_results=[song], catalog={"yt-One": song})
+    web = spotify_clients(create_app(store, lambda: {first: a, second: b}, background_work=False))
+    job = _import_library(web, store, second, payload=_playlists_zip(
+        ("Excluded", ["One"]), ("Selected", ["One"])), indices=(1,), albums=False)
+    assert job["report"]["playlists_found"] == 1
+    assert a.created == [] and b.created[0][1] == "Selected"
     assert store.playlists.get_playlists()[0].account_id == second
-    replay = web.post("/import/spotify-library/confirm", data={"preview_token": token})
-    assert replay.status_code == 410
-    assert len(second_client.created) == 1
 
 
-def test_expired_and_cancelled_previews_cannot_write(store, spotify_clients):
-    identity = store.accounts.upsert_account("main", None, True)
-    client = FakeClient(search_results=[_track("yt", "Song", "Artist")])
-    clock = [1000]
-    web = spotify_clients(create_app(store, lambda: {identity: client}, now_fn=lambda: clock[0]),
-                     base_url="http://127.0.0.1:8123")
-    token = _prepare_library(web, store, identity, albums=False)
-    clock[0] += 7201
-    assert web.get(f"/import/spotify-library/preview/{token}").status_code == 410
-    assert web.post("/import/spotify-library/confirm", data={"preview_token": token}).status_code == 410
-    token = _prepare_library(web, store, identity, albums=False)
-    response = web.post("/import/spotify-library/cancel", data={"preview_token": token}, follow_redirects=False)
-    assert response.status_code == 303
-    assert web.post("/import/spotify-library/confirm", data={"preview_token": token}).status_code == 410
-    assert client.created == [] and store.playlists.get_playlists() == []
-
-
-def test_invalid_selection_and_disconnected_destination_do_not_consume_upload(store, spotify_clients):
-    identity = store.accounts.upsert_account("main", None, True)
-    client = FakeClient(search_results=[_track("yt", "Song", "Artist")])
-    web = spotify_clients(create_app(store, lambda: {identity: client}, now_fn=lambda: 1000),
-                     base_url="http://127.0.0.1:8123")
+def test_bad_selection_and_disconnection_do_not_consume_input(store, spotify_clients):
+    iid = store.accounts.upsert_account("main", None, True)
+    song = _track("yt", "Song", "Artist")
+    remote = FakeClient(search_results=[song], catalog={"yt": song})
+    connected = {iid: remote}
+    web = spotify_clients(create_app(store, lambda: connected, background_work=False))
     token, _ = _select_library(web)
-    base = {"selection_token": token, "identity_id": str(identity)}
-    for index in ("-1", "1", "garbage"):
-        assert web.post("/import/spotify-library/prepare", data={**base, "playlist_index": index}).status_code == 400
-    assert web.post("/import/spotify-library/prepare", data=base).status_code == 400
-    assert web.post("/import/spotify-library/prepare", data={
-        **base, "identity_id": "999", "playlist_index": "0"}).status_code == 409
-    assert web.post("/import/spotify-library/prepare", data={**base, "playlist_index": "0"}).status_code == 200
-    assert _wait_for_library_job(web)["status"] == "preview"
-    assert client.created == []
+    data = {"selection_token": token, "identity_id": iid}
+    for value in ("-1", "1", "garbage"):
+        assert web.post("/import/spotify-library/start", data={**data, "playlist_index": value}).status_code == 400
+    assert web.post("/import/spotify-library/start", data=data).status_code == 400
+    connected.clear()
+    assert web.post("/import/spotify-library/start", data={**data, "playlist_index": "0"}).status_code == 409
+    connected[iid] = remote
+    assert web.post("/import/spotify-library/start", data={**data, "playlist_index": "0"}).status_code == 200
+    assert _wait_for_library_job(web)["status"] == "done"
 
 
-def test_failed_playlist_result_remains_reviewable_with_successes(store, spotify_clients):
+def test_selection_expires_without_writes(store, spotify_clients):
+    iid = store.accounts.upsert_account("main", None, True)
+    remote, clock = FakeClient(), [1000]
+    web = spotify_clients(create_app(store, lambda: {iid: remote}, now_fn=lambda: clock[0],
+                                    background_work=False))
+    token, _ = _select_library(web)
+    clock[0] += 7201
+    assert web.post("/import/spotify-library/start", data={
+        "selection_token": token, "identity_id": iid, "playlist_index": "0"}).status_code == 410
+    assert remote.created == []
+
+
+def test_completed_report_survives_restart_and_deletion_keeps_receipts(store):
+    iid = store.accounts.upsert_account("Destination", None, True)
+    song = _track("chosen", "Song", "Artist")
+    remote = FakeClient(search_results=[song], catalog={"chosen": song})
+
+    def app():
+        return create_app(store, lambda: {iid: remote}, now_fn=lambda: 1000, background_work=False)
+
+    with TestClient(app(), base_url='http://127.0.0.1:8123') as web:
+        assert _import_library(web, store, iid, albums=False)["report"]["tracks_imported"] == 1
+    with TestClient(app(), base_url='http://127.0.0.1:8123') as web:
+        assert "Imported mix" in web.get("/import/spotify-library/report").text
+        assert "Missing song" in web.get("/import/spotify-library/unimported.csv").text
+        assert web.post("/import/spotify-library/delete-report", follow_redirects=False).status_code == 303
+        assert store.settings.spotify_import_job() is None
+        assert _import_library(web, store, iid, albums=False)["report"]["tracks_imported"] == 0
+        assert len(remote.created) == len(store.playlists.get_playlists()) == 1
+
+
+def test_import_supplies_library_and_curated_evidence_without_sync(store, spotify_clients):
+    from tests.test_spotify_library_import import SongClient, _playlists_zip
+    iid = store.accounts.upsert_account("Destination", None, True)
+    remote = SongClient()
+    outside = store.tracks.upsert_track("outside", "Outside", "Other artist", library=False)
+    outside_key = store.tracks.catalog_subject(outside)["identity_key"]
+    web = spotify_clients(create_app(store, lambda: {iid: remote}, now_fn=lambda: 1000,
+                                    background_work=False))
+    assert store.rec_evidence.eligible_keys() == set()
+    _import_library(web, store, iid, payload=_playlists_zip(("Saved together", ["One", "Two"])), albums=False)
+    keys = {key for _, key in store.rec_evidence.repository.playlist_memberships()}
+    assert len(keys) == 2 and outside_key not in keys
+    assert store.rec_evidence.eligible_keys() == keys
+    assert keys in [set(basket) for basket in store.rec_evidence.rec_baskets()]
+    assert store.history.spotify_history_stats()["events"] == 0
+    assert store.settings.get_setting("last_sync_at") is None
+
+
+def test_transfer_failure_keeps_other_results_and_failed_names(store, spotify_clients):
     class BrokenFirst(FakeClient):
         def create_playlist(self, title, description):
             if title == "Broken":
-                raise RuntimeError("create rejected")
+                raise RuntimeError("Controlled create failure")
             return super().create_playlist(title, description)
 
-    identity = store.accounts.upsert_account("main", None, True)
-    client = BrokenFirst(search_results=[_track("yt", "Song", "Artist")],
-                         catalog={"yt": _track("yt", "Song", "Artist")})
-    web = spotify_clients(create_app(store, lambda: {identity: client}, now_fn=lambda: 1000),
-                     base_url="http://127.0.0.1:8123")
-    payload = io.BytesIO()
-    with zipfile.ZipFile(payload, "w") as archive:
-        archive.writestr("Playlist1.json", json.dumps({"playlists": [
-            {"name": name, "items": [{"track": {"trackName": "Song", "artistName": "Artist"}}]}
-            for name in ("Broken", "Good")] }))
-    token = _prepare_library(web, store, identity, payload=payload.getvalue(), indices=(0, 1), albums=False)
-    web.post("/import/spotify-library/confirm", data={"preview_token": token}, follow_redirects=False)
-    job = _wait_for_library_job(web)
-    assert job["status"] == "done"
+    from tests.test_spotify_library_import import _playlists_zip
+    iid = store.accounts.upsert_account("main", None, True)
+    song = _track("yt-One", "One", "Artist")
+    remote = BrokenFirst(search_results=[song], catalog={"yt-One": song})
+    web = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
+    job = _import_library(web, store, iid, payload=_playlists_zip(
+        ("Broken", ["One"]), ("Good", ["One"])), indices=(0, 1), albums=False)
     assert job["report"]["playlists_failed"] == job["report"]["playlists_imported"] == 1
-    report = web.get("/import/spotify-library/report")
-    assert report.status_code == 200
-    assert "playlist transfers need a retry" in report.text
-    assert "Broken" in report.text and "Good" in report.text
-    assert client.created[0][1] == "Good"
+    page = web.get("/import/spotify-library/report").text
+    assert "Broken" in page and "Good" not in page
+    sheet = web.get("/import/spotify-library/unimported.csv").text
+    assert "Broken" in sheet and "One" in sheet and "Playlist transfer unfinished" in sheet
+    assert remote.created[0][1] == "Good"
 
 
-def test_legacy_report_gets_spotify_search_links_and_can_resolve_a_candidate(store, spotify_clients):
-    identity = store.accounts.upsert_account("main", None, True)
+@pytest.mark.parametrize('missing', [False, True])
+def test_report_tracks_confirmed_background_transfer_without_replaying_writes(
+        store, spotify_clients, missing):
+    from tests.test_playlist_mirroring import settle_mirror
+    from tests.test_spotify_library_import import _playlists_zip
 
-    class AlbumClient(FakeClient):
-        def __init__(self):
-            super().__init__(albums={"MPRE_FAT": {
-                "title": "The Fat of the Land - Expanded Edition",
-                "artists": [{"name": "The Prodigy"}], "audioPlaylistId": "OLAK_FAT",
-                "type": "Album", "year": "1997", "thumbnails": []}})
-            self.album_ratings = []
-            self.bridge_calls_on_event_loop = []
+    class LostCreate(FakeClient):
+        fail_create = True
 
-        def search(self, query, filter="songs"):
-            try:
-                asyncio.get_running_loop()
-                self.bridge_calls_on_event_loop.append("search")
-            except RuntimeError:
-                pass
-            return [{"browseId": "MPRE_FAT", "title": "The Fat of the Land - Expanded Edition",
-                     "artists": [{"name": "The Prodigy"}], "thumbnails": []}]
+        def create_playlist(self, title, description):
+            pid = super().create_playlist(title, description)
+            if self.fail_create:
+                self.fail_create = False
+                raise TimeoutError('create receipt lost')
+            return pid
 
-        def get_album(self, browse_id):
-            try:
-                asyncio.get_running_loop()
-                self.bridge_calls_on_event_loop.append("get_album")
-            except RuntimeError:
-                pass
-            return super().get_album(browse_id)
+    iid = store.accounts.upsert_account('Main', None, True)
+    song = _track('yt-One', 'One', 'Artist')
+    remote = LostCreate(search_results=[song], catalog={'yt-One': song})
+    web = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
+    titles = ['One', 'One'] + (['Missing'] if missing else [])
+    job = _import_library(web, store, iid, payload=_playlists_zip(('Lagged', titles)), albums=False)
+    assert job['report']['tracks_unmatched'] == len(titles)
+    assert 'Lagged' in web.get('/import/spotify-library/unimported.csv').text
+    playlist, = store.playlists.get_playlists()
+    assert settle_mirror(store.playlists, playlist.id, {iid: remote}) == 'confirmed'
+    writes = list(remote.created), list(remote.added)
+    # A new application reads the saved attempt and the ordinary worker's proof.
+    reopened = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
+    sheet = reopened.get('/import/spotify-library/unimported.csv').text
+    assert 'Playlist transfer unfinished' not in sheet
+    assert ('Missing' in sheet) == missing
+    assert 'One' not in sheet
+    page = reopened.get('/import/spotify-library/report').text
+    assert ('Lagged' in page) == missing
+    assert (list(remote.created), list(remote.added)) == writes
+    assert store.settings.spotify_import_job()['report'] == job['report']
 
-        def rate_playlist(self, playlist_id, rating):
-            self.album_ratings.append((playlist_id, rating))
 
-    client = AlbumClient()
-    web = spotify_clients(create_app(store, lambda: {identity: client}, now_fn=lambda: 2000.0),
-                     base_url="http://127.0.0.1:8123")
-    legacy_job = {
-        "status": "done", "report_schema": 2, "playlists_found": 0, "track_entries": 0,
-        "albums_found": 1, "report": {
-            "playlists_found": 0, "playlists_imported": 0, "playlists_skipped": 0,
-            "tracks_imported": 0, "tracks_unmatched": 0, "albums_found": 1,
-            "albums_imported": 0, "albums_skipped": 0, "albums_unmatched": 1,
-            "details": {"playlists": [], "unmatched_tracks": [], "albums": [{
-                "title": "The Fat of the Land", "artist": "The Prodigy",
-                "status": "unmatched", "reason": "no_confident_match"}]},
-        },
-    }
-    from yt_playlist.core import spotify_job_state
-    # This fixture represents a report written before destination accounts were retained.
-    with store.conn:
-        spotify_job_state.save(store.conn, legacy_job, legacy=True)
-
-    legacy = web.get("/import/spotify-library/report")
-    assert "open.spotify.com/search/The%20Fat%20of%20the%20Land%20The%20Prodigy" in legacy.text
-    assert "This older report did not retain its candidates" in legacy.text
-
-    found = web.post("/import/spotify-library/find-album-candidates",
-                     data={"album_index": "0"}, follow_redirects=False)
-    assert found.status_code == 303
-    with_candidates = web.get("/import/spotify-library/report")
-    assert "The Fat of the Land - Expanded Edition" in with_candidates.text
-    assert "Save this album" in with_candidates.text
-
-    saved = web.post("/import/spotify-library/resolve-album",
-                     data={"album_index": "0", "browse_id": "MPRE_FAT"},
-                     follow_redirects=False)
-    assert saved.status_code == 303
-    job = json.loads(store.settings.get_setting("spotify_library_import_job"))
-    assert job["report"]["albums_unmatched"] == 0
-    assert job["report"]["albums_imported"] == 1
-    assert job["report"]["details"]["albums"][0]["reason"] == "saved_by_user"
-    assert client.album_ratings == [("OLAK_FAT", "LIKE")]
-    assert client.bridge_calls_on_event_loop == []
-    assert store.collection.get_saved_albums()[0]["browse"] == "MPRE_FAT"
+def test_interrupted_import_keeps_input_without_reupload(store, spotify_clients):
+    from yt_playlist.library.spotify_library import load_spotify_library
+    iid = store.accounts.upsert_account("main", None, True)
+    store.settings.save_spotify_import_job({
+        "status": "running", "account_id": iid, "source": load_spotify_library(_library_payload())})
+    web = spotify_clients(create_app(store, lambda: {iid: FakeClient()}, background_work=False))
+    page = web.get("/setup?tab=import&source=spotify-library")
+    assert "Choose what to import" in page.text
+    token = re.search(r'name="selection_token" value="([^"]+)"', page.text)[1]
+    assert web.post("/import/spotify-library/start", data={
+        "selection_token": token, "identity_id": iid, "playlist_index": "0"}).status_code == 200
+    assert _wait_for_library_job(web)["status"] == "done"

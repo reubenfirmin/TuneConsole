@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations import github
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.util import net

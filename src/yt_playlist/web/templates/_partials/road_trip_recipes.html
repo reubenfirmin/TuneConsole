@@ -22,9 +22,11 @@
         <button type="button" class="btn-ghost rt-delete" hx-delete="/road_trip/recipes/{{ r.id }}"
                 hx-target="#road-trip-body" hx-swap="innerHTML"
                 hx-confirm="Delete the &quot;{{ r.name }}&quot; recipe?">Delete</button>
-        {% if r.last_playlist_id %}
+        {% if r.last_playlist_id and r.last_playlist_id.startswith(('playlist:', 'device:')) %}
+        <a class="muted" href="{{ playlist_url(r.last_playlist_id.split(':', 1)[1]) }}">Last saved</a>
+        {% elif r.last_playlist_id %}
         <a class="muted" href="https://music.youtube.com/playlist?list={{ r.last_playlist_id }}"
-           target="_blank" rel="noopener" data-yt-info>Last saved <svg class="rt-link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a>
+           target="_blank" rel="noopener" data-yt-info>Last saved</a>
         {% endif %}
       </div>
     </div>

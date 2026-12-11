@@ -10,6 +10,9 @@ import sys
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+from yt_playlist.repos.research_audio import sample_filenames
+from yt_playlist.core.sqlite_lifecycle import enable_query_only
+
 from ..support.external_experiment import LAB, digest, save, stamp
 
 DEFAULT = LAB / 'local/individual-20261030/local-1'
@@ -18,7 +21,8 @@ OLD = LAB / 'local/mapped-vibes-20261029/cruise-baselines-1'
 
 def export(directory, database):
     from ..training import train_vibes
-    from yt_playlist.core import audio_embedding, sample_files
+    from yt_playlist.core import audio_embedding
+    from yt_playlist.repos import sample_files
     if directory.exists():
         raise ValueError('Preserve the previous local export; choose a new directory')
     paths = {Path(module.__file__).resolve() for name, module in list(sys.modules.items())
@@ -30,8 +34,8 @@ def export(directory, database):
     old = {row['video_id']: row for row in old_rows}
     directory.mkdir(parents=True)
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-        conn.execute('PRAGMA query_only=ON')
-        files = dict(conn.execute('SELECT id,filename FROM sample_attributes'))
+        enable_query_only(conn)
+        files = sample_filenames(conn)
     outputs, selected = {}, []
     for original in sorted(rows, key=lambda row: row['video_id']):
         row = {key: value for key, value in original.items()

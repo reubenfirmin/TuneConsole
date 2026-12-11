@@ -4,27 +4,17 @@ import numpy as np
 from experiments.audio_lab_tools.replay import external_local_ablation as ablation
 from experiments.audio_lab_tools.replay import external_local_pool as pool
 from experiments.audio_lab_tools.training import external_multitask as shared
-from experiments.audio_lab_tools.support.external_experiment import digest, save
 
 
-def test_current_teacher_retains_native_and_local_fit_dependencies(tmp_path, monkeypatch):
-    snapshot = tmp_path / 'historical.json'
-    save(snapshot, {'gold': [{'video_id': 'known-local', 'embedding_values': [0.] * 200}],
-        'teacher': {'model_sha256': 'old-model', 'training_video_ids': ['old-local']}})
-    product = tmp_path / 'experiments/audio_lab_tools/legacy/data/emotify-vibes.json'
-    save(product, {'provenance': {'snapshot_sha256': digest(snapshot)}})
-    monkeypatch.setattr(pool, 'ROOT', tmp_path)
-    monkeypatch.setattr(pool, 'SNAPSHOT', snapshot)
-    rows = [{'source': 'audio_measurement', 'model_version': 'prefix/' + digest(product)}]
-    provenance = pool.teacher_training_provenance(rows)
-    assert provenance['native_training_corpora'] == ['emotify']
-    assert provenance['local_training_video_ids'] == ['known-local']
-    assert provenance['known_fit_dependencies_complete']
-    # Provider resolution does not invoke the audio model stamped in its version.
-    assert pool.teacher_training_provenance([
-        {'source': 'provider_measurement', 'model_version': 'prefix/' + digest(product)}])['local_training_video_ids'] == []
-    assert not pool.teacher_training_provenance([
-        {'source': 'audio_measurement', 'model_version': 'unresolved'}])['known_fit_dependencies_complete']
+def test_measurement_identity_does_not_invent_teacher_training_dependencies():
+    provenance = pool.teacher_training_provenance([{'id': 7, 'source': 'audio_measurement'}])
+    assert provenance['native_training_corpora'] == []
+    assert provenance['local_training_video_ids'] == []
+    assert provenance['unresolved_measurement_ids'] == [7]
+    assert not provenance['known_fit_dependencies_complete']
+    provider = pool.teacher_training_provenance([{'id': 8, 'source': 'provider_measurement'}])
+    assert provider['known_fit_dependencies_complete']
+    assert provider['local_training_video_ids'] == []
 
 
 def test_target_trained_teacher_is_excluded_but_real_unlabeled_input_is_retained():

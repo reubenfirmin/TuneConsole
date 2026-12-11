@@ -1,19 +1,24 @@
-"""SQLite recipes, draft references and ordered exact-upload selections."""
+"""SQLite recipes, draft references and ordered exact-source selections."""
 from contextlib import contextmanager
 import json
 
-from yt_playlist.core import genre_identity, road_trip_selections, track_sources
-from yt_playlist.core.artist_keys import canonical_id
+from yt_playlist.repos import genre_identity, track_sources
+from yt_playlist.repos import road_trip_selections
+from yt_playlist.repos.artist_keys import canonical_id
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import collection_file_writes
+from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.sql import in_placeholders
 
-_RECIPE_COLUMNS = 'id,name,own_pct,target_minutes,familiarity_pct,last_playlist_id,created_at,updated_at,selections'
+_RECIPE_COLUMNS = ('id,name,own_pct,target_minutes,familiarity_pct,last_playlist_id,created_at,updated_at,'
+                   'selections')
 
 
 class RoadTripRepo(Repo):
+    @finalizer
     @synchronized
     def reserve_draft_file(self, owner, integrity):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             return collection_file_writes.reserve(self.conn, 'road-trip-draft', owner, integrity)
 
     @contextmanager
@@ -59,11 +64,12 @@ class RoadTripRepo(Repo):
     @synchronized
     def save_recipe(self, recipe_id, values, *, selections):
         with self.conn.atomic(join=True):
-            fields = ('name', 'own_pct', 'target_minutes', 'familiarity_pct', 'updated_at', 'selections')
+            fields = ('name', 'own_pct', 'target_minutes', 'familiarity_pct', 'updated_at',
+                      'selections')
             arguments = [values[field] for field in fields[:-1]] + [json.dumps(selections)]
             if recipe_id is None:
                 recipe_id = self.conn.execute('INSERT INTO road_trip_recipes('+','.join(fields)+',created_at) VALUES ('+
-                    ','.join('?' for _ in arguments)+',?)', (*arguments, values['updated_at'])).lastrowid
+                    in_placeholders(arguments)+',?)', (*arguments, values['updated_at'])).lastrowid
             else:
                 changed = self.conn.execute('UPDATE road_trip_recipes SET '+
                     ','.join(field+'=?' for field in fields)+' WHERE id=?', (*arguments, recipe_id)).rowcount
@@ -87,6 +93,12 @@ class RoadTripRepo(Repo):
         row = self.conn.execute('SELECT id FROM accounts WHERE active=1 AND is_master=1').fetchone()
         return row[0] if row else None
 
+    @snapshot_read
+    def source_type(self, source):
+        row = self.conn.execute('SELECT source_type FROM track_sources WHERE local_id=? OR video_id=? '
+                                'ORDER BY id LIMIT 1', (source, source)).fetchone()
+        return row['source_type'] if row else None
+
     @synchronized
     def captured_video(self, video, *, identity_key, title, artist, now):
         if not self.conn.execute('SELECT 1 FROM track_sources WHERE video_id=?', (video,)).fetchone():
@@ -106,6 +118,7 @@ class RoadTripRepo(Repo):
         selections = [tuple(selection) for selection in json.loads(facts.pop('draft_selections'))]
         return {'recipe_id': row['recipe_id'], 'row': facts, 'selections': selections}
 
+    @finalizer
     @synchronized
     def save_draft(self, recipe_id, owner, account_id, revision, status, reference, selections, now,
                    *, file_id, expected_revision=None, conditional=False):
@@ -131,9 +144,10 @@ class RoadTripRepo(Repo):
     def draft_updated_ats(self):
         return dict(self.conn.execute('SELECT id,draft_updated_at FROM road_trip_recipes WHERE draft_id IS NOT NULL'))
 
+    @finalizer
     @synchronized
     def rekey_draft_reference(self, identity, expected_revision, revision, reference, *, file_id):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             changed = bool(self.conn.execute('UPDATE road_trip_recipes SET draft_revision=?,recovery_filename=?,'
                 'recovery_digest=?,recovery_bytes=? WHERE draft_id=? AND draft_revision=?',
                 (revision, *reference, identity, expected_revision)).rowcount)

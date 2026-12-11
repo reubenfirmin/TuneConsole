@@ -1,41 +1,57 @@
-"""Application work admission and draining, shared by every shutdown path."""
+"""Admit work to the prioritized writer and bounded independent reader executor.
+
+Use start_worker/schedule for background calculations and submit/command/to_thread
+for foreground mutations. HTTP reads remain independent. Observations append to
+the FAO journal and its evidence reader queues short writer finalizers.
+"""
 import asyncio
-import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Callable
+from contextlib import contextmanager, nullcontext
 
+from yt_playlist.core.work_budget import (
+    WorkClosing, _CANCELLATION, _CURRENT_WORK, _CancellationState, _DEADLINE,
+    cancellable_work, check_cancellable_work, check_stopping, interrupt_query, work_budget,
+)
 from yt_playlist.core.work_diagnostics import work_span
-from yt_playlist.core.priority import waiting_for_worker, yield_to_requests
 from yt_playlist.core.work_errors import WorkBudgetExceeded
-
-_CURRENT_WORK = ContextVar("tuneconsole_activity", default=None)
-_CANCELLATION = ContextVar("tuneconsole_cancellation", default=None)
-_DEADLINE = ContextVar("tuneconsole_work_deadline", default=None)
-
-
-class WorkClosing(RuntimeError):
-    pass
-
-
-@dataclass
-class _CancellationState:
-    should_stop: Callable[[], bool]
-    stop_on_shutdown: bool = True
-    interrupted: bool = False
+from yt_playlist.core.worker_coordinator import Again, WorkerCoordinator, BACKGROUND, URGENT
+from yt_playlist.core.db_context import release_request_read
 
 
 class Activity:
+    def command(self, target, *args, **kwargs):
+        """Run a short mutation on the frontend work queue (the coordinator's writer)."""
+        if self.coordinator.writing:
+            return target(*args, **kwargs)
+        return self.submit(target, *args, **kwargs).result()
+
     def __init__(self):
         self._condition = threading.Condition()
         self._accepting = True
         self.closing_reason = None
         self._active = {}
-        self._executor = None
+        self.coordinator = WorkerCoordinator()
+        self.executions = None
+
+    def run_worker(self, job, target, *args, outcome=None, skip_empty=False, **kwargs):
+        def execute():
+            with self.coordinator.worker(job):
+                if self.executions is None:
+                    return target(*args, **kwargs)
+                return self.executions.run(job, target, *args, outcome=outcome, skip_empty=skip_empty, **kwargs)
+        return self.coordinator.call(execute, name=str(getattr(job, 'value', job)), priority=BACKGROUND)
+
+    @contextmanager
+    def worker_run(self, job):
+        with self.coordinator.worker(job):
+            with self.executions.track(job) if self.executions is not None else nullcontext() as execution:
+                yield execution
+
+    def worker(self, job, target, *args, outcome=None, skip_empty=False, **kwargs):
+        """Admit a worker run; accounting happens when execution actually begins."""
+        return self.wrap(str(getattr(job, 'value', job)), self.run_worker, job, target,
+                         *args, outcome=outcome, skip_empty=skip_empty, **kwargs)
 
     @property
     def accepting(self):
@@ -49,7 +65,7 @@ class Activity:
 
     def open(self):
         with self._condition:
-            if self._active:
+            if not self._accepting and self._active:
                 raise RuntimeError("Cannot restart while application work is still draining")
             self._accepting = True
             self.closing_reason = None
@@ -112,49 +128,54 @@ class Activity:
         run.release = release
         return run
 
-    def start_thread(self, target, *, args=(), kwargs=None, name=None):
-        run = self.wrap(name or target.__name__, target, *args, **(kwargs or {}))
+    def start_worker(self, target, *, args=(), kwargs=None, name=None, worker=None, outcome=None,
+                     priority=BACKGROUND, parallel=False):
+        run = (self.worker(worker, target, *args, outcome=outcome, **(kwargs or {}))
+               if worker is not None else self.wrap(name or target.__name__, target, *args, **(kwargs or {})))
         try:
-            thread = threading.Thread(target=run, name=name, daemon=True)
-            thread.start()
-        except BaseException:
-            run.release()
-            raise
-        return thread
-
-    async def to_thread(self, target, *args, **kwargs):
-        run = self.wrap(getattr(target, "__name__", "request work"), target, *args, **kwargs)
-        # Cancellation of an awaiting request must not hide a still-running remote mutation.
-        with waiting_for_worker():
-            task = asyncio.create_task(asyncio.to_thread(run))
-            return await asyncio.shield(task)
-
-    def start_executor(self):
-        with self._condition:
-            if self._executor is not None:
-                return
-            if not self._accepting:
-                raise WorkClosing("Application is closing")
-            if self._executor is None:
-                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="radio-apply")
-
-    def submit(self, target, *args, **kwargs):
-        run = self.wrap("bridge mutation", target, *args, **kwargs)
-        try:
-            self.start_executor()
-            with self._condition:
-                future = self._executor.submit(run)
+            future = self.coordinator.submit(run, name=name or worker or target.__name__,
+                                             priority=priority, parallel=parallel)
         except BaseException:
             run.release()
             raise
         future.add_done_callback(lambda f: run.release() if f.cancelled() else None)
         return future
 
-    def stop_executor(self):
-        with self._condition:
-            executor, self._executor = self._executor, None
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+    def schedule(self, name, target, *, delay=0, interval=None, priority=BACKGROUND, parallel=False):
+        """Schedule a bounded turn. Waiting for its due time is not active work."""
+        def turn():
+            try:
+                run = self.wrap(name, target)
+            except WorkClosing:
+                # A scheduled turn is disposable until admitted. Closing may
+                # race with dequeue; keep interval=None loops alive across
+                # recoverable restart/idle pauses, and stop on shutdown.
+                if self.closing_reason in ('restart', 'idle'):
+                    return Again(1.0)
+                return
+            return run()
+
+        return self.coordinator.submit(turn, name=name,
+            key=name, delay=delay, interval=interval, priority=priority, parallel=parallel)
+
+    def checkpoint(self):
+        self.coordinator.checkpoint()
+
+    async def to_thread(self, target, *args, **kwargs):
+        # Cancellation of an awaiting request must not hide a still-running remote mutation.
+        return await asyncio.shield(asyncio.wrap_future(self.submit(target, *args, **kwargs)))
+
+    def submit(self, target, *args, **kwargs):
+        release_request_read()
+        run = self.wrap(getattr(target, '__name__', 'user command'), target, *args, **kwargs)
+        try:
+            future = self.coordinator.submit(run, name=getattr(target, '__name__', 'user command'),
+                                             priority=URGENT)
+        except BaseException:
+            run.release()
+            raise
+        future.add_done_callback(lambda f: run.release() if f.cancelled() else None)
+        return future
 
     def wait(self, timeout):
         deadline = time.monotonic() + timeout
@@ -171,80 +192,9 @@ def activity_for(ctx):
     """Also supports small explicitly assembled application contexts."""
     if not hasattr(ctx, "work"):
         ctx.work = Activity()
+    # Small assembled contexts use the same contract as Ctx, including contexts
+    # which provided Activity before attaching their Store.
+    store = getattr(ctx, 'store', None)
+    if ctx.work.coordinator.writer is None and store is not None and hasattr(type(store), 'conn'):
+        ctx.work.coordinator.writer = store
     return ctx.work
-
-
-def check_stopping():
-    """Cooperative boundary for read-only work; admitted mutations still drain normally."""
-    current = _CURRENT_WORK.get()
-    cancellation = _CANCELLATION.get()
-    def stopped():
-        return ((current is not None and current[0].closing_reason == "shutdown"
-                 and (cancellation is None or cancellation.stop_on_shutdown))
-                or (cancellation is not None and cancellation.should_stop()))
-
-    deadline = _DEADLINE.get()
-    yield_to_requests(lambda: stopped() or (deadline is not None and time.monotonic() >= deadline))
-    if stopped():
-        raise WorkClosing("TuneConsole is shutting down; background work stopped.")
-    if deadline is not None and time.monotonic() >= deadline:
-        raise WorkBudgetExceeded("This operation exceeded its time limit. Please try again.")
-
-
-@contextmanager
-def cancellable_work(should_stop, *, stop_on_shutdown=True):
-    """Allow disposable background calculations to stop, including inside SQLite.
-
-    Cancellation is local to this thread/context. Other admitted work, especially
-    remote mutations and their local bookkeeping, keeps draining normally.
-    """
-    token = _CANCELLATION.set(_CancellationState(should_stop, stop_on_shutdown))
-    try:
-        check_stopping()
-        try:
-            yield
-        except sqlite3.OperationalError:
-            check_stopping()
-            raise
-        check_stopping()
-    finally:
-        _CANCELLATION.reset(token)
-
-
-def check_cancellable_work():
-    if _CANCELLATION.get() is not None:
-        check_stopping()
-
-
-@contextmanager
-def work_budget(seconds):
-    """Bound an entire disposable calculation, including its SQLite setup queries."""
-    previous = _CANCELLATION.get()
-    deadline = time.monotonic() + seconds
-    parent_deadline = _DEADLINE.get()
-    token = _DEADLINE.set(min(parent_deadline, deadline) if parent_deadline is not None else deadline)
-    try:
-        # A budget bounds reads used by admitted mutations too. It must not turn
-        # their bookkeeping into disposable shutdown work. Explicit cancellation
-        # scopes keep their original shutdown behavior through nested budgets.
-        with cancellable_work(previous.should_stop if previous else lambda: False,
-                              stop_on_shutdown=previous.stop_on_shutdown if previous else False):
-            yield
-    finally:
-        _DEADLINE.reset(token)
-
-
-def interrupt_query():
-    """SQLite progress callback: interrupt only the current cancellable calculation.
-
-    Fire once per scope so transaction cleanup can execute after interruption.
-    Further repository calls encounter check_cancellable_work before executing SQL.
-    """
-    cancellation = _CANCELLATION.get()
-    if cancellation is not None and not cancellation.interrupted:
-        try:
-            check_stopping()
-        except (WorkClosing, WorkBudgetExceeded):
-            cancellation.interrupted = True
-            return 1
-    return 0

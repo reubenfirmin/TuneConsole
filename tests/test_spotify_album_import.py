@@ -9,6 +9,12 @@ from yt_playlist.library.spotify_library import (
     import_spotify_library, load_spotify_library, prepare_spotify_library)
 
 
+@pytest.fixture(autouse=True)
+def no_external_release_relationships(monkeypatch):
+    """These controlled Spotify IDs have no real provider relationships."""
+    monkeypatch.setattr('yt_playlist.providers.musicbrainz.linked_releases', lambda url: [])
+
+
 class AlbumClient(FakeClient):
     def __init__(self):
         albums = {f"MPRE-{name}": {
@@ -24,7 +30,7 @@ class AlbumClient(FakeClient):
         self.searches, self.album_ratings = [], []
         self.failed_searches, self.failed_saves = set(), set()
 
-    def search(self, query, filter="songs"):
+    def search(self, query, filter="songs", **options):
         self.searches.append(query)
         if query in self.failed_searches:
             raise RuntimeError("lookup failed")
@@ -68,6 +74,64 @@ def test_repeated_search_rows_do_not_make_a_release_ambiguous():
     resolution = prepared["albums"][0]["resolution"]
     assert resolution["status"] == "matched"
     assert len(resolution["candidates"]) == 1
+
+
+def test_album_accepts_grouped_complete_credits_but_not_another_performer():
+    from yt_playlist.controllers.spotify_library import album_candidates
+    source = {'title': 'Uninvisible', 'artist': 'Medeski, Martin & Wood'}
+    candidates = album_candidates([
+        {'browseId': 'right', 'title': 'Uninvisible', 'artists': [{'name': 'Medeski Martin & Wood'}]},
+        {'browseId': 'wrong', 'title': 'Uninvisible', 'artists': [{'name': 'Medeski & Martin Wood Trio'}]},
+    ], source)
+    assert {row['browse_id']: row['confident'] for row in candidates} == {'right': True, 'wrong': False}
+
+
+def test_redundant_album_artist_prefix_is_recognized_in_matching_and_saved_scope():
+    from yt_playlist.controllers.spotify_library import album_candidates, _album_skip_reason, _album_title, _album_artist
+    source = {'title': 'John Digweed - Live in South Beach', 'artist': 'John Digweed'}
+    candidates = album_candidates([
+        {'browseId': 'right', 'title': 'Live in South Beach', 'artists': [{'name': 'John Digweed'}]},
+        {'browseId': 'wrong', 'title': 'Other Artist - Live in South Beach', 'artists': [{'name': 'John Digweed'}]},
+    ], source)
+    assert {row['browse_id']: row['confident'] for row in candidates} == {'right': True, 'wrong': False}
+    editions = {(_album_title('Live in South Beach', 'John Digweed'), _album_artist('John Digweed'))}
+    assert _album_skip_reason(source, set(), set(), editions) == 'already_in_library'
+
+
+def test_album_import_rejects_unidentified_deleted_occurrence_before_provider_write(store):
+    iid = store.accounts.upsert_account('Main', None, True)
+    client = AlbumClient()
+    client._albums['MPRE-One']['tracks'][0]['title'] = '[Deleted video]'
+    report = import_spotify_library(store, album_zip('One', 'Two'), client, iid, 100)
+    assert report['albums_unmatched'] == report['albums_imported'] == 1
+    assert client.album_ratings == [('OLAK-Two', 'LIKE')]
+    assert [album['title'] for album in store.collection.get_saved_albums()] == ['Two']
+
+
+@pytest.mark.parametrize('title', ['Siamese Dream (2011 - Remaster)',
+                                 'Siamese Dream (2025 30th Anniversary Remaster)'])
+def test_numbered_remaster_suffix_is_a_release_edition(title):
+    from yt_playlist.controllers.spotify_library import album_candidates
+    candidate, = album_candidates([{'browseId': 'remaster', 'title': title,
+        'artists': [{'name': 'Smashing Pumpkins'}]}],
+        {'title': 'Siamese Dream', 'artist': 'The Smashing Pumpkins'})
+    assert candidate['confident']
+    live, = album_candidates([{'browseId': 'live', 'title': 'Siamese Dream (Live)',
+        'artists': [{'name': 'Smashing Pumpkins'}]}],
+        {'title': 'Siamese Dream', 'artist': 'The Smashing Pumpkins'})
+    assert not live['confident']
+
+
+@pytest.mark.parametrize('different', [False, True])
+def test_equivalent_album_reissues_use_tracklists_and_keep_different_editions_ambiguous(different):
+    client = AlbumClient()
+    client.results['One Artist'].append({**client.results['One Artist'][0], 'browseId': 'regional'})
+    client._albums['regional'] = {**client._albums['MPRE-One'], 'audioPlaylistId': 'OLAK-regional',
+        'tracks': [_track('regional-song', 'Different song' if different else 'One song', 'Artist',
+                          album='One', dur=180)]}
+    client._albums['MPRE-One']['tracks'][0]['duration_seconds'] = 180
+    resolution = prepare_spotify_library(load_spotify_library(album_zip('One')), client)['albums'][0]['resolution']
+    assert resolution['status'] == ('ambiguous' if different else 'matched')
 
 
 def test_ambiguity_includes_confident_releases_beyond_display_limit():
@@ -130,22 +194,5 @@ def test_catalog_fallback_uses_youtube_candidate_and_does_not_fabricate_listens(
     assert report["albums_imported"] == 1
     assert store.collection.get_saved_albums()[0]["title"] == "One"
     assert report["details"]["albums"][0]["title"] == "ONE"
-    assert store.conn.execute("SELECT COUNT(*) FROM play_events").fetchone()[0] == 0
-    assert store.conn.execute("SELECT COUNT(*) FROM listening_days").fetchone()[0] == 0
-
-
-def test_explicit_album_playlist_uses_destination_journal_and_survives_retry(store):
-    iid = store.accounts.upsert_account("Destination", None, True)
-    client = AlbumClient()
-    prepared = prepare_spotify_library(load_spotify_library(album_zip("One")), client)
-    prepared["albums"][0]["action"] = "playlist"
-    first = import_spotify_library(store, None, client, iid, 100, prepared=prepared)
-    assert first["albums_as_playlists"] == 1 and first["albums_imported"] == 0
-    assert client.album_ratings == [] and store.collection.get_saved_albums() == []
-    assert client.added == [(client.created[0][0], ["yt-One"])]
-    assert store.playlists.get_playlists()[0].account_id == iid
-    again = import_spotify_library(store, None, client, iid, 101, prepared=prepared)
-    assert again["albums_as_playlists"] == 1 and again["tracks_imported"] == 0
-    assert len(client.created) == len(client.added) == 1
-    state = json.loads(store.settings.get_setting(f"spotify_library_imported_playlists:{iid}"))
-    assert next(iter(state.values()))["complete"]
+    assert store.history.play_events_since(0) == []
+    assert store.history.listening_day_counts() == {}

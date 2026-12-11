@@ -1,7 +1,7 @@
 """Summary dependencies and configuration composed from database facts."""
-from yt_playlist.core.playlist_scope_state import MERGE_DISMISSALS
-from yt_playlist.core.rating_actions import KIND as CONFIRMED_RATING
-from yt_playlist.core.radio_provenance import UNRESOLVED
+from yt_playlist.repos.playlist_scope_state import MERGE_DISMISSALS
+from yt_playlist.repos.rating_actions import KIND as CONFIRMED_RATING
+from yt_playlist.repos.radio_provenance import UNRESOLVED
 from yt_playlist.rec.listening_policy import PLAYER_KINDS
 
 CATALOG = {'recordings', 'youtube_items', 'track_sources', 'library_memberships',
@@ -16,15 +16,23 @@ SOURCES = {
         'album_occurrence_sources', 'album_library_memberships', 'account_albums',
         'album_provider_ids'},
     'cleanup': CATALOG | PLAYLISTS | {'playlist_overlap_decisions'},
-    'analytics': CATALOG | PLAYLISTS | {'play_events', 'listening_observations', 'rec_feedback'},
+    'analytics': CATALOG | PLAYLISTS | {'play_events', 'listening_observations', 'rec_feedback', 'item_ratings',
+                                      'discovery_sources', 'discovery_origins'},
     'model_health': CATALOG | PLAYLISTS | {'recording_embedding_files',
         'play_events', 'play_event_calendar', 'play_event_sources', 'listening_observations'},
     'library_taste': CATALOG | {'play_events', 'play_event_calendar', 'play_event_sources', 'listening_observations',
-        'metadata_observations', 'genre_family', 'genre_catalog', 'genre_alias',
+        'genre_family', 'genre_catalog', 'genre_alias',
         'recommendation_generation_surfaces'},
+    'eclecticism': CATALOG | {'play_events', 'listening_observations', 'accounts', 'rec_feedback',
+        'albums', 'album_tracklists', 'album_item_observations', 'album_track_occurrences',
+        'album_occurrence_sources', 'account_albums', 'album_provider_ids',
+        'discovery_sources', 'discovery_origins',
+        'genre_family', 'genre_catalog', 'genre_alias',
+        'recording_vibes', 'predictions', 'measurements', 'sample_attributes', 'vibe_definitions'},
 }
 SURFACES = {'trends': 'trend_rollups', 'cleanup': 'cleanup', 'analytics': 'listening_analytics',
-            'model_health': 'model_health', 'library_taste': 'library_taste_summary'}
+            'model_health': 'model_health', 'library_taste': 'library_taste_summary',
+            'eclecticism': 'eclecticism'}
 DEPENDENCIES = {kind: {(table, '') for table in tables} for kind, tables in SOURCES.items()}
 for dependencies in DEPENDENCIES.values():
     dependencies.remove(('recordings', ''))
@@ -36,11 +44,15 @@ for table in ('playlists', 'playlist_scopes'):
     DEPENDENCIES['trends'].add((table, 'group:recap'))
 DEPENDENCIES['trends'].add(('settings', 'key:takeout_imported_at'))
 DEPENDENCIES['cleanup'].add(('settings', 'key:' + MERGE_DISMISSALS))
-DEPENDENCIES['analytics'].update(('player_events', 'key:' + kind) for kind in (*PLAYER_KINDS, CONFIRMED_RATING))
+DEPENDENCIES['analytics'].update(('player_events', 'key:' + kind) for kind in (*PLAYER_KINDS, 'next', CONFIRMED_RATING))
 DEPENDENCIES['analytics'].add(('settings', 'key:' + UNRESOLVED))
 DEPENDENCIES['analytics'].add(('settings', 'key:listening_timezone'))
 DEPENDENCIES['model_health'].update(('settings', 'key:' + key) for key in (
     'rec_embed_method', 'rec_dim', 'rec_cooc_weighting', 'rec_param:max_track_minutes'))
+DEPENDENCIES['eclecticism'].add(('recordings', 'group:content_profile'))
+DEPENDENCIES['eclecticism'].update(('player_events', 'key:' + kind) for kind in (
+    'listen_start', 'tick', 'state', 'volume', 'track_exit', 'ended', 'bye'))
+DEPENDENCIES['eclecticism'].add(('settings', 'key:listening_timezone'))
 
 
 class SummaryInputs:
@@ -52,7 +64,8 @@ class SummaryInputs:
         dependencies = set().union(*(DEPENDENCIES[kind] for kind in kinds))
         surfaces = tuple(SURFACES[kind] for kind in kinds)
         revisions, external, present = self.repository.capture(dependencies, surfaces)
-        zone = self.settings.get_setting('listening_timezone') if 'analytics' in kinds else None
+        zone = (self.settings.get_setting('listening_timezone')
+                if 'analytics' in kinds or 'eclecticism' in kinds else None)
         return {kind: (tuple(sorted((table, revision) for (table, key), revision in revisions.items()
                                    if (table, key) in DEPENDENCIES[kind])), external,
                        SURFACES[kind] in present) for kind in kinds}, zone

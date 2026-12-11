@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import FakeClient, _track
-from yt_playlist.library import analysis
+from yt_playlist.controllers.cleanup import prepare_cleanup
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.library.executor import (
     MergePlan, _verify_and_delete, execute_planned, serialize_plan)
 from yt_playlist.library.ops import PlaylistOps
@@ -19,8 +20,9 @@ def shared_playlist(store):
     track = store.tracks.upsert_track('one', 'First song', 'Artist', None, 200)
     memberships = []
     for account in (owner, saved_by):
-        playlist = store.playlists.upsert_playlist(account, 'SHARED', 'Shared', 1, '', 1)
-        store.playlists.set_playlist_tracks(playlist, [track])
+        playlist = store.playlists.publish_playlist_snapshot(
+            account, 'SHARED', 'Shared', [track], 1, expected_revision=0,
+            remote_items=[{'video_id': 'one', 'handle': None}])
         memberships.append(playlist)
     clients = {account: FakeClient(tracks={'SHARED': [_track('one', 'First song', 'Artist')]})
                for account in (owner, saved_by)}
@@ -30,7 +32,7 @@ def shared_playlist(store):
 
 def test_cleanup_compares_remote_lists_once_and_preserves_memberships(store, shared_playlist):
     memberships, clients, ops, track = shared_playlist
-    state = analysis.prepare_cleanup(store)
+    state = prepare_cleanup(store)
     assert len(state.memberships.playlists) == 2
     assert len(state.playlists) == 1
     assert not analysis.find_identical_groups(state)
@@ -39,7 +41,7 @@ def test_cleanup_compares_remote_lists_once_and_preserves_memberships(store, sha
     account = next(iter(clients))
     duplicate = store.playlists.upsert_playlist(account, 'COPY', 'Copy', 1, '', 1)
     store.playlists.set_playlist_tracks(duplicate, [track])
-    state = analysis.prepare_cleanup(store)
+    state = prepare_cleanup(store)
     assert len(state.memberships.playlists) == 3
     groups = analysis.find_identical_groups(state)
     assert len(groups) == 1
@@ -48,7 +50,7 @@ def test_cleanup_compares_remote_lists_once_and_preserves_memberships(store, sha
 
     other = store.tracks.upsert_track('two', 'Second song', 'Artist', None, 200)
     store.playlists.set_playlist_tracks(duplicate, [track, other])
-    state = analysis.prepare_cleanup(store)
+    state = prepare_cleanup(store)
     assert len(state.relationships(1)[1]) == 1
     assert len(store.playlists.get_playlists()) == 3
 
@@ -95,16 +97,21 @@ def test_distinct_cross_account_copy_can_be_deleted_and_undone(
     monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
     memberships, clients, ops, track = shared_playlist
     owner, saved_by = list(clients)
-    duplicate = store.playlists.upsert_playlist(saved_by, 'COPY', 'Copy', 1, '', 1)
-    store.playlists.set_playlist_tracks(duplicate, [track])
+    duplicate = store.playlists.publish_playlist_snapshot(
+        saved_by, 'COPY', 'Copy', [track], 1, expected_revision=0,
+        remote_items=[{'video_id': 'one', 'handle': None}])
     clients[saved_by]._tracks['COPY'] = [_track('one', 'First song', 'Artist')]
     if entry == 'delete':
         ops.delete_dupe(duplicate, memberships[0])
     elif entry == 'keep_one':
         assert ops.keep_one(memberships[0]) == (1, [])
     else:
+        from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
         result = ops.apply_merge([memberships[0], duplicate], ['one'], memberships[0])
         assert result['deleted'] == ['Copy']
+        pending = queued_playlist_deletions(store)
+        assert len(pending) == 1
+        run_playlist_delete(store, pending[0], clients, 2)
     assert clients[saved_by].deleted == ['COPY']
     assert not clients[owner].deleted
     assert all(store.playlists.get_playlist(pid) is not None for pid in memberships)
@@ -125,7 +132,7 @@ def test_distinct_cross_account_copy_can_be_deleted_and_undone(
 @pytest.mark.parametrize('refusal', ['forbidden', 'all_forbidden', 'uncertain', 'server_error'])
 def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion(
         store, tmp_path, monkeypatch, refusal):
-    from ytmusicapi.exceptions import YTMusicServerError
+    from urllib.error import HTTPError
 
     monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
     accounts = [store.accounts.upsert_account(name, None, index == 0)
@@ -144,9 +151,9 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
     def reject(remote):
         attempts.append((accounts[1], remote))
         if refusal in ('forbidden', 'all_forbidden'):
-            raise YTMusicServerError('Server returned HTTP 403: Forbidden.')
+            raise HTTPError('https://music.youtube.com/', 403, 'Forbidden', None, None)
         if refusal == 'server_error':
-            raise YTMusicServerError('Server returned HTTP 503: Unavailable.')
+            raise HTTPError('https://music.youtube.com/', 503, 'Unavailable', None, None)
         # The destructive operation may already have happened before timeout.
         clients[accounts[1]].deleted.append(remote)
         raise TimeoutError('Lost deletion receipt')
@@ -155,7 +162,7 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
     if refusal == 'all_forbidden':
         def refuse_owner(remote):
             attempts.append((accounts[2], remote))
-            raise YTMusicServerError('Server returned HTTP 403: Forbidden.')
+            raise HTTPError('https://music.youtube.com/', 403, 'Forbidden', None, None)
         monkeypatch.setattr(clients[accounts[2]], 'delete_playlist', refuse_owner)
     ops = PlaylistOps(store, lambda: clients, lambda: 2)
     deleted, errors = ops.keep_one(playlists[0])
@@ -170,7 +177,7 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
         assert (deleted, errors) == (1, [])
         assert clients[accounts[2]].deleted == ['COPY']
         assert all(store.playlists.get_playlist(pid) is None for pid in playlists[1:])
-        assert not analysis.find_identical_groups(analysis.prepare_cleanup(store))
+        assert not analysis.find_identical_groups(prepare_cleanup(store))
         assert {a.status for a in actions} == {'delete_failed', 'executed'}
         owner_action = next(a for a in actions if a.status == 'executed')
         undo_action(store, owner_action.id, clients, 3)

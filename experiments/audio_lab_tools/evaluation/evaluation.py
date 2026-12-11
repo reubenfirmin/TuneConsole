@@ -12,7 +12,7 @@ import re
 import statistics
 
 from tests.musical_evaluation_support import holdouts
-from yt_playlist.core.metadata_observations import MetadataObservation
+from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.rec.home_vibe import PRESETS
 
 

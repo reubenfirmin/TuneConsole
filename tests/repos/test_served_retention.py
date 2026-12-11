@@ -1,9 +1,7 @@
-"""Serving-ledger maintenance stays bounded without discarding attribution policy."""
+"""Serving-ledger maintenance stays bounded without discarding retained facts."""
 from concurrent.futures import ThreadPoolExecutor
-import json
 import threading
 
-from yt_playlist.core.store import Store
 from yt_playlist.repos.rec_ledger import RETENTION_BATCH_SIZE
 from yt_playlist.rec import scorecard
 
@@ -11,16 +9,14 @@ from yt_playlist.rec import scorecard
 def _impressions(store, requests):
     with store.conn:
         store.conn.executemany(
-            'INSERT INTO rec_served_impressions(request_id,surface,lane,identity_key,rank,model_version,provenance,served_at) '
-            "VALUES (?,'home','comfort','song',1,?,?,?)", requests)
+            'INSERT INTO rec_served_impressions(request_id,surface,lane,identity_key,rank,provenance,served_at) '
+            "VALUES (?,'home','comfort','song',1,?,?)", requests)
 
 
-def test_retention_batches_converge_and_preserve_cutoff_and_both_policies(store):
+def test_retention_batches_converge_and_preserve_cutoff_facts(store):
     count = RETENTION_BATCH_SIZE * 2 + 17
-    for policy in ('expired-model', 'keep-model', 'keep-pool', 'orphan'):
-        store.rec_ledger.record_serving_policy(policy, {'policy': policy}, 1)
-    _impressions(store, [(f'old-{n}', 'expired-model', '{}', 10) for n in range(count)] +
-                 [('boundary', 'keep-model', '{"pool_policy":"keep-pool"}', 50)])
+    _impressions(store, [(f'old-{n}', '{}', 10) for n in range(count)] +
+                 [('boundary', '{"ranker":"comfort"}', 50)])
     with store.conn:
         store.conn.executemany(
             "INSERT INTO rec_response_events(event_id,kind,identity_key,at) VALUES (?,'open','song',?)",
@@ -32,45 +28,14 @@ def test_retention_batches_converge_and_preserve_cutoff_and_both_policies(store)
     prune()
     assert store.conn.execute('SELECT COUNT(*) FROM rec_served_impressions').fetchone()[0] == count + 1 - RETENTION_BATCH_SIZE
     assert store.conn.execute('SELECT COUNT(*) FROM rec_response_events').fetchone()[0] == count + 1 - RETENTION_BATCH_SIZE
-    assert store.conn.execute("SELECT 1 FROM recommendation_policies WHERE version='expired-model'").fetchone()
     for _ in range(4):
         prune()
     assert [r[0] for r in store.conn.execute('SELECT request_id FROM rec_served_impressions')] == ['boundary']
     assert [r[0] for r in store.conn.execute('SELECT event_id FROM rec_response_events')] == ['boundary']
-    assert {r[0] for r in store.conn.execute('SELECT version FROM recommendation_policies')} == {'keep-model', 'keep-pool'}
     impression = store.conn.execute('SELECT id FROM rec_served_impressions').fetchone()[0]
     retained = scorecard.served_recommendation(store, impression)
-    assert retained['configuration'] == {'policy': 'keep-model'}
-    assert retained['pool_configuration'] == {'policy': 'keep-pool'}
-
-
-def test_policy_scan_passes_referenced_batch_and_resumes_after_restart(tmp_path, consumer_store, request):
-    path = tmp_path / 'retention.db'
-    store = consumer_store(path)
-    policies = [f'keep-{n:04}' for n in range(RETENTION_BATCH_SIZE)]
-    disposable = [f'remove-{n:04}' for n in range(RETENTION_BATCH_SIZE)] + ['zzz-orphan']
-    store.rec_ledger.record_prepared_policies([(version, '{}', 1) for version in policies + disposable])
-    _impressions(store, [(f'kept-{n}', f'keep-{n:04}', '{}', 100) for n in range(RETENTION_BATCH_SIZE)])
-    store.rec_ledger.record_served_impressions('prune', 'home', [], 101, prune_before=50)
-    assert store.conn.execute("SELECT 1 FROM recommendation_policies WHERE version='zzz-orphan'").fetchone()
-    assert store.conn.execute('SELECT count(*) FROM recommendation_policies').fetchone()[0] == RETENTION_BATCH_SIZE + 1
-    store.conn.close()
-    reopened = Store(path)
-    request.addfinalizer(reopened.conn.close)
-    reopened.init_schema()
-    try:
-        reopened.rec_ledger.record_served_impressions('prune-again', 'home', [], 102, prune_before=50)
-        assert reopened.conn.execute("SELECT 1 FROM recommendation_policies WHERE version='zzz-orphan'").fetchone() is None
-        assert reopened.conn.execute('SELECT COUNT(*) FROM recommendation_policies').fetchone()[0] == RETENTION_BATCH_SIZE
-    finally:
-        reopened.conn.close()
-
-
-def test_numeric_pool_reference_keeps_original_text_comparison_semantics(store):
-    store.rec_ledger.record_serving_policy('42', {'pool': True}, 1)
-    _impressions(store, [('kept', 'model', json.dumps({'pool_policy': 42}), 100)])
-    store.rec_ledger.record_served_impressions('prune', 'home', [], 101, prune_before=50)
-    assert store.conn.execute("SELECT 1 FROM recommendation_policies WHERE version='42'").fetchone()
+    assert retained['identity_key'] == 'song'
+    assert retained['provenance']['ranker'] == 'comfort'
 
 
 def test_insertion_releases_serving_lock_before_cleanup(store, monkeypatch):
@@ -95,9 +60,8 @@ def test_insertion_releases_serving_lock_before_cleanup(store, monkeypatch):
             maintenance.result(3)
 
 
-def test_referenced_policy_checks_do_not_scan_the_impression_ledger(store):
-    store.rec_ledger.record_serving_policy('pool', {}, 1)
-    _impressions(store, [('pool-reference', 'other', '{"pool_policy":"pool"}', 100)])
+def test_bounded_cleanup_does_not_scan_unexpired_impressions(store):
+    _impressions(store, [('kept', '{}', 100)])
 
     def work():
         steps = [0]
@@ -112,7 +76,6 @@ def test_referenced_policy_checks_do_not_scan_the_impression_ledger(store):
         return steps[0]
 
     small = work()
-    _impressions(store, [(f'unrelated-{n}', 'other', '{}', 100) for n in range(3000)])
+    _impressions(store, [(f'unrelated-{n}', '{}', 100) for n in range(3000)])
     large = work()
     assert large <= small * 2 + 500
-    assert store.conn.execute("SELECT 1 FROM recommendation_policies WHERE version='pool'").fetchone()

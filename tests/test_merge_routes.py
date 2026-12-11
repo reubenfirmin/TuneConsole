@@ -3,7 +3,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from tests.conftest import FakeClient, _track
-from tests.web_support import _client
+from tests.web_support import _client, complete_merge_update
 from tests.web_consumer_support import install_routes, route_schema, route_store
 
 
@@ -39,7 +39,13 @@ def test_merge_apply_route(route_store, monkeypatch, tmp_path, return_to, label)
     assert query["flash_pl"] == ["PLA"]
     if expected.query:
         assert query["sort"] == ["name"]
-    assert client.deleted == ["PLB"] and store.playlists.get_playlist(b) is None
+    assert store.playlists.get_playlist(b) is None
+    assert client.deleted == []
+    from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
+    pending = queued_playlist_deletions(store)
+    assert len(pending) == 1
+    run_playlist_delete(store, pending[0], {iid: client}, 2.0)
+    assert client.deleted == ["PLB"]
     log = c.get("/actions").text
     assert "merged into “A”, deleted “B”" in log
     assert "merge_draft" not in log
@@ -71,8 +77,6 @@ def test_merge_editor_renders_nway(store):
     c = _client(store, lambda: {iid: FakeClient()})
     body = c.get(f"/merge?ids={a},{b}").text
     assert "Where should the result go" in body and "One" in body and "Two" in body
-    # /dupe redirects into the same editor
-    assert c.get(f"/dupe/{a}/{b}").status_code == 200
 
 
 def test_merge_update_toggle_and_setall_persist(store):
@@ -85,15 +89,15 @@ def test_merge_update_toggle_and_setall_persist(store):
     c = _client(store, lambda: {iid: FakeClient()})
     c.get(f"/merge?ids={a},{b}")                          # all included -> count 2 / 2
     upd = f"/merge/update?ids={a},{b}"
-    r = c.post(upd, data={"field": "toggle", "value": "v:v1"})
+    r = complete_merge_update(c, upd, data={"field": "toggle", "value": "v:v1"})
     assert r.status_code == 200 and "1 / 2" in r.text     # one excluded now
     log = c.get("/actions").text
     assert "merge_draft" not in log and "No actions yet." in log
     assert store.actions.get_draft(f"{a},{b}") is not None
     # the draft survives a "refresh" (re-GET), v1 still excluded
     assert "1 / 2" in c.get(f"/merge?ids={a},{b}").text
-    assert "0 / 2" in c.post(upd, data={"field": "setall", "value": "0"}).text   # none
-    assert "2 / 2" in c.post(upd, data={"field": "setall", "value": "1"}).text   # all back
+    assert "0 / 2" in complete_merge_update(c, upd, data={"field": "setall", "value": "0"}).text
+    assert "2 / 2" in complete_merge_update(c, upd, data={"field": "setall", "value": "1"}).text
 
 
 def test_merge_update_sort_mode_keep_pick(store):
@@ -106,11 +110,51 @@ def test_merge_update_sort_mode_keep_pick(store):
     c = _client(store, lambda: {iid: FakeClient()})
     c.get(f"/merge?ids={a},{b}")
     upd = f"/merge/update?ids={a},{b}"
-    alpha = c.post(upd, data={"field": "sort", "value": "alpha"}).text
+    alpha = complete_merge_update(c, upd, data={"field": "sort", "value": "alpha"}).text
     assert alpha.index("Alpha") < alpha.index("Beta")       # alpha sort orders by title
     # mode / keep / pick / an unknown field all dispatch and re-render without error
     for field, value in (("mode", "ducks"), ("keep", "all"), ("pick", "v:v1:1"), ("bogus", "x")):
-        assert c.post(upd, data={"field": field, "value": value}).status_code == 200
+        assert complete_merge_update(c, upd, data={"field": field, "value": value}).status_code == 200
     assert 'value="all" checked' in c.get(f"/merge?ids={a},{b}").text   # keep choice survived the refresh
+
+
+def test_merge_apply_repeat_and_gone_playlists_redirect_without_unavailable_error(store, monkeypatch, tmp_path):
+    from yt_playlist.core import action_errors
+
+    monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
+    assert "merge_unavailable" not in action_errors.MESSAGES
+    assert all("Choose at least two existing playlists to merge." not in msg
+               for msg in action_errors.MESSAGES.values())
+    iid = store.accounts.upsert_account("main", None, True)
+    a = store.playlists.upsert_playlist(iid, "PLA", "Black Acid", 1, "h", 1.0)
+    b = store.playlists.upsert_playlist(iid, "PLB", "Black Acid", 1, "h", 1.0)
+    t1 = store.tracks.upsert_track("v1", "One", "X", None, None, 1)
+    t2 = store.tracks.upsert_track("v2", "Two", "X", None, None, 1)
+    store.playlists.set_playlist_tracks(a, [t1])
+    store.playlists.set_playlist_tracks(b, [t2])
+    client = FakeClient(tracks={"PLA": [_track("v1", "One", "X")], "PLB": [_track("v2", "Two", "X")]})
+    c = _client(store, lambda: {iid: client})
+
+    assert c.get(f"/merge?ids={a},{b}&return=/cleanup%23near").status_code == 200
+    first = c.post(f"/merge/apply?ids={a},{b}")
+    assert first.status_code == 200
+    assert urlsplit(first.headers["hx-redirect"]).path == "/cleanup"
+    assert store.playlists.get_playlist(b) is None
+
+    # A duplicate/replayed Apply after the first already deleted B redirects cleanly instead of 422.
+    repeat = c.post(f"/merge/apply?ids={a},{b}")
+    assert repeat.status_code == 200
+    assert "Choose at least two" not in repeat.text
+    assert urlsplit(repeat.headers["hx-redirect"]).path == "/cleanup"
+    assert "Merged into" in parse_qs(urlsplit(repeat.headers["hx-redirect"]).query)["flash"][0]
+
+    # Revisiting the old /merge URL redirects cleanly back to return_to instead of failing.
+    revisit = c.get(f"/merge?ids={a},{b}&return=/cleanup%23near", follow_redirects=False)
+    assert revisit.status_code == 303 and revisit.headers["location"] == "/cleanup#near"
+
+    # Applying for playlists that never had a merge redirects cleanly without an error message.
+    stale = c.post("/merge/apply?ids=99998,99999")
+    assert stale.status_code == 200 and stale.headers["hx-redirect"] == "/cleanup"
+    assert "Choose at least two" not in stale.text
 
 

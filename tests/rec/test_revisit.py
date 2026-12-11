@@ -4,7 +4,8 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.store_fixture_support import bounded_consumer_schema, native_sql_calls, without_query_timing
 from tests.test_recommend import _seed_album
-from yt_playlist.core import artists
+from yt_playlist.repos import artist_catalog as artists
+from yt_playlist.composition import pool_composition
 from yt_playlist.library import ratings
 from yt_playlist.rec import home_prepared, surfaces
 
@@ -14,11 +15,6 @@ NOW = 2000*DAY
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These listening/selection checks never construct the web application."""
 
 
 @pytest.fixture(scope='module')
@@ -56,7 +52,7 @@ def test_generated_membership_is_eligible_but_a_real_recent_generated_play_count
     iid = store.accounts.upsert_account('Main', None, True)
     key = song(store, iid, 'favorite', plays=2, age=60)
     pid = store.playlists.upsert_playlist(iid, 'GEN', 'Generated', 1, None, NOW)
-    tid = store.conn.execute('SELECT id FROM catalog_tracks WHERE video_id=?', ('v-favorite',)).fetchone()[0]
+    tid = store.tracks.track_ids_for_videos(['v-favorite'])['v-favorite']
     store.playlists.set_playlist_tracks(pid, [tid])
     store.playlists.mark_generated_playlist('GEN')
     assert [r['key'] for r in surfaces.rediscover_tracks(store, NOW)] == [key]
@@ -78,11 +74,11 @@ def test_comfort_requires_a_quiet_liked_or_often_played_song(store):
 
 @pytest.mark.parametrize('source', ['generated', 'calendar'])
 def test_comfort_rechecks_real_listening_when_prepared_pool_is_reused(store, source):
-    from yt_playlist.rec import library_pool, vibe_pools
+    from yt_playlist.rec import library_pool_inputs as library_pool, vibe_pools
     iid = store.accounts.upsert_account('Main', None, True)
     key = song(store, iid, 'favorite', plays=4, age=60)
     parameters = {'lane': 'comfort', 'epoch': 0, 'include_genres': [], 'avoid_genres': []}
-    library_pool.prepare(store, NOW, parameters)
+    pool_composition.prepare_library(store, NOW, parameters)
     prepared = library_pool.pick(store, NOW, parameters)
     assert [t['key'] for t in prepared] == [key]
     if source == 'generated':
@@ -99,18 +95,6 @@ def test_comfort_rechecks_real_listening_when_prepared_pool_is_reused(store, sou
     assert vibe_pools.eligible(store, prepared, NOW, 'comfort') == []
 
 
-def test_held_comfort_menu_rechecks_listening_without_mutating_the_saved_offer(store, monkeypatch):
-    from yt_playlist.rec import home_cache
-    iid = store.accounts.upsert_account('Main', None, True)
-    key = song(store, iid, 'favorite', plays=4, age=60)
-    menu = {'epoch': 0, 'protos': [{'lane': 'comfort', 'tracks': [{'key': key}]}]}
-    payload = {'tuning': 'same', 'menus': [menu]}
-    monkeypatch.setattr(home_cache, 'read', lambda *args: {
-        'epoch': 0, 'tuning': 'same', 'experiments': [], 'menu': menu})
-    assert home_prepared._prepared_choice(store, payload, NOW, 0, 'same', record=False)[2] == menu['protos']
-    store.history.record_play_event(iid, key, 'v-favorite', NOW, source_timezone='UTC')
-    assert home_prepared._prepared_choice(store, payload, NOW, 0, 'same', record=False)[2] == []
-    assert menu['protos'][0]['tracks'] == [{'key': key}]
 
 
 def test_calendar_imports_count_once_per_account_day_without_recounting_exact_events(store):
@@ -130,6 +114,8 @@ def test_calendar_imports_count_once_per_account_day_without_recounting_exact_ev
     # conservative rest boundary, without claiming an exact listening time.
     assert rows[0]['last_played'] == day+3.5*DAY
     assert store.rec_candidates.comfort_candidates(NOW, keys=[key]) == rows
+    assert store.rec_candidates.comfort_facts([key]) == [
+        {field: rows[0][field] for field in ('key', 'liked', 'plays', 'last_played')}]
 
 
 def test_current_rating_availability_and_new_play_revalidate_prepared_song_pool(store, monkeypatch):
@@ -161,8 +147,8 @@ def test_current_rating_availability_and_new_play_revalidate_prepared_song_pool(
     assert following != first
     ratings.record_confirmed(store, iid, 'v-song0', 'DISLIKE', NOW)
     store.history.record_play_event(iid, 'song1', 'v-song1', NOW, source_timezone='UTC')
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE video_id=?', ('v-song2',))
+    track = store.tracks.track_detail('v-song2')
+    store.tracks.observe_track_entry('v-song2', track['title'], track['artist'], available=False)
     with store.read_view() as reader:
         current = home_prepared.collections(reader, prepared, NOW)['rediscover_tracks']
     assert not {'song0', 'song1', 'song2'} & {r['key'] for r in current}

@@ -31,6 +31,20 @@ Entity IDs may be canonical replacements for
 [merged MBIDs](https://musicbrainz.org/doc/MusicBrainz_Identifier); identity
 matching remains with domain adapters.
 
+Wikidata uses one `WikidataIAO` for exact MusicBrainz recording and artist IDs.
+Only bodyless HTTPS reads of its SPARQL endpoint are allowed. Queries request
+direct genre claims and English labels for one ID, with a ten-second timeout,
+one request per second and a descriptive contact User-Agent. Successful evidence
+is shared for one day, empty answers for one hour; both caches are bounded.
+Throttling honors Retry-After and persists through the scoped enrichment-state
+repository. Malformed answers remain pending. The controller verifies identities,
+prefers recording claims, and permits verified artist fallback only when the
+recording has no genre and is not a remix. Evidence retains its recording or
+artist scope; labels use the shared genre matcher. Known MusicBrainz artist IDs
+come from the current recording's primary credit, with ambiguous credits excluded;
+otherwise an exact MusicBrainz recording lookup verifies the credit. See
+[Wikidata data access](https://www.wikidata.org/wiki/Wikidata:Data_access).
+
 Discogs uses one `DiscogsIAO` for authenticated search and public linked master
 and release reads. Search needs a token; public reads remain available without
 one and omit a known rejected optional token. Credentials resolve from the
@@ -103,7 +117,7 @@ Update scheduling retains its four-hour interval; version comparison, background
 startup, platform instructions and installation workflows remain with existing
 owners. There is no automatic retry inside a single request.
 
-Spotify import-report artwork uses one `SpotifyIAO` for public album oEmbed reads.
+Spotify uses one `SpotifyIAO` for public album oEmbed artwork and track embed descriptions. Imports use source duration and separate performer credits when available; the exported title and version remain the request. Both reads share the existing pacing, bounded response cache and retry admission. No audio is downloaded.
 The report route supplies durable availability; local Account Data parsing stays
 offline. Canonical album URLs share requests across callers. Transport is paced
 at a local 200 ms minimum interval with the existing eight-second timeout and
@@ -144,6 +158,10 @@ and starting the bounded HTTP attempt.
 
 YouTube Music clients share one `YouTubeMusicIAO` per browser bridge, even when
 runtime creates fresh SDK clients for sync, recommendations or web requests.
+Application callers use `YouTubeMusicAccess` and the public exceptions in
+`youtube_music_errors.py`. SDK construction, private requests, response parsers,
+pagination and exception-message interpretation stay in this integration package;
+`tests/providers/test_youtube_music_search.py` enforces that boundary.
 Library/history/album/playlist browse, search, watch/radio `next`, player metadata
 and account-menu reads use the same boundary as playlist create/edit/delete,
 feedback/library edits, likes and subscriptions. Unknown POST endpoints and

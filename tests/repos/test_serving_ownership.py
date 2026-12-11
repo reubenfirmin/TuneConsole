@@ -3,18 +3,13 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import scorecard
 from tests.publication_support import plan, publish, stage
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, native_sql_calls
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Synchronous reporting/publication owners do not construct the web app."""
 
 
 @pytest.fixture(scope='module')
@@ -44,13 +39,14 @@ def test_scorecard_inputs_remain_usable_after_all_connections_close(tmp_path, pu
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_proposals_and_policies_commit_before_the_publication_marker(tmp_path, fail, publication_schema):
+def test_publication_and_marker_commit_atomically(tmp_path, fail, publication_schema):
     store = Store(tmp_path / "publish.db")
     store.conn.execute('PRAGMA synchronous=OFF')
     initialize_consumer(store, publication_schema)
     try:
         old = publish(store, plan(store, 'old', value={'generation': 1}))
-        build = stage(store, plan(store, 'new', value={'generation': 2}))
+        new_plan = plan(store, 'new', value={'generation': 2})
+        build = stage(store, new_plan)
         store.settings.set_setting("publication-marker", "old")
         with store.read_snapshot() as snapshot:
             for owner in ("rec_ledger", "rec_proposals", "rec_signals",
@@ -60,8 +56,7 @@ def test_proposals_and_policies_commit_before_the_publication_marker(tmp_path, f
                 assert repo._lock is snapshot.store._lock
 
             def finish():
-                store.rec_ledger.publish_prepared_policies([("new-policy", "{}", 2)])
-                store.recommendations.publish(build, 2)
+                store.recommendations.publish(new_plan, build, 2)
                 if fail:
                     raise sqlite3.IntegrityError("later owner failed")
                 store.settings.publish_values({"publication-marker": "new"})
@@ -76,6 +71,5 @@ def test_proposals_and_policies_commit_before_the_publication_marker(tmp_path, f
         for surface in ('home', 'fresh'):
             assert store.recommendations.head(surface)['id'] == build.generation_id
         assert store.settings.get_setting("publication-marker") == ("old" if fail else "new")
-        assert store.rec_ledger.policy_configuration('new-policy') == {}
     finally:
         store.conn.close()

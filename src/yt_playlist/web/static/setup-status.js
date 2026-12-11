@@ -55,9 +55,10 @@
 
 function initialSetup() {
   return {
-    complete: false, connected: false, running: false, training: false, imported: false,
+    complete: false, connected: false, running: false, training: false, imported: false, local_folders: false,
     songs: 0, analyzed: 0, total: 0, modes: 0, mixes_ready: false, listening_format: 'mixes', artists_required: false,
     activity: '', current: null, target: null, completed: 0, step: '', outcome: null, events: [], _logRequest: false,
+    get localOnly() { return this.local_folders && !this.connected && !this.imported && !this.running; },
     get summary() {
       if (this.artists_required) return 'First sounds';
       if (!this.imported || this.running) {
@@ -96,6 +97,7 @@ function initialSetup() {
     openDetails() { this.$refs.details.showModal(); this.loadDetails(); },
     init() {
       this.complete = this.$el.dataset.setupPending !== 'true';
+      this.local_folders = this.$el.dataset.localFolders === 'true';
       this.connected = !!window.playbackStatus?.snapshot?.connected;
       if (window.setupStatus?.snapshot) this.apply(window.setupStatus.snapshot);
       this._observer = new ResizeObserver(() => this.measure());

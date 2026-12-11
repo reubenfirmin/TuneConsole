@@ -1,7 +1,8 @@
 """Genre matching and enabled vocabulary over one taxonomy repository."""
 import json
 
-from yt_playlist.core.genre_identity import axes_from_matches
+from yt_playlist.repos.genre_identity import axes_from_matches
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library import genre_policy
 from yt_playlist.util import genre_catalog
 
@@ -36,9 +37,17 @@ class Genres:
             self.repository.insert_custom(key, name)
         return key
 
+    def catalog_needs_setup(self):
+        settings = self.repository.configuration_settings()
+        return not settings.get('genres_seeded') or settings.get('genre_catalog_revision') != genre_catalog.REVISION
+
     def configure_catalog(self, *, reset=False):
         records, labels = genre_catalog.catalog()
         families = genre_catalog.family_labels()
+        self._publish_catalog(records, labels, families, reset=reset)
+
+    @finalizer
+    def _publish_catalog(self, records, labels, families, *, reset):
         with self.repository.transaction():
             current = self.repository.get_genre_whitelist()
             target, _, defaults, upgrading = genre_policy.configuration(

@@ -31,20 +31,13 @@ def test_native_coefficients_normalize_project_and_clip():
     assert runtime.predict(projected, [3., 0.]) == pytest.approx([0., .3])
 
 
-def test_coefficient_arithmetic_has_a_distinct_immutable_measurement_identity(monkeypatch):
+def test_coefficient_arithmetic_preserves_product_precision():
     # sumprod retains product precision that sum(a*b) has already rounded.
-    # The same artifact must not reuse measurements from that older arithmetic.
     model = {'kind': 'ridge', 'mean': [0., 0.], 'scale': [1., 1.],
              'weights': [[1. + 2**-27], [-1.]], 'intercept': [.5]}
     values = [1. - 2**-27, 1.]
     legacy = .5 + sum(row[0] * value for row, value in zip(model['weights'], values))
     assert runtime.predict(model, values) != [legacy]
-    artifact = 'a' * 64
-    identity = runtime.identity('routing-1', 'active', 'artifact', lambda path: {'sha256': artifact})
-    assert identity == 'routing-1/active/native-coefficients-sumprod-1/' + artifact
-    assert identity != 'routing-1/active/' + artifact
-    monkeypatch.setattr(runtime, 'ARITHMETIC_VERSION', 'next-arithmetic')
-    assert runtime.identity('routing-1', 'active', 'artifact', lambda path: {'sha256': artifact}) != identity
 
 
 @pytest.mark.parametrize('module', SPECIALISTS, ids=VIBES)
@@ -119,7 +112,6 @@ def test_explicit_empty_environment_overrides_local_model_and_mode(module, monke
     monkeypatch.setenv(module.MODE_KEY, '')
     assert module.configured_path() is None
     assert module.mode() == 'off'
-    assert module.identity() == module.VERSION + '/off/unavailable'
 
 
 def test_read_bounds_apply_to_logical_bytes_and_changed_lengths(tmp_path):

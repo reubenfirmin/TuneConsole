@@ -1,5 +1,5 @@
 """Playback continuity, local listening days and confidence-gated fast taste readings."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 import json
 
@@ -8,9 +8,6 @@ import numpy as np
 from yt_playlist.core.listening_calendar import zone
 from yt_playlist.core.rec_model_policy import SESSION_IDLE_S
 from yt_playlist.rec.transient_math import decay_weight
-
-POLICY_VERSION = 2
-
 
 @dataclass(frozen=True)
 class PlaybackSession:
@@ -58,13 +55,14 @@ def active_session(activity, now):
 
 def advance_session(sessions, row):
     account, at, kind = row.get('account_id'), row['at'], row.get('kind')
-    if kind == 'bye':
-        sessions.pop(account, None)
-        return None
     if kind is not None:
         try:
             facts = json.loads(row.get('payload') or '{}')
         except (TypeError, ValueError):
+            facts = None
+        if kind == 'bye':
+            if not isinstance(facts, dict) or facts.get('continuation') is not True:
+                sessions.pop(account, None)
             return None
         if (not isinstance(facts, dict) or facts.get('paused') or facts.get('muted')
                 or facts.get('tabMuted') or facts.get('volume') == 0
@@ -98,24 +96,42 @@ class ListeningWindow:
                    self.active.expires_at if self.active else float('inf'))
 
     def read(self, plays):
-        current, today = {}, {}
+        current, today, current_weights, today_weights = {}, {}, {}, {}
+        current_count = today_count = 0
         for row in plays:
             key, at, account = row['identity_key'], row['played_at'], row.get('account_id')
             if at > self.now:
                 continue
+            weight = row.get('weight', 1.)
             start, _end = self.day(account)
             if at >= start:
-                today[key] = max(at, today.get(key, at))
+                today_count += 1
+                _retain_play(today, today_weights, key, at, weight)
             if (self.active and account == self.active.account and at >= self.active.started_at
                     and row.get('live', True)):
-                current[key] = max(at, current.get(key, at))
-        return LayerPlays(current, today)
+                current_count += 1
+                _retain_play(current, current_weights, key, at, weight)
+        return LayerPlays(current, today, current_weights, today_weights, current_count, today_count)
+
+
+def _retain_play(plays, weights, key, at, weight):
+    previous = plays.get(key, -float('inf'))
+    if at > previous or (at == previous and weight > weights.get(key, 1.)):
+        plays[key] = at
+        if weight < 1.:
+            weights[key] = weight
+        else:
+            weights.pop(key, None)
 
 
 @dataclass(frozen=True)
 class LayerPlays:
     current: dict
     today: dict
+    current_weights: dict = field(default_factory=dict)
+    today_weights: dict = field(default_factory=dict)
+    current_count: int | None = None
+    today_count: int | None = None
 
     def earlier_today(self):
         return {key: at for key, at in self.today.items() if key not in self.current}
@@ -134,7 +150,7 @@ class RecentEvidence:
 
 
 def _classified_mode_plays(evidence, latest, min_events):
-    """Nearest active mode and latest timestamp per usable key, or None below the gate."""
+    """Nearest active mode for each usable key, or None below the gate."""
     modes, CV, cidx = evidence.modes, evidence.vectors, evidence.index
     if not modes or CV is None:
         return None
@@ -148,7 +164,7 @@ def _classified_mode_plays(evidence, latest, min_events):
         # Content preparation can change dimensions before the modes are rebuilt.
         # Read that stale-centroid window as quiet rather than crashing Home.
         return None
-    return [(mode_ids[int((C @ CV[cidx[key]].astype(np.float64)).argmax())], latest[key])
+    return [(mode_ids[int((C @ CV[cidx[key]].astype(np.float64)).argmax())], key)
             for key in played_keys]
 
 
@@ -166,11 +182,11 @@ def now_mode_mix(evidence, now, *, window_h, min_events):
     if classified is None:
         return None, 0, modes
 
-    counts: dict = {}
-    for mid, _timestamp in classified:
-        counts[mid] = counts.get(mid, 0) + 1
-
-    total = sum(counts.values())
+    evidence_weights = evidence.layers.current_weights if evidence.layers else {}
+    counts = {}
+    for mid, key in classified:
+        counts[mid] = counts.get(mid, 0.) + evidence_weights.get(key, 1.)
+    total = len(classified)
     return {mid: c / total for mid, c in counts.items()}, total, modes
 
 
@@ -182,8 +198,8 @@ def now_mode_posterior(evidence, now, *, window_h, min_events) -> dict | None:
     timestamp itself doesn't otherwise matter here: this layer classifies WHAT was played, not WHEN).
     Each distinct played key with a content vector is assigned to its nearest active-mode centroid by
     cosine (content vectors and mode centroids are both L2-unit, so cosine == dot; same nearest-
-    centroid rule as mode_surfaces._nearest_mode). The posterior is each mode's share of that count,
-    so shares sum to 1.0 over modes that received at least one play.
+    centroid rule). Each mode receives a fraction of the original
+    play count, with reduced mass for completed generated plays.
 
     Returns None when: there are no active taste modes; no content vector model has been built; or
     fewer than `now_min_events` distinct played keys in the window have a content vector. Plays are
@@ -198,7 +214,7 @@ def now_mode_posterior(evidence, now, *, window_h, min_events) -> dict | None:
 def evidence_coverage(evidence, now, *, window_h) -> dict:
     """Coverage/confidence facts for the UI, computed from the exact NOW/Session play source.
 
-    `total` is distinct eligible real-time plays after radio provenance exclusion; `mapped` is the
+    `total` is distinct eligible real-time plays; `mapped` is the
     subset with a content vector and therefore able to vote in the mode posterior.
     """
     cidx = evidence.index
@@ -214,7 +230,7 @@ def evidence_coverage(evidence, now, *, window_h) -> dict:
     return {"now": one(captured.current), "session": one(captured.today)}
 
 
-def session_tilt(latest, now, V, idx, *, min_events, halflife_h, since=None) -> np.ndarray | None:
+def session_tilt(latest, now, V, idx, *, min_events, halflife_h, since=None, play_weights=None) -> np.ndarray | None:
     """Bounded embedding tilt from plays in the current listening session: plays from the last
     24 hours (the kernel does the shaping), each wall-clock decayed by `session_halflife_h` (hours).
     Same transient-model sibling as centroid_tilt: accumulates wall-clock-decayed unit vectors,
@@ -236,6 +252,7 @@ def session_tilt(latest, now, V, idx, *, min_events, halflife_h, since=None) -> 
     # magnitude rather than being canceled by normalization (#85/#45).
     tilt = np.zeros(V.shape[1], dtype=np.float64)
     contributing = 0
+    play_weights = play_weights or {}
     for k in played_keys:
         ts = latest[k]
         v = V[idx[k]]
@@ -244,7 +261,7 @@ def session_tilt(latest, now, V, idx, *, min_events, halflife_h, since=None) -> 
             continue
         # session_halflife_h is in hours; decay_weight expects half_life_d in days.
         weight = decay_weight(now - ts, halflife_h / 24.0) if halflife_h is not None else 1.
-        tilt += weight * (v / nrm)
+        tilt += weight * play_weights.get(k, 1.) * (v / nrm)
         contributing += 1
 
     if contributing < min_events or not np.any(tilt):
@@ -266,8 +283,8 @@ def session_mode_mix(evidence, now, *, min_events, halflife_h):
     a flat 1, so the mix reads as "this session's mode balance", decaying smoothly rather than falling
     off a window edge.
 
-    Returns (shares, n, modes): `shares` is {mode_id: share} normalized to sum to 1.0 (weighted by
-    decay, not raw count), or None below the gate; `n` is the number of distinct played keys that
+    Returns (shares, n, modes): `shares` is each mode's weight relative to total decayed plays,
+    with reduced mass for completed generated plays. `n` is the number of distinct played keys that
     contributed (unweighted, matching `now_mode_mix`'s `n`); `modes` is the active mode list. Below the
     gate this returns None, never a weak guess, mirroring every other layer in this module.
     """
@@ -277,11 +294,13 @@ def session_mode_mix(evidence, now, *, min_events, halflife_h):
     if classified is None:
         return None, 0, modes
 
-    weights: dict = {}
-    for mid, timestamp in classified:
-        weights[mid] = weights.get(mid, 0.0) + decay_weight(now - timestamp, halflife_h / 24.0)
-
-    total = sum(weights.values())
+    evidence_weights = evidence.layers.today_weights if evidence.layers else {}
+    weights = {}
+    total = 0.
+    for mid, key in classified:
+        decay = decay_weight(now - latest[key], halflife_h / 24.0)
+        weights[mid] = weights.get(mid, 0.) + decay * evidence_weights.get(key, 1.)
+        total += decay
     n = len(classified)
     if total <= 0:
         return None, n, modes

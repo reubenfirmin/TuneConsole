@@ -1,18 +1,12 @@
-"""Background enrichment worker: drains one queue of library and discovery tracks.
-
-A single daemon loop processes the shared priority queue with run_waterfall, which paces/rate-limits
-each provider and marks completed tracks. When the queue empties it stamps `enrich_caught_up_at` so
-later arrivals count as "new", then re-sweeps stale, incomplete tracks or idles until woken.
-
-Mirrors RecWorker's shape (daemon thread off ctx, coalescing trigger, a `busy` flag). The drain step
-is exposed synchronously as drain_once() so it can be tested without threads or network.
-"""
+"""Bounded enrichment turns on the application's WorkerCoordinator."""
 import threading
 
 from yt_playlist.providers import enrichment
 from yt_playlist.providers.waterfall import run_waterfall, TrackSink, REGISTRY
-from yt_playlist.core.activity import activity_for, cancellable_work, check_stopping, WorkClosing
+from yt_playlist.core.activity import activity_for, cancellable_work, WorkClosing
 from yt_playlist.controllers.enrichment_drain import EnrichmentDrain, EnrichmentBatch
+from yt_playlist.controllers.enrichment_conflicts import EnrichmentConflicts
+from yt_playlist.core.worker_coordinator import Again, finalize
 
 
 class EnrichWorker:
@@ -20,13 +14,11 @@ class EnrichWorker:
         self.ctx = ctx
         self.idle_sleep_s = idle_sleep_s
         self.waterfall_fn = waterfall_fn
-        self._wake = threading.Event()
         self._lock = threading.Lock()
         self._started = False
         self._busy = False
         self._shutdown = False
         self._activity = {}
-        self._thread = None
         self._priority = {}
         self._priority_revision = 0
         self.work = activity_for(ctx)
@@ -37,6 +29,8 @@ class EnrichWorker:
             run_batch=self._run_batch,
             retry_artwork=lambda **kwargs: artwork.retry_due(ctx.store, self._now, **kwargs),
             refresh=self._refresh, logger=ctx.logger)
+        self.conflicts = EnrichmentConflicts(ctx.store.enrichment, ctx.store.enrichment_state,
+            ctx.store.tracks, now=self._now, run_batch=self._run_batch, refresh=self._refresh)
 
     def _now(self):
         return self.ctx.now_fn()
@@ -48,7 +42,7 @@ class EnrichWorker:
     def _stop(self) -> bool:
         """should_stop for run_waterfall: abort the in-flight batch on pause or shutdown."""
         return (self._shutdown or not self._enabled()
-                or getattr(self.ctx.store, '_recommendation_retirement_pending', False))
+                or getattr(self.ctx.store, 'activity_paused', False))
 
     @property
     def busy(self) -> bool:
@@ -62,21 +56,20 @@ class EnrichWorker:
 
     # --- lifecycle ------------------------------------------------------------------------------
     def start_ticker(self):
-        """Start the drain daemon (idempotent). Seeds enrich_caught_up_at on first run so the existing
+        """Register enrichment (idempotent). Seeds enrich_caught_up_at on first run so the existing
         corpus counts as 'not new' (ordered by plays), only future arrivals jump the queue."""
         with self._lock:
             if self._started:
                 return
             self._started = True
             self._shutdown = False
-            self._wake.clear()
         self.ctx.store.enrichment_queue.save_caught_up_at(self._now(), initialize=True)
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        self.work.schedule('enrichment', self._turn, interval=self.idle_sleep_s)
 
     def trigger(self):
-        """Wake the drain loop (e.g. after a sync adds tracks). Coalesces: a no-op if already awake."""
-        self._wake.set()
+        """Make the next turn due now, coalescing repeated arrivals."""
+        if self._started and not self._shutdown:
+            self.work.schedule('enrichment', self._turn, interval=self.idle_sleep_s)
 
     def prioritize(self, keys):
         """Put the current radio view first; yield bulk work at the next track boundary."""
@@ -95,56 +88,47 @@ class EnrichWorker:
 
     def shutdown(self):
         self._shutdown = True
-        self._wake.set()
+        self.work.coordinator.cancel('enrichment')
 
     def join(self, timeout):
-        if self._thread is not None:
-            self._thread.join(timeout)
-            if self._thread.is_alive():
-                raise RuntimeError("Enrichment worker did not stop")
-        self._thread = None
+        if self._busy and not self.work.wait(timeout):
+            raise RuntimeError("Enrichment worker did not stop")
         self._started = False
 
-    def _loop(self):
-        def drain():
-            # Translate SQLite interruption before releasing the admitted
-            # activity: shutdown can close admission before setting our flag.
+    def _turn(self):
+        if self._shutdown or not self._enabled():
+            return
+        try:
             with cancellable_work(lambda: self._shutdown):
-                return self.drain_once()
-
-        while not self._shutdown:
-            if not self._enabled():
-                self._wake.wait(self.idle_sleep_s)
-                self._wake.clear()
-                continue
-            try:
-                with self.ctx.store.priority.background(check_stopping):
-                    n = self.work.wrap("enrichment", drain)()
-            except WorkClosing:
-                return
-            except Exception:  # noqa: BLE001 - a batch failure must never crash the worker
-                self.ctx.logger.warning("enrich worker batch failed", exc_info=True)
-                n = 0
-            if n == 0:                       # caught up (or paused mid-batch). Idle until woken
-                self._wake.wait(self.idle_sleep_s)
-                self._wake.clear()
+                count = self.drain_once(limit=1)
+        except WorkClosing:
+            return
+        return Again(0 if count else self.idle_sleep_s)
 
     # --- the drain step (synchronous; the unit tests call this directly) -------------------------
     def drain_once(self, limit=None) -> int:
         """Process one batch from the shared queue, then re-sweep stale tracks once it is empty.
         Completed tracks remain stamped even if a later lookup is interrupted."""
+        return self.work.run_worker('enrichment', self._drain_once, limit, skip_empty=True)
+
+    def _drain_once(self, limit):
         with self._lock:
             priority = list(self._priority)
             priority_revision = self._priority_revision
         self._busy = True
         try:
+            registry = getattr(self.waterfall_fn, 'keywords', {}).get('registry', REGISTRY)
             count, completed = self.commands.drain(limit=limit, priority=priority,
-                registry=getattr(self.waterfall_fn, 'keywords', {}).get('registry', REGISTRY),
+                registry=registry,
                 should_stop=lambda: self._batch_stopped(priority_revision), activity=self._update_activity)
             with self._lock:
                 for key in completed:
                     self._priority.pop(key, None)
-            return count
+            providers = [row['name'] for row in enrichment.load_config(self.ctx.store)
+                         if row.get('enabled') and row['name'] in registry
+                         and registry[row['name']].available(self.ctx.store)]
+            return count + self.conflicts.drain(providers,
+                lambda: self._batch_stopped(priority_revision), self._update_activity)
         finally:
             self._busy = False
 
@@ -156,15 +140,17 @@ class EnrichWorker:
                 self._activity.update(values, updated_at=self._now())
 
     def _refresh(self, keys):
-        worker = getattr(self.ctx, 'rec_worker', None)
-        if worker:
-            worker.trigger_content_update(keys)
-        else:
-            self.ctx.store.rec_refresh.enqueue()
+        if keys:
+            finalize(self.ctx.store.rec_refresh.enqueue)
 
     def _run_batch(self, batch, scope, should_stop, activity):
+        def lookup(*args, **kwargs):
+            if scope != 'conflicts':
+                self.ctx.store.enrichment_queue.start_run()
+            return self.waterfall_fn(self.ctx.store, *args, **kwargs)
+
         commands = EnrichmentBatch(self.ctx.store.enrichment_queue,
             lambda: enrichment.load_config(self.ctx.store),
-            lambda *args, **kwargs: self.waterfall_fn(self.ctx.store, *args, **kwargs),
+            lookup,
             lambda track: TrackSink(self.ctx.store, track), now=self._now, stopped=self._stop)
         return commands.run(batch, scope, should_stop, activity)

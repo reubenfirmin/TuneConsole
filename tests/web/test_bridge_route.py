@@ -11,6 +11,101 @@ from yt_playlist.core.bridge import Bridge
 from yt_playlist.web.routes.bridge import build as build_bridge_route, EXTENSION_ORIGIN
 
 
+def _library_app(store, *, bridge=None, clients=dict, now_fn=lambda: 1234.0):
+    """Persistence checks use the same journal, coordinator and drain as the app."""
+    from yt_playlist.web.app import create_app
+
+    return create_app(store, clients, bridge=bridge, now_fn=now_fn, background_work=False)
+
+
+def _wait_for(predicate, *, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(.002)
+    assert predicate()
+
+
+def _ws_barrier(ws, bridge, *, timeout=3):
+    """Synchronize with the WS receiver loop via an ordered bridge.execute round-trip."""
+    done = threading.Event()
+    errors = []
+
+    def probe():
+        try:
+            bridge.execute('GET', 'https://music.youtube.com/youtubei/v1/browse', None, timeout=timeout)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=probe, daemon=True)
+    worker.start()
+    request = _receive_json(ws, timeout=timeout)
+    ws.send_json({'id': request['id'], 'status': 200, 'body': '{}'})
+    assert done.wait(timeout), 'WS barrier did not complete'
+    assert not errors, errors[0]
+
+
+def _fake_bridge_clock(monkeypatch, start=100.0):
+    from types import SimpleNamespace
+    from yt_playlist.core import bridge as core_bridge
+    from yt_playlist.web.routes import bridge as route
+
+    clock = [start]
+    fake = SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0])
+    monkeypatch.setattr(route, 'time', fake)
+    monkeypatch.setattr(core_bridge, 'time', fake)
+    return clock
+
+
+def _receive_json(ws, *, timeout=3):
+    # Starlette's public receive_json has no deadline. Bound the same receive
+    # operation so a missing command fails without leaving this test waiting
+    # for the keepalive frame or requiring an interrupted pytest process.
+    pending = ws.portal.start_task_soon(ws._send_rx.receive)
+    try:
+        message = pending.result(timeout)
+    finally:
+        pending.cancel()
+    ws._raise_on_close(message)
+    return json.loads(message['text'])
+
+
+def _send_at(ws, bridge, clock, at, frame, sequence):
+    # An ordered bridge barrier proves the receiver loop consumed `frame` under
+    # `clock[0]` before advancing the test clock. Worker accounting also reads
+    # the app clock, so consuming a timestamp iterator in now_fn would assign
+    # observation times according to unrelated worker scheduling.
+    if at is not None:
+        clock[0] = at
+    ws.send_json(frame)
+    _ws_barrier(ws, bridge)
+
+
+@pytest.fixture(autouse=True)
+def _close_standalone_bridge_workers(monkeypatch):
+    """Bare transport routers still own and must join their connection worker."""
+    contexts = []
+    original = build_bridge_route
+
+    def build(ctx, **kwargs):
+        contexts.append(ctx)
+        return original(ctx, **kwargs)
+
+    monkeypatch.setattr(__name__ + '.build_bridge_route', build)
+    yield
+    for ctx in contexts:
+        if (work := getattr(ctx, 'work', None)) is not None:
+            work.close_admission()
+            if (stop_workers := getattr(getattr(ctx, 'radio', None), 'stop_workers', None)) is not None:
+                stop_workers()
+            work.coordinator.shutdown()
+            assert work.wait(5), work.active
+            assert work.coordinator.join(5)
+
+
 class _FakeSettings:
     """Minimal store stub: just enough get_setting/set_setting for the WS route's pairing flag."""
     def __init__(self):
@@ -41,27 +136,118 @@ def _app(bridge):
     return app
 
 
+def test_native_output_end_from_running_receiver_reaches_queue_observer():
+    bridge = Bridge()
+    with TestClient(_app(bridge)).websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        video = 'a1234567890'
+        bridge.send_control({'type': 'navigate', 'url': f'https://music.youtube.com/watch?v={video}',
+                             'playbackId': 'current-playback'})
+        assert ws.receive_json()['type'] == 'navigate'
+        bridge.now_playing = {'video_id': video, 'playback_id': None, 'output_ready': True}
+        bridge.now_playing_seen_at = time.monotonic()
+        ws.send_json({'type': 'pevent', 'kind': 'ended', 'videoId': video, 'outputEnded': True})
+        _ws_barrier(ws, bridge)
+        assert bridge.last_track_end == {'sequence': 1, 'video_id': video, 'playback_id': 'current-playback'}
+
+
+@pytest.mark.parametrize('latest_video', ['a1234567890', 'b1234567890'])
+def test_native_end_survives_the_final_presence_update(latest_video):
+    bridge = Bridge()
+    with TestClient(_app(bridge)).websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        video = 'a1234567890'
+        bridge.send_control({'type': 'navigate', 'url': f'https://music.youtube.com/watch?v={video}',
+                             'playbackId': 'current-playback'})
+        assert ws.receive_json()['type'] == 'navigate'
+        ws.send_json({'type': 'now-heartbeat', 'title': 'First song', 'videoId': video,
+                      'outputReady': True, 'videoVerified': True, 'paused': False})
+        _ws_barrier(ws, bridge)
+        assert bridge.now_playing['video_id'] == video and bridge.now_playing['output_ready']
+        # The final heartbeat can reach the server before the native ended event.
+        # That snapshot describes stopped output or YouTube's next song.
+        ws.send_json({'type': 'now-heartbeat', 'title': 'Final presence', 'videoId': latest_video,
+                      'outputReady': False, 'videoVerified': True, 'paused': True})
+        ws.send_json({'type': 'pevent', 'kind': 'ended', 'videoId': video, 'outputEnded': True})
+        _ws_barrier(ws, bridge)
+        assert bridge.last_track_end == {'sequence': 1, 'video_id': video, 'playback_id': 'current-playback'}
+
+
+@pytest.mark.parametrize('event', ['now-heartbeat', 'state'])
+def test_player_status_distinguishes_completion_from_pause(event):
+    bridge = Bridge()
+    with TestClient(_app(bridge)) as client, client.websocket_connect(
+            '/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        ws.send_json({'type': 'now-heartbeat', 'title': 'First song', 'videoId': 'a1234567890',
+                      'outputReady': True, 'videoVerified': True, 'paused': False, 'ended': False})
+        frame = {'title': 'First song', 'videoId': 'a1234567890', 'paused': True}
+        if event == 'state':
+            frame.update(type='pevent', kind='state', state='paused')
+        else:
+            frame.update(type='now-heartbeat', outputReady=False, videoVerified=True)
+        for ended in (True, False):
+            ws.send_json({**frame, 'ended': ended})
+            _ws_barrier(ws, bridge)
+            playing = client.get('/bridge/status').json()['now_playing']
+            assert playing['ended'] is ended and playing['paused']
+            completion = client.get('/bridge/track-end').json()
+            assert completion['playing']['ended'] is ended
+            assert completion['last_end'] is None
+
+
+def test_terminal_resumable_player_survives_the_short_active_presence_window(monkeypatch):
+    clock = _fake_bridge_clock(monkeypatch, 500.0)
+    bridge = Bridge()
+    with TestClient(_app(bridge)) as client, client.websocket_connect(
+            '/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        ws.send_json({'type': 'now-heartbeat', 'title': 'Second song', 'videoId': 'a1234567890',
+                      'playbackId': 'a' * 32, 'outputReady': False,
+                      'videoVerified': True, 'paused': True, 'ended': True})
+        _ws_barrier(ws, bridge)
+        assert bridge.resumable_player['ended'] is True
+        bridge.now_playing = None
+        bridge.now_playing_seen_at = None
+        clock[0] += 10
+        status = client.get('/bridge/status').json()
+        assert status['now_playing'] is None
+        assert status['resumable_player']['playback_id'] == 'a' * 32
+        assert 10 <= status['resumable_player']['snapshot_age'] < 300
+        completion = client.get('/bridge/track-end').json()
+        assert completion['last_end'] is None
+        assert completion['playing']['ended'] is True
+        assert completion['playing']['playback_id'] == 'a' * 32
+
+        clock[0] += 291
+        assert client.get('/bridge/track-end').json()['playing'] is None
+
+
 @pytest.mark.parametrize("starting", [False, True])
-@pytest.mark.parametrize("version", [1, 2])
-def test_status_attributes_saved_radio_before_controller_reattaches(store, starting, version):
+def test_status_attributes_saved_radio_before_controller_reattaches(store, starting):
     from types import SimpleNamespace
     from yt_playlist.web.radio_session import PlaylistRadio
 
+    from tests.test_playlist_mirroring import MirrorClient, settle_mirror
+
     bridge = Bridge()
-    bridge.now_playing = {"title": "Playing song", "artist": "Artist", "video_id": "v1",
-                          "playlist_ytm_id": "PLRADIO", "paused": False}
-    bridge.now_playing_seen_at = time.monotonic()
-    from yt_playlist.core import radio_storage
     iid = store.accounts.upsert_account('main', None, True)
-    store.tracks.upsert_track('v1', 'Playing song', 'Artist', None, 200)
+    tid = store.tracks.upsert_track('v1', 'Playing song', 'Artist', None, 200)
+    rec = store.tracks.recording_for_source('v1')
+    key = store.conn.execute('SELECT r.identity_key FROM recordings r JOIN track_sources s '
+                             'ON s.recording_id=r.id WHERE s.video_id=?', ('v1',)).fetchone()[0]
+    local_id = store.playlists.create_device_playlist(
+        'Radio Session', [(tid, rec, None)], account_id=iid, generated=True, now=1)
+    mirror = MirrorClient()
+    assert settle_mirror(store.playlists, local_id, {iid: mirror}) == 'confirmed'
+    remote_id = store.playlists.get_playlist(local_id).provider_playlist_id
+    bridge.now_playing = {"title": "Playing song", "artist": "Artist", "video_id": "v1",
+                          "playlist_ytm_id": remote_id, "paused": False}
+    bridge.now_playing_seen_at = time.monotonic()
+    track = {"video_id": "v1", "key": key, "recording_id": rec}
     state = {
-        "episode_id": "saved-radio", "identity": iid,
-        "version": version, "phase": "preparing" if starting else "playing",
-        "playlist": "PLRADIO", "title": "Radio Session", "tracks": [{"video_id": "v1"}],
-        "initial_tracks": [{"video_id": "v1"}] if starting else [],
+        "episode_id": "saved-radio", "identity": None, "app_owned": True, "local_id": local_id,
+        "version": 2, "phase": "preparing" if starting else "playing",
+        "playlist": None, "title": "Radio Session", "tracks": [track],
+        "initial_tracks": [track] if starting else [],
     }
-    with store.conn:
-        radio_storage.save(store.conn, state, expected=None)
+    store.radio_checkpoints.save(json.dumps(state), expected=None)
     ctx = SimpleNamespace(bridge=bridge, store=store)
     ctx.radio = PlaylistRadio(ctx)
     assert ctx.radio.session is None and not ctx.radio.active
@@ -84,9 +270,11 @@ def test_status_reuses_each_admitted_reader_for_radio_checkpoint(file_backed_sto
     ctx.radio = PlaylistRadio(ctx)
     assert ctx.radio.session is None
     state = ctx.radio.state
-    admitted = threading.Barrier(db_reads.MAX_READERS, timeout=5)
+    concurrent = 4
+    admitted = threading.Barrier(concurrent, timeout=5)
 
     def concurrent_state(*, reader=None):
+        assert reader is not None
         admitted.wait()
         return state(reader=reader)
 
@@ -94,8 +282,8 @@ def test_status_reuses_each_admitted_reader_for_radio_checkpoint(file_backed_sto
     monkeypatch.setattr(db_reads, 'READ_SECONDS', 1.5)
     app = FastAPI()
     app.include_router(build_bridge_route(ctx))
-    with TestClient(app) as client, ThreadPoolExecutor(max_workers=db_reads.MAX_READERS) as pool:
-        calls = [pool.submit(client.get, '/bridge/status') for _ in range(db_reads.MAX_READERS)]
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=concurrent) as pool:
+        calls = [pool.submit(client.get, '/bridge/status') for _ in range(concurrent)]
         responses = [call.result(timeout=5) for call in calls]
     assert all(response.status_code == 200 and response.json()['radio'] is False for response in responses)
 
@@ -133,20 +321,20 @@ def test_wrong_origin_rejected():
             ws.receive_json()
 
 
-def test_extension_connection_wakes_sync_after_pairing_and_auth_reset():
-    from types import SimpleNamespace
-
+def test_extension_connection_wakes_sync_after_pairing_and_auth_reset(store):
     wake = threading.Event()
-    store = _FakeStore()
-    cleared = []
-    ctx = SimpleNamespace(bridge=Bridge(), store=store, sync_wake=wake,
-                          clear_all_auth_expired=lambda: cleared.append(True))
-    app = FastAPI()
-    app.include_router(build_bridge_route(ctx))
-    with TestClient(app).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}):
-        assert wake.wait(5)
-        assert store.settings.get_setting("bridge_paired") == "1"
-        assert cleared == [True]
+    account = store.accounts.upsert_account('Main', 'brand', True)
+    app = _library_app(store)
+    ctx = app.state.ctx
+    ctx.flag_auth_expired(account, 'Main')
+    with TestClient(app) as client:
+        # Register an actual maintenance turn, initially not due. Connecting
+        # must bring it forward through BackgroundJobs.wake, not a fake event.
+        ctx.background_jobs.register('library sync', wake.set, 30, delay=30)
+        with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}):
+            assert wake.wait(3)
+            assert store.settings.get_setting('bridge_paired') == '1'
+            assert ctx.auth_expired == {}
 
 
 def test_dev_extension_origin_accepted():
@@ -170,22 +358,15 @@ def test_missing_origin_rejected():
 
 def test_play_frame_persists_event(store):
     # #75 a play frame updates now_playing AND lands in play_events with identity attribution
-    import time
     s = store
     s.accounts.upsert_account("main", None, True)
     bridge = Bridge()
-    app = FastAPI()
-    ctx = type("C", (), {"bridge": bridge, "store": s,
-                         "now_fn": staticmethod(lambda: 1234.0)})()
-    app.include_router(build_bridge_route(ctx))
-    client = TestClient(app)
-    with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+    app = _library_app(s, bridge=bridge)
+    with TestClient(app) as client, client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "title": "Song", "artist": "Artist", "thumbnail": "",
                       "likeStatus": "INDIFFERENT", "videoId": "v1",
                       "playlist": "PLabc", "brandId": ""})
-        deadline = time.time() + 5           # the route persists via a worker thread; poll for it
-        while time.time() < deadline and not s.history.play_events_since(0):
-            time.sleep(0.05)
+        _wait_for(lambda: bool(s.history.play_events_since(0)), timeout=5)
     evs = s.history.play_events_since(0)
     assert len(evs) == 1
     assert evs[0]["video_id"] == "v1" and evs[0]["playlist_ytm_id"] == "PLabc"
@@ -199,23 +380,17 @@ def test_state_pevent_updates_now_playing_paused_flag():
     with TestClient(client).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "title": "Song", "artist": "Artist", "thumbnail": "",
                       "likeStatus": "INDIFFERENT", "videoId": "v1"})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is False
 
         ws.send_json({"type": "pevent", "kind": "state", "state": "paused", "videoId": "v1",
                       "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing.get("paused") is not True:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is True
 
         ws.send_json({"type": "pevent", "kind": "state", "state": "playing", "videoId": "v1",
                       "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing.get("paused") is not False:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is False
 
         # Defense-in-depth (review hardening): a state event stale-tagged with the PREVIOUS track's
@@ -224,15 +399,12 @@ def test_state_pevent_updates_now_playing_paused_flag():
                       "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
         ws.send_json({"type": "pevent", "kind": "state", "state": "paused", "videoId": "v1",
                       "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing.get("paused") is not True:
-            time.sleep(0.05)
-        # The matching (v1) frame applied; had the vOLD frame applied it would have been
-        # indistinguishable here, so assert on ordering: the vOLD frame alone must NOT have
-        # flipped it before the v1 frame arrived. Re-check with only a mismatched frame:
+        _ws_barrier(ws, bridge)
+        # Re-check with only a mismatched frame: the barrier proves the socket
+        # loop consumed the vOLD frame without applying it.
         ws.send_json({"type": "pevent", "kind": "state", "state": "playing", "videoId": "vOLD",
                       "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
-        time.sleep(0.3)                     # give the socket loop time to (not) apply it
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is True   # mismatched frame ignored, still paused
 
 
@@ -242,37 +414,31 @@ def test_bye_pevent_clears_now_playing():
     with TestClient(_app(bridge)).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "title": "Song", "artist": "Artist", "thumbnail": "",
                       "likeStatus": "INDIFFERENT", "videoId": "v1"})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing is not None
 
         ws.send_json({"type": "pevent", "kind": "bye", "videoId": "v1",
                       "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing is not None:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing is None
 
 
-def test_now_playing_heartbeat_refreshes_presence_without_replacing_track():
+def test_now_playing_heartbeat_refreshes_presence_without_replacing_track(monkeypatch):
+    clock = _fake_bridge_clock(monkeypatch, 10.0)
     bridge = Bridge()
     with TestClient(_app(bridge)).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "title": "Song", "artist": "Artist", "thumbnail": "",
                       "likeStatus": "INDIFFERENT", "videoId": "v1", "paused": True})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         original = bridge.now_playing
-        bridge.now_playing_seen_at = 1.0
+        assert bridge.now_playing_seen_at == 10.0
 
+        clock[0] = 15.0
         ws.send_json({"type": "now-heartbeat", "deck": "unknown"})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing_seen_at == 1.0:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
 
         assert bridge.now_playing is original
-        assert bridge.now_playing_seen_at > 1.0
+        assert bridge.now_playing_seen_at == 15.0
 
 
 def test_rich_now_playing_heartbeat_restores_expired_ui_without_recording_play(store):
@@ -281,27 +447,166 @@ def test_rich_now_playing_heartbeat_restores_expired_ui_without_recording_play(s
     persistence path."""
     store.accounts.upsert_account("main", None, True)
     bridge = Bridge()
-    app = FastAPI()
-    ctx = type("C", (), {"bridge": bridge, "store": store})()
-    app.include_router(build_bridge_route(ctx))
-    with TestClient(app) as client, client.websocket_connect(
+    app = _library_app(store, bridge=bridge)
+    with TestClient(app, base_url='http://localhost') as client, client.websocket_connect(
             "/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         assert bridge.now_playing is None
         ws.send_json({"type": "now-heartbeat", "deck": "unknown", "title": "Recovered",
                       "artist": "Artist", "thumbnail": "art", "likeStatus": "LIKE",
                       "videoId": "v-recovered", "playlist": "OLAK5uy_album",
                       "albumBrowseId": "MPRE_album", "paused": False})
-        deadline = time.time() + 1
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.01)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing == {
             "title": "Recovered", "artist": "Artist", "thumbnail": "art",
             "likeStatus": "LIKE", "video_id": "v-recovered", "paused": False,
             "metadata_verified": None,
-            "position": None, "duration": None,
+            "position": None, "duration": None, "duration_verified": False,
             "playlist_ytm_id": "OLAK5uy_album", "album_browse_id": "MPRE_album",
         }
         assert store.history.play_events_since(0) == []
+
+
+def test_native_radio_starts_fill_gaps_in_continuous_listening(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from yt_playlist.composition import listening_composition as layers
+
+    monkeypatch.setenv('TZ', 'UTC')
+    account = store.accounts.upsert_account('main', None, True)
+    playlist = 'PL_session'
+    playlist_id = store.playlists.upsert_playlist(account, playlist, 'On Air', 11, 'radio', 10000.)
+    store.playlists.mark_generated_playlist(playlist)
+    store.radio_checkpoints.remember_playlists([playlist], account)
+
+    frames, members = [], []
+    for index in range(11):
+        at = 10000. + 210 * index
+        video = f'v{index:010d}'
+        title = f'Song {index}'
+        members.append(store.tracks.upsert_track(video, title, 'Artist', None, 200))
+        shared = {'videoId': video, 'playlist': 'RDAMPL' + playlist, 'brandKnown': True}
+        play = {**shared, 'type': 'play', 'title': title, 'artist': 'Artist', 'timeZone': 'UTC'}
+        native = {**shared, 'type': 'pevent', 'kind': 'native-playing', 'activePlayback': True,
+                  'playingAt': int(at * 1000), 'playingSource': 'media-event'}
+        if index not in (6, 7):
+            frames.append((at, play))
+        else:
+            frames.append((at, native))
+            if index == 7:
+                frames.append((at + 5, play))
+        if index < 10:
+            frames.append((at + 30, {**shared, 'type': 'pevent', 'kind': 'tick',
+                                     'position': 30., 'duration': 200.}))
+            frames.append((at + 200, {**shared, 'type': 'pevent', 'kind': 'bye',
+                                      'position': 200., 'duration': 200., 'continuation': True}))
+
+    # A provider URL alone supplies no saved membership. Retain the actual
+    # generated queue so attribution can validate every observed occurrence.
+    store.playlists.set_playlist_tracks(playlist_id, members)
+
+    # A native start is only evidence when the reporting tab owns playback and is audible.
+    for index, changes in enumerate(({'activePlayback': False}, {'muted': True}, {'brandKnown': False},
+                                     {'playlist': 'PL_unrelated'}), 11):
+        video = f'v{index:010d}'
+        store.tracks.upsert_track(video, f'Song {index}', 'Artist', None, 200)
+        timestamp = at + 5 if 'playlist' in changes else None
+        frames.append((timestamp, {**native, 'videoId': video, **changes}))
+
+    clock = [10000.0]
+    app = _library_app(store, now_fn=lambda: clock[0])
+    bridge = app.state.ctx.bridge
+    with TestClient(app) as client, client.websocket_connect(
+            '/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        for sequence, (timestamp, frame) in enumerate(frames, 1):
+            _send_at(ws, bridge, clock, timestamp, frame, sequence)
+        _wait_for(lambda: len(store.history.play_events_since(0)) == 11)
+
+    now = at + 10
+    observed = layers.observed_layer_plays(store, now)
+    assert len(observed.current) == len(observed.today) == 11
+    assert observed.current == observed.today
+    history = store.history.listening_window_plays(10000., now)
+    assert [row['video_id'] for row in history] == [f'v{index:010d}' for index in range(11)]
+    assert all(row['live'] and row['generated'] for row in history), [
+        (row['video_id'], row['playlist_ytm_id'], row['live'], row['generated']) for row in history]
+    eligible = layers.layer_plays(store, now)
+    assert len(eligible.current) == len(eligible.today) == 10
+    assert set(eligible.current_weights.values()) == {.5}
+
+
+def test_bridge_keeps_two_confirmed_same_song_occurrences_in_now_and_today(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from yt_playlist.composition import listening_composition as layers
+    from yt_playlist.rec.group_viz import listening_windows
+
+    monkeypatch.setenv('TZ', 'UTC')
+    account = store.accounts.upsert_account('main', None, True)
+    store.tracks.upsert_track('replay-id', 'Replay song', 'Artist', None, 200)
+    store.playlists.set_playlist_group('PL_REPLAY', 'Generated')
+    store.playlists.mark_generated_playlist('PL_REPLAY')
+    clock = [1000.0]
+    app = _library_app(store, now_fn=lambda: clock[0])
+    bridge = app.state.ctx.bridge
+    play = {'type': 'play', 'title': 'Replay song', 'artist': 'Artist',
+            'videoId': 'replay-id', 'playlist': 'PL_REPLAY', 'brandKnown': True,
+            'brandId': '', 'videoVerified': True, 'metadataVerified': True, 'timeZone': 'UTC'}
+    ended = {'type': 'pevent', 'kind': 'ended', 'videoId': 'replay-id',
+             'playlist': 'PL_REPLAY', 'position': 200, 'duration': 200,
+             'outputEnded': True, 'brandKnown': True, 'brandId': ''}
+    with TestClient(app) as client, client.websocket_connect(
+            '/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        for sequence, (timestamp, frame) in enumerate(zip(
+                (1000.0, 1030.0, 1200.0, 1205.0, 1230.0), (play, play, ended, play, play)), 1):
+            _send_at(ws, bridge, clock, timestamp, frame, sequence)
+        _wait_for(lambda: len(store.history.play_events_since(0)) >= 2, timeout=2)
+
+    events = store.history.play_events_since(0)
+    assert [(row['played_at'], row['playlist_ytm_id']) for row in events] == [
+        (1000.0, 'PL_REPLAY'), (1205.0, 'PL_REPLAY')]
+    assert [row['generated'] for row in store.history.listening_window_plays(0, 1230.0)] == [True, True]
+    assert [(row['kind'], row['at']) for row in store.player_events.player_events_since(0)] == [
+        ('listen_start', 1000.0), ('ended', 1200.0), ('listen_start', 1205.0)]
+    observed = layers.observed_layer_plays(store, 1230.0)
+    assert (observed.current_count, observed.today_count) == (2, 2)
+    assert len(observed.current) == len(observed.today) == 1  # Scoring still uses one recording.
+    display = listening_windows(store, 1230.0, None)
+    assert (display['now']['heard'], display['session']['heard']) == (2, 2)
+
+
+def test_native_queue_restart_keeps_both_sources_but_metadata_change_merges(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from yt_playlist.composition import listening_composition as layers
+
+    monkeypatch.setenv('TZ', 'UTC')
+    account = store.accounts.upsert_account('main', None, True)
+    video = 'q1234567890'
+    store.tracks.upsert_track(video, 'Replay song', 'Artist', None, 200)
+    store.playlists.set_playlist_group('PL2', 'Generated')
+    store.playlists.mark_generated_playlist('PL2')
+    clock = [1000.0]
+    app = _library_app(store, now_fn=lambda: clock[0])
+    bridge = app.state.ctx.bridge
+    start = {'type': 'play', 'title': 'Replay song', 'artist': 'Artist',
+             'videoId': video, 'playlist': 'PL1', 'brandKnown': True,
+             'brandId': '', 'videoVerified': True, 'metadataVerified': True, 'timeZone': 'UTC'}
+    native = {'type': 'pevent', 'kind': 'native-playing', 'videoId': video,
+              'brandKnown': True, 'brandId': '', 'activePlayback': True,
+              'playingAt': 1_000_000, 'playingSource': 'media-event'}
+    with TestClient(app) as client, client.websocket_connect(
+            '/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        for sequence, (timestamp, frame) in enumerate(zip((1000.0, 1205.0, 1230.0), (
+                start, {**native, 'playlist': 'PL2', 'newQueueStart': True},
+                {**native, 'playlist': 'PL3', 'newQueueStart': False})), 1):
+            _send_at(ws, bridge, clock, timestamp, frame, sequence)
+        _wait_for(lambda: len(store.history.play_events_since(0)) == 2)
+
+    assert [(row['playlist_ytm_id'], row['is_generated']) for row in store.conn.execute(
+        'SELECT playlist_ytm_id,is_generated FROM play_events ORDER BY played_at'
+    )] == [('PL1', 0), ('PL2', 1)]
+    observed = layers.observed_layer_plays(store, 1230.0)
+    assert (observed.current_count, observed.today_count) == (2, 2)
 
 
 @pytest.mark.parametrize("kind", ["play", "now-heartbeat"])
@@ -311,24 +616,18 @@ def test_playback_context_survives_sensor_frames_and_legacy_heartbeats(kind):
             "/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": kind, "title": "Song", "videoId": "v1", "paused": True,
                       "playlist": "PL_source", "albumBrowseId": "MPRE_album"})
-        deadline = time.time() + 1
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.01)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["playlist_ytm_id"] == "PL_source"
         assert bridge.now_playing["album_browse_id"] == "MPRE_album"
 
         ws.send_json({"type": "now-heartbeat", "title": "Legacy refresh", "videoId": "v1", "paused": True})
-        deadline = time.time() + 1
-        while time.time() < deadline and bridge.now_playing["title"] != "Legacy refresh":
-            time.sleep(0.01)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["playlist_ytm_id"] == "PL_source"
         assert client.get("/bridge/status").json()["now_playing"]["source"] is None
 
         ws.send_json({"type": "now-heartbeat", "title": "New queue", "videoId": "v1", "paused": True,
                       "playlist": "", "albumBrowseId": ""})
-        deadline = time.time() + 1
-        while time.time() < deadline and bridge.now_playing["title"] != "New queue":
-            time.sleep(0.01)
+        _ws_barrier(ws, bridge)
         assert client.get("/bridge/status").json()["now_playing"]["source"] is None
 
 
@@ -389,12 +688,12 @@ def test_status_carries_progress_and_heartbeat_age_for_authoritative_interpolati
     assert client.get('/bridge/status').json()['now_playing'] is None
 
 
-def test_status_uses_stored_upload_length_despite_growing_buffer_and_track_changes(store):
+def test_status_uses_stored_video_length_despite_growing_buffer_and_track_changes(store):
     from types import SimpleNamespace
     from yt_playlist.web.routes.bridge import _now_playing_snapshot
 
     store.tracks.upsert_track('qceBpFDA3U4', 'Time Hurts', 'Aurora Night', None, 258)
-    store.tracks.upsert_track('other-upload', 'Time Hurts', 'Aurora Night', None, 400)
+    store.tracks.upsert_track('other-video', 'Time Hurts', 'Aurora Night', None, 400)
     store.tracks.upsert_track('next-song', 'Next', 'Artist', None, 180)
     bridge = Bridge()
     app = FastAPI()
@@ -414,19 +713,19 @@ def test_status_uses_stored_upload_length_despite_growing_buffer_and_track_chang
         assert playing['position'] == position
         assert bridge.now_playing['duration'] is None, 'catalog enrichment does not alter sensor state'
 
-    # A changeover immediately uses the next upload's length, independent of old totals.
+    # A changeover immediately uses the next video's length, independent of old totals.
     bridge.now_playing = _now_playing_snapshot({'videoId':'next-song', 'position':0, 'duration':258})
     bridge.now_playing_seen_at = time.monotonic()
     playing = client.get('/bridge/status').json()['now_playing']
     assert playing['position'] == 0 and playing['duration'] == 180
 
-    # Neither matching credits nor an old sensor's total can supply an unknown upload's length.
+    # Neither matching credits nor an old sensor's total can supply an unknown video's length.
     bridge.now_playing = _now_playing_snapshot({
-        'videoId':'unknown-upload', 'title':'Time Hurts', 'artist':'Aurora Night',
+        'videoId':'unknown-video', 'title':'Time Hurts', 'artist':'Aurora Night',
         'position':12, 'duration':50})
     bridge.now_playing_seen_at = time.monotonic()
     assert client.get('/bridge/status').json()['now_playing']['duration'] is None
-    store.tracks.upsert_track('unknown-upload', 'Time Hurts', 'Aurora Night', None, 270)
+    store.tracks.upsert_track('unknown-video', 'Time Hurts', 'Aurora Night', None, 270)
     assert client.get('/bridge/status').json()['now_playing']['duration'] == 270
 
 
@@ -496,8 +795,9 @@ def test_bridge_status_falls_back_to_artwork_for_the_exact_video(store, thumbnai
 ])
 def test_bridge_status_links_to_playing_source(store, playlist, album, expected):
     iid = store.accounts.upsert_account("main", None, True)
-    store.playlists.upsert_playlist(iid, "PL_source", "Source", 1, "h", 0)
-    store.tracks.upsert_track("v1", "Song", "Artist", "Release", 200, album_browse_id="MPRE_album")
+    source = store.playlists.upsert_playlist(iid, "PL_source", "Source", 1, "h", 0)
+    track = store.tracks.upsert_track("v1", "Song", "Artist", "Release", 200, album_browse_id="MPRE_album")
+    store.playlists.set_playlist_tracks(source, [track])
     store.collection.add_saved_album({"browse": "MPRE_other", "title": "Other release"})
     bridge = Bridge()
     bridge.now_playing = {"title": "Song", "video_id": "v1", "playlist_ytm_id": playlist,
@@ -516,12 +816,16 @@ def test_active_radio_links_to_specialist_view(store, active, playing, kind, url
     from types import SimpleNamespace
 
     iid = store.accounts.upsert_account("main", None, True)
-    store.playlists.upsert_playlist(iid, "PL_radio", "Radio Session", 1, "", 1)
-    store.playlists.upsert_playlist(iid, "PL_other", "Another mix", 1, "", 1)
+    radio_id = store.playlists.upsert_playlist(iid, "PL_radio", "Radio Session", 1, "", 1)
+    other_id = store.playlists.upsert_playlist(iid, "PL_other", "Another mix", 1, "", 1)
+    track = store.tracks.upsert_track('v1', 'Song', 'Artist', duration_s=200)
+    store.playlists.set_playlist_tracks(radio_id, [track])
+    store.playlists.set_playlist_tracks(other_id, [track])
     bridge = Bridge()
     bridge.now_playing = {"title": "Song", "video_id": "v1", "playlist_ytm_id": playing}
     radio = SimpleNamespace(active=active, state=lambda *, reader=None: {
-        "active": active, "playlist_id": "PL_radio", "title": "Radio Session"})
+        "active": active, "playlist_id": radio_id, "local_id": radio_id, "title": "Radio Session",
+        "tracks": [{"video_id": "v1", "title": "Song", "artist": "Artist"}]})
     app = FastAPI()
     app.include_router(build_bridge_route(SimpleNamespace(bridge=bridge, store=store, radio=radio)))
     source = TestClient(app).get("/bridge/status").json()["now_playing"]["source"]
@@ -539,9 +843,7 @@ def test_sensor_health_is_observable_and_clears_on_disconnect():
                       "versions": [{"tabId": 1, "ok": False, "receiverRevision": 1,
                                     "mainVersion": 4, "mainRevision": 2, "mainAgeMs": 0}],
                       "error": "content sensor did not answer"})
-        deadline = time.time() + 1
-        while time.time() < deadline and bridge.sensor_health is None:
-            time.sleep(0.01)
+        _ws_barrier(ws, bridge)
         assert client.get("/bridge/status").json()["sensor_health"] == {
             "healthy": False, "ytm_tabs": 1, "responding_tabs": 0,
             "reinjected_tabs": 1, "recovering": True, "reloaded_tabs": 1,
@@ -552,21 +854,7 @@ def test_sensor_health_is_observable_and_clears_on_disconnect():
     assert bridge.sensor_health is None
 
 
-@pytest.mark.parametrize('capability', [None, False, True, 'true', 1])
-def test_account_bound_next_requires_an_explicit_current_worker_report(capability):
-    bridge = Bridge()
-    client = TestClient(_app(bridge))
-    with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-        ws.send_json({'type': 'sensor-health', 'accountBoundNext': capability})
-        deadline = time.monotonic() + 2
-        while bridge.sensor_health is None and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert bridge.sensor_health is not None
-        assert bridge.account_bound_next is (capability is True)
-    assert bridge.account_bound_next is None
-
-
-def test_native_rating_recovery_logs_terminal_binding_evidence_without_changing_api_state(caplog):
+def test_unsolicited_rating_completion_does_not_change_api_or_playback_state(caplog):
     import logging
 
     caplog.set_level(logging.INFO, logger="yt_playlist.web.routes.bridge")
@@ -590,12 +878,10 @@ def test_native_rating_recovery_logs_terminal_binding_evidence_without_changing_
         assert not worker.is_alive()
         assert bridge.now_playing["likeStatus"] == "LIKE"
     records = [record for record in caplog.records if "native rating reconciliation" in record.message]
-    assert [record.levelno for record in records] == [logging.INFO, logging.WARNING]
-    assert '"mainRevision": 3' in records[-1].message
-    assert '"targetIds": []' in records[-1].message
+    assert records == []
 
 
-def test_ws_disconnect_stops_playlist_radio():
+def test_ws_disconnect_preserves_application_radio():
     bridge = Bridge()
     store = _FakeStore()
     class Radio:
@@ -612,7 +898,7 @@ def test_ws_disconnect_stops_playlist_radio():
     with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}):
         assert radio.active is True   # still active while the socket is up
     # Socket closed on exiting the `with` block; the route's `finally` block has run.
-    assert radio.active is False
+    assert radio.active is True
 
 
 def test_play_frame_includes_paused_false():
@@ -620,9 +906,7 @@ def test_play_frame_includes_paused_false():
     with TestClient(_app(bridge)).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "title": "Song", "artist": "Artist", "thumbnail": "",
                       "likeStatus": "INDIFFERENT", "videoId": "v1"})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is False
 
 
@@ -633,28 +917,24 @@ def test_play_frame_carries_true_paused_state():
     with TestClient(_app(bridge)).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "title": "Song", "artist": "Artist", "thumbnail": "",
                       "likeStatus": "INDIFFERENT", "videoId": "v1", "paused": True})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is True
 
 
-def test_repeated_paused_play_frames_only_refresh_presence(store, caplog):
+def test_repeated_paused_play_frames_only_refresh_presence(store, caplog, monkeypatch):
+    clock = _fake_bridge_clock(monkeypatch, 100.0)
     store.accounts.upsert_account("main", None, True)
     bridge = Bridge()
-    app = FastAPI()
-    ctx = type("C", (), {"bridge": bridge, "store": store})()
-    app.include_router(build_bridge_route(ctx))
-    with TestClient(app).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
-        for _ in range(2):
+    app = _library_app(store, bridge=bridge)
+    with TestClient(app, base_url='http://localhost') as client, client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+        for step in range(2):
+            clock[0] = 100.0 + step
             previous_seen_at = bridge.now_playing_seen_at
             ws.send_json({"type": "play", "deck": "live", "title": "Song", "artist": "Artist",
                           "thumbnail": "", "likeStatus": "INDIFFERENT", "videoId": "v1",
                           "playlist": "PLabc", "paused": True})
-            deadline = time.time() + 5
-            while time.time() < deadline and bridge.now_playing_seen_at == previous_seen_at:
-                time.sleep(0.01)
-            assert bridge.now_playing_seen_at != previous_seen_at
+            _ws_barrier(ws, bridge)
+            assert bridge.now_playing_seen_at == clock[0] and bridge.now_playing_seen_at != previous_seen_at
             assert bridge.now_playing["video_id"] == "v1"
             assert bridge.now_playing["paused"] is True
             assert store.history.play_events_since(0) == []
@@ -667,10 +947,65 @@ def test_now_playing_toggle_sends_playpause_control_frame():
     app = _app(bridge)
     client = TestClient(app)
     with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+        bridge.now_playing = {'video_id': 'displayed', 'paused': False}
         r = client.post("/now-playing/toggle")
         assert r.json() == {"ok": True}
         frame = ws.receive_json()
-        assert frame == {"type": "playpause"}
+        assert frame == {'type': 'playpause', 'action': 'pause', 'videoId': 'displayed'}
+
+
+def test_untargeted_toggle_resolves_live_state_track_advance_and_resumable_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from yt_playlist.web.routes import bridge as route
+
+    clock = [100.0]
+    monkeypatch.setattr(route, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
+    bridge = Bridge()
+    client = TestClient(_app(bridge))
+    with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+        ws.send_json({"type": "now-heartbeat", "title": "Song 1", "videoId": "v1",
+                      "paused": False, "metadataVerified": True,
+                      "playlist": "PL1", "queueItem": {"index": 2, "videoId": "v1", "playlist": "PL1"}})
+        _ws_barrier(ws, bridge)
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {
+            "type": "playpause", "action": "pause", "videoId": "v1",
+            "playlist": "PL1", "queueIndex": 2,
+        }
+
+        # Live WS pause event updates server state; next untargeted toggle immediately resumes.
+        ws.send_json({"type": "pevent", "kind": "state", "state": "paused",
+                      "videoId": "v1", "position": 10, "duration": 180})
+        _ws_barrier(ws, bridge)
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {
+            "type": "playpause", "action": "play", "videoId": "v1",
+            "playlist": "PL1", "queueIndex": 2,
+        }
+
+        # Native track advance updates live videoId without requiring a fresh client poll.
+        ws.send_json({"type": "now-heartbeat", "title": "Song 2", "videoId": "v2",
+                      "paused": False, "metadataVerified": True})
+        _ws_barrier(ws, bridge)
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {"type": "playpause", "action": "pause", "videoId": "v2"}
+
+        # Targeted toggle still rejects a stale videoId mismatch.
+        assert client.post("/now-playing/toggle?action=toggle&videoId=v1").json() == {"ok": False}
+
+        # Expired paused now_playing falls back to resumable_player with resumeOnly=True.
+        ws.send_json({"type": "now-heartbeat", "title": "Song 2", "videoId": "v2",
+                      "paused": True, "metadataVerified": True})
+        _ws_barrier(ws, bridge)
+        clock[0] += 16 * 60
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {
+            "type": "playpause", "action": "play", "videoId": "v2", "resumeOnly": True,
+        }
+
+        # Ended resumable_player is not resumed by untargeted toggle.
+        bridge.resumable_player["ended"] = True
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": False}
 
 
 def test_now_playing_toggle_returns_ok_false_when_not_connected():
@@ -692,9 +1027,7 @@ def test_long_paused_player_remains_resumable_after_display_expires(monkeypatch,
     with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "now-heartbeat", "title": "Paused song", "videoId": "paused-song",
                       "paused": True, "metadataVerified": True})
-        deadline = time.time() + 2
-        while bridge.resumable_player is None and time.time() < deadline:
-            time.sleep(0.01)
+        _ws_barrier(ws, bridge)
         assert bridge.resumable_player["video_id"] == "paused-song"
         clock[0] += 16 * 60
         status = client.get("/bridge/status").json()
@@ -712,31 +1045,34 @@ def test_long_paused_player_remains_resumable_after_display_expires(monkeypatch,
                 {"type": "pevent", "kind": "bye"} if closed == "bye" else
                 {"type": "sensor-health", "ytmTabs": 0})
             ws.send_json(frame)
-            deadline = time.time() + 2
-            while bridge.resumable_player is not None and time.time() < deadline:
-                time.sleep(0.01)
+            _ws_barrier(ws, bridge)
         assert bridge.resumable_player is None
         assert client.get("/bridge/status").json()["resumable_player"] is None
         assert client.post("/now-playing/toggle?resume=true&videoId=paused-song").json()["ok"] is False
 
 
-@pytest.mark.parametrize("accepted", [True, False])
-def test_next_waits_for_player_acknowledgement(accepted):
+@pytest.mark.parametrize('brand_id', [None, 'main-brand'])
+def test_next_dispatches_exact_context_without_waiting_for_player_reply(brand_id):
     bridge = Bridge()
     client = TestClient(_app(bridge))
     with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
-        result = []
-        worker = threading.Thread(target=lambda: result.append(client.post(
-            "/now-playing/next", json={"videoId": "displayed"}).json()))
-        worker.start()
+        bridge.now_playing = {'video_id': 'displayed', 'playlist_ytm_id': 'PL_exact',
+                              'queue_item': {'index': 4}}
+        if brand_id is not None:
+            bridge.now_playing.update(brand_known=True, brand_id=brand_id)
+        # The response confirms dispatch while the extension has not replied.
+        # Actual Next observations are independent of this transport receipt.
+        assert client.post('/now-playing/next', json={'videoId': 'displayed'}).json() == {'ok': True}
         frame = ws.receive_json()
-        assert frame == {"id": frame["id"], "type": "next", "videoId": "displayed"}
-        assert worker.is_alive()
-        ws.send_json({"id": frame["id"], "status": 200,
-                      "body": json.dumps({"ok": accepted, "error": "Song changed"})})
-        worker.join(timeout=5)
-        assert not worker.is_alive()
-        assert result == ([{"ok": True}] if accepted else [{"ok": False, "error": "Song changed"}])
+        expected = {'type': 'next', 'videoId': 'displayed', 'playlist': 'PL_exact', 'queueIndex': 4}
+        if brand_id is not None:
+            expected['brandId'] = brand_id
+        assert frame == expected
+        # A delayed observation cannot block the explicit target. Chrome
+        # validates the requested video; no unrelated snapshot guards leak in.
+        bridge.now_playing = {'video_id': 'newer'}
+        assert client.post('/now-playing/next', json={'videoId': 'displayed'}).json() == {'ok': True}
+        assert ws.receive_json() == {'type': 'next', 'videoId': 'displayed'}
 
 
 @pytest.mark.parametrize("payload", [{}, {"videoId": ""}, {"videoId": "song"}])
@@ -746,114 +1082,124 @@ def test_next_rejects_missing_song_or_disconnected_player(payload):
 
 
 @pytest.mark.parametrize("like_status", ["LIKE", "DISLIKE", "INDIFFERENT"])
-@pytest.mark.parametrize("player_ok", [True, False])
-def test_confirmed_rating_updates_native_player_and_skips_only_dislikes(store, like_status, player_ok):
-    from types import SimpleNamespace
+@pytest.mark.parametrize('observation', ['absent', 'stale', 'matching'])
+def test_saved_rating_dispatches_exact_native_intent_without_a_reply(store, like_status, observation):
     from tests.conftest import FakeClient
-    from yt_playlist.library.ops import PlaylistOps
 
     main = store.accounts.upsert_account("Main", "main-brand", True)
+    store.tracks.upsert_track('radio-song', 'Radio song', 'Artist', duration_s=200)
     remote = FakeClient()
-    ops = PlaylistOps(store, lambda: {main: remote}, lambda: 1234)
     bridge = Bridge()
-    app = FastAPI()
-    app.include_router(build_bridge_route(SimpleNamespace(
-        bridge=bridge, store=store, ops=lambda: ops, now_fn=lambda: 1234)))
-    client = TestClient(app)
-    with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
-        ws.send_json({'type': 'sensor-health', 'accountBoundNext': True})
-        deadline = time.monotonic() + 2
-        while bridge.account_bound_next is None and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert bridge.account_bound_next is True
-        bridge.now_playing = {"video_id": "radio-song", "playlist_ytm_id": "PLRADIO",
-                              "brand_id": "main-brand", "brand_known": True}
+    app = _library_app(store, bridge=bridge, clients=lambda: {main: remote})
+    with TestClient(app, base_url='http://localhost') as client, client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+        bridge.now_playing = (None if observation == 'absent' else {
+            'video_id': 'radio-song' if observation == 'matching' else 'newer-song',
+            'playlist_ytm_id': 'PLRADIO', 'brand_id': 'main-brand', 'brand_known': True})
         result = []
         action = "dislike" if like_status == "DISLIKE" else "like"
         worker = threading.Thread(target=lambda: result.append(client.post("/now-playing/rate", json={
             "action": action, "videoId": "radio-song", "likeStatus": like_status}).json()))
         worker.start()
-        frame = ws.receive_json()
-        assert remote.rated == [("radio-song", like_status)]
-        assert store.tracks.item_rating(main, "radio-song")["status"] == like_status
-        assert frame == {"id": frame["id"], "type": "rate", "action": action,
-                         "videoId": "radio-song", "likeStatus": like_status,
-                         "brandId": "main-brand", "skip": False}
-        ws.send_json({"id": frame["id"], "status": 200,
-                      "body": json.dumps({"ok": player_ok, "error": "No next song"})})
         if like_status == "DISLIKE":
-            skip = ws.receive_json()
-            assert skip == {"id": skip["id"], "type": "next", "videoId": "radio-song",
-                            "brandId": "main-brand", "ratingAdvance": True}
-            ws.send_json({"id": skip["id"], "status": 200, "body": json.dumps({"ok": True})})
+            frame = _receive_json(ws)
+            expected = {"type": "next", "videoId": "radio-song", "brandId": "main-brand", "ratingAdvance": True}
+            if observation == 'matching':
+                expected['playlist'] = 'PLRADIO'
+            assert frame == expected
         worker.join(timeout=5)
         assert not worker.is_alive()
-        assert result[0]["ok"] is True  # A failed player command cannot undo a confirmed rating.
-        assert result[0].get("player_error") == (None if player_ok else
-            "Rating saved. Some updates are not confirmed; check it in YouTube Music.")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and remote.rated != [("radio-song", like_status)]:
+            time.sleep(0.01)
+        assert remote.rated == [("radio-song", like_status)]
         assert store.tracks.item_rating(main, "radio-song")["status"] == like_status
+        assert result[0]["ok"] is True
+        assert result[0]['status'] == like_status
+        assert bridge._pending == {}
+        assert store.tracks.item_rating(main, "radio-song")["status"] == like_status
+        if like_status != "DISLIKE":
+            # Non-advancing ratings use rate-song directly and emit no native DOM rate control frame.
+            bridge.now_playing = {'video_id': 'radio-song', 'brand_known': True,
+                                  'brand_id': 'main-brand', 'playlist_ytm_id': 'PLRADIO'}
+            assert client.post("/now-playing/next", json={"videoId": "radio-song"}).json() == {"ok": True}
+            assert _receive_json(ws) == {'type': 'next', 'videoId': 'radio-song', 'brandId': 'main-brand',
+                                         'playlist': 'PLRADIO'}
         if like_status == "DISLIKE":
+            bridge.now_playing = {'video_id': 'radio-song', 'brand_known': True,
+                                  'brand_id': 'main-brand', 'playlist_ytm_id': 'PLRADIO'}
             ordinary_next = []
             worker = threading.Thread(target=lambda: ordinary_next.append(client.post(
                 "/now-playing/next", json={"videoId": "radio-song"}).json()))
             worker.start()
-            frame = ws.receive_json()
-            assert frame == {"id": frame["id"], "type": "next", "videoId": "radio-song", "brandId": "main-brand"}
-            ws.send_json({"id": frame["id"], "status": 200, "body": json.dumps({"ok": True})})
+            frame = _receive_json(ws)
+            assert frame == {'type': 'next', 'videoId': 'radio-song', 'brandId': 'main-brand',
+                             'playlist': 'PLRADIO'}
             worker.join(timeout=5)
             assert not worker.is_alive() and ordinary_next == [{"ok": True}]
 
 
-@pytest.mark.parametrize("outcome", ["ok", "rejected", "http_error"])
+@pytest.mark.parametrize("outcome", ["connected", "disconnected"])
 @pytest.mark.parametrize("like_status", [None, "LIKE", "INDIFFERENT", "DISLIKE"])
 def test_rate_uses_library_api_for_exact_target_without_blocking_socket(store, monkeypatch, outcome, like_status):
-    from types import SimpleNamespace
     from tests.conftest import FakeClient
     from yt_playlist.core.config import AccountConfig
-    from yt_playlist.core.identities import build_client
+    from yt_playlist.integrations.identities import build_client
     from yt_playlist.library import ratings
-    from yt_playlist.library.ops import PlaylistOps
 
     bridge = Bridge()
     other = store.accounts.upsert_account("Other", "other-brand", False)
     main = store.accounts.upsert_account("Main", "main-brand", True)
     remote_other = FakeClient()
     remote_main = build_client(AccountConfig("Main", "main-brand", True), bridge)
-    ops = PlaylistOps(store, lambda: {other: remote_other, main: remote_main}, lambda: 1234)
-    ctx = SimpleNamespace(bridge=bridge, store=store, ops=lambda: ops, now_fn=lambda: 1234)
-    app = FastAPI()
-    app.include_router(build_bridge_route(ctx))
-    client = TestClient(app)
+    app = _library_app(store, bridge=bridge, clients=lambda: {other: remote_other, main: remote_main})
     monkeypatch.setattr(ratings, "with_retry", lambda fn: fn())
-    with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+    with TestClient(app, base_url='http://localhost') as client:
         # Playback has already advanced and neither player-bar identity nor rating is available.
         # The API must still rate A, the song the user clicked, rather than the new playing song.
         bridge.now_playing = {"video_id": "B", "likeStatus": "LIKE"}
-        result = []
         payload = {"action": "like", "videoId": "A"}
         if like_status is not None:
             payload["likeStatus"] = like_status
-        worker = threading.Thread(target=lambda: result.append(client.post("/now-playing/rate",
-            json=payload).json()))
-        worker.start()
-        frame = ws.receive_json()
         status = like_status or "LIKE"
-        endpoint = {"LIKE": "like", "DISLIKE": "dislike", "INDIFFERENT": "removelike"}[status]
-        assert frame["method"] == "POST"
-        assert frame["url"].split("?")[0] == f"https://music.youtube.com/youtubei/v1/like/{endpoint}"
-        assert frame["body"]["target"] == {"videoId": "A"}
-        assert frame["body"]["context"]["user"]["onBehalfOfUser"] == "main-brand"
-        body = ({"error": {"message": "Rejected", "code": 403}} if outcome == "http_error" else
-                {"status": "STATUS_FAILED" if outcome == "rejected" else "STATUS_SUCCEEDED"})
-        ws.send_json({"id": frame["id"], "status": 403 if outcome == "http_error" else 200,
-                      "body": json.dumps(body)})
-        worker.join(timeout=5)
-        assert not worker.is_alive()
-        assert result[0]["ok"] is (outcome == "ok")
-        assert remote_other.rated == []
-        rating = store.tracks.item_rating(main, "A")
-        assert (rating["status"] if rating else None) == (status if outcome == "ok" else None)
-        assert bridge.now_playing == {"video_id": "B", "likeStatus": "LIKE"}
+        if outcome == "connected":
+            with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+                bridge.now_playing = {"video_id": "B", "likeStatus": "LIKE"}
+                result = client.post("/now-playing/rate", json=payload).json()
+                frame = _receive_json(ws)
+                assert frame["type"] == "rate-song"
+                assert frame["videoId"] == "A"
+                assert frame["rating"] == status
+                assert frame["context"]["user"]["onBehalfOfUser"] == "main-brand"
+                assert result["ok"] and result["status"] == status
+                assert remote_other.rated == []
+                rating = store.tracks.item_rating(main, "A")
+                assert rating["status"] == status
+                assert bridge.now_playing == {"video_id": "B", "likeStatus": "LIKE"}
+                _wait_for(lambda: not list(store.choice_capture.file.rows(kind="recording_rating")))
+        else:
+            # When the extension is disconnected, the local action still commits
+            # and retains its captured delivery until reconnect.
+            result = client.post("/now-playing/rate", json=payload).json()
+            assert result["ok"] and result["status"] == status
+            assert remote_other.rated == []
+            assert store.tracks.item_rating(main, "A")["status"] == status
+            _wait_for(lambda: any(row.get("projected")
+                                  for row in store.choice_capture.file.rows(kind="recording_rating")))
+            pending, = store.choice_capture.file.rows(kind="recording_rating")
+            assert pending["account_id"] == main
+            assert pending["body"]["data"]["videos"] == ["A"]
+            assert pending["body"]["data"]["status"] == status
+            assert pending.get("projected")
+            with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+                bridge.now_playing = {"video_id": "B", "likeStatus": "LIKE"}
+                app.state.ctx._schedule_journal("rating delivery", app.state.ctx._deliver_ratings)
+                retried = _receive_json(ws)
+                assert retried["type"] == "rate-song"
+                assert retried["videoId"] == "A"
+                assert retried["rating"] == status
+                assert retried["context"]["user"]["onBehalfOfUser"] == "main-brand"
+                _wait_for(lambda: not list(store.choice_capture.file.rows(kind="recording_rating")))
+                assert bridge.now_playing == {"video_id": "B", "likeStatus": "LIKE"}
 
 
 def test_rate_requires_displayed_target():
@@ -863,21 +1209,14 @@ def test_rate_requires_displayed_target():
 
 def test_pevent_frame_persists_raw_event(store):
     # #91 a pevent frame lands in player_events; a stub store still cannot kill the socket
-    import time
     s = store
     s.accounts.upsert_account("main", None, True)
     bridge = Bridge()
-    app = FastAPI()
-    ctx = type("C", (), {"bridge": bridge, "store": s,
-                         "now_fn": staticmethod(lambda: 1234.0)})()
-    app.include_router(build_bridge_route(ctx))
-    client = TestClient(app)
-    with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+    app = _library_app(s, bridge=bridge)
+    with TestClient(app) as client, client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "pevent", "kind": "track_exit", "videoId": "v1",
                       "position": 20.0, "duration": 400.0, "playlist": "PL1", "brandId": ""})
-        deadline = time.time() + 5
-        while time.time() < deadline and not s.player_events.player_events_since(0):
-            time.sleep(0.05)
+        _wait_for(lambda: bool(s.player_events.player_events_since(0)), timeout=5)
     evs = s.player_events.player_events_since(0)
     assert len(evs) == 1 and evs[0]["kind"] == "track_exit" and evs[0]["at"] == 1234.0
 
@@ -888,18 +1227,12 @@ def test_live_play_frame_is_processed(store):
     s = store
     s.accounts.upsert_account("main", None, True)
     bridge = Bridge()
-    app = FastAPI()
-    ctx = type("C", (), {"bridge": bridge, "store": s,
-                         "now_fn": staticmethod(lambda: 1234.0)})()
-    app.include_router(build_bridge_route(ctx))
-    client = TestClient(app)
-    with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+    app = _library_app(s, bridge=bridge)
+    with TestClient(app) as client, client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "deck": "live", "title": "Song", "artist": "Artist",
                       "thumbnail": "", "likeStatus": "INDIFFERENT", "videoId": "v1",
                       "playlist": "PLabc", "brandId": ""})
-        deadline = time.time() + 5
-        while time.time() < deadline and not s.history.play_events_since(0):
-            time.sleep(0.05)
+        _wait_for(lambda: bool(s.history.play_events_since(0)), timeout=5)
         # Assert while the socket is still open: on disconnect the route's `finally` block resets
         # bridge.now_playing to None regardless, which would mask what we're testing here.
         assert bridge.now_playing is not None and bridge.now_playing["video_id"] == "v1"
@@ -914,14 +1247,10 @@ def test_live_and_unknown_deck_pevent_still_processed():
     with TestClient(_app(bridge)).websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": "play", "deck": "live", "title": "Song", "artist": "Artist",
                       "thumbnail": "", "likeStatus": "INDIFFERENT", "videoId": "v1"})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing is None:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is False
 
         ws.send_json({"type": "pevent", "deck": "unknown", "kind": "state", "state": "paused",
                       "videoId": "v1", "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
-        deadline = time.time() + 5
-        while time.time() < deadline and bridge.now_playing.get("paused") is not True:
-            time.sleep(0.05)
+        _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is True

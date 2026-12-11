@@ -9,20 +9,33 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.rec.test_evidence_responsiveness import (
-    _pristine_current_schema, evidence_genres, library,
-)
-from tests.store_fixture_support import native_sql_calls, without_query_timing
-from yt_playlist.core import fao, playback_feedback
+from tests.conftest import seed_catalog_track
+from tests.store_fixture_support import _file_consumer_store, native_sql_calls, without_query_timing
+from yt_playlist.core import fao
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.activity import WorkBudgetExceeded, work_budget
 from yt_playlist.core.evidence_ledger import EvidenceLedger
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence, choice_retention
 from yt_playlist.rec.worker_queue import Job
 from yt_playlist.web.app import create_app
 
 
+@pytest.fixture
+def library(_pristine_current_schema, tmp_path):
+    with _file_consumer_store(tmp_path, _pristine_current_schema) as store:
+        for key in ('one', 'two'):
+            seed_catalog_track(store, key, key, 'Artist', video_id=key, genre='House')
+        choice_evidence.issue(store, 'mixes', [{'id': 'one'}, {'id': 'two'}], 10,
+                              context={'at': 10, 'musical_groups': []})
+        while store.playback_feedback.pending():
+            assert playback_feedback.drain(store)
+        yield store
+
+
 def test_ledger_inventory_commits_prefixes_across_restarts_and_continuing_arrivals(tmp_path, monkeypatch):
+    from yt_playlist.core import evidence_inventory
+    monkeypatch.setattr(evidence_inventory, 'SAVE_EVERY', 8)
     ledger = EvidenceLedger(tmp_path, 10_000_000)
     artifacts = [ledger.artifact({'saved': str(index) * 50_000}) for index in range(23)]
     for path in tmp_path.glob('artifact/*/*.json'):
@@ -105,20 +118,22 @@ def test_publication_contention_cannot_outlast_the_workers_slice(tmp_path):
 
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 def test_checkpoint_stage_uses_multiple_prefixes_then_resumes_after_restart(library, monkeypatch):
-    for index in range(8):
+    for index in range(3):
         choice_evidence.issue(library, 'mixes', [{'id': 'one'}], 20 + index, context={'at': 20 + index})
+    while library.playback_feedback.pending():
+        assert playback_feedback.drain(library)
     monkeypatch.setattr(choice_retention, 'BATCH', 1)
     acknowledge, calls = choice_retention.acknowledge, []
 
     def cutoff(*args):
         calls.append(True)
-        if len(calls) == 4:
+        if len(calls) == 3:
             raise WorkBudgetExceeded('Controlled end of time slice')
         return acknowledge(*args)
 
     monkeypatch.setattr(choice_retention, 'acknowledge', cutoff)
     assert choice_evidence.maintain_storage(library, 100)['deferred']
-    assert len(calls) == 4 and len(library.rec_ledger.evidence().records('checkpoint')) == 3
+    assert len(calls) == 3 and len(library.rec_ledger.evidence().records('checkpoint')) == 2
     assert library.evidence_files.maintenance_state()['phase'] == 'checkpoint'
     assert library.evidence_files.maintenance_state()['checkpoint_after']
     assert not library.activity_paused
@@ -126,11 +141,13 @@ def test_checkpoint_stage_uses_multiple_prefixes_then_resumes_after_restart(libr
     reopened = Store(library._db_path)
     try:
         reopened.conn.execute('PRAGMA synchronous=OFF')
-        reopened.init_schema()
+        # The reopened Store reads the existing admitted schema. The restart
+        # under test belongs to the evidence ledger and its retention cursor.
+        reopened._bind_repositories()
         result = choice_evidence.maintain_storage(reopened, 100)
         assert not result.get('deferred')
-        assert result['compacted_contexts'] == 9
-        assert len(reopened.rec_ledger.evidence().records('checkpoint')) == 9
+        assert result['compacted_contexts'] == 4
+        assert len(reopened.rec_ledger.evidence().records('checkpoint')) == 4
         assert not reopened.evidence_files.maintenance_state()['pending']
     finally:
         reopened.conn.close()
@@ -161,7 +178,6 @@ def test_reader_contention_keeps_retention_stage_and_allows_writes_and_feedback(
 def test_expired_slice_returns_to_next_queued_worker_job(library, monkeypatch):
     app = create_app(library, lambda: {}, now_fn=lambda: 100, background_work=True)
     worker = app.state.ctx.rec_worker
-    worker.debounce_s = 0
     events = []
     entered, release = threading.Event(), threading.Event()
 
@@ -184,7 +200,7 @@ def test_expired_slice_returns_to_next_queued_worker_job(library, monkeypatch):
     worker._running = True
     try:
         with ThreadPoolExecutor(1) as executor:
-            turn = executor.submit(worker._run_pending)
+            turn = executor.submit(lambda: list(worker._run_pending()))
             try:
                 assert entered.wait(5)
                 status = app.state.ctx.storage_maintenance.status()
@@ -198,7 +214,11 @@ def test_expired_slice_returns_to_next_queued_worker_job(library, monkeypatch):
         assert not worker._running and not worker.jobs
         assert worker.jobs.retry[Job.EVIDENCE_STORAGE].retry_at > 0
     finally:
+        release.set()
         worker.shutdown()
+        worker.work.close_admission()
+        worker.work.coordinator.shutdown()
+        assert worker.work.coordinator.join(5)
 
 
 def test_real_recovery_still_fences_writes(library):

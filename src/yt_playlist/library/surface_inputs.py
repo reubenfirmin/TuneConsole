@@ -22,15 +22,12 @@ def content_scores(store, plays, now, *, mix_listening=None):
     keys, matrix, index = vectors.load_content_vectors(store, snapshot=snapshot)
     if matrix is None:
         return {}
-    _, _, collaborative = vectors.load_vectors(store)
+    _, _, collaborative = store.memoized_read(('collaborative-vectors',), lambda: vectors.load_vectors(store))
     owned = set(store.rec_query.library_keys())
     candidates = [(i, key) for i, key in enumerate(keys) if key in owned and key not in collaborative]
     if not candidates:
         return {}
-    evidence = (vectors.content_space(store, include_new=True, snapshot=snapshot)
-                if mix_listening is None else None)
     scores = personalized_track_components(store, taste, matrix, index, now, content_only=True,
-                                           evidence_vecs=(evidence.matrix, evidence.index) if evidence else None,
                                            mix_listening=mix_listening)['combined']
     fit = _apply_axis_weights(store, {key: float(scores[i]) for i, key in candidates}, now,
                               recent={} if mix_listening is not None else None)

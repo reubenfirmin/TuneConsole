@@ -3,9 +3,10 @@ from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 
 
 class VisualInspection:
-    def __init__(self, *, cached, publish, storyboard, read_image, lock, monotonic):
+    def __init__(self, *, cached, publish, storyboard, read_image, lock, pending, monotonic):
         self.cached, self.publish, self.storyboard = cached, publish, storyboard
         self.read_image, self.lock, self.monotonic = read_image, lock, monotonic
+        self.pending = pending
 
     def inspect(self, item, now):
         from yt_playlist.rec.storyboard_frames import TIMES, VERSION, RETRY_S, samples, compare
@@ -17,6 +18,14 @@ class VisualInspection:
         try:
             if result := self.cached(video, now):
                 return result
+            if video in self.pending:
+                return None
+            self.pending.add(video)
+        finally:
+            self.lock.release()
+        # Keep ownership of this inspection without holding a live-state lock
+        # across YouTube acquisition or image downloads.
+        try:
             result = {'verdict': 'unknown'}
             try:
                 selected = samples(self.storyboard(video), video, item['duration']) if item['duration'] > TIMES[-1] else []
@@ -39,4 +48,5 @@ class VisualInspection:
             self.publish(video, result, now)
             return result
         finally:
-            self.lock.release()
+            with self.lock:
+                self.pending.remove(video)

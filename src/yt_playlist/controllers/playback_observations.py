@@ -9,6 +9,24 @@ from yt_playlist.util.curation import confirmed_rate
 from yt_playlist.util.matching import identity_key
 
 
+def browser_listen_id(body):
+    value = body.get('listeningId')
+    return value if isinstance(value, str) and 0 < len(value) <= 128 else None
+
+
+def verified_duration(msg):
+    """Only the player response bound to this YouTube source supplies its full length.
+
+    Legacy sensors used a buffered endpoint for `duration`; their messages have
+    no durationVideoId and must not become catalog metadata or a progress limit.
+    """
+    value = msg.get('duration')
+    if (msg.get('videoVerified') is True and msg.get('videoId')
+            and msg.get('durationVideoId') == msg['videoId'] and not msg.get('bindingConflict')
+            and type(value) in (int, float) and math.isfinite(value) and value > 0):
+        return value
+
+
 def player_snapshot(msg, previous=None):
     """Project current sensor presence without borrowing a stale queue item."""
     snapshot = {"title": msg.get("title"), "artist": msg.get("artist"),
@@ -19,14 +37,24 @@ def player_snapshot(msg, previous=None):
     for field, key in (("muted", "muted"), ("tabMuted", "tab_muted")):
         if field in msg:
             snapshot[key] = bool(msg[field])
+    if 'outputReady' in msg:
+        snapshot['output_ready'] = msg['outputReady'] is True and msg.get('videoVerified') is True
+    if (msg.get('videoVerified') is True and not msg.get('bindingConflict')
+            and msg.get('playbackFailure') in ('media_decode', 'media_unsupported', 'youtube_unplayable')):
+        snapshot['playback_failure'] = msg['playbackFailure']
+    if 'ended' in msg:
+        snapshot['ended'] = msg['ended'] is True
+    playback_id = msg.get('playbackId')
+    if isinstance(playback_id, str) and len(playback_id) == 32:
+        snapshot['playback_id'] = playback_id
     position = msg.get('position')
     snapshot['position'] = position if (type(position) in (int, float) and math.isfinite(position)
                                         and position >= 0) else None
-    # Older sensors report a buffered endpoint. Full duration belongs to the
-    # exact upload's catalog metadata, resolved when serving player status.
-    snapshot['duration'] = None
+    snapshot['duration'] = verified_duration(msg)
+    snapshot['duration_verified'] = snapshot['duration'] is not None
     for field, key in (('brandId', 'brand_id'), ('brandKnown', 'brand_known'),
-                       ('playlist', 'playlist_ytm_id'), ('albumBrowseId', 'album_browse_id')):
+                       ('playlist', 'playlist_ytm_id'), ('albumBrowseId', 'album_browse_id'),
+                       ('playlistContext', 'playlist_context'), ('albumContext', 'album_context')):
         if field in msg:
             snapshot[key] = (msg.get(field) or '') if field in ('playlist', 'albumBrowseId') else msg[field]
         elif previous and previous.get('video_id') == snapshot['video_id'] and key in previous:
@@ -63,7 +91,7 @@ def admit(kind, accounts, body, now):
         event = (body.get('kind') or '').strip()
         if event not in PLAYBACK_KINDS | CURATION_KINDS:
             return None
-        if (event in CURATION_KINDS or event == 'next') and body.get('brandKnown') is not True:
+        if (event in CURATION_KINDS or event in {'next', 'listening'}) and body.get('brandKnown') is not True:
             return None
     account = account_for_brand(accounts, (body.get('brandId') or '').strip())
     return Observation(kind, account, deepcopy(body), now) if account is not None else None
@@ -76,6 +104,8 @@ def player_projection(body):
         video, playlist, action = body.get('videoId') or None, body.get('playlist') or None, None
         position, duration = body.get('position'), body.get('duration')
         payload = {key: body[key] for key in _PAYLOAD_EXTRAS if body.get(key) not in (None, '')}
+        if kind == 'bye' and body.get('continuation') is True:
+            payload['continuation'] = True
         if kind == 'next' and body.get('ratingAdvance') is True:
             payload['rating_advance'] = True
     else:
@@ -94,31 +124,41 @@ def player_projection(body):
 
 
 class PlaybackObservations:
-    def __init__(self, accounts, tracks, history, settings, events, *, deferred, capture,
+    def __init__(self, accounts, tracks, history, settings, events, *, capture,
                  album_context, record_playback, capture_start, observe_exit,
-                 rating_observations, confirmed_rating, observe_like, reconcile_ratings, refresh_ratings,
-                 attributed=None):
+                 rating_observations, confirmed_rating, observe_like, reconcile_ratings,
+                 attributed=None, command_started=lambda **context: None, command_exit=lambda **context: None,
+                 command_state=lambda **context: None, context_body=lambda body, account: body):
         self.accounts, self.tracks, self.history, self.settings, self.events = accounts, tracks, history, settings, events
-        self.deferred, self.capture = deferred, capture
+        self.capture = capture
         self.album_context, self.record_playback, self.capture_start = album_context, record_playback, capture_start
         self.observe_exit, self.rating_observations = observe_exit, rating_observations
-        self.confirmed_rating, self.reconcile_ratings, self.refresh_ratings = confirmed_rating, reconcile_ratings, refresh_ratings
+        self.confirmed_rating, self.reconcile_ratings = confirmed_rating, reconcile_ratings
         self.observe_like = observe_like
         self.attributed = attributed or (lambda body, now, account, album: bool(album))
+        self.command_started, self.command_exit = command_started, command_exit
+        self.command_state = command_state
+        self.context_body = context_body
 
     def observe(self, kind, body, now):
         observation = admit(kind, self.accounts.get_accounts(), body, now)
         if observation is None:
             return False
-        if self.deferred():
-            self.capture(kind, observation.account_id, observation.body, now)
-            return True
-        return self.project(observation)
+        # A later album selection must not replace the choice that was active
+        # when this play was captured. Matching and attribution still run on
+        # the worker, against the actual song in this observation.
+        observation.body.pop('_album_choice', None)
+        if kind == 'live':
+            observation.body['_album_choice'] = self.album_context(
+                observation.body, now, account_id=observation.account_id)
+        self.capture(kind, observation.account_id, observation.body, now)
+        return True
 
     def project(self, observation, *, inline_analytics=False, capture_id=None, attribute=True):
         if observation.kind == 'live':
             key = self.live_subject(observation.body, observation.at)
-            return self.project_live(observation, key, inline_analytics=inline_analytics, attribute=attribute)
+            context = self.live_context(observation)
+            return self.project_live(observation, key, context, inline_analytics=inline_analytics, attribute=attribute)
         return self._player(observation, capture_id, attribute=attribute)
 
     def live_subject(self, body, now):
@@ -130,41 +170,69 @@ class PlaybackObservations:
         if title:
             return self.tracks.observe_track(video, title, artist, now=now) if video else identity_key(title, artist)
 
-    def project_live(self, observation, key, *, inline_analytics=False, attribute=True):
+    def live_context(self, observation):
+        """Read choice files on the worker before acquiring the SQL writer."""
+        account, now = observation.account_id, observation.at
+        body = self.context_body(observation.body, account)
+        context = self.album_context(body, now, account_id=account)
+        return context, self.attributed(body, now, account, context), body
+
+    def project_live(self, observation, key, prepared_context, *, inline_analytics=False, attribute=True):
         if not key:
             return False
-        body, account, now = observation.body, observation.account_id, observation.at
+        account, now = observation.account_id, observation.at
+        context, attributed, body = prepared_context
         verified, video = body.get('metadataVerified') is not False, body.get('videoId')
         status = (body.get('likeStatus') or '').strip() if verified else ''
         rating = self.tracks.item_rating(account, video)
-        confirmed = rating is not None and rating['source'] == 'api'
+        if rating is not None and rating['observed_at'] > now:
+            rating = None  # Later clicks cannot change the captured playback start.
+        confirmed = rating is not None and rating['source'] in {'api', 'action'}
         if confirmed:
             status = rating['status']
-        context = self.album_context(body, now, account_id=account)
         playlist = body.get('playlist') or None
         verified_album = context if (context and body.get('videoVerified') is True
                                      and not body.get('bindingConflict')
                                      and (not playlist or playlist == context['playlist'])) else None
+        generated_selection = (body.get('generatedSelection') is True and body.get('videoVerified') is True
+                               and body.get('outputReady') is True and body.get('brandKnown') is True
+                               and not body.get('bindingConflict') and not body.get('playlist'))
         new, first_live = self.history.record_play_event(account, key, video or None, now,
             playlist_ytm_id=playlist, like_status=status or None, verified_album=verified_album,
-            source_timezone=body.get('timeZone'), context_choice=self.attributed(body, now, account, context),
-            report_observation=True)
+            source_timezone=body.get('timeZone'),
+            new_queue_start=body.get('newQueueStart') is True,
+            browser_listen_id=browser_listen_id(body),
+            context_choice=(generated_selection or body.get('nativeRadioStart') is True
+                            or attributed),
+            report_observation=True, publish_progress=attribute)
         if first_live and attribute:
             self.record_playback(body, now, account_id=account)
+        if attribute:
+            self.command_started(video_id=video, at=now, account_id=account, body=body)
         if new:
             self.settings.set_setting('last_plays_sync_at', str(now))
-            initial = rating['status'] if rating else status if status in {'LIKE', 'DISLIKE'} else None
+            # A neutral readout can describe the frozen start without clearing
+            # the saved rating. Missing/unverified readouts remain unknown.
+            initial = rating['status'] if rating else status if status in {'LIKE', 'DISLIKE', 'INDIFFERENT'} else None
             self.capture_start(account, video, playlist, initial, now,
                                album=bool(context), inline=inline_analytics)
         if status in {'LIKE', 'DISLIKE'} and video:
             if confirmed:
                 self.reconcile_ratings({key})
             else:
-                self.rating_observations(account, {video: status}, source='action', now=now)
+                self.rating_observations(account, {video: status}, source='sync', now=now)
         return new if attribute else first_live
 
     def _player(self, observation, capture_id, *, attribute):
-        body, account, now = observation.body, observation.account_id, observation.at
+        account, now = observation.account_id, observation.at
+        body = self.context_body(observation.body, account)
+        if body.get('kind') == 'listening':
+            listen_id, seconds = browser_listen_id(body), body.get('audibleSeconds')
+            if (not listen_id or not body.get('videoId') or type(seconds) not in (int, float)
+                    or not math.isfinite(seconds) or seconds < 0):
+                return False
+            return self.history.record_browser_duration(account, body['videoId'], listen_id, seconds,
+                audible=body.get('audibleInterval') is True)
         projected = player_projection(body)
         kind, video, playlist = projected['kind'], projected['video'], projected['playlist']
         position, duration, payload = projected['position'], projected['duration'], projected['payload']
@@ -172,12 +240,15 @@ class PlaybackObservations:
             payload['capture_id'] = capture_id
         event_id = self.events.record_player_event(account, kind, video, position, duration, playlist,
             json.dumps(payload) if payload else None, now, capture_id=capture_id)
+        if attribute and kind in {'state', 'tick'}:
+            self.command_state(video_id=video, at=now, account_id=account, body=body)
         if attribute and projected['exit']:
             self.observe_exit(account, playlist, video, kind, position, duration, event_id, now)
+            self.command_exit(video_id=video, at=now, account_id=account, body=body,
+                              kind=kind, position=position, duration=duration)
         if projected['rating'] is not None:
             changed = self.confirmed_rating(account, video, projected['rating'], now,
                                             playlist=playlist, capture_id=f'player:{event_id}')
-            self.refresh_ratings()
             if projected['rating'] == 'LIKE':
                 if not attribute:
                     return changed

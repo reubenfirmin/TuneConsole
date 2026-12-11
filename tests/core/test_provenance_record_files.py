@@ -6,7 +6,8 @@ import time
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.core import fao, file_collection, vibe_provenance as files
+from yt_playlist.core import fao, file_collection
+from yt_playlist.composition import vibe_provenance as files
 from yt_playlist.core.evidence_ledger import canonical
 
 pytestmark = pytest.mark.usefixtures('no_database')

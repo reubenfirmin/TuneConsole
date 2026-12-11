@@ -117,7 +117,10 @@ function enrichPanel(pid, activeJobId, activeSource, enrichBase, conflictCount) 
         } else if (ev.type === 'done') {
           this._sawDone = true;
           this.pct = 100; this.status = enrichmentStatus(ev);
-          if (Number.isSafeInteger(ev.conflicts) && ev.conflicts >= 0) this.conflictCount = ev.conflicts;
+          const totalConflicts = Number.isSafeInteger(ev.outstanding_conflicts) && ev.outstanding_conflicts >= 0
+            ? ev.outstanding_conflicts
+            : (Number.isSafeInteger(ev.conflicts) && ev.conflicts >= 0 ? ev.conflicts : null);
+          if (totalConflicts !== null) this.conflictCount = totalConflicts;
         } else if (ev.type === 'err') {
           this.status = enrichmentStatus(ev);
         } else if (ev.type === 'end') {
@@ -139,8 +142,12 @@ function enrichPanel(pid, activeJobId, activeSource, enrichBase, conflictCount) 
     // HTMX owns fragment cleanup and initialization even when SSE supplies the HTML. Alpine's
     // observer handles the removed/inserted trees, as it does for an ordinary HTMX row swap.
     applyRow(ev) {
-      if (typeof ev.row_html !== 'string' || !ev.row_html || typeof ev.video_id !== 'string') return;
-      const tr = document.querySelector(`tr.srow[data-vid="${CSS.escape(ev.video_id)}"]`);
+      if (typeof ev.row_html !== 'string' || !ev.row_html) return;
+      const selector = Number.isSafeInteger(ev.recording_id)
+        ? `tr.srow[data-recording-id="${ev.recording_id}"]`
+        : typeof ev.video_id === 'string' && ev.video_id ? `tr.srow[data-vid="${CSS.escape(ev.video_id)}"]` : null;
+      if (!selector) return;
+      const tr = document.querySelector(selector);
       if (tr) htmx.swap(tr, ev.row_html, { swapStyle: 'outerHTML', settleDelay: 0 });
       document.body.dispatchEvent(new CustomEvent('playlist-metadata-changed'));
     },

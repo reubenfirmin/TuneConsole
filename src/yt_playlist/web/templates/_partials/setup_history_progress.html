@@ -1,0 +1,10 @@
+{% if not status.done %}
+<div class="setup-history-progress" data-history-import-active>
+  <div role="status"><strong>{{ label }}</strong> · <span class="spinner" aria-hidden="true"></span> {{ status.message }}</div>
+  <p class="section-note">Large files can take several minutes. You can leave this page now. Keep TuneConsole open and return to Tools › Setup › Import for the result.</p>
+</div>
+{% elif status.outcome == 'complete' %}
+<p class="section-note" role="status">{{ label }} · {{ status.message }}</p>
+{% elif status.outcome == 'failed' %}
+<p class="section-note" role="status">{{ label }} · Could not finish. Choose the file to try again.</p>
+{% endif %}

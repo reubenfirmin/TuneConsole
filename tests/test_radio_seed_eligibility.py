@@ -1,24 +1,23 @@
-"""Saved Radio offers and requested starts follow current upload eligibility."""
+"""Saved Radio offers and requested starts follow current video eligibility."""
 from copy import deepcopy
 from contextlib import closing
 from tests.enrichment_support import complete_entries
 from tests.derived_rating_support import seed_dislike
 from tests.home_fixture_support import home_routes_only, without_metadata_providers
+from tests.recommendation_support import mark_video_unavailable
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader
-from datetime import date
+from datetime import datetime, timezone
 import json
-import threading
 
 import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.test_onboarding_routes import _client
-from yt_playlist.core import catalog
-from yt_playlist.core.store import Store
+from yt_playlist.repos import catalog_writes as catalog
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import account_growth, rec_params
 from yt_playlist.rec.radio_candidates import RadioCandidates
-from yt_playlist.rec.radio_startup import eligible_seeds
-from yt_playlist.web.radio_launch import RadioLaunch
+from yt_playlist.rec.radio_startup import eligible_seeds, starter_tracks
 
 
 pytestmark = pytest.mark.usefixtures('home_routes_only', 'without_metadata_providers')
@@ -58,10 +57,10 @@ def seeds(store):
 def invalidate(store, tracks, condition):
     with store.conn:
         for track in tracks:
-            entry = store.conn.execute('SELECT id FROM track_sources WHERE video_id=?', (track['video_id'],)).fetchone()[0]
             if condition == 'unavailable':
-                store.conn.execute('UPDATE track_sources SET available=0 WHERE video_id=?', (track['video_id'],))
+                mark_video_unavailable(store, track['video_id'], now=1000)
             elif condition == 'overlong':
+                entry = store.tracks.track_detail(track['video_id'])['id']
                 catalog.choose_field(store.conn, entry, 'duration_s', 9000)
             elif condition == 'feedback':
                 seed_dislike(store, track['key'], until=None, now=1000)
@@ -69,27 +68,25 @@ def invalidate(store, tracks, condition):
                 store.rec_model.record_feedback('for_you', 'artist:' + track['artist'], 'mute', now=1000)
             elif condition == 'genre':
                 store.rec_model.set_weight('genre:' + store.genres.feature_axes(['Jazz'])['Jazz'][0], 0, lo=0, now=1000)
+            elif condition == 'session genre':
+                store.rec_model.set_session_weight('genre:jazz', 0, lo=0, now=1000)
             elif condition == 'identity':
                 track['key'] = 'missing|source identity'
 
 
 @pytest.mark.parametrize('condition', ['unavailable', 'overlong'])
-def test_cached_radio_offer_agrees_across_http_bootstrap_and_direct_growth(store, condition, monkeypatch):
-    # Radio eligibility is the subject. Completed earlier stops and an available
-    # TV queue are lower-layer inputs; their real producers and unlock order
-    # have independent owners in test_growth_readiness/test_growth_destinations.
-    from yt_playlist.rec import growth_readiness, onboarding_outputs, tv
-
-    monkeypatch.setattr(onboarding_outputs, 'mixes_ready', lambda _store, _now: True)
-    for name in ('foundation', 'albums', 'discover'):
-        monkeypatch.setattr(growth_readiness, name, lambda *a, **kw: True)
-    monkeypatch.setattr(tv, 'queue', lambda *a, **kw: [{} for _ in range(tv.QUEUE_SIZE)])
+def test_cached_radio_offer_filters_current_seeds_without_revoking_earned_access(store, condition):
+    # Completed preparation is controlled evidence. Current source eligibility
+    # remains real and must change the requested seeds without erasing unlocks.
+    store.onboarding_progress.record(1000, usable=(
+        'first', 'foundation', 'albums', 'discover', 'listening', 'radio', 'tv'))
     _, client = _client(store)
     tracks = seeds(store)
     # First sounds remains playable when every old offer becomes ineligible.
     # Its admission must not accidentally become the reason Radio is blocked.
     seed_catalog_track(store, 'keeper|artist', 'Keeper', 'Artist', video_id='keeper', duration_s=180)
-    complete_entries(store, [row[0] for row in store.conn.execute('SELECT id FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL)')], 1000)
+    videos = ['keeper', *(track['video_id'] for track in tracks)]
+    complete_entries(store, list(store.tracks.track_ids_for_videos(videos).values()), 1000)
     offer = {'menu_id': 'original-radio-menu', 'tracks': tracks}
     encoded = json.dumps(offer)
     store.settings.set_setting('radio_seed_offer', encoded)
@@ -99,23 +96,20 @@ def test_cached_radio_offer_agrees_across_http_bootstrap_and_direct_growth(store
     assert len(controller.bootstrap()['seeds']) == 4
     invalidate(store, tracks[:1], condition)
     assert len(controller.bootstrap()['seeds']) == 3
-    assert not client.get('/home/growth').json()['ready_formats']['radio']
+    assert client.get('/home/growth').json()['ready_formats']['radio']
     invalidate(store, tracks, condition)
     state = client.get('/home/growth').json()
     direct = account_growth.view(store, 1000)
     node = next(node for node in state['nodes'] if node['id'] == 'radio')
-    assert not node['usable'] and not state['ready_formats']['radio']
-    assert not direct['ready_formats']['radio']
-    assert not state['ready_areas']['tv'] and not direct['ready_areas']['tv']
+    assert node['unlocked'] and state['ready_formats']['radio']
+    assert direct['ready_formats']['radio']
+    assert state['ready_areas']['tv'] and direct['ready_areas']['tv']
     assert controller.bootstrap()['seeds'] == []
     assert controller.bootstrap()['seedMenu'] == offer['menu_id']
     assert store.settings.get_setting('radio_seed_offer') == encoded
-    # Real current playback remains usable independently of the old suggestions.
-    active = {'seeds': tracks, 'seedMenu': offer['menu_id'], 'state': {'active': True}}
-    assert account_growth.view(store, 1000, radio=active)['ready_formats']['radio']
 
 
-@pytest.mark.parametrize('condition', ['feedback', 'artist', 'genre', 'identity'])
+@pytest.mark.parametrize('condition', ['feedback', 'artist', 'genre', 'session genre', 'identity'])
 def test_cached_radio_offer_applies_current_exclusions_and_requires_source_identity(store, condition):
     tracks = seeds(store)
     original = deepcopy(tracks)
@@ -130,29 +124,25 @@ def test_cached_radio_offer_applies_current_exclusions_and_requires_source_ident
 def test_cached_offer_refreshes_novelty_without_replacing_issued_choices(store, evidence):
     tracks = seeds(store)
     account = store.accounts.upsert_account('listener', None, True)
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE library_origin IS NOT NULL')
+    for track in tracks:
+        assert store.tracks.remove_song_library_membership(track['video_id'])
     candidates = RadioCandidates(store, 1000)
     offered = [{**track, '_radio_fresh': True, '_radio_rotation': 'new'} for track in tracks]
     candidates.retain(offered)
     assert all(track['_radio_fresh'] for track in offered)
-    entry = store.conn.execute('SELECT id,recording_id FROM track_sources WHERE video_id=?',
-                               (tracks[0]['video_id'],)).fetchone()
+    first = tracks[0]
     if evidence == 'radio_start':
         store.rec_ledger.record_recommendation_outcomes('radio-start', 'start', [tracks[0]['key']], 1001, generated=True)
     elif evidence == 'generated_play':
-        with store.conn:
-            store.conn.execute('INSERT INTO play_events(account_id,recording_id,video_id,played_at,is_generated) '
-                               'VALUES (?,?,?,?,1)', (account, entry['recording_id'], tracks[0]['video_id'], 1001))
+        store.history.record_play_event(account, first['key'], first['video_id'], 1001, context_choice=True)
     elif evidence == 'calendar':
-        with store.conn:
-            store.conn.execute('INSERT INTO listening_observations(account_id,raw_identity_key,recording_id,'
-                'source_day,day,source,timezone,precision,first_observed_at,last_observed_at) '
-                "VALUES (?,?,?,'2026-11-10','2026-11-10','fixture','UTC','calendar_day',1001,1001)",
-                (account, tracks[0]['key'], entry['recording_id']))
+        entry = store.tracks.track_detail(first['video_id'])
+        day = '2026-11-10'
+        store.history.repository.record_days(account, 1001, [
+            (first['key'], None, entry['recording_id'], day, day, 'fixture')], 'UTC')
     elif evidence == 'adopted':
-        with store.conn:
-            store.conn.execute("UPDATE track_sources SET library_origin='adopted',library_added_at=1001 WHERE id=? AND library_origin IS NULL", (entry['id'],))
+        entry = store.tracks.track_detail(first['video_id'])
+        store.tracks.repository.add_library_membership(entry['id'], 1001)
     else:
         offered[0]['key'] = 'missing-current-identity'
     try:
@@ -168,28 +158,152 @@ def test_cached_offer_refreshes_novelty_without_replacing_issued_choices(store, 
             assert offered[0]['_radio_rotation'] == current[0]['_radio_rotation'] == expected
             assert not offered[0]['_radio_fresh'] and not current[0]['_radio_fresh']
             assert all(t['_radio_fresh'] for t in current[1:])
+            # No new evidence or enrichment: a repeated metadata refresh must
+            # leave the issued choices and their current novelty alone.
+            assert not candidates.refresh_metadata(offered)
     finally:
         candidates.close()
 
 
-@pytest.mark.parametrize('condition', ['eligible', 'unavailable', 'overlong'])
+@pytest.mark.parametrize('condition', ['eligible', 'unavailable', 'overlong', 'replayed'])
 @pytest.mark.parametrize('cached', [False, True])
-def test_requested_seed_rechecks_current_eligibility_even_when_already_loaded(store, condition, cached):
+def test_requested_seed_rechecks_current_eligibility_even_when_already_loaded(store, monkeypatch, condition, cached):
+    from fastapi.testclient import TestClient
+    from yt_playlist.web.app import create_app
+    from yt_playlist.web import radio_recording_playback
+
     identity = store.accounts.upsert_account('Main', None, True)
     tracks = seeds(store)
     candidates = RadioCandidates(store, 1000)
     try:
         if not cached:
             candidates.by_video.pop(tracks[0]['video_id'], None)
-        if condition != 'eligible':
+        if condition == 'replayed':
+            store.history.import_listening_events(identity, [
+                (tracks[0]['key'], tracks[0]['video_id'], 1000 - days * 86400) for days in (1, 2)
+            ], source_timezone='UTC')
+        elif condition != 'eligible':
             invalidate(store, tracks[:1], condition)
-        launch = RadioLaunch(store, None, None, None, threading.RLock(), lambda: 1000)
-        session = launch.resolve(candidates, object(), identity, date(2026, 11, 2),
-                                 seed_video_id=tracks[0]['video_id'])
-        selected = session.selected[0] if session else None
-        if condition == 'eligible':
-            assert selected and selected['video_id'] == tracks[0]['video_id']
-        else:
-            assert selected is None or selected['video_id'] != tracks[0]['video_id']
+        # A loaded model may retain old source metadata. The installed launch
+        # still reads the selected recording's current source eligibility and
+        # saves it through ordinary MusicAPI, without native adoption.
+        monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', lambda *a, **kw: candidates)
+        app = create_app(store, dict, now_fn=lambda: 1000, background_work=False)
+        with TestClient(app, base_url='http://localhost'):
+            radio = app.state.ctx.radio
+            launched = radio.work.start_worker(
+                lambda: radio.recordings.start(video_id=tracks[0]['video_id']), worker='radio_launch')
+            if condition in ('eligible', 'replayed'):
+                session = launched.result(timeout=10)
+                assert session.tracks[0]['video_id'] == tracks[0]['video_id']
+                assert radio.recordings.entries(session)[0]['recordingId'] == session.tracks[0]['recording_id']
+                assert store.playlists.device_playlist(session.local_id)['entries']
+                session.candidates.close()
+            else:
+                with pytest.raises(ValueError, match='currently playable'):
+                    launched.result(timeout=10)
     finally:
         candidates.close()
+
+
+def test_replayed_recordings_rest_in_fresh_and_saved_offers_but_remain_explicitly_playable(store):
+    tracks = seeds(store)
+    account = store.accounts.upsert_account('listener', None, True)
+    now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp()
+    assert {row['key'] for row in starter_tracks(store, now)[0]} == {row['key'] for row in tracks}
+    store.history.import_listening_events(account, [
+        (tracks[0]['key'], tracks[0]['video_id'], now - 86400),
+        (tracks[0]['key'], tracks[0]['video_id'], now - 3 * 86400),
+        (tracks[1]['key'], tracks[1]['video_id'], now - 86400),
+        *[(tracks[2]['key'], tracks[2]['video_id'], now - days * 86400) for days in range(8, 28)],
+    ], source_timezone='UTC')
+    store.rec_ledger.record_recommendation_outcomes('only-launched', 'start', [tracks[3]['key']],
+                                                  now - 3600, generated=True)
+
+    expected = [track['key'] for track in tracks[1:]]
+    assert {row['key'] for row in starter_tracks(store, now)[0]} == set(expected)
+    current = eligible_seeds(store, tracks, now, automatic=True)
+    assert [row['key'] for row in current] == expected
+    assert [row['option_id'] for row in current] == [track['option_id'] for track in tracks[1:]]
+    assert len(eligible_seeds(store, tracks, now)) == 4
+
+    # Further actual listening invalidates an already issued card too. Merely
+    # launching the fourth song has not removed it from suggestions.
+    store.history.record_play_event(account, tracks[1]['key'], tracks[1]['video_id'], now - 3600,
+                                    source_timezone='UTC', context_choice=True)
+    assert [row['key'] for row in eligible_seeds(store, tracks, now, automatic=True)] == expected[1:]
+    assert {row['key'] for row in starter_tracks(store, now)[0]} == set(expected[1:])
+    assert len(eligible_seeds(store, tracks, now + 7 * 86400, automatic=True)) == 4
+
+
+def test_seed_rest_uses_dated_evidence_without_counting_duplicate_observations_as_replays(store):
+    tracks = seeds(store)
+    account = store.accounts.upsert_account('listener', None, True)
+    now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp()
+    first = tracks[0]
+    recording = store.tracks.track_detail(first['video_id'])['recording_id']
+
+    def observe(day, source):
+        store.history.repository.record_days(account, now, [
+            (first['key'], None, recording, day, day, source)], 'UTC')
+
+    observe('2026-12-02', 'ytm-sync')
+    observe('2026-12-02', 'takeout')
+    store.history.import_listening_events(account, [
+        (first['key'], first['video_id'], now - 86400)], source_timezone='UTC')
+    counts = store.radio_catalog.seed_listening_counts([first['key']], now, days=7)
+    assert counts == {first['key']: 1}
+    assert len(eligible_seeds(store, tracks, now, automatic=True)) == 4
+
+    observe('2026-12-01', 'ytm-sync')
+    observe('2026-12-01', 'takeout')
+    observe('2026-11-01', 'ytm-sync')
+    observe('2026-12-04', 'ytm-sync')
+    assert store.radio_catalog.seed_listening_counts([first['key']], now, days=7) == {first['key']: 2}
+    assert [row['key'] for row in eligible_seeds(store, tracks, now, automatic=True)] == [
+        track['key'] for track in tracks[1:]]
+
+
+def test_seed_rest_respects_each_observations_calendar_and_exact_rolling_cutoff(store):
+    tracks = seeds(store)
+    account = store.accounts.upsert_account('listener', None, True)
+    now = datetime(2026, 12, 3, 0, 30, tzinfo=timezone.utc).timestamp()
+    first, second, third, _ = tracks
+    recording = store.tracks.track_detail(first['video_id'])['recording_id']
+    store.history.repository.record_days(account, now, [
+        (first['key'], None, recording, day, day, 'ytm-sync')
+        for day in ('2026-11-25', '2026-11-26', '2026-12-02', '2026-12-03')], 'America/Costa_Rica')
+    store.history.import_listening_events(account, [
+        (second['key'], second['video_id'], now - 8 * 86400),
+        (second['key'], second['video_id'], now - 7 * 86400),
+        (third['key'], third['video_id'], now + 3600),
+    ], source_timezone='UTC')
+    assert store.radio_catalog.seed_listening_counts((track['key'] for track in tracks), now, days=7) == {
+        first['key']: 2, second['key']: 1}
+
+
+def test_saved_offer_rechecks_listening_through_bootstrap_and_http(store, monkeypatch):
+    from yt_playlist.web.routes import radio_session
+
+    _, client = _client(store)
+    client.app.include_router(radio_session.build(client.app.state.ctx))
+    tracks = seeds(store)
+    now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp()
+    controller = client.app.state.ctx.radio
+    monkeypatch.setattr(controller.ctx, 'now_fn', lambda: now)
+    offer = {'menu_id': 'original-radio-menu', 'tracks': tracks}
+    store.settings.set_setting('radio_seed_offer', json.dumps(offer))
+    assert len(controller.bootstrap()['seeds']) == 4
+    account = store.accounts.upsert_account('listener', None, False)
+    store.history.import_listening_events(account, [
+        (tracks[0]['key'], tracks[0]['video_id'], now - days * 86400) for days in (1, 2)
+    ], source_timezone='UTC')
+    expected = [track['key'] for track in tracks[1:]]
+    assert [row['key'] for row in controller.bootstrap()['seeds']] == expected
+    response = client.get('/radio/seeds')
+    assert response.status_code == 200
+    refreshed = response.json()
+    assert refreshed['menu_id'] == offer['menu_id']
+    assert [row['key'] for row in refreshed['tracks']] == expected
+    assert [row['option_id'] for row in refreshed['tracks']] == [track['option_id'] for track in tracks[1:]]
+    assert json.loads(store.settings.get_setting('radio_seed_offer')) == offer

@@ -1,5 +1,6 @@
 """TV demand, bounded caches and explicit provider outcome transitions."""
-from yt_playlist.core import tv_recommendation_state as state
+from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.repos import tv_recommendation_state as state
 
 
 class TVState:
@@ -18,6 +19,7 @@ class TVState:
         with self.repository.transaction():
             return self.repository.insert_artwork_request(key, name, now, self.ARTWORK_LIMIT)
 
+    @finalizer
     def publish_artwork(self, key, value, now, observation, *, name=None, complete):
         state.validate('tv_artist_artwork', {key: value})
         with self.repository.transaction():

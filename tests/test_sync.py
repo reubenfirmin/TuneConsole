@@ -1,24 +1,17 @@
-from yt_playlist.library.sync import sync_identity, sync_all
+from tests.sync_support import sync_identity, sync_all
 from yt_playlist.library.playlist_metadata import content_hash
-from yt_playlist.library import sync as sync_mod
+from tests import sync_support as sync_mod
 from yt_playlist.controllers import library_synchronization as sync_acquisition
-from yt_playlist.library import playlist_generated
-from yt_playlist.core.catalog_query import PLAYABLE_LIBRARY_SQL
+from yt_playlist.library import generated_acquisition as playlist_generated
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema
 
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Sync tests invoke their operations directly without constructing an app."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 # The message ytmusicapi raises when YouTube serves the SIGNED-OUT layout (singleColumnBrowseResultsRenderer
@@ -185,8 +178,8 @@ def test_sync_identity_no_truncation_beyond_defaults(store, monkeypatch):
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
             [(entries[t['videoId']], t['videoId'] + '|artist', t['title'], 'Artist') for t in subjects])
-        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist) VALUES (?,?,?,?,?)',
-            [(entries[t['videoId']], entries[t['videoId']], t['videoId'], t['title'], 'Artist') for t in subjects])
+        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist,source_type) VALUES (?,?,?,?,?,?)',
+            [(entries[t['videoId']], entries[t['videoId']], t['videoId'], t['title'], 'Artist', 'youtube') for t in subjects])
     monkeypatch.setattr(store.tracks, 'upsert_track', lambda video, *args, **kwargs: entries[video])
 
     client = FakeClient(playlists=playlists, tracks=tracks_per_pl, history=[])
@@ -202,8 +195,8 @@ def test_sync_identity_no_truncation_beyond_defaults(store, monkeypatch):
         )
 
 
-def test_sync_prunes_playlists_gone_from_remote(store):
-    import yt_playlist.library.sync as sync
+def test_sync_keeps_local_playlist_when_it_is_gone_from_remote(store):
+    import tests.sync_support as sync
     from tests.conftest import FakeClient, _track
     iid = store.accounts.upsert_account("main", None, True)
     # stale row in the store that the remote library no longer lists
@@ -214,8 +207,9 @@ def test_sync_prunes_playlists_gone_from_remote(store):
         tracks={"PL1": [_track("v1", "A", "X")]})
     sync.sync_identity(store, iid, client, now=1.0)
     ytm_ids = {p.provider_playlist_id for p in store.playlists.get_playlists()}
-    assert ytm_ids == {"PL1"}                 # GHOST pruned, PL1 present
-    assert store.playlists.get_playlist(ghost) is None
+    assert ytm_ids == {"GHOST", "PL1"}
+    assert store.playlists.get_playlist(ghost) is not None
+    assert [track['video_id'] for track in store.charts.playlist_tracks_detail(ghost)] == ['vx']
 
 
 def test_sync_preserves_generated_playlist_created_during_library_fetch(store):
@@ -247,7 +241,7 @@ def test_sync_preserves_generated_playlist_created_during_library_fetch(store):
     assert [t['videoId'] for t in client.get_playlist(generated['new_ytm'])['tracks']] == ['new-song']
     assert store.collection.playback_source(generated["new_ytm"], "new-song") == {
         "kind": "playlist", "id": saved.id, "title": same_title}
-    assert {p.provider_playlist_id for p in store.playlists.get_playlists()} == {"EXISTING", generated["new_ytm"]}
+    assert {p.provider_playlist_id for p in store.playlists.get_playlists()} == {"DELETED", "EXISTING", generated["new_ytm"]}
 
 
 def test_failed_playlist_logs_context_preserves_tracks_and_reports_partial_sync(store, monkeypatch, caplog):
@@ -292,7 +286,7 @@ def test_failed_playlist_logs_context_preserves_tracks_and_reports_partial_sync(
 
 
 def test_first_sync_prioritizes_small_seed_without_certifying_partial_reads(store, monkeypatch):
-    from yt_playlist.core import sync_state
+    from yt_playlist.repos import sync_state
     from yt_playlist.util.retry import with_retry
     from yt_playlist.library.sync_outcomes import sync_due
 
@@ -332,8 +326,8 @@ def test_first_sync_prioritizes_small_seed_without_certifying_partial_reads(stor
     assert resources["playlists"]["items"]["BAD"]["status"] == "failed"
     assert result["status"] == "partial"
     assert store.settings.get_setting("last_sync_at") is None
-    assert {row["video_id"] for row in store.conn.execute(f"SELECT video_id FROM ({PLAYABLE_LIBRARY_SQL})")} == {
-        "seed", "large"}
+    library = store.rec_query.tracks_by_keys(store.rec_query.library_keys())
+    assert {row["video_id"] for row in library.values()} == {"seed", "large"}
     assert not sync_due(store, 1001, 86400)
     assert sync_due(store, 1300, 86400)
 

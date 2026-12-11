@@ -6,9 +6,11 @@ from fastapi.testclient import TestClient
 import pytest
 
 from yt_playlist.web.app import create_app
+from yt_playlist.library.playlist_deletion import run_playlist_delete
 from tests.conftest import FakeClient, _track
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
+from tests.web_support import make_client
 
 
 class _StubBridge:
@@ -24,8 +26,7 @@ class _StubBridge:
 
 
 def _client(store, provider, bridge):
-    app = create_app(store, provider, now_fn=lambda: 1.0, bridge=bridge)
-    return TestClient(app, base_url="http://127.0.0.1")
+    return make_client(store, provider, bridge=bridge)
 
 
 def _seed_three(store):
@@ -135,12 +136,17 @@ def test_delete_posts_refresh_view_for_removed_playlist(store, monkeypatch, tmp_
     with caplog.at_level('DEBUG', logger='yt_playlist.web'):
         r = c.post("/playlists/delete", data={"ids": str(a)})
 
-    assert r.status_code == 200 and r.json()['status'] == 'complete'
-    assert r.headers.get("hx-redirect", "").startswith("/playlists?result=")
-    assert store.playlists.get_playlist(a) is None
+    assert r.status_code == 200 and r.headers.get('hx-refresh') == 'true'
+    assert store.playlists.get_playlist(a) is not None
+    assert store.playlists.get_playlist(a).playlist_scope_id in store.playlists.get_hidden_playlists()
+    assert fc.deleted == []
     assert bridge.calls == ([] if disconnected else [{"type": "refresh-view", "playlist": "PL1"}])
     if disconnected:
         assert 'refresh-view control not sent for PL1' in caplog.text
+    action, = store.actions.playlist_deletions('delete_pending')
+    run_playlist_delete(store, action.id, {iid: fc}, 2.0)
+    assert store.playlists.get_playlist(a) is None
+    assert fc.deleted == ['PL1']
 
 
 def test_delete_of_system_playlist_hides_only_and_does_not_fire(store, monkeypatch, tmp_path):
@@ -155,7 +161,7 @@ def test_delete_of_system_playlist_hides_only_and_does_not_fire(store, monkeypat
 
     r = c.post("/playlists/delete", data={"ids": str(lm)})
 
-    assert r.headers.get("hx-redirect", "").startswith("/playlists?result=")
+    assert r.headers.get("hx-refresh") == 'true'
     assert bridge.calls == []
 
 
@@ -179,9 +185,9 @@ def test_move_that_deletes_source_posts_refresh_view(store,monkeypatch,tmp_path,
     c = _client(store, lambda: {i1: source, i2: target}, bridge)
 
     with caplog.at_level('DEBUG', logger='yt_playlist.web'):
-        r = c.post("/move/run", data={"playlist": pid, "target_identity": i2})
+        r = c.post("/move/bulk", data={"ids": str(pid), "source_identity": i1, "target_identity": i2})
 
-    assert r.status_code == 200 and r.text.strip() == ""
+    assert r.status_code == 200 and "Moved" in r.text
     assert store.playlists.get_playlist(pid) is None
     assert bridge.calls == ([] if disconnected else [{"type": "refresh-view", "playlist": "PL1"}])
     if disconnected:
@@ -223,7 +229,7 @@ def test_copy_only_move_does_not_fire_refresh_view(copy_move_library, copy_move_
                    base_url='http://127.0.0.1')
 
     with c:
-        r = c.post("/move/run", data={"playlist": pid, "target_identity": i2, "copy_only": "1"})
+        r = c.post("/move/bulk", data={"ids": str(pid), "source_identity": i1, "target_identity": i2, "copy_only": "1"})
 
     assert r.status_code == 200 and "Copied" in r.text
     assert bridge.calls == []

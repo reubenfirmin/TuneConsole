@@ -15,15 +15,11 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls,
     reuse_reporting_reader,
 )
-from yt_playlist.core import db_checkpoint, recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import db_checkpoint
+from yt_playlist.repos import recommendation_outputs as outputs
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.core.store import Store
-from yt_playlist.repos import recommendation_publication as publication
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Staging owners do not construct an HTTP application or background jobs."""
+from yt_playlist.composition.store import Store
+from yt_playlist.repos import recommendation_publication as publication, recommendation_pool_membership as pools
 
 
 @pytest.fixture(scope='module')
@@ -51,52 +47,59 @@ def manifest(store, generation):
 def test_failed_first_candidate_batch_rolls_back_its_new_pool_header(file_backed_store, monkeypatch):
     store = file_backed_store
     prepared = plan(store, 'first-batch', count=130)
-    build = store.recommendations.claim(prepared)
 
     def interrupted(*args, **kwargs):
         raise WorkClosing('first batch interrupted')
 
     monkeypatch.setattr(pools, 'append', interrupted)
-    with pytest.raises(WorkClosing, match='first batch interrupted'):
-        store.recommendations.stage(prepared, build)
+    with store.recommendations.build(prepared) as build:
+        with pytest.raises(WorkClosing, match='first batch interrupted'):
+            store.recommendations.stage(prepared, build)
     assert not store.conn.execute('SELECT 1 FROM recommendation_pools WHERE content_digest=?',
                                   (prepared.slots[0].pool.content_digest,)).fetchone()
-    assert store.conn.execute('SELECT staged_pool_ids FROM recommendation_generations WHERE id=?',
-                              (build.generation_id,)).fetchone()[0] == '[]'
+    assert not publication.active_generations(store)
+    assert not publication.active_pools(store)
     assert store.recommendations.head('home') is None
     assert not store.conn.in_transaction
 
 
-def test_failed_slot_attachment_leaves_verified_prefix_unsealed_until_retry(file_backed_store):
+def test_failed_slot_attachment_leaves_unsealed_pool_without_blocking_fresh_build(file_backed_store):
+    from dataclasses import replace
+
     store = file_backed_store
     previous = publish(store, plan(store, 'previous'))
     prepared = plan(store, 'attachment-failure', count=130)
-    build = store.recommendations.claim(prepared)
     store.conn.execute('CREATE TEMP TRIGGER reject_slot BEFORE INSERT ON recommendation_surface_pools '
         "BEGIN SELECT RAISE(ABORT, 'attachment interrupted'); END")
-    with pytest.raises(sqlite3.IntegrityError, match='attachment interrupted'):
-        store.recommendations.stage(prepared, build)
+    with store.recommendations.build(prepared) as build:
+        with pytest.raises(sqlite3.IntegrityError, match='attachment interrupted'):
+            store.recommendations.stage(prepared, build)
     pool_id, complete = store.conn.execute('SELECT id,complete FROM recommendation_pools WHERE content_digest=?',
                                            (prepared.slots[0].pool.content_digest,)).fetchone()
     assert complete == 0
     assert store.conn.execute('SELECT count(*) FROM recommendation_candidates WHERE pool_id=?',
                               (pool_id,)).fetchone()[0] == 130
-    assert store.conn.execute('SELECT staged_pool_ids FROM recommendation_generations WHERE id=?',
-                              (build.generation_id,)).fetchone()[0] == f'[{pool_id}]'
     assert store.recommendations.head('home')['id'] == previous.generation_id
     store.conn.execute('DROP TRIGGER reject_slot')
-    store.recommendations.stage(prepared, build)
-    store.recommendations.publish(build, 12)
-    assert store.recommendations.head('home')['id'] == build.generation_id
+    # A clean replacement build with the same content_digest succeeds immediately despite the unsealed pool.
+    fresh = replace(prepared, external_key='attachment-retry')
+    with store.recommendations.build(fresh) as replacement:
+        store.recommendations.stage(fresh, replacement)
+        store.recommendations.publish(fresh, replacement, 12)
+    assert store.recommendations.head('home')['id'] == replacement.generation_id
     assert len(store.recommendations.page('home', 'all', 'wheelhouse', limit=256)) == 130
+    while store.recommendations.cleanup():
+        pass
+    assert store.conn.execute('SELECT count(*) FROM recommendation_pools').fetchone()[0] == 1
 
 
-def test_cancelled_output_batch_keeps_only_committed_prefix_and_reuses_durable_files(
+def test_cancelled_output_batch_keeps_only_committed_prefix_and_allows_fresh_replacement(
         output_staging_store, monkeypatch):
+    from dataclasses import replace
+
     store = output_staging_store
     previous = publish(store, plan(store, 'previous'))
     prepared = output_plan(store, 'interrupted-files', 35)
-    build = store.recommendations.claim(prepared)
     real_publish = store.recommendations.files.publish_reserved
     produced = []
 
@@ -109,36 +112,40 @@ def test_cancelled_output_batch_keeps_only_committed_prefix_and_reuses_durable_f
         return result
 
     monkeypatch.setattr(store.recommendations.files, 'publish_reserved', interrupted)
-    with pytest.raises(WorkClosing, match='file publication interrupted'):
-        store.recommendations.stage(prepared, build)
+    with store.recommendations.build(prepared) as build:
+        with pytest.raises(WorkClosing, match='file publication interrupted'):
+            store.recommendations.stage(prepared, build)
     committed = manifest(store, build.generation_id)
     assert len(committed) == 16
-    assert all(Path(filename).is_file() for filename, _, _ in produced)
+    assert all(Path(filename).is_file() for filename, _, _ in produced[:16])
+    assert all(not Path(filename).exists() for filename, _, _ in produced[16:])
     assert store.recommendations.head('home')['id'] == previous.generation_id
-    retried = []
 
-    def resume(identity, encoded, **kwargs):
-        retried.append(encoded)
-        return real_publish(identity, encoded, **kwargs)
-
-    monkeypatch.setattr(store.recommendations.files, 'publish_reserved', resume)
-    store.recommendations.stage(prepared, build)
-    assert retried == [output.encoded for output in prepared.outputs[16:]]
-    assert manifest(store, build.generation_id)[:16] == committed
-    store.recommendations.publish(build, 12)
+    monkeypatch.setattr(store.recommendations.files, 'publish_reserved', real_publish)
+    fresh = replace(prepared, external_key='interrupted-files-fresh')
+    with store.recommendations.build(fresh) as replacement:
+        store.recommendations.stage(fresh, replacement)
+        store.recommendations.publish(fresh, replacement, 12)
+    assert len(manifest(store, replacement.generation_id)) == 35
     for index in range(35):
         assert store.recommendations.output('home', f'chunk-{index:02d}') == {'title': f'Output {index}'}
+    while store.recommendations.cleanup():
+        pass
+    assert not store.conn.execute('SELECT 1 FROM recommendation_generations WHERE id=?',
+                                  (build.generation_id,)).fetchone()
 
 
-def test_failed_manifest_transaction_resumes_after_reopen_without_partial_batch(file_backed_store):
+def test_failed_manifest_transaction_reclaims_after_reopen_and_allows_fresh_build(file_backed_store):
+    from dataclasses import replace
+
     store = file_backed_store
     prepared = output_plan(store, 'interrupted-owner', 35)
-    build = store.recommendations.claim(prepared)
     store.conn.execute("CREATE TEMP TRIGGER reject_output BEFORE UPDATE OF chunk_id ON collection_file_writes "
         "WHEN NEW.chunk_id IS NOT NULL AND NEW.owner_id->>3='chunk-17' "
         "BEGIN SELECT RAISE(ABORT, 'owner interrupted'); END")
-    with pytest.raises(sqlite3.IntegrityError, match='owner interrupted'):
-        store.recommendations.stage(prepared, build)
+    with store.recommendations.build(prepared) as build:
+        with pytest.raises(sqlite3.IntegrityError, match='owner interrupted'):
+            store.recommendations.stage(prepared, build)
     committed = manifest(store, build.generation_id)
     assert len(committed) == 16
     assert store.recommendations.head('home') is None
@@ -148,11 +155,15 @@ def test_failed_manifest_transaction_resumes_after_reopen_without_partial_batch(
     try:
         reopened.init_schema()
         assert manifest(reopened, build.generation_id) == committed
-        reclaimed = reopened.recommendations.claim(prepared, owner=build.owner)
-        reopened.recommendations.stage(prepared, reclaimed)
-        assert manifest(reopened, build.generation_id)[:16] == committed
-        assert len(manifest(reopened, build.generation_id)) == 35
-        reopened.recommendations.publish(reclaimed, 12)
+        # After reopen, the abandoned building generation is immediately reclaimable.
+        while reopened.recommendations.cleanup():
+            pass
+        assert manifest(reopened, build.generation_id) == []
+        fresh = replace(prepared, external_key='interrupted-owner-fresh')
+        with reopened.recommendations.build(fresh) as replacement:
+            reopened.recommendations.stage(fresh, replacement)
+            assert len(manifest(reopened, replacement.generation_id)) == 35
+            reopened.recommendations.publish(fresh, replacement, 12)
         assert reopened.recommendations.output('home', 'chunk-17') == {'title': 'Output 17'}
         assert not reopened.conn.execute('PRAGMA foreign_key_check').fetchall()
     finally:
@@ -160,9 +171,10 @@ def test_failed_manifest_transaction_resumes_after_reopen_without_partial_batch(
 
 
 def test_cancellation_between_manifest_rows_rolls_back_the_whole_batch(file_backed_store, monkeypatch):
+    from dataclasses import replace
+
     store = file_backed_store
     prepared = output_plan(store, 'cancel-owner-rows', 17)
-    build = store.recommendations.claim(prepared)
     original, calls = publication._output, []
 
     def interrupted(conn, *args):
@@ -172,35 +184,38 @@ def test_cancellation_between_manifest_rows_rolls_back_the_whole_batch(file_back
             raise WorkClosing('cancelled between owner rows')
 
     monkeypatch.setattr(publication, '_output', interrupted)
-    with pytest.raises(WorkClosing, match='cancelled between owner rows'):
-        store.recommendations.stage(prepared, build)
+    with store.recommendations.build(prepared) as build:
+        with pytest.raises(WorkClosing, match='cancelled between owner rows'):
+            store.recommendations.stage(prepared, build)
     assert manifest(store, build.generation_id) == []
     assert not store.conn.in_transaction
     assert store.recommendations.head('home') is None
     monkeypatch.setattr(publication, '_output', original)
-    store.recommendations.stage(prepared, build)
-    assert len(manifest(store, build.generation_id)) == 17
+    fresh = replace(prepared, external_key='cancel-owner-rows-fresh')
+    with store.recommendations.build(fresh) as replacement:
+        store.recommendations.stage(fresh, replacement)
+    assert len(manifest(store, replacement.generation_id)) == 17
 
 
-def test_process_exit_before_manifest_commit_resumes_its_committed_prefix(output_staging_store):
+def test_process_exit_before_manifest_commit_allows_immediate_cleanup_and_fresh_publication(output_staging_store):
+    from dataclasses import replace
+
     store = output_staging_store
     previous = publish(store, plan(store, 'previous'))
     prepared = output_plan(store, 'process-exit', 35)
-    build = store.recommendations.claim(prepared)
     # The child exits immediately after its eighteenth durable file, before
     # any owner from the second batch is committed or its contexts unwind.
     child = subprocess.run([sys.executable, '-c', '''
 import os
 import sys
 from tests.publication_support import output_plan
-from yt_playlist.core import recommendation_outputs as outputs, schema_inspection
-from yt_playlist.core.store import Store
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 
 store = Store(sys.argv[1])
 with schema_inspection.reuse_tables(store.conn):
     store.init_schema()
 prepared = output_plan(store, 'process-exit', 35)
-build = store.recommendations.claim(prepared, owner=sys.argv[2])
 original, produced = store.recommendations.files.publish_reserved, []
 def exit_after_file(*args, **kwargs):
     result = original(*args, **kwargs)
@@ -209,18 +224,25 @@ def exit_after_file(*args, **kwargs):
         os._exit(73)
     return result
 store.recommendations.files.publish_reserved = exit_after_file
-store.recommendations.stage(prepared, build)
+with store.recommendations.build(prepared) as build:
+    store.recommendations.stage(prepared, build)
 raise AssertionError('Expected abrupt process exit')
-''', str(store._db_path), build.owner], capture_output=True, text=True, timeout=40)
+''', str(store._db_path)], capture_output=True, text=True, timeout=40)
     assert child.returncode == 73, child.stderr
-    committed = manifest(store, build.generation_id)
+    abandoned_id = store.conn.execute(
+        'SELECT id FROM recommendation_generations WHERE external_key=?', ('process-exit',)).fetchone()[0]
+    committed = manifest(store, abandoned_id)
     assert len(committed) == 16
     assert store.recommendations.head('home')['id'] == previous.generation_id
-    reclaimed = store.recommendations.claim(prepared, owner=build.owner)
-    store.recommendations.stage(prepared, reclaimed)
-    assert manifest(store, build.generation_id)[:16] == committed
-    assert len(manifest(store, build.generation_id)) == 35
-    store.recommendations.publish(reclaimed, 12)
+    # Parent immediately reclaims the crashed child's abandoned generation (0s wait) and publishes fresh output.
+    fresh = replace(prepared, external_key='process-exit-fresh')
+    with store.recommendations.build(fresh) as replacement:
+        store.recommendations.stage(fresh, replacement)
+        assert len(manifest(store, replacement.generation_id)) == 35
+        store.recommendations.publish(fresh, replacement, 12)
+    while store.recommendations.cleanup():
+        pass
+    assert not store.conn.execute('SELECT 1 FROM recommendation_generations WHERE id=?', (abandoned_id,)).fetchone()
     assert store.recommendations.output('home', 'chunk-18') == {'title': 'Output 18'}
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
@@ -228,7 +250,6 @@ raise AssertionError('Expected abrupt process exit')
 def test_file_collector_cannot_retire_a_batch_before_its_manifest_commit(file_backed_store, monkeypatch):
     store = file_backed_store
     prepared = output_plan(store, 'file-custody', 20)
-    build = store.recommendations.claim(prepared)
     real_publish, published, attempts = store.recommendations.files.publish_reserved, [], []
 
     def collect(root):
@@ -239,7 +260,7 @@ def test_file_collector_cannot_retire_a_batch_before_its_manifest_commit(file_ba
         finally:
             collector.close()
 
-    with ThreadPoolExecutor(1) as maintenance:
+    with store.recommendations.build(prepared) as build, ThreadPoolExecutor(1) as maintenance:
         def observed(identity, encoded, **kwargs):
             assert not store._lock.held_by_current_thread and not store.conn.in_transaction
             result = real_publish(identity, encoded, **kwargs)
@@ -272,7 +293,6 @@ def test_batched_manifests_yield_to_foreground_and_preserve_pinned_last_good(fil
             with original(repo, **kwargs) as conn:
                 yield conn
             assert not repo._lock.held_by_current_thread and not conn.in_transaction
-            # The claim itself does not yet assign the caller's Build object.
             generation = conn.execute('SELECT id FROM recommendation_generations WHERE external_key=?',
                                       (prepared.external_key,)).fetchone()[0]
             current = len(manifest(store, generation))
@@ -281,8 +301,8 @@ def test_batched_manifests_yield_to_foreground_and_preserve_pinned_last_good(fil
             foreground.submit(store.settings.set_setting, 'foreground-during-output-stage', 'saved').result(5)
 
         monkeypatch.setattr(publication, 'staging_write', observed)
-        build = store.recommendations.claim(prepared)
-        store.recommendations.stage(prepared, build)
+        with store.recommendations.build(prepared) as build:
+            store.recommendations.stage(prepared, build)
     increments = [right - left for left, right in zip([0] + counts, counts)]
     assert [size for size in increments if size] == [16, 16, 3]
     assert store.settings.get_setting('foreground-during-output-stage') == 'saved'
@@ -306,13 +326,13 @@ def test_staging_checkpoint_failure_keeps_durable_success_and_original_policy(fi
     checkpoint_sqlite = SimpleNamespace(**vars(sqlite3))
     checkpoint_sqlite.connect = unavailable
     monkeypatch.setattr(db_checkpoint, 'sqlite3', checkpoint_sqlite)
-    build = store.recommendations.claim(prepared)
-    store.recommendations.stage(prepared, build)
-    assert attempted
-    assert len(manifest(store, build.generation_id)) == 17
-    assert store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
-                              (build.generation_id,)).fetchone()[0] == 'ready'
-    store.recommendations.publish(build, 12)
+    with store.recommendations.build(prepared) as build:
+        store.recommendations.stage(prepared, build)
+        assert attempted
+        assert len(manifest(store, build.generation_id)) == 17
+        assert store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
+                                  (build.generation_id,)).fetchone()[0] == 'building'
+        store.recommendations.publish(prepared, build, 12)
     assert store.recommendations.output('home', 'chunk-16') == {'title': 'Output 16'}
 
 
@@ -321,12 +341,11 @@ def test_staging_keeps_installed_layouts_writable_without_changing_migration_his
     store, _ = installed
     first = publish(store, plan(store, 'last-good'))
     prepared = output_plan(store, 'installed-batches', 17)
-    build = store.recommendations.claim(prepared)
-    with store.read_snapshot() as pinned:
+    with store.recommendations.build(prepared) as build, store.read_snapshot() as pinned:
         assert pinned.store.recommendations.head('home')['id'] == first.generation_id
         store.recommendations.stage(prepared, build)
         assert store.recommendations.head('home')['id'] == first.generation_id
-        store.recommendations.publish(build, 12)
+        store.recommendations.publish(prepared, build, 12)
         assert pinned.store.recommendations.head('home')['id'] == first.generation_id
     assert store.recommendations.head('home')['id'] == build.generation_id
     assert store.recommendations.output('home', 'chunk-16') == {'title': 'Output 16'}

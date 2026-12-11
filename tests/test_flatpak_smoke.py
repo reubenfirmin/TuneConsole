@@ -32,10 +32,10 @@ def test_identity_probe_accepts_ci_and_release_versions_only_in_our_flatpak(tmp_
         assert "AssertionError" in result.stderr
 
 
-def test_probe_failure_includes_captured_output(monkeypatch):
+def test_probe_failure_includes_captured_output(monkeypatch, tmp_path):
     def fail(command, **kwargs):
         raise subprocess.CalledProcessError(1, command, output="probe output", stderr="underlying failure")
 
     monkeypatch.setattr(subprocess, "run", fail)
     with pytest.raises(RuntimeError, match="probe output\nunderlying failure"):
-        smoke["check"]("0.0.0.dev0", lambda command: [command])
+        smoke["check"]("0.0.0.dev0", lambda command: [command], music=tmp_path)

@@ -1,5 +1,5 @@
 """Catalog rekeys preserve exact draft decisions and fence earlier workers."""
-from yt_playlist.core import catalog
+from yt_playlist.repos import catalog_writes as catalog
 
 
 def test_draft_admission_retains_labels_without_replacing_existing_corrections(store):
@@ -64,7 +64,7 @@ def test_rekey_preserves_unknown_draft_format_verbatim(store):
     store.accounts.upsert_account('Account', None, True)
     recipe = store.road_trip.save_road_trip_recipe(None, 'Future trip', 50, [], [], 60, 1)
     future = {'revision': 'future-worker', 'catalog_state_version': 999, 'keys': ['original'],
-              'picks': ['exact-upload'], 'banned': []}
+              'picks': ['exact-video'], 'banned': []}
     store.road_trip.save_road_trip_draft(recipe, future, 10)
     before = tuple(store.conn.execute('SELECT * FROM road_trip_recipes').fetchone())
     store.road_trip.rekey_recordings({'original': 'replacement'})

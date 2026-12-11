@@ -1,11 +1,15 @@
 """Resumable SQL ownership checks for a bounded collection-file batch."""
 from contextlib import contextmanager
 
-from yt_playlist.core import action_backup_inventory, model_state, spotify_records, sync_state
+from yt_playlist.repos import sync_state
+from yt_playlist.repos import spotify_records
+from yt_playlist.repos import action_backup_inventory
+from yt_playlist.repos import model_state
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.collection_owners import OWNERS, OWNER_KEYS, PLAYLIST_DOCUMENTS, TASTE_CONTROLS
-from yt_playlist.core.collection_recovery_epoch import revision
+from yt_playlist.repos.collection_recovery_epoch import revision
 from .base import Repo, synchronized
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 FILE_OWNERS = (
@@ -39,15 +43,15 @@ class OwnershipScan:
             "SELECT value->>'recovery_filename' FROM settings WHERE key IN (?,?,?)",
             (*TASTE_CONTROLS.values(), sync_state.ATTEMPT))
             if filename in names)
-        self._owned.update(filename for prefix in spotify_records.ARCHIVE_PREFIXES.values()
+        self._owned.update(filename for prefix in spotify_records.FILE_PREFIXES
                            for _, _, filename, _, _ in spotify_records.references(conn, prefix) if filename in names)
-        marks = ','.join('?' for _ in names)
+        marks = in_placeholders(names)
         while self._table_index < len(FILE_OWNERS):
             check_cancellable_work()
             table, filename, keys = FILE_OWNERS[self._table_index]
             fields = ','.join(keys)
             ordered = ','.join(key + ' DESC' for key in keys)
-            seek = (f'WHERE ({fields}) > ({",".join("?" for _ in keys)}) '
+            seek = (f'WHERE ({fields}) > ({in_placeholders(keys)}) '
                     if self._after is not None else '')
             source = 'page'
             retained = filename
@@ -74,7 +78,6 @@ class OwnershipScan:
 
 
 class CollectionRetentionRepo(Repo):
-    @synchronized
     def active(self):
         return not self._store.activity_paused
 
@@ -100,3 +103,20 @@ class CollectionRetentionRepo(Repo):
     @synchronized
     def required(self, scan, names, page_size):
         return scan.required(self.conn, names, page_size)
+
+    @synchronized
+    def delete_receipts(self, identities):
+        ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+        if not ids:
+            return 0
+        removed = 0
+        with self.conn.atomic():
+            for batch in chunked(ids):
+                marks = in_placeholders(batch)
+                removed += self.conn.execute(
+                    f'DELETE FROM collection_file_writes WHERE id IN ({marks}) '
+                    "AND id>0 AND display_key IS NULL AND chunk_id IS NULL AND selected=0 "
+                    "AND kind NOT IN ('playlist-backup','runtime-metadata','listening-evidence',"
+                    "'profile','prediction-provenance','vibe-model','recommendation-output')",
+                    batch).rowcount
+        return removed

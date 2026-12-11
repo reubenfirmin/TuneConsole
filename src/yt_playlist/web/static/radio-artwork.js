@@ -517,8 +517,9 @@ function radioArtwork() {
       scroller.scrollTop = scroller.scrollHeight;
     },
     fitSpace() {
-      if (!this.artworkView.visible) return;
-      const main = this.$refs.fieldContent.closest('main');
+      const content = this.$refs.fieldContent;
+      if (!this.artworkView.visible || !content?.isConnected) return;
+      const main = content.closest('main');
       const bottomPadding = main ? parseFloat(getComputedStyle(main).paddingBottom) : 20;
       const session = this.$refs.session;
       if (session?.getClientRects().length) {

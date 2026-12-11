@@ -1,6 +1,7 @@
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition import playback_feedback
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence as choices
 
 
@@ -10,8 +11,13 @@ def offer(store, identity="menu", episode="episode", now=100):
                          opportunity_id=identity, episode_id=episode)
 
 
+def project_observations(store):
+    while store.playback_feedback.pending():
+        assert playback_feedback.drain(store) > 0
+
+
 def test_mix_menu_publication_owns_the_serving_connection(store, monkeypatch):
-    from yt_playlist.core import mix_choices
+    from yt_playlist.repos import mix_choices
 
     observed = []
     original = mix_choices.insert_menu
@@ -26,6 +32,8 @@ def test_mix_menu_publication_owns_the_serving_connection(store, monkeypatch):
         100, context={}, opportunity_id='serving-guard')
 
     assert identity == 'serving-guard'
+    assert observed == []
+    project_observations(store)
     assert observed == [(True, True, True)]
     assert choices.opportunity(store, identity)['options'][0]['descriptor_id']
 
@@ -36,7 +44,8 @@ def test_actual_visibility_controls_prediction_denominator_and_actions_are_disti
     choices.respond(store, oid, "open", 102, option_id="b")
     choices.respond(store, oid, "choice", 103, option_id="b")
     choices.respond(store, oid, "start", 104, option_id="b")
-    assert not choices.respond(store, oid, "start", 105, option_id="b")
+    assert choices.respond(store, oid, "start", 105, option_id="b")
+    project_observations(store)
     report = choices.compile_report(store, 106)
     row = report["formats"]["albums"]
     assert (row["offered"], row["visible"], row["choices"], row["starts"], row["saves"]) == (1, 1, 1, 1, 0)
@@ -49,6 +58,7 @@ def test_reruns_correlated_choices_and_withdrawals_do_not_multiply_evidence(stor
     for index in range(2):
         oid = offer(store, identity=f"menu{index}")
         choices.respond(store, oid, "choice", 102 + index, option_id="a")
+    project_observations(store)
     first = choices.compile_report(store, 110)
     again = choices.compile_report(store, 120)
     assert first["watermark"] == again["watermark"]
@@ -56,6 +66,7 @@ def test_reruns_correlated_choices_and_withdrawals_do_not_multiply_evidence(stor
     assert again["formats"]["albums"]["independent_episodes"] == 1
     assert again["formats"]["albums"]["predicted_choices"] == 0  # No browser visibility.
     choices.respond(store, "menu0", "withdraw", 121, details={"action_id": "menu0:choice:a"})
+    project_observations(store)
     assert choices.compile_report(store, 122)["formats"]["albums"]["choices"] == 1
     assert choices.compile_report(store, 110)["formats"]["albums"]["choices"] == 2
 
@@ -68,6 +79,7 @@ def test_unknown_menus_wrong_options_and_chronology_are_not_invented(store):
             choices.respond(store, oid, "choice", 101, **kwargs)
     with pytest.raises(ValueError):
         choices.respond(store, oid, "choice", 99, option_id="a")
+    project_observations(store)
     assert choices.compile_report(store, 99)["source_opportunities"] == 0
 
 
@@ -79,9 +91,11 @@ def test_mix_playback_resolves_recipe_from_exact_external_queue(store):
     store.playlist_recipes.set_recipe("PL-generated", {"opportunity_id": oid,
                                                       "option_id": "comfort"}, now=101)
     choices.record_playback(store, {"playlist": "PL-other", "videoId": "same-song"}, 102)
+    project_observations(store)
     assert not store.rec_ledger.evidence().records("response")
     choices.record_playback(store, {"playlist": "PL-generated", "videoId": "same-song"}, 103)
     choices.record_playback(store, {"playlist": "PL-generated", "videoId": "same-song"}, 104)
+    project_observations(store)
     events = store.rec_ledger.evidence().records("response")
     assert {row["kind"] for row in events} == {"start", "experience"}
     assert len(events) == 2
@@ -105,6 +119,7 @@ def test_daily_replay_predicts_before_observing_and_reuses_independent_units(sto
         oid = offer(store, identity=f"menu{index}", now=100 + index * 10)
         choices.respond(store, oid, "visible", 101 + index * 10, visible=["a", "b"])
         choices.respond(store, oid, "choice", 102 + index * 10, option_id="a")
+    project_observations(store)
     candidate = Candidate()
     replay = choices.replay(store, 130, candidate)
     assert candidate.predictions[0] == []
@@ -124,9 +139,11 @@ def test_future_context_is_excluded_and_correction_revises_replay(store):
                         context={"at": 200}, opportunity_id="future")
     choices.respond(store, oid, "visible", 101, visible=["a"])
     choices.respond(store, oid, "choice", 102, option_id="a")
+    project_observations(store)
     row = choices.replay(store, 110)["formats"]["albums"]
     assert row["future_context"] == 1 and row["scored"] == 0
     choices.respond(store, oid, "withdraw", 120, details={"action_id": "future:choice:a"})
+    project_observations(store)
     assert choices.replay(store, 121)["formats"]["albums"]["choices"] == 0
     assert choices.replay(store, 110)["formats"]["albums"]["choices"] == 1
 
@@ -149,6 +166,7 @@ def test_delayed_open_cannot_leak_intervening_responses_into_prediction(store):
     choices.respond(store, new, "choice", 120, option_id="b")
     choices.respond(store, old, "visible", 130, visible=["a", "b"])
     choices.respond(store, old, "choice", 140, option_id="a")
+    project_observations(store)
     candidate = Candidate()
     choices.replay(store, 150, candidate)
     assert candidate.predictions == [[], []]
@@ -167,17 +185,20 @@ def test_prepared_context_reference_survives_maintenance_and_issues_exact_captur
     assert changed != reference
     artifacts = store.rec_ledger.evidence().records('artifact')
     assert len(artifacts) == 3  # Two small manifests share one large basis component.
+    radio = {'tuning': {'theme': .5}}
     oid = choices.issue(store, 'radio', [{'id': 'branch', 'score': 1}], 101,
-        context={**reference, 'radio': {'fingerprint': 'actual-direction-pool'}})
+        context={**reference, 'radio': radio})
+    project_observations(store)
     ledger = store.rec_ledger.evidence()
     capture = choices.resolve_context(store, {'artifact': ledger.get('opportunity', oid)['context']})
-    assert capture == {**context, 'radio': {'fingerprint': 'actual-direction-pool'}}
+    assert capture == {**context, 'radio': radio}
 
 
 def test_unchanged_home_retry_skips_inventory_and_preserves_memo_dependencies(store, monkeypatch):
     from yt_playlist.core.evidence_ledger import EvidenceLedger
     oid = offer(store)
     choices.respond(store, oid, 'choice', 102, option_id='a')
+    project_observations(store)
     report = choices.refresh_report(store, 110)
     projection = store.rec_proposals.get_proposals('choice_interests')
     prepared = []
@@ -224,11 +245,14 @@ def test_new_and_withdrawn_evidence_from_another_store_refreshes_projection(tmp_
     try:
         second.init_schema()
         oid = offer(first)
+        project_observations(first)
         choices.refresh_report(first, 110)
         choices.respond(second, oid, 'choice', 111, option_id='a')
+        project_observations(second)
         assert choices.refresh_report(first, 112)['formats']['albums']['choices'] == 1
         assert first.rec_proposals.get_proposals('choice_interests')['contexts']
         choices.respond(second, oid, 'withdraw', 113, details={'action_id': f'{oid}:choice:a'})
+        project_observations(second)
         assert choices.refresh_report(first, 114)['formats']['albums']['choices'] == 0
         assert not first.rec_proposals.get_proposals('choice_interests')['contexts']
     finally:
@@ -239,6 +263,7 @@ def test_new_and_withdrawn_evidence_from_another_store_refreshes_projection(tmp_
 def test_projection_deadlines_admit_future_evidence_and_parameter_changes(store):
     from yt_playlist.rec import rec_params
     offer(store, now=200)
+    project_observations(store)
     before = choices.refresh_report(store, 100)
     assert before['source_opportunities'] == 0 and before['refresh']['next_at'] == 200
     assert choices.refresh_report(store, 199) == before
@@ -249,29 +274,57 @@ def test_projection_deadlines_admit_future_evidence_and_parameter_changes(store)
     assert choices.refresh_report(store, 100)['source_opportunities'] == 0
 
 
-def test_bandit_expiry_preempts_periodic_refresh_and_mode_changes_refresh_immediately(store):
-    from tests.rec.test_choice_bandit import modes, menu
-    modes(store)
-    oid = menu(store)
-    choices.respond(store, oid, 'visible', 101, visible=['one', 'two'])
-    choices.respond(store, oid, 'choice', 102, option_id='one')
-    report = choices.refresh_report(store, 103)
-    expiry = report['bandit']['expires_at']
+def test_bandit_expiry_preempts_periodic_refresh_and_group_changes_refresh_immediately(store):
+    from tests.group_support import publish_keyed
+    from tests.recommendation_support import seed_publication_subjects
+    from yt_playlist.rec import rec_params
+
+    tracks = [dict(key=key, title=key, artist='Artist', video_id=f'v-{key}', genre=genre)
+              for key, genre in (('jazz-1', 'Jazz'), ('jazz-2', 'Jazz'),
+                                 ('house-1', 'House'), ('house-2', 'House'))]
+    seed_publication_subjects(store, tracks)
+    groups = publish_keyed(store, [('Jazz', ['jazz-1', 'jazz-2'], .1), ('House', ['house-1', 'house-2'], .9)], now=1)
+    group_ids = list(dict.fromkeys(groups.values()))
+    oid = choices.issue(store, 'mixes', [
+        {'id': f'group:{group_ids[0]}', 'group_id': group_ids[0], 'genres': ['Jazz']},
+        {'id': f'group:{group_ids[1]}', 'group_id': group_ids[1], 'genres': ['House']}],
+        100, context={'at': 100})
+    choices.respond(store, oid, 'visible', 101, visible=[f'group:{group_ids[0]}', f'group:{group_ids[1]}'])
+    choices.respond(store, oid, 'choice', 102, option_id=f'group:{group_ids[0]}')
+    project_observations(store)
+    choices.refresh_report(store, 103)
+    bandit = store.rec_proposals.get_proposals('group_choice_bandit')
+    assert bandit and bandit['picked'] == 1
+    expiry = bandit['expires_at']
+    assert expiry == 100 + rec_params.get_param(store, 'bandit_window_d') * 86400
     near_expiry = choices.refresh_report(store, expiry - 30)
-    assert near_expiry['bandit']['rows']
+    assert store.rec_proposals.get_proposals('group_choice_bandit')['picked'] == 1
     assert near_expiry['refresh']['next_at'] == expiry
-    assert not choices.refresh_report(store, expiry)['bandit']['rows']
-    choices.refresh_report(store, 104)
-    modes(store, flipped=True)
-    assert choices.refresh_report(store, 105)['bandit']['rows']
+    choices.refresh_report(store, expiry)
+    assert store.rec_proposals.get_proposals('group_choice_bandit')['picked'] == 0
+    before_change = choices.refresh_report(store, 104)
+    member_groups = [row[0] for row in store.conn.execute(
+        'SELECT DISTINCT group_id FROM group_members WHERE group_id IS NOT NULL ORDER BY group_id').fetchall()]
+    current_group = store.conn.execute(
+        "SELECT group_id FROM group_members WHERE recording_id=(SELECT id FROM recordings WHERE identity_key='jazz-2')").fetchone()[0]
+    other_group = next(gid for gid in member_groups if gid != current_group)
+    with store.conn:
+        store.conn.execute(
+            "UPDATE group_members SET group_id=? WHERE recording_id=(SELECT id FROM recordings WHERE identity_key='jazz-2')",
+            (other_group,))
+    after_change = choices.refresh_report(store, 105)
+    assert after_change['refresh']['inputs'] != before_change['refresh']['inputs']
+    assert after_change['at'] == 105
 
 
 def test_unrelated_visibility_does_not_republish_effectively_unchanged_interest(store):
     oid = offer(store)
     choices.respond(store, oid, 'choice', 102, option_id='a')
+    project_observations(store)
     choices.refresh_report(store, 110)
     original = store.rec_proposals.get_proposals('choice_interests')
     offer(store, identity='unseen', now=111)
+    project_observations(store)
     report = choices.refresh_report(store, 112)
     assert report['source_opportunities'] == 2
     assert store.rec_proposals.get_proposals('choice_interests') == original

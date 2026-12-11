@@ -4,11 +4,9 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import metadata_runtime_files
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.db_reads import MAX_READERS
-from yt_playlist.core.store import Store
-from yt_playlist.repos.collection_recovery import CollectionRecovery
+from yt_playlist.composition.store import Store
 
 
 def deny_schema_access(action, first, second, database, source):
@@ -48,7 +46,6 @@ def test_reader_setup_work_is_bounded_on_a_large_schema(file_backed_store, monke
 
 def test_short_lived_reader_binds_and_reads_without_catalog_queries(file_backed_store, monkeypatch):
     from yt_playlist.rec import musical_character, vibe_intensity
-    from yt_playlist.rec.stored_radio import score_patterns
 
     configure = Store._configure_connection
 
@@ -60,17 +57,16 @@ def test_short_lived_reader_binds_and_reads_without_catalog_queries(file_backed_
     with file_backed_store.read_view() as reader:
         assert reader.settings.get_setting('reader-layout-probe') is None
         assert reader.rec_model.recording_state().generation is None
-        assert list(CollectionRecovery(reader.conn).references()) == []
         path = metadata_runtime_files.reference_path(reader.conn, 'choices', (1,), 1)
         assert path.name == '1.json'
-        measurement, joint, _ = score_patterns()
-        intensity = (musical_character.VERSION, measurement, joint, vibe_intensity.SOURCES)
+        intensity = vibe_intensity.SOURCES
         assert reader.radio_catalog.tuning_ranks(1, 'radio', 'membership', intensity=intensity) == []
 
 
 @pytest.mark.parametrize('prepared', [False, True], ids=['pending-metadata', 'prepared-metadata'])
 def test_current_track_writes_choices_and_tuning_use_admitted_owners(file_backed_store, prepared):
-    from yt_playlist.core import catalog, metadata, metadata_runtime
+    from yt_playlist.repos import metadata_writes as metadata, metadata_runtime
+    from yt_playlist.repos import catalog_writes as catalog
 
     store = file_backed_store
     store.genres.configure_catalog()
@@ -151,13 +147,5 @@ def test_interrupted_reader_setup_closes_handle_and_releases_admission(
     assert len(opened) == 1
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         opened[0].execute('SELECT 1')
-    acquired = 0
-    try:
-        for _ in range(MAX_READERS):
-            assert store._analytics_readers.acquire(blocking=False)
-            acquired += 1
-    finally:
-        for _ in range(acquired):
-            store._analytics_readers.release()
     with store.read_view() as reader:
         assert reader.conn.execute('SELECT count(*) FROM accounts').fetchone()[0] == 0

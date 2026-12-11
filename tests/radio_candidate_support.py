@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 
 from yt_playlist.rec import musical_character, radio_candidates, radio_intensity
-from yt_playlist.rec.vibe_score_policy import serving_prefix
 from yt_playlist.rec.stored_radio import LOOKAHEAD, PreparedRadio
 from yt_playlist.repos.tracks import TrackRepo
 
@@ -25,7 +24,6 @@ def intensity_inputs(monkeypatch):
     inputs_state = SimpleNamespace(indexed=True)
     pools, modes, profiles, vectors = {}, {}, {}, {}
     labels = ['Electronic'] * 5 + ['Synthwave', 'Jazz', 'Rock', 'Ambient']
-    stamp = serving_prefix() + 'radio-test'
     for index, label in enumerate(labels):
         mid = str(index + 1)
         angle = index * .01 if index < 6 else (index - 5) * 1.2
@@ -37,7 +35,7 @@ def intensity_inputs(monkeypatch):
             key = f'policy-{mid}-{offset}'
             energy = .04 if mid == '9' and offset >= 12 else .96
             profile = {'version': musical_character.VERSION,
-                       'vibes': {'inputs_version': stamp, 'intensity_fits': {
+                       'vibes': {'intensity_fits': {
                            'energize': {'score': energy, 'support': 1, 'source': 'audio_measurement'}}}}
             profiles[key] = profile
             vectors[key] = vector.tobytes()
@@ -74,10 +72,12 @@ def intensity_inputs(monkeypatch):
         recommendations=SimpleNamespace(ranks=lambda *args, **kwargs: {},
             intensity_bands=lambda *args, **kwargs: [2, 48]),
         rec_query=SimpleNamespace(tracks_by_keys=lambda keys: {}),
+        artists=SimpleNamespace(track_keys=lambda *, keys: {}),
         accounts=SimpleNamespace(get_accounts=list),
-        tracks=SimpleNamespace(preferred_playback_uploads=Mock(
-            spec=TrackRepo.preferred_playback_uploads, return_value={})),
+        tracks=SimpleNamespace(preferred_playback_sources=Mock(
+            spec=TrackRepo.preferred_playback_sources, return_value={})),
         radio_catalog=SimpleNamespace(details=lambda keys: {key: all_tracks[key] for key in keys},
+            recording_details=lambda keys: {key: deepcopy(all_tracks[key]) for key in keys if key in all_tracks},
             genre_labels=lambda: sorted({track['genre'] for track in chain.from_iterable(pools.values())
                                          if track['genre']}),
             genre_tracks=genre_tracks,
@@ -123,8 +123,10 @@ def intensity_inputs(monkeypatch):
                 mode_headings[band].update(track['genre'] for track in rows)
             headings[mode] = mode_headings
 
-        def tracks(surface, mode, purpose, *, allowed, excluded=(), used=(), limit=LOOKAHEAD):
-            return deepcopy([track for track in pools[mode] if track['key'] not in used
+        def tracks(surface, mode, purpose, *, allowed, excluded=(), used=(), limit=LOOKAHEAD,
+                   include_display=True, sample_membership=True, prepare_page=None):
+            source = chain.from_iterable(pools.values()) if mode is None else pools.get(mode, ())
+            return deepcopy([track for track in source if track['key'] not in used
                 and track['video_id'] not in excluded and allowed(track)][:limit])
 
         return SimpleNamespace(generation=1, current_reader=None, has_intensity=inputs_state.indexed,
@@ -160,7 +162,7 @@ def catalog_inputs(intensity_inputs):
     """An unindexed published seed with controlled repository catalog pages.
 
     Keep RadioCandidates and radio_catalog's paging/filtering real. Catalog SQL
-    eligibility, aliases, upload overrides and hydration retain their owners in
+    eligibility, aliases, video overrides and hydration retain their owners in
     test_radio_catalog and test_stored_radio.
     """
     from yt_playlist.repos.radio_catalog import RadioCatalogRepo

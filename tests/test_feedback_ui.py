@@ -51,8 +51,7 @@ def _seed(store):
 
 
 def test_home_proto_curation_not_pre_listen_taste_chips(store):
-    # The Home proto-playlists are drafts you curate before listening, so each row offers a plain
-    # "remove from this playlist", NOT taste feedback that only makes sense after hearing a track.
+    # Home mix cards provide a draft selection without pre-listen taste feedback.
     # Cards are now lazy-loaded; assert against /home/cards instead of /.
     _, c = _seed(store)
     publish_live_mix_inputs(store, now=1000)
@@ -60,7 +59,7 @@ def test_home_proto_curation_not_pre_listen_taste_chips(store):
     response = c.get("/home/cards")
     assert response.status_code == 200
     html = response.text
-    assert "gen-rm" in html and "Remove from this playlist" in html
+    assert 'data-tracks=' in html and 'hx-post="/home/generate"' in html
     for chip in ("More like this", "Not the vibe", "Wrong era", "Too mainstream", "Already know it"):
         assert chip not in html
 

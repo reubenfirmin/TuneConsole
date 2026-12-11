@@ -1,7 +1,8 @@
 """Library, artist and genre candidate acquisition without live providers."""
 import pytest
 
-from yt_playlist.rec import road_trip, road_trip_candidates as candidates
+from yt_playlist.rec import road_trip_candidates as candidates
+from tests import road_trip_support as road_trip
 from yt_playlist.rec.road_trip_state import ROW_FIELDS
 from tests.conftest import FakeClient
 from tests.road_trip_support import _library, _recipe, complete_draft, no_network
@@ -153,7 +154,7 @@ def test_genre_songs_keeps_the_search_term_as_the_genre():
 def test_a_genre_resolves_to_its_top_artists_then_their_youtube_tracks(monkeypatch):
     """A genre input goes through the music databases, not a YouTube text search: ask who plays the
     genre, then ask YouTube for those artists' biggest tracks. Searching YouTube for a genre STRING
-    returns mixes, karaoke and "top 100" uploads."""
+    returns mixes, karaoke and "top 100" YouTube videos."""
     monkeypatch.setattr(candidates, "genre_artists",
                         lambda store, genre, decade=None, limit=12: ["Weezer", "Pixies"])
     monkeypatch.setattr(candidates, "artist_songs",

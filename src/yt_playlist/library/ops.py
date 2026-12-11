@@ -13,7 +13,7 @@ import logging
 from yt_playlist.core.accounts import client_for
 from yt_playlist.core.action_errors import ActionInputError
 
-from yt_playlist.library import analysis
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.library import ratings
 from yt_playlist.library.executor import (
     MergePlan, add_tracks_to_playlist, apply_result, copy_or_move_playlist,
@@ -22,7 +22,7 @@ from yt_playlist.library.executor import (
     reorder_track, store_plan)
 from yt_playlist.library.playlist_creation import (
     copy_into_playlist, copy_playlist, create_playlist_from_album, create_playlist_from_song)
-from yt_playlist.library.playlist_catalog import search_versions
+from yt_playlist.library.playlist_catalog import fetch_song_duration, search_versions
 from yt_playlist.library.playlist_undo import undo_action
 from yt_playlist.library.liked_music import LikedMusic
 from yt_playlist.library.playlist_positions import retry_insertions
@@ -34,11 +34,10 @@ logger = logging.getLogger("yt_playlist.ops")
 
 
 class PlaylistOps:
-    def __init__(self, store, client_provider, now_fn, *, rating_updated=None):
+    def __init__(self, store, client_provider, now_fn):
         self.store = store
         self._client_provider = client_provider
         self.now_fn = now_fn
-        self._rating_updated = rating_updated
 
     def _clients(self):
         return self._client_provider()
@@ -50,9 +49,9 @@ class PlaylistOps:
             return None
 
     # --- merge / duplicate resolution ---------------------------------------
-    def apply_merge(self, playlist_ids, result_video_ids, keep, *, reviewed_draft=None) -> dict:
+    def apply_merge(self, playlist_ids, result_video_ids, keep, *, reviewed_draft=None, ordered_tids=None) -> dict:
         return apply_result(self.store, self._clients(), playlist_ids, result_video_ids, keep, self.now_fn(),
-                            reviewed_draft=reviewed_draft)
+                            reviewed_draft=reviewed_draft, ordered_tids=ordered_tids)
 
     def delete_dupe(self, source, target) -> str:
         """Plan + remote-verified delete of `source` (keeping `target`). Returns the deleted title."""
@@ -128,16 +127,13 @@ class PlaylistOps:
     def copy(self, playlist_ids, new_name) -> dict:
         if not playlist_ids:
             raise ValueError("no playlists to copy")
-        # the new playlist is created under the first selected playlist's identity
-        client = self._require_client(playlist_ids[0])
-        return copy_playlist(self.store, playlist_ids, new_name, client, self.now_fn())
+        return copy_playlist(self.store, playlist_ids, new_name, None, self.now_fn())
 
     def copy_into(self, source_ids, target_id) -> dict:
         """Copy the selected playlists' songs into an existing target playlist (the target's client)."""
         if not source_ids:
             raise ActionInputError('playlist_sources_required')
-        client = self._require_client(target_id)
-        return copy_into_playlist(self.store, source_ids, target_id, client, self.now_fn())
+        return copy_into_playlist(self.store, source_ids, target_id, None, self.now_fn())
 
     def create_playlist_from_album(self, browse_id, name="") -> dict:
         """Create a new playlist from an album's tracks, under the master account."""
@@ -148,10 +144,11 @@ class PlaylistOps:
 
     # --- shared song actions ------------------------------------------------
     def create_playlist_from_song(self, name, track) -> dict:
-        account_id,client = client_for(self.store,self._clients())
-        return create_playlist_from_song(self.store, name, track, client, self.now_fn(), account_id)
+        accounts = self.store.accounts.get_accounts()
+        account = next((a.id for a in accounts if a.is_master), accounts[0].id if accounts else None)
+        return create_playlist_from_song(self.store, name, track, self.now_fn(), account)
 
-    def add_song_to_playlist(self, playlist_id, track) -> dict:
+    def add_song_to_playlist(self, playlist_id, track, **options) -> dict:
         pl = self.store.playlists.get_playlist(playlist_id)
         if pl is None:
             raise ActionInputError('playlist_missing')
@@ -159,9 +156,7 @@ class PlaylistOps:
             raise ActionInputError('playlist_regular_required')
         if playlist_id in self.store.playlists.playlist_ids_for_video(track["videoId"]):
             return {"added": 0, "already_present": True}
-        if self._client_for(pl) is None:
-            raise ActionInputError('playlist_account_disconnected')
-        return self.add_tracks(playlist_id, [track])
+        return self.add_tracks(playlist_id, [track], **options)
 
     # --- alternate versions -------------------------------------------------
     def find_alternates(self, playlist_id, video_id) -> list:
@@ -171,47 +166,81 @@ class PlaylistOps:
         if track is None:
             raise ActionInputError('playlist_song_missing')
         client = self._require_client(playlist_id)
-        return search_versions(client, track["title"], track["artist"], exclude=video_id)
+        results = search_versions(client, track["title"], track["artist"], exclude=video_id)
+        durations = self.store.tracks.durations_for_videos(
+            [result['videoId'] for result in results if result['duration'] is None])
+        for result in results:
+            if result['duration'] is None and (durations.get(result['videoId']) or 0) > 0:
+                result['duration'] = durations[result['videoId']]
+        return results
 
-    def add_tracks(self, playlist_id, tracks, after_video_id=None) -> dict:
+    def alternate_duration(self, playlist_id, video_id):
+        """Fill a missing result time without repeating the search or saving a track."""
+        client = self._require_client(playlist_id)
+        duration = self.store.tracks.durations_for_videos([video_id]).get(video_id)
+        return duration if duration and duration > 0 else fetch_song_duration(client, video_id)
+
+    def add_tracks(self, playlist_id, tracks, after_video_id=None, *, suggestion=False, **options) -> dict:
         pl = self.store.playlists.get_playlist(playlist_id)
         if pl is None:
             raise ActionInputError('playlist_missing')
-        client = self._client_for(pl)
-        if client is None:
-            raise ActionInputError('playlist_account_disconnected')
         # Liked Music is YouTube-managed and won't accept directly-added tracks, so "Add" (from an
         # alternate version or a 'complete this playlist' suggestion) becomes a *like*, the only thing
         # that actually lands a song in Liked Music. Every other playlist adds normally. (Ordering is
         # meaningless for likes, so after_video_id is ignored on that path.)
         if LikedMusic.is_lm(pl):
+            client = self._require_client(playlist_id)
             return LikedMusic(self.store).add(playlist_id, tracks, client, self.now_fn())
-        return add_tracks_to_playlist(self.store, playlist_id, tracks, client, self.now_fn(),
-                                      after_video_id)
+        if any(all(track.get(key) is None for key in ('duration_s', 'duration_seconds', 'duration'))
+               for track in tracks):
+            client = self._client_for(pl)
+            if client is not None:
+                tracks = [{**track, 'duration': fetch_song_duration(client, track.get('videoId'))}
+                          if all(track.get(key) is None for key in
+                                 ('duration_s', 'duration_seconds', 'duration')) else track
+                          for track in tracks]
+        return self.store.playlists.append_video_tracks(playlist_id, tracks,
+            after_video_id=after_video_id, suggestion=suggestion)
 
     def remove_track(self, playlist_id, video_id) -> dict:
         pl = self.store.playlists.get_playlist(playlist_id)
         if pl is None:
             raise ActionInputError('playlist_missing')
-        client = self._client_for(pl)
-        if client is None:
-            raise ActionInputError('playlist_account_disconnected')
         # Liked Music has no removable playlist item: "remove" unlikes the song instead.
         if LikedMusic.is_lm(pl):
+            client = self._require_client(playlist_id)
             return LikedMusic(self.store).remove(playlist_id, video_id, client, self.now_fn())
-        return remove_track(self.store, playlist_id, video_id, client, self.now_fn())
+        saved = self.store.playlists.device_playlist(playlist_id)
+        entry = next((item for item in saved['entries'] if item['primary_video_id'] == video_id), None) if saved else None
+        if entry is None:
+            raise ActionInputError('playlist_song_missing')
+        self.store.playlists.edit_device_playlist(playlist_id, saved['content_hash'], 'remove', occurrence=entry['id'])
+        return {'count': len(saved['entries']) - 1}
 
     def retry_track_placement(self, playlist_id) -> int:
         client = self._require_client(playlist_id)
         return retry_insertions(self.store, playlist_id, client, self.now_fn())
 
     def rename(self, playlist_id, title) -> dict:
-        client = self._require_client(playlist_id)
-        return rename_playlist(self.store, playlist_id, title, client, self.now_fn())
+        saved = self.store.playlists.device_playlist(playlist_id)
+        if saved is None:
+            if self.store.playlists.get_playlist(playlist_id) is None:
+                raise ActionInputError('playlist_missing')
+            raise ActionInputError('playlist_regular_required')
+        self.store.playlists.edit_device_playlist(playlist_id, saved['content_hash'], 'settings', title=title)
+        return {'title': title.strip()}
 
     def reorder_track(self, playlist_id, video_id, before_video_id) -> dict:
-        client = self._require_client(playlist_id)
-        return reorder_track(self.store, playlist_id, video_id, before_video_id, client, self.now_fn())
+        saved = self.store.playlists.device_playlist(playlist_id)
+        if saved is None:
+            raise ActionInputError('playlist_regular_required')
+        moved = next((item for item in saved['entries'] if item['primary_video_id'] == video_id), None)
+        before = next((item for item in saved['entries'] if item['primary_video_id'] == before_video_id), None)
+        if moved is None or (before_video_id and before is None):
+            raise ActionInputError('playlist_song_missing')
+        self.store.playlists.edit_device_playlist(playlist_id, saved['content_hash'], 'move',
+            occurrence=moved['id'], before=before['id'] if before else None)
+        return {'ok': True}
 
     def set_liked(self, video_id, on) -> dict:
         self.set_rating(video_id, "LIKE" if on else "INDIFFERENT")
@@ -223,8 +252,6 @@ class PlaylistOps:
         native = ratings.set_rating(self.store, account_id, video_id, status, client, self.now_fn(),
                                     after_confirmed=after_confirmed, now_fn=self.now_fn, acquisition=acquisition,
                                     playback=playback)
-        if self._rating_updated is not None:
-            self._rating_updated()
         return {"likeStatus": status, **(native or {})}
 
     def _require_client(self, playlist_id):

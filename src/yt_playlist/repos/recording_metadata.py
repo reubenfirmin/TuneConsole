@@ -1,0 +1,179 @@
+"""Maintain the selected metadata and artist credits of each recording."""
+from yt_playlist.core import metadata_values
+from yt_playlist.repos import catalog_metadata
+from yt_playlist.repos import metadata_history
+from yt_playlist.repos import runtime_metadata_choices
+
+
+CANONICAL_FIELDS = metadata_values.CANONICAL_FIELDS
+CANONICAL_COLUMNS = {
+    **{f'effective_{field}': catalog_metadata.COLUMNS[f'effective_{field}']
+       for field in CANONICAL_FIELDS if field != 'genre'},
+    'effective_genre_key': 'TEXT',
+    'effective_unresolved_genre': 'TEXT',
+}
+OVERRIDES = "'edit','resolve','reset'"
+
+
+def has_choice(conn, entry, field):
+    choices = live_choice_sql(_choice_inputs())
+    row = conn.execute(f'''SELECT EXISTS(WITH {choices} SELECT 1 FROM choices WHERE field=?)
+        FROM recordings WHERE id=(SELECT recording_id FROM track_sources WHERE id=?)''', (field, entry)).fetchone()
+    return bool(row and row[0])
+
+
+def live_choice_sql(sql):
+    return sql.replace('metadata_runtime_choices', runtime_metadata_choices.VIEW)
+
+
+def _choice_inputs():
+    fields = ','.join(f"'{field}'" for field in CANONICAL_FIELDS)
+    codes = ','.join(str(catalog_metadata.CODES[field]) for field in CANONICAL_FIELDS)
+    field_names = ' '.join(f"WHEN {catalog_metadata.CODES[field]} THEN '{field}'" for field in CANONICAL_FIELDS)
+    corrections = f'''SELECT event.value->>2 AS field,{metadata_history.value_sql('event.value')} AS value,
+                event.value->>6 AS genre_key,event.value->>4 AS operation,
+                ROW_NUMBER() OVER (PARTITION BY event.value->>2 ORDER BY event.value->>0 DESC) AS priority
+            FROM json_each(recordings.{metadata_history.CORRECTIONS}) event WHERE (event.value->>2) IN ({fields})'''
+    uncorrected = f'(s.{metadata_history.CORRECTED_FIELDS}->>CASE c.field {field_names} END) IS NULL'
+    return f'''
+        current_choices AS (
+            SELECT field,value,genre_key,operation FROM (
+                {corrections}
+            ) WHERE priority=1
+        ), installed_choices AS (
+            SELECT CASE c.field {field_names} END AS field,
+                   COALESCE(c.number_value,c.text_value) AS value, c.genre_key,
+                   c.id AS sequence
+            FROM track_sources s JOIN {runtime_metadata_choices.VIEW} c ON c.entry_id=s.id
+            WHERE s.recording_id=recordings.id AND c.kind<>0 AND c.field IN ({codes})
+              AND {uncorrected}
+        ), choices AS (
+            SELECT field,value,genre_key FROM current_choices WHERE operation<>'reset'
+            UNION ALL
+            SELECT field,value,genre_key FROM (
+                SELECT h.*,ROW_NUMBER() OVER (PARTITION BY h.field ORDER BY h.sequence DESC) AS priority
+                FROM installed_choices h WHERE NOT EXISTS(SELECT 1 FROM current_choices a WHERE a.field=h.field)
+            ) WHERE priority=1
+        )'''
+
+
+def _resolved_values(reset_field):
+    aggregates = []
+    values = []
+    for field in CANONICAL_FIELDS:
+        present = f"COUNT(*) FILTER (WHERE field='{field}')"
+        if field == reset_field:
+            present = '0'
+        aggregates.extend((f'{present} AS has_{field}',
+                           f"MAX(value) FILTER (WHERE field='{field}') AS {field}"))
+        if field == 'genre':
+            aggregates.append("MAX(genre_key) FILTER (WHERE field='genre') AS genre_key")
+            continue
+        base = f'recordings.{field}'
+        if field in ('title', 'artist'):
+            base = f'CASE WHEN first.id IS NULL THEN {base} ELSE first.{field} END'
+        values.append(f'CASE WHEN c.has_{field} THEN c.{field} ELSE {base} END')
+    values.extend(('CASE WHEN c.has_genre THEN c.genre_key ELSE recordings.genre_key END',
+                   'CASE WHEN c.has_genre THEN CASE WHEN c.genre_key IS NULL THEN c.genre END '
+                   'ELSE recordings.unresolved_genre END'))
+    return ','.join(aggregates), ','.join(values)
+
+
+def _refresh(target, *, reset_field=None):
+    aggregates, values = _resolved_values(reset_field)
+    first_source = 'SELECT id,title,artist FROM track_sources WHERE recording_id=recordings.id ORDER BY id LIMIT 1'
+    return f'''UPDATE recordings SET ({','.join(CANONICAL_COLUMNS)})=(
+        WITH first_source AS ({first_source}), {_choice_inputs()},
+        canonical AS (SELECT {aggregates} FROM choices)
+        SELECT {values} FROM canonical c LEFT JOIN first_source first ON 1
+    ) WHERE id IN ({target});'''
+
+
+def _refresh_credits(target, source='track_sources', *, recordings='recordings',
+                     additional='recording_additional_artists'):
+    return (
+        f'''UPDATE {recordings} SET primary_credit_artist_id=(
+            SELECT MIN(a.artist_id) FROM {source} e JOIN entry_artists a ON a.entry_id=e.id
+            WHERE e.recording_id={recordings}.id
+        ) WHERE id IN ({target})''',
+        f'DELETE FROM {additional} WHERE recording_id IN ({target})',
+        f'''INSERT INTO {additional}(recording_id,artist_id)
+        SELECT DISTINCT e.recording_id,a.artist_id
+        FROM {source} e JOIN entry_artists a ON a.entry_id=e.id
+        JOIN {recordings} r ON r.id=e.recording_id
+        WHERE e.recording_id IN ({target}) AND a.artist_id<>r.primary_credit_artist_id''',
+    )
+
+
+def triggers():
+    from yt_playlist.repos import track_sources
+
+    def trigger(name, event, table, statements, when=''):
+        return name, f'CREATE TRIGGER {name} AFTER {event} ON {table} {when} BEGIN {statements} END'
+
+    def refresh_credits(target):
+        return '; '.join(_refresh_credits(target, 'track_sources')) + ';'
+
+    yield trigger('recording_metadata_entry_values', 'UPDATE OF ' + ','.join(track_sources.SOURCE_COLUMNS),
+                  'track_sources', _refresh('NEW.recording_id'))
+    provider_fields = ('title', 'artist', 'genre_key', 'unresolved_genre',
+                       *(field for field in metadata_values.RECORDING_FIELDS if field != 'genre'))
+    yield trigger('recording_metadata_provider_values', 'UPDATE OF ' + ','.join(provider_fields),
+                  'recordings', _refresh('NEW.id'))
+    yield trigger('recording_metadata_entry_moved', 'UPDATE OF recording_id', 'track_sources',
+                  _refresh('OLD.recording_id, NEW.recording_id')
+                  + refresh_credits('OLD.recording_id, NEW.recording_id'),
+                  'WHEN OLD.recording_id IS NOT NEW.recording_id')
+    yield trigger('recording_metadata_entry_removed', 'DELETE', 'track_sources',
+                  _refresh('OLD.recording_id') + refresh_credits('OLD.recording_id'))
+    fields = ','.join(f"'{field}'" for field in CANONICAL_FIELDS)
+    yield trigger('recording_metadata_audit_insert', 'INSERT', 'catalog_metadata_audit',
+                  _refresh('NEW.recording_id'),
+                  f'WHEN NEW.operation IN ({OVERRIDES}) AND NEW.field IN ({fields})')
+
+    for event, target in (
+        ('INSERT', 'id=NEW.entry_id'),
+        ('DELETE', 'id=OLD.entry_id'),
+        ('UPDATE OF artist_id,entry_id', 'id IN (OLD.entry_id,NEW.entry_id)'),
+    ):
+        yield trigger('recording_metadata_credit_' + event.split()[0].lower(), event, 'entry_artists',
+                      refresh_credits('SELECT recording_id FROM track_sources WHERE ' + target))
+
+    changed = ' OR '.join(f'OLD.{field} IS NOT NEW.{field}' for field in CANONICAL_COLUMNS)
+    yield trigger('recording_metadata_preview_invalidate', 'UPDATE OF ' + ','.join(CANONICAL_COLUMNS), 'recordings',
+                  "UPDATE group_preview_work SET invalid=1 WHERE singleton=1 AND invalid=0 AND EXISTS("
+                  "SELECT 1 FROM group_preview_dependencies WHERE table_name='recordings' "
+                  "AND record_key IN ('','group:catalog','key:'||NEW.identity_key));", 'WHEN ' + changed)
+
+
+def reset_value(conn, recording, field):
+    if field not in CANONICAL_FIELDS:
+        raise ValueError(f'Invalid canonical metadata field: {field}')
+    # Restore this field's selected provider value before appending the reset.
+    # The audit insert refreshes the row under the same write reservation.
+    sql = _refresh('?', reset_field=field)
+    conn.execute(live_choice_sql(sql), (recording,))
+    if field == 'genre':
+        return conn.execute(
+            'SELECT COALESCE(g.name,r.effective_unresolved_genre),r.effective_genre_key '
+            'FROM recordings r LEFT JOIN genre_catalog d ON d.key=r.effective_genre_key '
+            'LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key,r.effective_genre_key) WHERE r.id=?',
+            (recording,)).fetchone()
+    return conn.execute(f'SELECT effective_{field},NULL FROM recordings WHERE id=?', (recording,)).fetchone()
+
+
+def audit_choice(conn, entry, recording, field, source, prepared, at):
+    if prepared.kind != 'withdrawn':
+        operation = 'resolve' if source == 'conflict_resolution' else 'edit'
+        value = prepared.number if prepared.number is not None else prepared.text
+        catalog_metadata.audit(conn, entry, recording, field, source, operation, value, at,
+                               genre_key=prepared.genre_key)
+        return
+    if field in CANONICAL_FIELDS:
+        value, genre_key = reset_value(conn, recording, field)
+    else:
+        from yt_playlist.repos import track_sources
+        if f'effective_{field}' not in track_sources.SOURCE_COLUMNS:
+            raise ValueError(f'Invalid track source metadata field: {field}')
+        value, genre_key = conn.execute(f'SELECT effective_{field},NULL FROM track_sources WHERE id=?', (entry,)).fetchone()
+    catalog_metadata.audit(conn, entry, recording, field, source, 'reset', value, at, genre_key=genre_key)

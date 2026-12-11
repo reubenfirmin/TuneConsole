@@ -6,10 +6,10 @@ import pytest
 
 from yt_playlist.core.migrations import schema_definition
 from yt_playlist.core.migrations import MigrationError, migrate
-from yt_playlist.core.migrations import current
+from yt_playlist.core.migrations import regular
 from yt_playlist.core.migrations.__main__ import main
 from yt_playlist.core.migrations.audit import audit
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def test_current_startup_keeps_writes_available_without_an_audit(installed, monk
 
 def test_audit_reports_integrity_failure_without_repeating_or_advancing_migrations(installed):
     with closing(sqlite3.connect(installed)) as conn, conn:
-        conn.execute("INSERT INTO track_sources(video_id,recording_id) VALUES ('dangling',999999)")
+        conn.execute("INSERT INTO track_sources(video_id,recording_id,source_type) VALUES ('dangling',999999,'youtube')")
     with closing(sqlite3.connect(installed)) as conn, conn:
         before = list(conn.iterdump())
         statements = []
@@ -65,7 +65,7 @@ def test_audit_cli_is_read_only_and_does_not_create_missing_databases(installed,
     with closing(sqlite3.connect(installed)) as conn:
         before = list(conn.iterdump())
     assert main(['audit', str(installed)]) == 0
-    assert f'Integrity audit passed at schema {current.VERSION}' in capsys.readouterr().out
+    assert f'Integrity audit passed at schema change {len(regular.CHANGES)}' in capsys.readouterr().out
     with closing(sqlite3.connect(installed)) as conn:
         assert list(conn.iterdump()) == before
     missing = tmp_path / 'missing.db'

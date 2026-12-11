@@ -1,7 +1,8 @@
 """TV preparation outcome; replacing a display pool cannot erase this state."""
 import json
 
-from yt_playlist.core import recommendation_work, worker_settings
+from yt_playlist.repos import worker_settings
+from yt_playlist.repos import recommendation_work
 from .base import Repo, lookup_read, synchronized
 
 

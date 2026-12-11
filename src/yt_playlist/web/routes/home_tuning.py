@@ -1,11 +1,10 @@
 """Temporary Home genre, vibe and fingerprint adjustments."""
 import json
-from threading import Lock
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
-from yt_playlist.rec import home_vibe, mix_tuning
+from yt_playlist.rec import home_vibe, mix_tuning, recurring_vibe_selections
 from yt_playlist.web.context import Ctx, form_float, request_form
 from yt_playlist.web.routes.home_access import guard, vibe_selection
 
@@ -15,7 +14,6 @@ def build(ctx, views):
     mixes = APIRouter(dependencies=[Depends(guard(ctx, 'directions'))])
     store, now_fn, templates = ctx.store, ctx.now_fn, ctx.templates
     commands = Ctx.home_tuning(ctx, views.prepared)
-    vibe_lock = Lock()
 
     @mixes.post("/home/other-genres")
     def home_other_genres(request: Request, form=Depends(request_form)):
@@ -27,7 +25,7 @@ def build(ctx, views):
             return Response(status_code=400)
         now = now_fn()
         try:
-            commands.genre_request(genres, now, avoid=True)
+            ctx.work.command(commands.genre_request, genres, now, avoid=True)
         except ValueError:
             return Response(status_code=400)
         return views.cards_safe(request, now)
@@ -38,7 +36,7 @@ def build(ctx, views):
         genres = form.getlist("genres")
         now = now_fn()
         try:
-            commands.genre_request(genres, now)
+            ctx.work.command(commands.genre_request, genres, now)
         except ValueError:
             return Response(status_code=400)
         return views.cards_safe(request, now)
@@ -50,13 +48,18 @@ def build(ctx, views):
             vibe = form.get("vibe", "")
             if vibe and vibe not in home_vibe.PRESETS:
                 return Response(status_code=400)
-            with vibe_lock, home_vibe.authorized(store, vibe):
+            def apply():
                 with mix_tuning.adjusting_vibe(store, now) as adjustment:
+                    previous = store.settings.get_setting(home_vibe.SETTING)
                     if vibe:
                         store.settings.set_setting(home_vibe.SETTING, vibe)
                     else:
                         store.settings.delete_setting(home_vibe.SETTING)
-                return views.cards_safe(request, now, remaining=adjustment.remaining)
+                    recurring_vibe_selections.record(store, vibe, previous, now)
+                return adjustment.remaining
+            remaining = ctx.work.command(apply)
+            with home_vibe.authorized(store, vibe):
+                return views.cards_safe(request, now, remaining=remaining)
 
     @mixes.post("/home/breadth")
     def home_breadth(request: Request, form=Depends(request_form)):
@@ -65,18 +68,17 @@ def build(ctx, views):
         # so it gets its own route; set_param clamps it to the spec range [-1, 1]. Center (0) is neutral.
         bias = form.get("breadth_bias")
         now = now_fn()
-        commands.breadth(bias, now)
+        ctx.work.command(commands.breadth, bias, now)
         return views.cards_safe(request, now)
 
     @mixes.post("/home/steer")
     def home_steer(request: Request, form=Depends(request_form)):
         # Drag a fingerprint bar -> set a temporary lean and return
         # only the re-ranked four-card board. The bar shows the EFFECTIVE multiplier (permanent x lean);
-        # we store the lean so permanent x lean == the dragged target. Long-term taste is edited only
-        # on the Taste Model page. These adjustments expire after four hours.
+        # the temporary lean sets the effective weight to the dragged target.
         axis, weight = form.get("axis"), form.get("weight")
         target = form_float(weight)
-        commands.steer(axis, target, now_fn())
+        ctx.work.command(commands.steer, axis, target, now_fn())
         return views.cards_safe(request, now_fn())
 
     @mixes.post("/home/fingerprint/add")
@@ -88,7 +90,7 @@ def build(ctx, views):
         need to re-render the whole feed (and re-rendering it would churn the picker)."""
         axis = (form.get("axis") or "").strip()
         now = now_fn()
-        commands.pin(axis, now)
+        ctx.work.command(commands.pin, axis, now)
         return views.tuning_response(templates.TemplateResponse(
             request, "_partials/fingerprint_genre_bars.html",
             {"fingerprint": commands.fingerprint(now)}), now)
@@ -101,7 +103,7 @@ def build(ctx, views):
         alive). Permanent taste (the Taste page) is untouched; the genre picker re-adds it any time."""
         axis = (form.get("axis") or "").strip()
         now = now_fn()
-        commands.remove(axis, now)
+        ctx.work.command(commands.remove, axis, now)
         return views.tuning_response(templates.TemplateResponse(
             request, "_partials/fingerprint_genre_bars.html",
             {"fingerprint": commands.fingerprint(now)}), now)
@@ -110,7 +112,6 @@ def build(ctx, views):
     def fingerprint_status(request: Request, dialog: bool = False):
         # Recheck the persisted deadline: another tab may have extended the tuning window.
         now = now_fn()
-        commands.expire(now)
         if dialog:
             return views.tuning_dialog(request, now)
         return views.tuning_fragment(request, now)
@@ -118,7 +119,7 @@ def build(ctx, views):
     @mixes.post("/home/fingerprint/reset")
     def fingerprint_reset(request: Request):
         """Clear all manual Home choices and refresh both controls and mixes together."""
-        commands.reset()
+        ctx.work.command(commands.reset, now_fn())
         response = views.tuning_fragment(request, now_fn())
         # Close before replacing the controls so their remembered open state cannot reopen them.
         response.headers["HX-Trigger"] = "home-mixes-applied"

@@ -1,6 +1,7 @@
 """Detached enrichment provenance, conflict choices and progress charts."""
+import json
+
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
-from yt_playlist.core.enrichment_conflict_policy import current_candidates
 
 
 def genre_provenance(track, candidates, conflicts):
@@ -85,7 +86,8 @@ def processed_timeline(rows, buckets):
     if hi <= lo:
         return [{'t': hi, 'n': total, 'refresh': 0}]
     width = (hi - lo) / buckets
-    out, first_count, refreshed_count = [], 0, 0
+    out = [{'t': lo, 'n': sum(row['first'] == lo for row in rows), 'refresh': 0}]
+    first_count, refreshed_count = 0, 0
     for index in range(1, buckets + 1):
         edge = lo + width * index
         while first_count < len(rows) and rows[first_count]['first'] <= edge:
@@ -95,3 +97,36 @@ def processed_timeline(rows, buckets):
         out.append({'t': edge, 'n': first_count, 'refresh': refreshed_count})
     out[-1]['n'], out[-1]['refresh'] = total, len(refreshed)
     return out
+
+
+def run_timelines(histories):
+    """Retain compact cumulative time points for each run in the memoized report."""
+    runs = {}
+    for history in histories:
+        # A recording can finish more than once in a run (for example after
+        # a requested retry). Count it once, at its latest completion.
+        completed = {}
+        for run_id, at, refresh in json.loads(history):
+            if refresh:
+                completed[run_id] = max(completed.get(run_id, at), at)
+        for run_id, at in completed.items():
+            run = runs.get(run_id)
+            if run is None:
+                runs[run_id] = {'id': run_id, 'started_at': at, 'finished_at': at,
+                                'count': 1, 'times': {at: 1}}
+            else:
+                run['started_at'] = min(run['started_at'], at)
+                run['finished_at'] = max(run['finished_at'], at)
+                run['count'] += 1
+                run['times'][at] = run['times'].get(at, 0) + 1
+    for run in runs.values():
+        count = 0
+        points = []
+        for at, completed in sorted(run.pop('times').items()):
+            count += completed
+            points.append({'t': at, 'n': count})
+        if len(points) > 48:
+            last = len(points) - 1
+            points = [points[round(index * last / 47)] for index in range(48)]
+        run['points'] = points
+    return sorted(runs.values(), key=lambda run: (run['started_at'], run['id']))

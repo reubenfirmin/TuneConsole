@@ -7,10 +7,10 @@ import pytest
 from tests.core.test_playlist_page_accounting import first, item
 from tests.core.test_youtube_playlist_snapshot import lockup, modern, view_token
 from tests.test_saved_album_snapshot import _production_client
-from yt_playlist.core import liked_music_snapshot as liked
+from yt_playlist.integrations import youtube_music_likes as liked
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.library.playlist_snapshot import is_complete_playlist
-from yt_playlist.library.sync import _complete_rating_context
+from tests.sync_support import _complete_rating_context
 
 
 def music(originals=('first', 'music-only', 'last'), playback=None, count=4):
@@ -185,7 +185,7 @@ def test_real_client_reconciles_original_ids_across_modern_pages_and_stable_brac
         'watchEndpoint']['playlistId'] = 'LM'
     hidden = lockup('hidden')
     hidden['lockupViewModel']['metadata'] = {
-        'lockupMetadataViewModel': {'title': {'content': 'Unavailable upload'}}}
+        'lockupMetadataViewModel': {'title': {'content': 'Unavailable video'}}}
     client, bridge = _production_client([
         initial, modern([lockup('original'), hidden, view_token('next')]),
         {'onResponseReceivedEndpoints': [{'appendContinuationItemsAction': {
@@ -193,7 +193,7 @@ def test_real_client_reconciles_original_ids_across_modern_pages_and_stable_brac
     result = client.get_playlist('LM', limit=None)
     assert is_complete_playlist(result)
     assert [track['videoId'] for track in result['tracks']] == ['replacement', 'hidden', 'last']
-    assert result['tracks'][1] == {'videoId': 'hidden', 'title': 'Unavailable upload'}
+    assert result['tracks'][1] == {'videoId': 'hidden', 'title': 'Unavailable video'}
     assert not _complete_rating_context(result)
     assert [body['context']['client']['clientName'] for _, body in bridge.calls] == [
         'WEB_REMIX', 'WEB', 'WEB', 'WEB_REMIX']

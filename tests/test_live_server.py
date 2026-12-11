@@ -15,8 +15,9 @@ import uvicorn
 
 from tests.live_server import LiveServer
 from tests.store_fixture_support import initialize_consumer, without_query_timing
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core import evidence_ledger
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence
 from yt_playlist.web.app import create_app
 from yt_playlist.web import app as webapp
@@ -50,6 +51,8 @@ def test_teardown_drains_real_response_before_removing_its_store(
                 store.conn.execute('PRAGMA wal_autocheckpoint=0')
                 opportunity = choice_evidence.issue(store, 'albums', [{'id': 'album'}], 100,
                     context={}, opportunity_id='held-menu')
+                while playback_feedback.drain(store, limit=128):
+                    pass
                 ledger = store.rec_ledger.evidence()
                 app = create_app(store, lambda: {}, now_fn=lambda: 101, background_work=False)
 
@@ -64,8 +67,9 @@ def test_teardown_drains_real_response_before_removing_its_store(
                 monkeypatch.setattr(evidence_ledger, '_sync_directory', hold_native_sync)
 
                 def publish():
-                    observations['published'] = choice_evidence.safe_respond(
-                        store, opportunity, 'choice', 101, option_id='album', action_id='one-choice')
+                    observations['published'] = app.state.ctx.work.command(
+                        choice_evidence.safe_respond, store, opportunity, 'choice', 101,
+                        option_id='album', action_id='one-choice', synchronous=True)
                     return observations['published']
 
                 @app.post('/held-response')
@@ -148,7 +152,7 @@ def test_teardown_drains_real_response_before_removing_its_store(
 
                 assert ledger.get('response', 'one-choice')['option_id'] == 'album'
                 assert not choice_evidence.respond(store, opportunity, 'choice', 102,
-                                                   option_id='album', action_id='one-choice')
+                                                   option_id='album', action_id='one-choice', synchronous=True)
                 assert len(ledger.records('response')) == 1
             finally:
                 release.set()
@@ -175,3 +179,31 @@ def test_startup_failure_stops_its_server_thread():
     assert server.should_exit
     assert not [thread for thread in set(threading.enumerate()) - before
                 if thread.name == 'test-asgi-server']
+
+
+def test_shutdown_closes_idle_keepalive_socket_without_hanging():
+    app = FastAPI()
+
+    @app.get('/ping')
+    def ping():
+        return {'ok': True}
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, ws='none', loop='asyncio', http='h11'))
+        client = None
+        try:
+            with LiveServer(server, sockets=[listener]):
+                client = socket.create_connection(('127.0.0.1', port), timeout=5)
+                client.sendall(b'GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n')
+                response = client.recv(4096)
+                assert b'200 OK' in response
+                # Leave the keep-alive TCP socket open across LiveServer.close(),
+                # simulating a browser page that tears down after live_app.
+                started = time.monotonic()
+            elapsed = time.monotonic() - started
+            assert elapsed < 2.0, f'LiveServer.close() stalled for {elapsed:.2f}s with an idle keep-alive socket'
+        finally:
+            if client is not None:
+                client.close()

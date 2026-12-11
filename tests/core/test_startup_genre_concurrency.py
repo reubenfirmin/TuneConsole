@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from tests.core.test_predecessor_writes import installed
-from yt_playlist.core import genre_identity
+from yt_playlist.repos import genre_identity
 from yt_playlist.rec import home_themes, transient
 from yt_playlist.repos.rec_query import RecQueryRepo
 from yt_playlist.util.matching import identity_key

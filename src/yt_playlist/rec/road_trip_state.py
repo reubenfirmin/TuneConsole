@@ -5,7 +5,7 @@ generation checks and job lifetime. No job handles, clients or library handles b
 Optional fields are populated lazily; normalization retains unknown fields from older saved drafts.
 """
 from typing import NotRequired, TypedDict
-from yt_playlist.core.version_policy import VersionPolicy
+from yt_playlist.util.version_policy import VersionPolicy
 
 from yt_playlist.rec import road_trip_axes as axes
 from yt_playlist.rec.road_trip_mix import (
@@ -59,6 +59,7 @@ class DraftState(TypedDict):
     mix_version: NotRequired[int]
     build_error: NotRequired[str | None]
     version_policy: NotRequired[VersionPolicy]
+    song_source: NotRequired[str]
 
 
 def normalize_shape(state: DraftState) -> DraftState:

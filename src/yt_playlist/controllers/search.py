@@ -16,17 +16,22 @@ def _sample(rows, query, count):
 
 
 def _tracks(rows):
-    return [{'type': 'track', 'label': row['title'], 'sub': row['artist'],
-             'href': track_url(row['vid']),
-             'video_id': row['vid'], 'song': {'video_id': row['vid'], 'title': row['title'],
-                 'artist': row['artist'], 'thumbnail': row['thumb']},
-             'thumbnail': row['thumb'], 'external': False} for row in rows]
+    results = []
+    for row in rows:
+        result = {'type': 'track', 'label': row['title'], 'sub': row['artist'],
+                  'thumbnail': row['thumb'], 'external': False}
+        result.update(href=track_url(row), video_id=row['vid'], song={
+            'recording_id': row['recording_id'], 'video_id': row['vid'],
+            'title': row['title'], 'artist': row['artist'], 'thumbnail': row['thumb'],
+        })
+        results.append(result)
+    return results
 
 
 def _playlists(rows):
     return [{'type': 'playlist', 'label': row['title'], 'sub': 'playlist',
              'href': playlist_url(row['pid']), 'thumbnail': row['thumb'],
-             'play_url': 'https://music.youtube.com/playlist?list=' + quote(row['ytm'], safe=''),
+             'playback_request': {'kind': 'playlist', 'id': row['pid']},
              'external': False} for row in rows]
 
 
@@ -44,7 +49,7 @@ class Search:
     def __init__(self, repository):
         self.repository = repository
 
-    def omni_search(self, query, *, per_section=5):
+    def omni_search(self, query, *, per_section=5, song_source='all', album_links=None):
         query = (query or '').strip()
         if len(query) < MIN_QUERY:
             return {'query': query, 'primary_artist': None, 'sections': []}
@@ -64,12 +69,15 @@ class Search:
                        'thumbnail': first['thumb']}
             artist_id, name = primary['artist_id'], primary['name']
             artist_tracks = repository.artist_tracks(artist_id, limit=CANDIDATE_CAP)
-            albums = _sample(repository.artist_albums(artist_id, limit=CANDIDATE_CAP), query, per_section)
+            albums = repository.artist_albums(artist_id, limit=CANDIDATE_CAP)
+            if album_links is not None:
+                albums = album_links(artist_id, albums)
+            albums = _sample(albums, query, per_section)
             if albums:
                 sections.append({'kind': 'albums_by', 'title': f'Albums by {name}', 'rows': [
                     {'type': 'album', 'label': row['album'], 'sub': name, 'browse_id': row['browse'],
                      'href': album_url(row['browse']),
-                     'play_url': 'https://music.youtube.com/browse/' + quote(row['browse'], safe=''),
+                     'playback_request': {'kind': 'album', 'id': row['id']},
                      'thumbnail': row['thumb'], 'external': False} for row in albums]})
             playlists = _sample(repository.artist_playlists(
                 artist_id, excluded_group=GENERATED_GROUP, limit=CANDIDATE_CAP), query, per_section)
@@ -81,7 +89,8 @@ class Search:
         # Merge those artist results with direct matches before ranking/capping,
         # so every recording appears in one Songs section.
         candidates = {row['key']: row for row in artist_tracks}
-        candidates.update((row['key'], row) for row in repository.song_matches(query, limit=CANDIDATE_CAP))
+        candidates.update((row['key'], row) for row in repository.song_matches(
+            query, limit=CANDIDATE_CAP))
         songs = sorted(candidates.values(),
                        key=lambda row: relevance(query, row['title'], row['artist']), reverse=True)[:per_section]
         if songs:

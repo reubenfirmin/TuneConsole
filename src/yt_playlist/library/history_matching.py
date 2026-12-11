@@ -1,5 +1,6 @@
 """History attribution and provenance decisions over supplied library matches."""
 from collections import Counter
+from yt_playlist.core.recording_matching import description_key
 
 
 def import_identity(identities):
@@ -8,12 +9,12 @@ def import_identity(identities):
     return candidates[0].id if len(candidates) == 1 else None
 
 
-def spotify_rows(parsed, owned, matches):
+def spotify_rows(parsed, matches):
     matched, unmatched, listens = [], Counter(), []
     for row in parsed:
-        key = matches[(row['title'], row['artist'])]
-        listens.append((row['spotify_uri'], row['ts'], row['artist'], key if key in owned else None))
-        if key not in owned:
+        key = matches[description_key(row)]
+        listens.append((row['spotify_uri'], row['ts'], row['artist'], key))
+        if not key:
             unmatched[row['artist']] += 1
         else:
             # Spotify ids never become YouTube video ids.
@@ -31,8 +32,3 @@ def takeout_rows(parsed, owned, videos, recordings):
         else:
             matched.append((key, row['video_id'], row['ts']))
     return matched, unmatched
-
-
-def discovery_seeds(unmatched, existing, min_plays):
-    return [(artist, float(plays), artist in existing) for artist, plays in unmatched.items()
-            if plays >= min_plays]

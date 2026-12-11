@@ -46,7 +46,7 @@ def test_committed_pending_is_visible_and_failed_completion_can_retry(tmp_path):
 
 
 def test_abandoned_choice_identity_is_not_reused():
-    from yt_playlist.core import runtime_metadata_choices
+    from yt_playlist.repos import runtime_metadata_choices
 
     with closing(sqlite3.connect(':memory:')) as conn:
         install_file_receipts(conn)

@@ -1,4 +1,5 @@
 """Playlists tab: browse every playlist, sort, assign user groups, and run bulk actions."""
+import asyncio
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.action_errors import ActionInputError
 import json
@@ -7,10 +8,12 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.rec import journeys
 from yt_playlist.library.playlist_mutation import PlaylistWriteUnconfirmed
 from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.playlist_heading import title_context
 
 
@@ -26,10 +29,8 @@ def build(ctx) -> APIRouter:
         # location.reload(); the list re-renders from the server as it did before.
         return Response(status_code=200, headers={"HX-Refresh": "true"})
 
-    def _toast(request, message):
-        return templates.TemplateResponse(
-            request, "_partials/error_toast.html", {"message": message},
-            status_code=422, headers={"HX-Reswap": "none"})
+    def _rejected(code):
+        return JSONResponse({"validation": code}, status_code=422, headers={"HX-Reswap": "none"})
 
     def _action_result(result):
         # Keep the result with the existing job registry so the refreshed URL can display it
@@ -52,9 +53,9 @@ def build(ctx) -> APIRouter:
                           "Inspect the destination and retry Copy into for missing songs; songs already present are skipped.")
                          if skipped else "")})
 
-    def _track_row(request, pid, video_id):
+    async def _track_row(request, pid, video_id):
         from yt_playlist.web.context import Ctx
-        row = Ctx.playlist_queries(ctx).row(video_id, pid=pid)
+        row = await run_in_threadpool(Ctx.playlist_queries(ctx).row, video_id, pid=pid)
         if row:
             return templates.TemplateResponse(request, "_partials/track_row.html", row,
                 headers={"HX-Trigger": "playlist-metadata-changed"})
@@ -77,8 +78,18 @@ def build(ctx) -> APIRouter:
             raise HTTPException(status_code=404, detail="playlist not found")
         pl, is_generated, build_recipe = data['pl'], data['is_generated'], data.pop('build_recipe')
         recipe = data['recipe']
+        unavailable = music_api(ctx).playlist_unavailable_sources(pid) if data['source_editable'] else {}
+        for track in data['tracks']:
+            track['source_unavailable'] = unavailable.get(track['occurrence_id'], False)
+            track['audio_unavailable'] = track['occurrence_id'] in unavailable and not track['source_unavailable']
+        requested_source = request.query_params.get('source', '')
+        source_prompt = next(({'occurrence': track['occurrence_id'], 'title': track['title']}
+            for track in data['tracks'] if str(track['occurrence_id']) == requested_source
+            and track['source_unavailable']), None)
         return templates.TemplateResponse(request, "playlist.html", {
             **data,
+            'source_prompt': source_prompt,
+            "playback_plan": ctx.store.playlists.playback_plan(pid),
             **title_context(pl.title, is_generated=is_generated, recipe=build_recipe, tracks=data['tracks']),
             "journey_label": journeys.JOURNEY_LABELS.get((recipe or {}).get("journey")) if is_generated else None,
             "journey_desc": journeys.JOURNEY_DESCRIPTIONS.get((recipe or {}).get("journey")) if is_generated else None,
@@ -155,6 +166,18 @@ def build(ctx) -> APIRouter:
         return templates.TemplateResponse(request, "_partials/alternates_results.html", ctx_data,
                                           headers={'X-Alternate-Results': 'true'})
 
+    @router.get("/playlist/{pid}/alternates/duration")
+    def playlist_alternate_duration(pid: int, video_id: str):
+        try:
+            duration = ctx.ops().alternate_duration(pid, video_id)
+        except ActionInputError as exc:
+            return JSONResponse({'validation': exc.code}, status_code=422)
+        except Exception:
+            logger.exception("alternate duration unavailable for %s in playlist %s", video_id, pid)
+            return Response(status_code=503)
+        return JSONResponse({'video_id': video_id, 'duration': duration},
+                            headers={'Cache-Control': 'no-store'})
+
     @router.post("/playlist/{pid}/add-tracks")
     async def playlist_add_tracks(pid: int, request: Request):
         # each selected alternate posts as a "track" field carrying its full track JSON; the optional
@@ -167,17 +190,34 @@ def build(ctx) -> APIRouter:
             except (ValueError, TypeError):
                 continue
         if not tracks:
-            return _toast(request, "select at least one version to add")
+            return _rejected('playlist_tracks_required')
         after_video_id = form.get("after_video_id") or None
         from_suggestion = form.get("suggestion") == "1" and len(tracks) == 1 and not after_video_id
+        options = {'allow_version_conflict': True} if not from_suggestion and form.get('allow_version_conflict') == '1' else {}
         try:
-            outcome = await activity_for(ctx).to_thread(ctx.library_actions().add_tracks, pid, tracks,
-                                                       after_video_id, suggestion=from_suggestion)
+            # Adding a related song can acquire missing provider metadata.
+            # Keep acquisition on a reader and publish only short saved edits
+            # on the frontend writer, then deliver the queue asynchronously.
+            future = activity_for(ctx).start_worker(ctx.library_actions().add_tracks,
+                args=(pid, tracks, after_video_id), kwargs={'suggestion': from_suggestion, **options},
+                name='add playlist tracks')
+            outcome = await asyncio.shield(asyncio.wrap_future(future))
         except (PlaylistWriteUnconfirmed, PlaylistAddUncertain):
             logger.exception("add-tracks unconfirmed for playlist %s", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
         except ActionInputError as e:
-            return _toast(request, str(e))
+            if e.code == 'version_conflict':
+                target = {'alternates': '#alternate-version-confirmation',
+                          'similar': '#similar-version-confirmation'}.get(form.get('confirmation_target'))
+                return templates.TemplateResponse(request, '_partials/add_version_conflict.html', {
+                    'pid': pid, 'tracks': tracks, 'after_video_id': after_video_id, 'message': str(e),
+                }, headers={'HX-Retarget': target, 'HX-Reswap': 'innerHTML',
+                            'X-Playlist-Version-Conflict': '1'} if target else None)
+            if e.code == 'version_destination_changed':
+                return templates.TemplateResponse(request, '_partials/add_version_conflict.html', {
+                    'pid': pid, 'message': str(e), 'suggestion': True,
+                }, headers={'X-Playlist-Version-Conflict': '1'})
+            return _rejected(e.code)
         except Exception:  # noqa: BLE001
             logger.exception("add-tracks failed for playlist %s", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
@@ -185,7 +225,7 @@ def build(ctx) -> APIRouter:
             details, added = outcome['details'], outcome['added']
             if added is not None:
                 from yt_playlist.web.context import Ctx
-                row = Ctx.playlist_queries(ctx).row(added['video_id'], pid=pid)
+                row = await run_in_threadpool(Ctx.playlist_queries(ctx).row, added['video_id'], pid=pid)
                 return templates.TemplateResponse(request, "_partials/suggestion_added.html", row)
         return _refresh()                             # reload so the new tracks drop into the table
 
@@ -194,7 +234,7 @@ def build(ctx) -> APIRouter:
         try:
             await activity_for(ctx).to_thread(ctx.library_actions().mutate, 'retry_track_placement', pid)
         except ActionInputError as e:
-            return _toast(request, str(e))
+            return _rejected(e.code)
         except Exception:  # noqa: BLE001
             logger.exception("retrying track placement failed for playlist %s", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
@@ -222,10 +262,11 @@ def build(ctx) -> APIRouter:
         """Apply the user's picks. Each `<track_id>:<field>` form key carries the chosen value;
         it overwrites the canonical column and marks that conflict resolved."""
         form = await request.form()
-        ctx.enrichment_commands().resolve_many(form.multi_items())
+        await activity_for(ctx).to_thread(ctx.enrichment_commands().resolve_many, list(form.multi_items()))
+        conflicts = await run_in_threadpool(ctx.enrichment_commands().conflicts, playlist_id=pid)
         return templates.TemplateResponse(request, "_partials/conflicts_modal.html", {
             "resolve_url": f"/playlist/{pid}/conflicts/resolve",
-            **ctx.enrichment_commands().conflicts(playlist_id=pid)})
+            **conflicts})
 
     @router.get("/playlist/enrich/events/{job_id}")
     async def playlist_enrich_events(request: Request, job_id: int):
@@ -241,15 +282,37 @@ def build(ctx) -> APIRouter:
         else:
             row_tmpl = templates.env.get_template("_partials/track_row.html")
 
-        def _with_row(ev):
+        async def _with_row(ev):
+            from yt_playlist.core.db_context import read_in_isolated_view
+
             vid = ev.get("video_id")
             progress = enrichment_progress(ev)
+            if ev.get("type") == "done":
+                if job.album_browse:
+                    outstanding = await run_in_threadpool(
+                        read_in_isolated_view, ctx.store,
+                        lambda: ctx.enrichment_commands().conflicts(album_browse=job.album_browse)['count_left'])
+                    return {**progress, 'outstanding_conflicts': outstanding}
+                if job.playlist_id is not None:
+                    outstanding = await run_in_threadpool(
+                        read_in_isolated_view, ctx.store,
+                        ctx.store.enrichment_reports.conflict_count_for_playlist, job.playlist_id)
+                    return {**progress, 'outstanding_conflicts': outstanding}
+                return progress
             if ev.get("type") != "track":
                 return progress
             from yt_playlist.web.context import Ctx
-            row = Ctx.playlist_queries(ctx).row(vid, pid=job.playlist_id, album=job.album_browse)
+            if job.album_browse:
+                row = await run_in_threadpool(
+                    read_in_isolated_view, ctx.store,
+                    Ctx.album_commands(ctx).row, job.album_browse, entry_id=ev.get('track_id'), video=vid)
+            else:
+                row = await run_in_threadpool(
+                    read_in_isolated_view, ctx.store,
+                    Ctx.playlist_queries(ctx).row, vid, pid=job.playlist_id)
             if row:
-                return {**progress, 'genre': row['t']['genre'], 'year': row['t']['year'],
+                return {**progress, 'recording_id': row['t'].get('recording_id'),
+                        'genre': row['t']['genre'], 'year': row['t']['year'],
                         'row_html': row_tmpl.render(**row)}
             return progress  # removed tracks stay removed
 
@@ -261,108 +324,82 @@ def build(ctx) -> APIRouter:
     async def playlist_rename(pid: int, request: Request):
         title = ((await request.form()).get("title") or "").strip()
         if not title:
-            return _toast(request, "name can't be empty")
+            return _rejected('playlist_name_required')
         try:
             await activity_for(ctx).to_thread(ctx.library_actions().mutate, 'rename', pid, title)
         except PlaylistWriteUnconfirmed:
             logger.exception("rename unconfirmed for playlist %s", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
         except ActionInputError as e:
-            return _toast(request, str(e))
+            return _rejected(e.code)
         except Exception:  # noqa: BLE001
             logger.exception("rename of playlist %s failed", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
         from yt_playlist.web.context import Ctx
-        heading = Ctx.playlist_queries(ctx).heading(pid)
+        heading = await run_in_threadpool(Ctx.playlist_queries(ctx).heading, pid)
         return templates.TemplateResponse(request, "_partials/playlist_head.html",
             {"pl": heading['pl'], **title_context(heading['pl'].title,
                 is_generated=heading['is_generated'], recipe=heading['recipe'], tracks=heading['tracks'])})
 
-    @router.post("/settings/lastfm-key")
-    async def set_lastfm_key(request: Request):
-        from yt_playlist.web.context import Ctx
-        Ctx.enrichment_configuration(ctx).lastfm_key((await request.form()).get("key") or "")
-        return Response(status_code=204)
+    async def _edit_track_field(request, pid, vid, field, value=None, *, reset=False):
+        if not vid:
+            return _rejected('track_required')
+        try:
+            await activity_for(ctx).to_thread(ctx.library_actions().edit_field, vid, field, value, reset=reset)
+        except ActionInputError as exc:
+            return _rejected(exc.code)
+        except Exception:  # noqa: BLE001
+            logger.exception("track %s update failed for %s in playlist %s", field, vid, pid)
+            return Response(status_code=503, headers={"HX-Reswap": "none"})
+        return await _track_row(request, pid, vid)
+
+    async def _edit_track_form(pid: int, request: Request, field: str):
+        form = await request.form()
+        return await _edit_track_field(request, pid, (form.get("video_id") or "").strip(),
+                                       field, (form.get(field) or "").strip())
 
     @router.post("/playlist/{pid}/track-genre")
     async def playlist_set_track_genre(pid: int, request: Request):
-        form = await request.form()
-        vid = (form.get("video_id") or "").strip()
-        genre = (form.get("genre") or "").strip()
-        if not vid:
-            return _toast(request, "no track given")
-        try:
-            ctx.library_actions().edit_field(vid, 'genre', genre)
-        except ValueError as exc:
-            return _toast(request, str(exc))
-        return _track_row(request, pid, vid)
+        return await _edit_track_form(pid, request, 'genre')
 
     @router.post("/playlist/{pid}/track-year")
     async def playlist_set_track_year(pid: int, request: Request):
-        form = await request.form()
-        vid = (form.get("video_id") or "").strip()
-        year = (form.get("year") or "").strip()
-        if not vid:
-            return _toast(request, "no track given")
-        try:
-            ctx.library_actions().edit_field(vid, 'year', year)
-        except ValueError as exc:
-            return _toast(request, str(exc))
-        return _track_row(request, pid, vid)
+        return await _edit_track_form(pid, request, 'year')
 
     @router.post("/playlist/{pid}/track-title")
     async def playlist_set_track_title(pid: int, request: Request):
-        form = await request.form()
-        vid = (form.get("video_id") or "").strip()
-        title = (form.get("title") or "").strip()
-        if not vid:
-            return _toast(request, "no track given")
-        try:
-            ctx.library_actions().edit_field(vid, 'title', title)
-        except ValueError as exc:
-            return _toast(request, str(exc))
-        return _track_row(request, pid, vid)
+        return await _edit_track_form(pid, request, 'title')
 
     @router.post("/playlist/{pid}/track-artist")
     async def playlist_set_track_artist(pid: int, request: Request):
-        form = await request.form()
-        vid = (form.get("video_id") or "").strip()
-        artist = (form.get("artist") or "").strip()
-        if not vid:
-            return _toast(request, "no track given")
-        try:
-            ctx.library_actions().edit_field(vid, 'artist', artist)
-        except ValueError as exc:
-            return _toast(request, str(exc))
-        return _track_row(request, pid, vid)
+        return await _edit_track_form(pid, request, 'artist')
 
     @router.post("/playlist/{pid}/track-reset")
     async def playlist_reset_track_field(pid: int, request: Request):
         form = await request.form()
-        vid = (form.get("video_id") or "").strip()
         field = (form.get("field") or "").strip()
-        if not vid:
-            return _toast(request, "no track given")
         if field not in ("title", "artist"):
-            return _toast(request, "bad field")
-        try:
-            ctx.library_actions().edit_field(vid, field, reset=True)
-        except ValueError as exc:
-            return _toast(request, str(exc))
-        return _track_row(request, pid, vid)
+            return _rejected('track_field_invalid')
+        return await _edit_track_field(request, pid, (form.get("video_id") or "").strip(),
+                                       field, reset=True)
 
     @router.post("/playlist/{pid}/remove-track")
     async def playlist_remove_track(pid: int, request: Request):
-        vid = ((await request.form()).get("video_id") or "").strip()
-        if not vid:
-            return _toast(request, "no track given")
+        form = await request.form()
+        vid = (form.get("video_id") or "").strip()
+        occurrence = form.get('occurrence_id')
+        if occurrence and not str(occurrence).isdigit():
+            raise HTTPException(422, 'Invalid playlist entry')
+        if not vid and not occurrence:
+            return _rejected('track_required')
         try:
-            await activity_for(ctx).to_thread(ctx.library_actions().mutate, 'remove_track', pid, vid)
+            options = {'occurrence': int(occurrence)} if occurrence else {}
+            await activity_for(ctx).to_thread(ctx.library_actions().mutate, 'remove_track', pid, vid, **options)
         except PlaylistWriteUnconfirmed:
             logger.exception("remove-track unconfirmed for playlist %s", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
         except ActionInputError as e:
-            return _toast(request, str(e))
+            return _rejected(e.code)
         except Exception:  # noqa: BLE001
             logger.exception("remove-track failed for playlist %s", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
@@ -373,10 +410,14 @@ def build(ctx) -> APIRouter:
         form = await request.form()
         vid = (form.get("video_id") or "").strip()
         before = (form.get("before_video_id") or "").strip()
-        if not vid:
-            return _toast(request, "no track given")
+        occurrence, before_occurrence = form.get('occurrence_id'), form.get('before_occurrence_id')
+        if any(value and not str(value).isdigit() for value in (occurrence, before_occurrence)):
+            raise HTTPException(422, 'Invalid playlist entry')
+        if not vid and not occurrence:
+            return _rejected('track_required')
         try:
-            await activity_for(ctx).to_thread(ctx.library_actions().mutate, 'reorder_track', pid, vid, before)
+            options = {'occurrence': int(occurrence), 'before_occurrence': int(before_occurrence) if before_occurrence else None} if occurrence else {}
+            await activity_for(ctx).to_thread(ctx.library_actions().mutate, 'reorder_track', pid, vid, before, **options)
         except Exception:  # noqa: BLE001  (the DOM already moved; reload to resync the true order)
             logger.exception("reorder failed for playlist %s", pid)
             return _refresh()
@@ -399,7 +440,7 @@ def build(ctx) -> APIRouter:
     async def playlists_group(request: Request):
         form = await request.form()
         name = form.get("name", "")
-        ctx.library_actions().group(_ids(form), name)
+        await activity_for(ctx).to_thread(ctx.library_actions().group, _ids(form), name)
         return _refresh()
 
     @router.post("/playlists/copy")
@@ -441,23 +482,34 @@ def build(ctx) -> APIRouter:
         except ValueError:
             target = 0
         if not ids or not target:
-            return _toast(request, "Pick a destination playlist.")
+            return _rejected('playlist_destination_required')
         try:
             result = await activity_for(ctx).to_thread(ctx.library_actions().copy_into, ids, target)
         except (PlaylistWriteUnconfirmed, PlaylistAddUncertain):
             logger.exception("copy-into %s -> %s unconfirmed", ids, target)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
         except ActionInputError as e:
-            return _toast(request, str(e))
+            return _rejected(e.code)
         except Exception:  # noqa: BLE001
             logger.exception("copy-into %s -> %s failed", ids, target)
             return Response(status_code=503, headers={"HX-Reswap": "none"})
-        return _copy_result({**result, "new_ytm": result["target_ytm"]}, new=False)
+        return _copy_result({**result, "new_ytm": result.get("target_ytm")}, new=False)
 
     @router.post("/playlists/delete")
     async def playlists_delete(request: Request):
         form = await request.form()
-        result = await activity_for(ctx).to_thread(ctx.library_actions().delete, _ids(form))
-        return _action_result(result)
+        try:
+            queued = await activity_for(ctx).to_thread(ctx.library_actions().delete, _ids(form))
+        except Exception:
+            logger.exception('local playlist deletion failed')
+            return Response(status_code=503, headers={'HX-Reswap': 'none'})
+        if queued:
+            ctx.wake_deletions()
+        if ctx.rec_worker is not None:
+            try:
+                ctx.rec_worker.trigger_cleanup_refresh()
+            except Exception:
+                logger.debug('playlist refresh was not scheduled', exc_info=True)
+        return _refresh()
 
     return router

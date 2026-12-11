@@ -1,5 +1,6 @@
 """Release failure boundaries: no live channels until every staged artifact validates."""
 import base64
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -22,6 +23,11 @@ def candidate(tmp_path):
                  "TuneConsole-macos-arm64.dmg", "TuneConsole-macos-x86_64.dmg"):
         (tmp_path / name).write_bytes(b"archive")
     for arch in ("arm64", "x86_64"):
+        (tmp_path / f"macos-notarization-{arch}.json").write_text(json.dumps({
+            "architecture": arch, "team_id": "ABCDEF1234", "status": "Accepted",
+            "submission_id": "35e5054f-8e74-4a64-8533-6069198f4034",
+            "sha256": hashlib.sha256((tmp_path / f"TuneConsole-macos-{arch}.dmg").read_bytes()).hexdigest(),
+        }))
         (tmp_path / f"appcast-macos-{arch}.xml").write_text(f'''
 <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
 <sparkle:version>{version}</sparkle:version><enclosure
@@ -109,12 +115,28 @@ class FakeBackend:
 
 
 @pytest.mark.parametrize("missing", ["TuneConsole.flatpak", "TuneConsole-macos-x86_64.dmg",
+                                    "macos-notarization-arm64.json", "macos-notarization-x86_64.json",
                                     "appcast-macos-arm64.xml", "container-arm64.json",
                                     "flatpak-repo/summary.sig", "flatpak-repo/summary"])
 def test_failed_platform_or_missing_artifact_never_writes_a_public_destination(candidate, missing):
     (candidate / missing).unlink()
     backend = FakeBackend()
     with pytest.raises(ValueError):
+        promotion.promote(candidate, "v1.2.3", IMAGE, backend)
+    assert backend.calls == []
+
+
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+@pytest.mark.parametrize("field,value", [("status", "Invalid"), ("sha256", "0" * 64),
+                                         ("architecture", "wrong"), ("submission_id", "not-a-submission"),
+                                         ("team_id", "OTHER12345")])
+def test_invalid_notarization_never_writes_public_channels(candidate, arch, field, value):
+    path = candidate / f"macos-notarization-{arch}.json"
+    receipt = json.loads(path.read_text())
+    receipt[field] = value
+    path.write_text(json.dumps(receipt))
+    backend = FakeBackend()
+    with pytest.raises(ValueError, match="notarization receipt|same Apple team"):
         promotion.promote(candidate, "v1.2.3", IMAGE, backend)
     assert backend.calls == []
 
@@ -554,4 +576,5 @@ def test_complete_final_version_provenance_preserves_the_tested_payloads(candida
     result = candidate_provenance.create(candidate, "v1.2.3", "a" * 40, "123", "reubenfirmin/TuneConsole")
     assert result["version"] == "1.2.3"
     assert "flatpak-repo-aarch64.tar" in result["sha256"]
+    assert candidate_provenance.NOTARIZATION_RECEIPTS.issubset(result["sha256"])
     assert candidate_provenance.verify(candidate, "v1.2.3", "a" * 40, "123", "reubenfirmin/TuneConsole") == result

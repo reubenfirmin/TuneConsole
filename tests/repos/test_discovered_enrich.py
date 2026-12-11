@@ -20,6 +20,9 @@ def test_provider_metadata_reaches_discovery_audio_projection(store):
     s.enrichment.apply_provider_fields(entry, 'deezer', {
         'genre': 'techno', 'year': '2019', 'bpm': 128.0, 'danceability': .9,
         'popularity': 999, 'label': 'Because Music'})
+    recording = s.tracks.catalog_subject(entry)['recording_id']
+    s.enrichment.refresh_genre(recording, {'deezer': 'techno'}, ('deezer',),
+                               source_tag='techno', now=100.0)
     row = s.discovery.discovered_tracks_by_keys(["a|x"])["a|x"]
     assert row["genre"] == "Techno" and row["year"] == "2019"
     assert row["audio"]["bpm"] == 128.0 and row["audio"]["danceability"] == 0.9
@@ -30,6 +33,7 @@ def test_provider_refresh_preserves_genre_when_new_value_is_missing(store):
     s = store
     s.discovery.upsert_discovered_track("a|x", "v1", "A", "X", None, None, "house", "2001", "radio:s", 100.0)
     entry = s.discovery.discovered_tracks_by_keys(['a|x'])['a|x']['id']
+    s.tracks.set_track_genre(entry, 'House')
     s.enrichment.apply_provider_fields(entry, 'musicbrainz', {'genre': None, 'year': '2002'})
     row = s.discovery.discovered_tracks_by_keys(["a|x"])["a|x"]
     assert row["genre"] == "House" and row["year"] == "2002"
@@ -40,6 +44,9 @@ def test_rediscovery_preserves_enrichment_when_catalog_metadata_is_missing(store
     s.discovery.upsert_discovered_track("a|x", "v1", "A", "X", None, None, None, None, "radio:s", 100.0)
     entry = s.discovery.discovered_tracks_by_keys(['a|x'])['a|x']['id']
     s.enrichment.apply_provider_fields(entry, 'deezer', {'genre': 'techno', 'year': '2020', 'bpm': 128.0, 'danceability': .8})
+    recording = s.tracks.catalog_subject(entry)['recording_id']
+    s.enrichment.refresh_genre(recording, {'deezer': 'techno'}, ('deezer',),
+                               source_tag='techno', now=100.0)
     complete_discovered(s, ['a|x'], 200.0)
     s.discovery.upsert_discovered_track("a|x", "v1", "A", "X", "Album", None, None, None, "album", 300.0)
     row = s.discovery.discovered_tracks_by_keys(["a|x"])["a|x"]

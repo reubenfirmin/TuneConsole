@@ -74,9 +74,9 @@ def member_tracks(playlists, labels, sequences):
 
 
 class MergeDrafts:
-    def __init__(self, playlists, accounts, actions, *, apply, now):
+    def __init__(self, playlists, accounts, actions, *, apply, now, wake_deletions=lambda: None):
         self.playlists, self.accounts, self.actions = playlists, accounts, actions
-        self.apply_merge, self.now = apply, now
+        self.apply_merge, self.now, self.wake_deletions = apply, now, wake_deletions
 
     def members_tracks(self, ids):
         playlists = [p for pid in ids if (p := self.playlists.get_playlist(pid)) is not None]
@@ -97,9 +97,10 @@ class MergeDrafts:
             draft = self.actions.get_action(draft_id)
         elif return_to:
             params = json.loads(draft.params_json)
-            params['return_to'] = return_to
-            self.actions.update_draft(draft.id, json.dumps(params))
-            draft = self.actions.get_action(draft.id)
+            if params['return_to'] != return_to:
+                params['return_to'] = return_to
+                self.actions.update_draft(draft.id, json.dumps(params))
+                draft = self.actions.get_action(draft.id)
         return draft
 
     def update(self, draft, members, tracks, field, value):
@@ -107,15 +108,49 @@ class MergeDrafts:
         self.actions.update_draft(draft.id, json.dumps(params))
         return self.actions.get_action(draft.id)
 
-    def apply(self, ids):
+    def change(self, ids, field, value):
         contents = self.members_tracks(ids)
         if contents is None:
-            raise ActionInputError('merge_unavailable')
+            return None
+        members, tracks = contents
+        draft = self.draft(ids, members)
+        return members, tracks, self.update(draft, members, tracks, field, value)
+
+    def apply(self, ids):
+        signature = ','.join(str(pid) for pid in ids)
+        draft = self.actions.get_draft(signature)
+        contents = self.members_tracks(ids)
+        if contents is None:
+            return_to = json.loads(draft.params_json).get('return_to', '/cleanup') if draft else '/cleanup'
+            if draft is not None:
+                self.actions.delete_action(draft.id)
+            completed = self.actions.latest_merge_for_signature(signature)
+            if completed is not None:
+                saved_params = json.loads(completed.params_json or '{}')
+                saved_plan = json.loads(completed.plan_json or '{}')
+                kept_ytm = saved_params.get('kept_ytm')
+                if kept_ytm is None:
+                    members = saved_plan.get('members') or []
+                    kept_ytm = members[0].get('provider_playlist_id') if members else None
+                receipt = {
+                    'added': saved_params.get('added', 0),
+                    'removed': saved_params.get('removed', 0),
+                    'skipped': saved_params.get('skipped', 0),
+                    'deleted': saved_params.get('deleted', []),
+                    'kept_ytm': kept_ytm,
+                    'kept_title': saved_params.get('kept', ''),
+                }
+                return receipt, {'return_to': return_to}
+            return None, {'return_to': return_to}
         members, tracks = contents
         draft = self.draft(ids, members)
         params = json.loads(draft.params_json)
-        videos = [t['video_id'] for t in ordered(tracks, params) if t['tid'] not in params['excluded'] and t['video_id']]
+        rows = [t for t in ordered(tracks, params) if t['tid'] not in params['excluded']]
+        ordered_tids = [t['tid'] for t in rows]
+        videos = [t['video_id'] for t in rows if t['video_id']]
         receipt = self.apply_merge([m['id'] for m in members], videos, params['keep'],
-                                   reviewed_draft=(draft.id, draft.revision))
+                                   reviewed_draft=(draft.id, draft.revision), ordered_tids=ordered_tids)
         self.actions.delete_action(draft.id)
+        if receipt.get('has_remote_deletions'):
+            self.wake_deletions()
         return receipt, params

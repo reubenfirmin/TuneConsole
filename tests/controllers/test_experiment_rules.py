@@ -100,7 +100,8 @@ def test_decision_command_guards_report_history_and_allocation_together(current)
     ledger = Mock(spec_set=['experiment_inputs'])
     ledger.experiment_inputs.return_value = experiment_inputs(), []
     snapshot = SimpleNamespace(store=SimpleNamespace(settings=settings, rec_ledger=ledger))
-    snapshot.publish_ordered = Mock(side_effect=lambda publish: (publish() or True) if current else False)
+    snapshot.publish_ordered = Mock(
+        side_effect=lambda publish, *, validate_inputs=False: (publish() or True) if current else False)
     owner = SimpleNamespace(settings=settings, read_snapshot=lambda: nullcontext(snapshot))
     if current:
         result = experiments.decide(owner, 'retire', 'cohort', 'Stop', 100000)

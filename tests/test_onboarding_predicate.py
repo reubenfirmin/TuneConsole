@@ -8,7 +8,7 @@ def _synced_thin(store):
     store.settings.set_setting("last_sync_at", "999")
     from tests.conftest import seed_catalog_track
     track_id = seed_catalog_track(store,'a|x','T','A')
-    store.conn.execute("UPDATE recordings SET first_enriched_at=1 WHERE identity_key='a|x'")
+    store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",1,0]]' WHERE identity_key='a|x'")
     store.conn.commit()
     return track_id
 
@@ -41,9 +41,6 @@ def test_feedback_alone_does_not_graduate_without_usable_offers(store):
 
 def test_taste_alone_does_not_graduate_without_a_pool_and_usable_menu(store):
     _synced_thin(store)
-    store.modes.replace_modes([{"mode_id": 1, "label": "m", "families": [["house", 1]],
-                                "centroid": np.array([1.0], dtype=np.float32), "size": 5,
-                                "rep_keys": []}], retired_ids=[], now=1.0)
     assert onboarding.onboarding_active(store, now=10.0) is True
 
 

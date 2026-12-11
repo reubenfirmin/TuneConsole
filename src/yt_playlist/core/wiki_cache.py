@@ -9,6 +9,14 @@ from .file_paths import root_for_database
 log = logging.getLogger(__name__)
 
 
+def card(subject, kind, display, payload, now, *, found):
+    result = dict(subject=subject, kind=kind, display=display, found=int(found), fetched_at=float(now))
+    result.update((name, payload.get(name)) for name in ('title', 'extract', 'thumbnail', 'url'))
+    if 'matched_genres' in payload:
+        result['matched_genres'] = payload['matched_genres']
+    return result
+
+
 def path_for(database):
     return root_for_database(database, None, 'wiki') / 'cards.json'
 

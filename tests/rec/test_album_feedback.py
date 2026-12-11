@@ -6,7 +6,7 @@ import pytest
 
 from tests.repos.test_album_aliases import OLD, ALIAS, release
 from yt_playlist.rec import album_choices, album_feedback, choice_evidence, scoring
-from yt_playlist.core import album_feedback_storage
+from yt_playlist.repos import album_feedback_storage
 
 
 @pytest.fixture(autouse=True)
@@ -15,9 +15,15 @@ def feedback_account(store):
 
 
 def feedback_history(store):
-    return {row['source_browse_id']:{'kind':row['response'],'at':row['created_at'],
-        'opportunity_id':row['opportunity_id'],'action_id':row['action_id']}
-        for row in store.conn.execute('SELECT * FROM album_feedback ORDER BY created_at,id')}
+    repository = store.album_feedback.repository
+    account, _ = repository.account(None)
+    history = {}
+    for browse in (OLD, ALIAS):
+        _, rows = repository.replacement_facts(browse, account)
+        for row in rows:
+            history[row['source_browse_id']] = {'kind': row['response'], 'at': row['created_at'],
+                'opportunity_id': row['opportunity_id'], 'action_id': row['action_id']}
+    return history
 
 
 @pytest.mark.parametrize('kind', ['reject', 'known', 'more'])
@@ -62,6 +68,10 @@ def test_conflicts_resolve_by_time_then_source_and_replacement_withdraws_all_ori
         oid = choice_evidence.issue(store, 'albums', [{'id': browse}], 90,
                                      context={}, opportunity_id=browse)
         album_choices.set_feedback(store, browse, kind, at, oid)
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
+    album_feedback.drain(store)
     original = feedback_history(store)
     responses = deepcopy(store.rec_ledger.evidence().records('response'))
     opportunities = deepcopy(store.rec_ledger.evidence().records('opportunity'))
@@ -82,7 +92,8 @@ def test_conflicts_resolve_by_time_then_source_and_replacement_withdraws_all_ori
     assert {row['id'] for row in responses} <= (
         {row['details']['action_id'] for row in published if row['kind'] == 'withdraw'}
         | {row['target_action_id'] for row in pending if row['kind'] == 'withdraw'})
-    album_feedback.drain(store)
+    while album_feedback.drain(store):
+        pass
     assert not store.album_feedback.pending_responses(after=0, limit=128)
     ledger = store.rec_ledger.evidence()
     assert ledger.records('opportunity') == opportunities
@@ -92,7 +103,8 @@ def test_conflicts_resolve_by_time_then_source_and_replacement_withdraws_all_ori
     latest = [row for row in ledger.records('response') if row['kind'] == 'feedback' and row['at'] == 103]
     assert len(latest) == 1 and latest[0]['option_id'] == ALIAS
     album_choices.set_feedback(store, OLD, 'clear', 104)
-    album_feedback.drain(store)
+    while album_feedback.drain(store):
+        pass
     assert album_choices.feedback_state(store) == {}
     assert {row['details']['action_id'] for row in ledger.records('response') if row['kind'] == 'withdraw'} == {
         row['id'] for row in responses + latest}

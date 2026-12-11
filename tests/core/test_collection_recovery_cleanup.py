@@ -1,8 +1,10 @@
 """Daily collection yields between bounded batches without losing file custody."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import json
 import logging
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -16,9 +18,9 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import collection_recovery as recovery
 from yt_playlist.controllers.collection_retention import CollectionCollector
-from yt_playlist.core import activity, fao
+from yt_playlist.core import activity, fao, work_budget
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def finish(store, limit=2000):
@@ -29,18 +31,13 @@ def finish(store, limit=2000):
     pytest.fail('Bounded collection did not complete')
 
 
-@pytest.fixture
-def disable_periodic_library_sync():
-    """Collection tests do not construct the web lifespan or sync worker."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('rock', 'Rock'), ('jazz', 'Jazz'))) as source:
         assert source.execute('PRAGMA query_only').fetchone()[0] == 1
         assert source.execute("SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' LIMIT 1").fetchone()
         assert not source.execute('PRAGMA foreign_key_check').fetchone()
-        assert source.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 107
+        assert source.execute('SELECT max(version) FROM schema_changes').fetchone()[0] > 0
         yield source
 
 
@@ -78,43 +75,46 @@ def seed_recipe_owners(store, owners):
     return owners
 
 
-@pytest.mark.parametrize('owners', [16, 1024])
+def recipe_filenames(conn):
+    return {Path(row[0]) for row in conn.execute(
+        'SELECT recipe_recovery_filename FROM playlist_scopes WHERE recipe_revision IS NOT NULL')}
+
+
+@pytest.mark.parametrize('owners,batch_size', [(16, 8), (1024, 32)], ids=['16', '1024'])
 def test_batches_bound_candidates_and_allow_read_write_between_turns(
-        file_backed_store, monkeypatch, owners, record_property):
+        file_backed_store, monkeypatch, owners, batch_size, record_property):
     store = file_backed_store
     assert seed_recipe_owners(store, owners) == owners
-    monkeypatch.setattr(CollectionCollector, 'LIMIT', 8)
-    held = {Path(row[3]) for row in recovery.references(store.conn)}
+    monkeypatch.setattr(CollectionCollector, 'LIMIT', batch_size)
+    held = recipe_filenames(store.conn)
+    assert len(held) == owners
     orphaned = {Path(recovery.publish(store.conn, 'playlist-recipe', f'orphan-{i}', {'value': i})[0])
                 for i in range(45)}
     queries, elapsed = [], []
     store.conn.set_trace_callback(queries.append)
-    try:
-        for tick in range(2000):
-            started = time.monotonic()
-            removed = store.retention.maintain_collection_recovery()
-            elapsed.append(time.monotonic() - started)
-            assert 0 <= removed <= 8
-            # A different connection can read and reserve the writer between turns.
-            other = Store(store._db_path)
-            try:
-                other.conn.execute('PRAGMA busy_timeout=0')
-                assert other.conn.execute('SELECT count(recipe_id) FROM playlist_scopes').fetchone()[0] == owners
-                with other.conn:
-                    other.conn.execute("INSERT INTO settings VALUES ('gc-probe','usable') "
-                                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-            finally:
-                other.conn.close()
-            if tick == 3:
-                store.retention.collections.close()  # A stopped worker loses only its disposable cursor.
-                continue
-            if not store.retention.collection_recovery_pending():
-                break
-        else:
-            pytest.fail('Collection stopped making progress')
-    finally:
-        store.conn.set_trace_callback(None)
-        store.retention.collections.close()
+    with closing(sqlite3.connect(store._db_path, timeout=0)) as other:
+        other.execute('PRAGMA synchronous=OFF')
+        try:
+            for tick in range(2000):
+                started = time.monotonic()
+                removed = store.retention.maintain_collection_recovery()
+                elapsed.append(time.monotonic() - started)
+                assert 0 <= removed <= batch_size
+                # Check that each turn releases both the reader and writer to a separate connection.
+                assert other.execute('SELECT count(recipe_id) FROM playlist_scopes').fetchone()[0] == owners
+                with other:
+                    other.execute("INSERT INTO settings VALUES ('gc-probe','usable') "
+                                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                if tick == 3:
+                    store.retention.collections.close()  # A stopped worker loses only its disposable cursor.
+                    continue
+                if not store.retention.collection_recovery_pending():
+                    break
+            else:
+                pytest.fail('Collection stopped making progress')
+        finally:
+            store.conn.set_trace_callback(None)
+            store.retention.collections.close()
     assert all(path.exists() for path in held)
     assert not any(path.exists() for path in orphaned)
     ownership = [sql for sql in queries if sql.startswith('WITH page AS MATERIALIZED')]
@@ -239,7 +239,7 @@ def test_sql_deadline_interrupts_owner_scan_and_preserves_its_batch(
         return interrupted
 
     with monkeypatch.context() as deadline:
-        deadline.setattr(activity, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        deadline.setattr(work_budget, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
         store.conn.set_trace_callback(trace)
         store.conn.set_progress_handler(progress, 1000)
         try:
@@ -260,46 +260,64 @@ def test_sql_deadline_interrupts_owner_scan_and_preserves_its_batch(
 
 
 def test_worker_continues_local_batches_without_clients(file_backed_store, monkeypatch):
-    from yt_playlist.library import playlist_generated
+    from yt_playlist.composition.worker_composition import collection_commands
+    from yt_playlist.library import generated_acquisition as playlist_generated
     from yt_playlist.rec import discover, rec_worker
 
     store = file_backed_store
     monkeypatch.setattr(CollectionCollector, 'LIMIT', 1)
+    account = store.accounts.upsert_account('Disconnected', None, True)
+    created = -8 * 86400  # Expired before the worker's first sweep at time zero.
+    local = store.playlists.create_video_playlist('Unplayed local mix',
+        [{'video_id': 'local-song', 'title': 'Song', 'artist': 'Artist'}],
+        account_id=account, generated=True, now=created)
+    mirrored = store.playlists.upsert_playlist(
+        account, 'REMOTE', 'Unplayed mirrored mix', 1, '', created, created_at=created)
+    source = store.tracks.upsert_track('remote-song', 'Song', 'Artist', None, None, 0)
+    store.playlists.set_playlist_tracks(mirrored, [source])
+    store.playlists.mark_generated_playlist('REMOTE')
+    before = store.playlists.device_playlist(mirrored)
     orphaned = [Path(recovery.publish(store.conn, 'playlist-recipe', f'orphan-{i}', {'value': i})[0])
                 for i in range(3)]
-    clock, waits, batches, discoveries = [0], [], [], []
+    clock, batches, discoveries, generated_batches = [0], [], [], []
     maintain = store.retention.collections.maintain
+    generated = playlist_generated.gc_generated_playlists
 
     def collect():
         batches.append(clock[0])
         return maintain()
 
-    class Stop:
-        def wait(self, seconds):
-            waits.append(seconds)
-            clock[0] += seconds
-            store.settings.set_setting('between local batches', str(clock[0]))
-            assert len(batches) < 20, 'Local collection did not finish'
-            return len(batches) > 1 and not store.retention.collection_recovery_pending()
-
-        def is_set(self):
-            return False
-
-    def remote(*args, **kwargs):
-        pytest.fail('Local maintenance must work without a remote client')
+    def collect_generated(store, clients, now, **kwargs):
+        assert clients == {}
+        result = generated(store, clients, now, **kwargs)
+        generated_batches.append(result)
+        return result
 
     monkeypatch.setattr(store.retention.collections, 'maintain', collect)
-    monkeypatch.setattr(rec_worker, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(playlist_generated, 'gc_generated_playlists', remote)
+    monkeypatch.setattr(playlist_generated, 'gc_generated_playlists', collect_generated)
     monkeypatch.setattr(discover, 'gc_discovery', lambda ctx, now: discoveries.append(now) or {})
     worker = rec_worker.RecWorker.__new__(rec_worker.RecWorker)
     worker.ctx = SimpleNamespace(store=store, client_provider=lambda: {},
         now_fn=lambda: clock[0], logger=logging.getLogger(__name__))
-    worker.work, worker._stop = Activity(), Stop()
-    worker.gc_initial_s, worker.gc_tick_s = 0, 86400
-    worker._gc_loop()
+    worker.work = Activity()
+    worker._stop = threading.Event()
+    commands = collection_commands(worker)
+    commands.generated(True)
+    commands.discoveries()
+    for _ in range(20):
+        commands.recovery()
+        store.settings.set_setting('between local batches', str(clock[0]))
+        if not commands.recovery_pending():
+            break
+        clock[0] += 60
+    else:
+        pytest.fail('Local collection did not finish')
     assert len(batches) > 1 and batches[0] == 0 and max(batches) < 86400
-    assert waits[0] == 0 and all(delay == 60 for delay in waits[1:-1])
-    assert clock[0] == 86400  # Discovery keeps its original daily deadline.
     assert discoveries == [0]
     assert not any(path.exists() for path in orphaned)
+    assert len(generated_batches) == 1
+    assert [row['playlist_id'] for row in generated_batches[0]] == [local]
+    assert Path(generated_batches[0][0]['backup']).exists()
+    assert store.playlists.get_playlist(local) is None
+    assert store.playlists.device_playlist(mirrored) == before
+    assert not store.playlists.cleanup_attempts()

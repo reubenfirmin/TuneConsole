@@ -36,21 +36,20 @@ def test_revisit_uses_two_rest_windows_and_preserves_explicit_empty_keys(candida
 def test_comfort_normalizes_recency_before_persistence(candidates, days, seconds):
     candidates.comfort_candidates(100, min_plays=8, recency_full_days=days, limit=7)
     candidates.repository.comfort_candidates.assert_called_once_with(
-        candidate_policy.RevisitCriteria(100-seconds, 100-seconds, 8, 20), keys=None, maximum_duration=600,
-        order=candidate_policy.COMFORT_ORDER, limit=7)
+        candidate_policy.RevisitCriteria(100-seconds, 100-seconds, 8, 20), keys=None, maximum_duration=600, limit=7)
 
 
 def test_rotation_resolves_excluded_playlists_outside_repository(candidates):
     candidates.more_like_rotation(seed_limit=8, limit=12)
     candidates.repository.more_like_rotation.assert_called_once_with(
-        seed_limit=8, limit=12, maximum_plays=1, order=candidate_policy.ROTATION_ORDER,
+        seed_limit=8, limit=12, maximum_plays=1,
         maximum_duration=600, excluded_playlists={2, 3})
 
 
 def test_playlist_completion_supplies_artist_weight(candidates):
     candidates.complete_playlist(7, limit=12)
     candidates.repository.complete_playlist.assert_called_once_with(
-        7, limit=12, artist_weight=2, order=candidate_policy.PLAYLIST_ORDER, maximum_duration=600)
+        7, limit=12, artist_weight=2, maximum_duration=600)
 
 
 def test_eligibility_resolves_config_and_feedback_semantics_before_querying():

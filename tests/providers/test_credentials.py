@@ -1,13 +1,15 @@
 import pytest
 
-from yt_playlist.providers import credentials, deepseek, discogs, lastfm
+from yt_playlist.providers import access_configuration
+from yt_playlist.core import paths
+from yt_playlist.providers import deepseek, discogs, lastfm
 
 
 def test_precedence_is_detached_and_takes_env_and_setting_as_plain_values():
-    assert credentials.precedence('env', 'setting', 'file') == 'env'
-    assert credentials.precedence(None, 'setting', 'file') == 'setting'
-    assert credentials.precedence(None, None, 'file') == 'file'
-    assert credentials.precedence(None, None, None) is None
+    assert access_configuration.precedence('env', 'setting', 'file') == 'env'
+    assert access_configuration.precedence(None, 'setting', 'file') == 'setting'
+    assert access_configuration.precedence(None, None, 'file') == 'file'
+    assert access_configuration.precedence(None, None, None) is None
 
 
 @pytest.mark.parametrize('resolve,env_name,setting_name', [
@@ -36,7 +38,7 @@ def test_credential_precedence_and_blank_fallbacks(resolve, env_name, setting_na
 def test_search_providers_require_credentials(store, tmp_path, monkeypatch):
     monkeypatch.delenv('LASTFM_API_KEY', raising=False)
     monkeypatch.delenv('DISCOGS_TOKEN', raising=False)
-    monkeypatch.setattr(credentials.paths, 'config_path', lambda: tmp_path / 'absent.toml')
+    monkeypatch.setattr(paths, 'config_path', lambda: tmp_path / 'absent.toml')
     assert not lastfm.available(store)
     assert not discogs.available(store)
     store.settings.set_setting('lastfm_api_key', 'key')

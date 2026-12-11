@@ -2,7 +2,6 @@
 <section class="fingerprint card" id="fingerprint" x-data="fpPanel()" :class="{ 'is-collapsed': collapsed }"
          data-tuning-remaining="{{ tuning_remaining if lazy_tuning else fingerprint.tuning_remaining|default(0) }}"
          data-tuning-active="{{ 'true' if tuning_active else 'false' }}"
-         data-vibes-ready="{{ 'true' if vibes_ready|default(false) else 'false' }}"
          data-vibe="{{ vibe }}" @home-vibe-sync.window="vibe = $event.detail"
          @home-vibe-saving.window="close()" @home-vibe-edit.window="show('vibe')"
          @home-mix-open.window="close()" @home-mixes-applied.window="close()">
@@ -53,7 +52,7 @@
        :hidden="tab !== 'mixes'" hidden>
     <div class="fp-intro"><h2>What are we playing?</h2><p>Pick a few favorites, mix them together, or let a shuffle surprise you.</p></div>
     <p class="section-note" x-show="vibe" x-cloak>Your vibe finds matching music within your chosen genres.</p>
-    <form id="home-mix-form" class="fp-mix-form"
+    <form id="home-mix-form" class="fp-mix-form" data-write-recovery="local"
           hx-post="/home/mix-genres" hx-target="#home-mode-cards" hx-swap="outerHTML"
           hx-disabled-elt="#home-mix-fields, #home-make-mixes"
           hx-sync="#fingerprint:drop">
@@ -110,9 +109,9 @@
   <div class="fp-intro"><h2>A little more you.</h2><p>A selected vibe leads the musical style. Genre focus sets which genres it can explore.</p></div>
   {# Genre variety is a single dial; per-genre and era weights live below. #}
   <div class="fp-preference-card">
-    <div class="fp-preference-heading"><strong>How wide shall we wander?</strong><span>Genre variety</span></div>
+    <div class="fp-preference-heading"><strong>Genre variety in recommendations</strong></div>
     <div class="fp-breadth">
-      <span class="fp-breadth-end">Focused</span>
+      <span class="fp-breadth-end">More focused</span>
       <span class="fp-breadth-track">
         <input type="range" class="fp-breadth-slider" min="-1" max="1" step="0.05"
                value="{{ fingerprint.breadth_bias }}" name="breadth_bias"
@@ -120,15 +119,9 @@
                hx-post="/home/breadth" hx-target="#home-mode-cards" hx-swap="outerHTML" hx-trigger="change"
                hx-sync="#fingerprint:queue last"
                hx-on::after-request="window.dispatchEvent(new CustomEvent('mixes-reranked'))"
-               aria-label="Adjust genre variety from focused to eclectic">
-        {# Tick at the transient model's current measured breadth (0=focused..1=eclectic), so you see
-           where you naturally sit vs the thumb (your bias steer). Inset 8px each side for the thumb. #}
-        <span class="fp-breadth-tick"
-              style="left:calc(8px + {{ '%.3f'|format(fingerprint.breadth) }} * (100% - 16px))"
-              title="your current breadth: {{ 'eclectic' if fingerprint.breadth > 0.66 else ('focused' if fingerprint.breadth < 0.33 else 'balanced') }}"></span>
+               aria-label="Adjust genre variety in recommendations">
       </span>
-      <span class="fp-breadth-end">Eclectic</span>
-      {# Measured spread, as plain context for the relative dial (no second bar to compete with it). #}
+      <span class="fp-breadth-end">More varied</span>
     </div>
   </div>
   <div class="fp-body">

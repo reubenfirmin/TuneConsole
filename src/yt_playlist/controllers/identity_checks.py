@@ -1,7 +1,7 @@
 """Validate live identity access through explicit account and client capabilities."""
 from dataclasses import dataclass
 
-from yt_playlist.core.authentication import is_auth_error
+from yt_playlist.integrations.authentication import is_auth_error
 from yt_playlist.core.bridge import BridgeError
 
 

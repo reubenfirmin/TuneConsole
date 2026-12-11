@@ -19,7 +19,7 @@ def test_delivery_and_reconnect_render_current_authoritative_row(store, scope):
     store.playlists.upsert_playlist(iid, "LM", "Liked Music", 0, "", 0)
     entry = store.tracks.upsert_track("video", "Old title", "Old artist", "Album", 200,
                                album_browse_id="BID")
-    artist_id = store.conn.execute('SELECT id FROM artists WHERE name=?', ('Old artist',)).fetchone()[0]
+    artist_id = store.artists.resolve_exact('Old artist')
     store.playlists.set_playlist_tracks(pid, [entry])
     if scope == "generated":
         store.playlists.set_playlist_group("PL", "Generated")
@@ -52,7 +52,7 @@ def test_delivery_and_reconnect_render_current_authoritative_row(store, scope):
         job.events.append({"type": "track", "video_id": "video", "genre": "Old genre", "year": "2000"})
         job.done = True
         delivered = json.loads((await anext(response.body_iterator)).splitlines()[0][6:])
-        delivered_metadata = metadata('video')['metadata']
+        delivered_metadata = metadata(video_id='video', local_id=None, recording_id=None)['metadata']
         await response.body_iterator.aclose()
         # A subsequent user choice wins over replay of the same historical event on reconnect.
         store.tracks.set_track_genre(entry, "Newest genre")
@@ -60,7 +60,8 @@ def test_delivery_and_reconnect_render_current_authoritative_row(store, scope):
         replay = await endpoint(request, job.id)
         events = [json.loads(chunk.splitlines()[0][6:]) async for chunk in replay.body_iterator]
         replayed = next(e for e in events if e["type"] == "track")
-        return (delivered, delivered_metadata), (replayed, metadata('video')['metadata'])
+        return (delivered, delivered_metadata), (replayed,
+                metadata(video_id='video', local_id=None, recording_id=None)['metadata'])
 
     delivered, replayed = asyncio.run(scenario())
     for (event, current), genre, year in ((delivered, "Chosen genre", "1999"), (replayed, "Newest genre", "2001")):
@@ -70,7 +71,8 @@ def test_delivery_and_reconnect_render_current_authoritative_row(store, scope):
         assert f'data-genre="{genre.lower()}"' in html and f'data-year="{year}"' in html
         assert "Old title" not in html and "Old genre" not in html
         assert "Edited title" in html and "Edited artist" in html
-        assert 'class="like-btn on"' in html and 'aria-pressed="true"' in html
+        assert 'class="like-btn on"' in html
+        assert ':aria-pressed="status === \'LIKE\'"' in html
         launcher = json.loads(re.search(r"data-song='([^']*)'", html).group(1))
         assert (launcher['video_id'], launcher['title'], launcher['artist']) == (
             'video', 'Edited title', 'Edited artist')

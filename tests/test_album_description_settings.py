@@ -8,7 +8,7 @@ def paid_copy(store, album, text='Saved prose.', *, status='ready'):
     """Complete an admitted request through its actual album and usage owners."""
     own_album(store, album)
     owner = store.album_descriptions
-    reservation = owner.claim(owner.album_id(album), deepseek.description_policy(), 'fixture-credential', 100, 1)
+    reservation = owner.claim(owner.album_id(album), deepseek.description_configuration(), 'fixture-credential', 100, 1)
     assert reservation['status'] == 'reserved'
     assert owner.authorize(reservation['request_id'], reservation['token'], 'fixture-credential', 100, 1)
     record = {'status': status, 'model': deepseek.MODEL, 'retry_at': 999999 if status == 'auth' else 0}
@@ -84,17 +84,23 @@ def test_settings_save_wakes_missing_notes_without_resetting_counts_or_success(s
 
 
 def test_home_renders_saved_generated_copy_without_provider_label_or_paid_request(store, monkeypatch):
+    from tests.home_fixture_support import returning_listener
     from yt_playlist.providers import release_notes
+    returning_listener(store, 'albums', now=1)
     client = _client(store, lambda: {})
     store.rec_proposals.put_proposals('listening_choices', {
         'home_format': {'episodes': {'albums': 1}}}, 1)
-    album = {'browse_id': 'record', 'artist': 'Artist', 'title': 'Album', 'score': .9}
-    store.rec_proposals.put_proposals('album_prepared', {'items': [album], 'context': {}, 'built_at': 1}, 1)
+    from yt_playlist.core import album_choice_capture
+    from yt_playlist.rec import choice_evidence
+    album = {'browse_id': 'record', 'artist': 'Artist', 'title': 'Album', 'score': .9, 'classification': 'discovery'}
+    store.rec_proposals.put_proposals('album_prepared', {
+        'album_pool': store.rec_ledger.evidence().artifact(album_choice_capture.pool([album])),
+        'context': choice_evidence.freeze_context(store, {}), 'built_at': 1}, 1)
     paid_copy(store, album, 'A saved album description with <script>unsafe markup</script>.')
     before = store.album_descriptions.requests_today(1)
     def forbidden(*args):
         raise AssertionError('Rendering must not call providers')
-    monkeypatch.setattr(deepseek, 'describe', forbidden)
+    monkeypatch.setattr(deepseek, 'attempt', forbidden)
     monkeypatch.setattr(release_notes, 'fetch', forbidden)
     response = client.get('/home/album-choices')
     assert response.status_code == 200 and 'A saved album description' in response.text

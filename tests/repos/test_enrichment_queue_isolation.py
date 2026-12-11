@@ -128,18 +128,21 @@ def test_enrichment_scans_allow_foreground_reads_and_writes(database, monkeypatc
     original = getattr(database, boundary)
 
     @contextmanager
-    def paused_reader():
-        with original() as view:
+    def paused_reader(*args, **kwargs):
+        with original(*args, **kwargs) as view:
             reader = view.store if boundary == 'read_snapshot' else view
             assert reader.conn is not database.conn
+            if not entered.is_set():
+                def progress():
+                    entered.set()
+                    assert release.wait(5), 'Serving request was blocked by an enrichment scan'
+                    return 0
 
-            def progress():
-                entered.set()
-                assert release.wait(5), 'Serving request was blocked by an enrichment scan'
-                return 0
-
-            reader.conn.set_progress_handler(progress, 1)
-            yield view
+                reader.conn.set_progress_handler(progress, 1)
+            try:
+                yield view
+            finally:
+                reader.conn.set_progress_handler(None, 0)
 
     monkeypatch.setattr(database.enrichment_queue if operation == 'resweep' else database, boundary, paused_reader)
     operations = {
@@ -188,7 +191,7 @@ def test_resweep_rechecks_current_inputs_after_snapshot_selection(database, monk
                 if change == 'removed':
                     database.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (first['id'],))
                 elif change == 'provider':
-                    database.conn.execute("UPDATE enrichment_provider_config SET fingerprint='changed'")
+                    database.conn.execute("UPDATE enrichment_provider_config SET fingerprint='changed' WHERE provider='deezer'")
                 elif change == 'pending':
                     database.conn.execute("INSERT INTO enrichment_provider_state "
                                           "(recording_id,provider,cycle,at,status,failures,retry_at,error,queued) "
@@ -201,5 +204,7 @@ def test_resweep_rechecks_current_inputs_after_snapshot_selection(database, monk
 
     monkeypatch.setattr(database.enrichment_queue, 'read_snapshot', changed_reader)
     result = database.enrichment_queue.resweep_batch(2, 500, providers=['deezer'], now=1000)
-    expected = [] if change in ('cooldown', 'provider') else ['Second']
+    # Completed metadata and audio do not close a missing graph connection.
+    expected = [] if change in ('cooldown', 'provider') else (
+        ['First', 'Second'] if change == 'metadata' else ['Second'])
     assert [t['title'] for t in result] == expected

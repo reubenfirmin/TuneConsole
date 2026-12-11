@@ -13,7 +13,7 @@ import threading
 import time
 
 from yt_playlist.core import logsetup
-from yt_playlist.core.macos_update import MacOSUpdater, RESUME_KEY, launch_arguments
+from yt_playlist.composition.macos_update import MacOSUpdater, RESUME_KEY, launch_arguments
 
 
 def run(argv):

@@ -23,6 +23,7 @@ const FIELDS = {
 };
 const RULES = {
   weakest_excerpt: 'Lowest excerpt score',
+  middle_excerpt: 'Median excerpt score. With two excerpts, this is their average.',
   peak_excerpt: 'Highest excerpt score',
   sustained_or_building: 'Higher of the last excerpt score and upper median, minus a quarter of any first-to-last drop. Minimum of zero.',
 };

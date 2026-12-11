@@ -10,21 +10,19 @@ import pytest
 from tests.legacy_recommendation_fixture_support import recommendations
 from tests.repos.test_typed_recommendation_publication import plan, publish
 from tests.test_mode_refresh_worker import scheduled
-from yt_playlist.core import file_collection, recommendation_outputs as outputs, recommendation_pools as pools
-from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.migrations.recommendation_chunk_receipts import POOL_LOOKUP_INDEX
+from yt_playlist.core import file_collection, recommendation_pools as pools
+from yt_playlist.repos import recommendation_outputs as outputs
+from yt_playlist.core.activity import WorkClosing
 from yt_playlist.rec import choice_evidence, group_roots, rec_worker
 from yt_playlist.rec.worker_queue import Job
-from yt_playlist.repos.group_retention import GroupRetentionRepo
-from yt_playlist.repos import recommendation_publication as publication
+from yt_playlist.repos import recommendation_pool_membership, recommendation_publication as publication
 
 
 def orphan(store):
-    prepared = plan(store)
-    pool = pools.prepare('abandoned', prepared.policy_version, 'f' * 64, 'card', [pools.Candidate(1, .5)])
+    pool = pools.prepare('abandoned', 'f' * 64, 'card', [pools.Candidate(1, .5)])
     with store.conn.atomic():
         identity = publication._create_pool(store.conn, pool)
-        pools.append(store.conn, identity, pool.candidates, 0)
+        recommendation_pool_membership.append(store.conn, identity, pool.candidates, 0)
         store.conn.execute('UPDATE recommendation_pools SET complete=1 WHERE id=?', (identity,))
     return identity
 
@@ -36,7 +34,7 @@ def test_generation_backlog_cannot_starve_orphan_pools(recommendations, monkeypa
     abandoned = orphan(store)
     receipt_lookup = [detail for _, _, _, detail in store.conn.execute(
         'EXPLAIN QUERY PLAN DELETE FROM recommendation_pools WHERE id=?', (abandoned,))]
-    assert any(POOL_LOOKUP_INDEX in detail for detail in receipt_lookup)
+    assert any('ix_recommendation_chunk_receipt_pool_fk' in detail for detail in receipt_lookup)
     assert 'SCAN collection_file_writes' not in receipt_lookup
     # Pass the collector budgets explicitly: function defaults were bound when
     # the module loaded, so replacing CLEANUP_ROWS cannot constrain this turn.
@@ -78,8 +76,9 @@ def test_interrupted_pool_batch_rolls_back_its_rows_and_fence(recommendations, m
 def test_file_batches_resume_after_a_retained_reader_and_keep_build_outputs(recommendations):
     store = recommendations
     publish(store, plan(store))
-    build = store.recommendations.claim(plan(store, 'building'))
-    store.recommendations.stage(plan(store, 'building'), build)
+    building_plan = plan(store, 'building')
+    with store.recommendations.build(building_plan) as build:
+        store.recommendations.stage(building_plan, build)
     kept = {Path(row[0]) for row in store.conn.execute('SELECT filename FROM recommendation_chunks')}
     stale = [Path(outputs.publish(outputs.directory(store.conn), outputs.encode('orphan', str(i), i))[0])
              for i in range(3)]
@@ -109,7 +108,7 @@ def test_file_batches_resume_after_a_retained_reader_and_keep_build_outputs(reco
         collector.close()
 
 
-def test_group_budget_cannot_starve_recommendations_or_file_collection(recommendations, monkeypatch):
+def test_retired_group_history_does_not_delay_recommendation_collection(recommendations, monkeypatch):
     store = recommendations
     publish(store, plan(store))
     publish(store, plan(store, 'second'))
@@ -121,12 +120,8 @@ def test_group_budget_cannot_starve_recommendations_or_file_collection(recommend
         return directory(conn)
     monkeypatch.setattr(outputs,'directory',owned_directory)
 
-    def blocked(*args):
-        raise WorkBudgetExceeded('group closure is not finished')
-
-    monkeypatch.setattr(GroupRetentionRepo, 'step', blocked)
     result = group_roots.maintain_retention(store)
-    assert result['pending'] and result['generations'] == 1 and result['pools'] == 1
+    assert result['generations'] == 1 and result['pools'] == 1
     # Fresh native files retain their expiry grace; the legacy orphan is free
     # to retire immediately even when group traversal cannot finish this turn.
     assert result['output_files'] == 1 and result['output_bytes'] > 0
@@ -222,10 +217,7 @@ def test_sql_turns_checkpoint_committed_prefixes_after_releasing_the_serving_loc
     monkeypatch.setattr(publication, 'checkpoint_wal',
                         lambda *args: pytest.fail('Checkpointed an individual retirement prefix'))
     monkeypatch.setattr(db_checkpoint, 'checkpoint_wal', checkpoint)
-    monkeypatch.setattr(GroupRetentionRepo, 'step', lambda *args: False)
     monkeypatch.setattr(group_roots, 'reap_pending', lambda *args: None)
-    from yt_playlist.repos import compact_group_publication
-    monkeypatch.setattr(compact_group_publication, 'cleanup', lambda *args, **kwargs: False)
     threshold = store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0]
     progress = group_roots.maintain_retention(store)
     assert progress['generations'] == 1 and progress['pools'] == 1

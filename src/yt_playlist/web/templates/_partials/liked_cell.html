@@ -1,17 +1,14 @@
-{# Clickable Liked-Music toggle for a song row. Optimistic: the heart fills/empties INSTANTLY on
-   click (Alpine), then persists via htmx in the background (eventual consistency); it reverts only
-   if the server rejects. Static attrs hold the initial server state. Heart: Feather/Lucide (MIT).
-   Needs: video_id, liked. #}
-<td class="liked-col" x-data="{ liked: {{ 'true' if liked else 'false' }} }"
-    @track-like-changed.window="if ($event.detail.videoId === '{{ video_id }}') liked = $event.detail.liked">
+{# Shared recording action. Heart: Feather/Lucide (MIT). #}
+{% if rating_status is defined %}{% set liked = rating_status == 'LIKE' %}
+{% endif %}
+<td class="liked-col" x-data='trackDetails({{ video_id|default(none)|tojson }}, {{ rating_status|default("LIKE" if liked else "INDIFFERENT")|tojson }}, {{ recording_id|default(none)|tojson }})'
+    @track-like-changed.window="ratingChanged($event.detail)">
   <div class="track-cell">
-  <button type="button" class="like-btn{{ ' on' if liked }}" :class="{ on: liked }"
-          aria-pressed="{{ 'true' if liked else 'false' }}" :aria-pressed="liked"
-          title="{{ 'Remove from your Liked Music' if liked else 'Add to your Liked Music' }}"
-          :title="liked ? 'Remove from your Liked Music' : 'Add to your Liked Music'"
-          @click="liked = !liked; toggleTrackLike($el, '{{ video_id }}', liked); if ($event.detail > 0) $el.blur()"
-          @htmx:after-request="if (!$event.detail.successful) liked = !liked">
-    <svg viewBox="0 0 24 24" fill="{{ 'currentColor' if liked else 'none' }}" :fill="liked ? 'currentColor' : 'none'"
+  <button type="button" class="like-btn{{ ' on' if liked }}" :class="{ on: status === 'LIKE' }"
+          aria-pressed="{{ 'true' if liked else 'false' }}" :aria-pressed="status === 'LIKE'"
+          :title="status === 'LIKE' ? 'Remove from your Liked Music' : 'Add to your Liked Music'"
+          @click="rate('LIKE'); if ($event.detail > 0) $el.blur()">
+    <svg viewBox="0 0 24 24" fill="{{ 'currentColor' if liked else 'none' }}" :fill="status === 'LIKE' ? 'currentColor' : 'none'"
          stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
     </svg>

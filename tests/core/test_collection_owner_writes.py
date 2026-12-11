@@ -11,8 +11,9 @@ from tests.core.test_predecessor_writes import consumer_installed as installed
 from tests.repos.test_album_aliases import release
 from tests.prepared_fixture_support import historical_template
 from tests.store_fixture_support import _numbered_input, native_sql_calls, without_query_timing
-from yt_playlist.core import album_feedback_storage
-from yt_playlist.core.store import Store
+from yt_playlist.repos import album_feedback_storage
+from yt_playlist.composition.store import Store
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.rec import album_feedback, choice_evidence
 from yt_playlist.repos.collection import CollectionRepo
 from yt_playlist.repos.album_feedback import AlbumFeedbackRepo
@@ -40,12 +41,12 @@ def context_installed(request, tmp_path, monkeypatch, native_sql_calls, without_
 
 
 @pytest.mark.parametrize('version', [107])
-def test_feedback_schema_input_keeps_numbered_history_and_real_guards(_bounded_installed_schema, version):
-    source = _bounded_installed_schema(version).source
-    assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
-    assert source.conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == version
-    assert source._snapshot_revisions.conn is source.conn
-    assert not source.conn.execute('PRAGMA foreign_key_check').fetchone()
+def test_feedback_schema_input_keeps_migration_history_and_real_guards(_bounded_installed_schema, version):
+    from tests.prepared_fixture_support import assert_upgrade_phase
+
+    template = _bounded_installed_schema(version)
+    assert_upgrade_phase(template, version)
+    assert template.source._snapshot_revisions is not None
 
 
 def prepare_owner(store, key, state):
@@ -60,7 +61,10 @@ def seed_feedback_writers(store):
         document['tracks'][0]['videoId'] = browse
         store.collection.observe_album_representation(browse, document)
         choice_evidence.issue(store, 'albums', [{'id': browse}], 0, context={}, opportunity_id=browse)
+    while store.playback_feedback.pending():
+        assert drain(store)
     album_feedback.set_feedback(store, 'baseline-release', 'reject', 1, 'baseline-release')
+    assert album_feedback.drain(store) == 1
 
 
 @pytest.fixture(scope='module')
@@ -233,8 +237,15 @@ def test_feedback_writer_prefix_has_private_sql_and_evidence(
 def test_failed_feedback_sql_does_not_emit_response_and_retry_keeps_withdrawals_unique(installed, monkeypatch):
     store, _ = installed
     store.accounts.upsert_account('Main', None, True)
+    def drain_feedback():
+        while store.playback_feedback.pending():
+            assert drain(store)
+        while album_feedback.drain(store):
+            pass
+
     choice_evidence.issue(store, 'albums', [{'id': 'release'}], 0, context={}, opportunity_id='offer')
     album_feedback.set_feedback(store, 'release', 'more', 1, 'offer')
+    drain_feedback()
     before = album_feedback_storage.original(store.conn)
     responses = store.rec_ledger.evidence().records('response')
     with monkeypatch.context() as patch:
@@ -245,11 +256,13 @@ def test_failed_feedback_sql_does_not_emit_response_and_retry_keeps_withdrawals_
         patch.setattr(AlbumFeedbackRepo, '_save_intents', fail)
         with pytest.raises(OSError, match='controlled feedback SQL failure'):
             album_feedback.set_feedback(store, 'release', 'known', 2, 'offer')
+    drain_feedback()
     assert album_feedback_storage.original(store.conn) == before
     assert store.rec_ledger.evidence().records('response') == responses
     album_feedback.set_feedback(store, 'release', 'known', 2, 'offer')
     album_feedback.set_feedback(store, 'release', 'clear', 3)
     album_feedback.set_feedback(store, 'release', 'clear', 4)
+    drain_feedback()
     assert not album_feedback_storage.original(store.conn)
     responses = store.rec_ledger.evidence().records('response')
     feedback = [row for row in responses if row['kind'] == 'feedback']

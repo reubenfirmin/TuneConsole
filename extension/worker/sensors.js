@@ -2,8 +2,6 @@
 // Playback and request readiness consume this interface; probes never reset play deduplication.
 function createSensors({version = TC_CONFIG.sensorVersion, revision = TC_CONFIG.sensorRevision,
     receiverRevision = TC_CONFIG.receiverRevision,
-    minimumRevision = TC_CONFIG.minimumSensorRevision ?? revision,
-    minimumReceiverRevision = TC_CONFIG.minimumReceiverRevision ?? receiverRevision,
     warn, send, suppressBeforeUnload}) {
   const reloadedAt = new Map();
   const atLeast = (actual, minimum) => Number.isSafeInteger(actual) && actual >= minimum;
@@ -31,25 +29,16 @@ function createSensors({version = TC_CONFIG.sensorVersion, revision = TC_CONFIG.
     }
   }
 
-  // Keep the stricter default for older rating modules which call ping(tabId) directly.
-  async function ping(tabId, requireMain = true, {nativeRating = true} = {}) {
+  async function ping(tabId, requireMain = true) {
     try {
       const reply = await chrome.tabs.sendMessage(tabId, {type: "sensor-ping", main: requireMain});
       if (!reply || !reply.ok) return {ok: false, error: "invalid sensor reply"};
-      // Revisions are additive within one protocol version. Legacy bootstrap calls can omit
-      // revision options; missing tab revisions request an upgrade without disconnecting it.
-      // Native ratings additionally need cancellation/deadline and player-binding support.
-      if (requireMain && nativeRating && !atLeast(reply.receiverRevision, minimumReceiverRevision)) {
-        return {ok: false, reply, outdatedReceiver: true,
-          error: "Outdated rating receiver; reload YouTube Music when playback can be interrupted"};
-      }
+      // Revisions are additive within one protocol version. Missing tab revisions
+      // request an upgrade without disconnecting playback.
       if (requireMain && (reply.mainVersion !== version ||
           typeof reply.mainAgeMs !== "number" || !Number.isFinite(reply.mainAgeMs) ||
           reply.mainAgeMs < 0 || reply.mainAgeMs >= 10000)) {
         return {ok: false, reply, error: "MAIN sensor missing, outdated, or stale"};
-      }
-      if (requireMain && nativeRating && !atLeast(reply.mainRevision, minimumRevision)) {
-        return {ok: false, reply, error: "MAIN sensor needs an update for native ratings"};
       }
       return {ok: true, reply, needsUpgrade: requireMain &&
         (!atLeast(reply.receiverRevision, receiverRevision) || !atLeast(reply.mainRevision, revision))};
@@ -86,12 +75,12 @@ function createSensors({version = TC_CONFIG.sensorVersion, revision = TC_CONFIG.
     try { tabs = await chrome.tabs.query({url: "https://music.youtube.com/*"}); }
     catch (e) { errors.push(String(e && e.message ? e.message : e)); }
     for (const tab of tabs) {
-      let result = await ping(tab.id, true, {nativeRating: false});
+      let result = await ping(tab.id, true);
       if (!result.ok || result.needsUpgrade) {
         const installed = await inject(tab.id);
         if (installed.ok) reinjected += 1;
         else if (!result.ok) errors.push(installed.error);
-        result = installed.ok ? await ping(tab.id, true, {nativeRating: false}) : result;
+        result = installed.ok ? await ping(tab.id, true) : result;
       }
       if (result.ok) responding += 1;
       else if (await reloadUnresponsive(tab.id)) reloading += 1;
@@ -102,7 +91,7 @@ function createSensors({version = TC_CONFIG.sensorVersion, revision = TC_CONFIG.
         mainAgeMs: result.reply?.mainAgeMs ?? null,
         capture: result.reply?.capture ?? null});
     }
-    const report = {type: "sensor-health", playbackConfirmation: true, accountBoundNext: true,
+    const report = {type: "sensor-health",
       ytmTabs: tabs.length, respondingTabs: responding,
       reinjectedTabs: reinjected, healthy: tabs.length > 0 && responding === tabs.length,
       recovering: reloading > 0, reloadedTabs: reloading,

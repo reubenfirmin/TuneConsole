@@ -21,8 +21,9 @@ document.addEventListener('htmx:afterSwap', (e) => {
   document.dispatchEvent(new CustomEvent('playlist-track-added'));
 });
 
-// On a track-list page (playlist, album): highlight the currently-playing row (matched by video id,
-// falling back to a normalized title). Metadata enrichment has its own loop, independent of
+// On a track-list page (playlist, album), highlight the playing recording occurrence.
+// Native YouTube playback falls back to video identity and then title/artist.
+// Metadata enrichment has its own loop, independent of
 // playback status, so it continues while the player is disconnected or another list is playing.
 (function () {
   if (window.__trackPlaybackBound) return;
@@ -37,8 +38,29 @@ document.addEventListener('htmx:afterSwap', (e) => {
   }
   var metaDone = false, metadataTable = null, metadataRequest = null, playsRequest = null;
   var metadataRevision = 0, readsActive = true;
+  var cellsTimer = null, playsTimer = null;
+  function stopTimers() {
+    if (cellsTimer !== null) { clearInterval(cellsTimer); cellsTimer = null; }
+    if (playsTimer !== null) { clearInterval(playsTimer); playsTimer = null; }
+  }
+  function syncTimers() {
+    if (!readsActive || document.hidden) { stopTimers(); return; }
+    var hasPlaylist = /^\/playlist\/(\d+)/.test(location.pathname) && !!document.querySelector('tr[data-vid]');
+    if (hasPlaylist && !metaDone) {
+      if (cellsTimer === null) cellsTimer = setInterval(refreshCells, 2500);
+    } else if (cellsTimer !== null) {
+      clearInterval(cellsTimer); cellsTimer = null;
+    }
+    var hasPlays = !!document.querySelector('tr[data-vid]:has(.track-plays)');
+    if (hasPlays) {
+      if (playsTimer === null) playsTimer = setInterval(refreshPlays, 2500);
+    } else if (playsTimer !== null) {
+      clearInterval(playsTimer); playsTimer = null;
+    }
+  }
   function cancelReads() {
     readsActive = false;
+    stopTimers();
     metadataRevision++; metaDone = false;
     metadataRequest?.abort(); metadataRequest = null;
     playsRequest?.abort(); playsRequest = null;
@@ -57,15 +79,15 @@ document.addEventListener('htmx:afterSwap', (e) => {
 
   // Returns true if the now-playing track is one of the rows on this page.
   function highlight(np) {
-    var rows = document.querySelectorAll('tr[data-vid]');
+    var rows = Array.from(document.querySelectorAll('tr[data-vid]')).filter(row => !row.closest('.radio-playlist'));
     rows.forEach(function (r) { r.classList.remove('now-playing'); });
     if (!np) return false;
     var matches = np.video_id ? Array.from(rows).filter(r => r.getAttribute('data-vid') === np.video_id) : [];
     var item = np.queue_item;
     if (item && item.playlist && item.playlist === np.playlist_ytm_id) {
-      // The native item identifies the planned upload even when its counterpart
+      // The native item identifies the planned video even when its counterpart
       // has a different version title. Queue positions can differ from this
-      // local snapshot, so use them only to distinguish matching uploads.
+      // local snapshot, so use them only to distinguish matching videos.
       var planned = Array.from(rows).filter(r => r.dataset.playlist === item.playlist &&
         r.dataset.vid === item.video_id);
       if (Number.isInteger(item.index)) {
@@ -74,7 +96,7 @@ document.addEventListener('htmx:afterSwap', (e) => {
       }
       if (planned.length) matches = planned;
     }
-    // YouTube can play another upload of the requested song. Prefer its exact
+    // YouTube can play another video of the requested song. Prefer its exact
     // video ID, then require both title and artist rather than losing the row.
     // Keep version qualifiers so a live recording cannot select a studio row.
     if (!matches.length && np.title && np.artist) {
@@ -113,16 +135,7 @@ document.addEventListener('htmx:afterSwap', (e) => {
           var g = row.querySelector('.genre-display-wrap');
           if (g && !g.querySelector('.gtag')) {
             var hint = g.querySelector('.ghint');
-            if (hint) {
-              var badge = document.createElement('span');
-              badge.className = 'gtag';
-              badge.title = c.genre;
-              var label = document.createElement('span');
-              label.className = 'gtag-label';
-              label.textContent = c.genre;
-              badge.append(label);
-              hint.replaceWith(badge);
-            }
+            if (hint) hint.replaceWith(window.tcGenreBadge(c.genre));
             row.setAttribute('data-genre', String(c.genre).toLowerCase());
           }
         }
@@ -135,7 +148,7 @@ document.addEventListener('htmx:afterSwap', (e) => {
       if (facets && d.feedback_version && facets.dataset.metadataVersion !== d.feedback_version) {
         document.body.dispatchEvent(new CustomEvent('playlist-metadata-changed'));
       }
-      if (d.pending === 0) metaDone = true;   // everything resolved: stop refreshing cells
+      if (d.pending === 0) { metaDone = true; syncTimers(); }   // everything resolved: stop refreshing cells
     }).catch(function () {}).finally(function () {
       if (metadataRequest !== request) return;
       metadataRequest = null;
@@ -146,48 +159,72 @@ document.addEventListener('htmx:afterSwap', (e) => {
   }
 
   function highlightCurrent() {
+    var current = window.playbackController?.state();
+    var actual = window.playbackStatus?.snapshot;
+    actual = actual?.connected ? actual.now_playing : null;
+    // Highlighting is presentation of the actual song. The app queue entry
+    // only picks among duplicate rows while YouTube still plays that video;
+    // YouTube's own queue can move on without the app adopting the change.
+    if (current && current.entry.source === 'youtube' && actual?.video_id &&
+        actual.video_id !== current.entry.videoId) current = null;
+    if (current) {
+      var rows = Array.from(document.querySelectorAll('tr[data-vid]')).filter(row => !row.closest('.radio-playlist'));
+      rows.forEach(row => row.classList.remove('now-playing'));
+      var entry = current.entry;
+      var matches = entry.occurrenceId ? rows.filter(row =>
+        row.dataset.occurrence === String(entry.occurrenceId)) : [];
+      if (!matches.length && entry.recordingId) matches = rows.filter(row =>
+        row.dataset.recordingId === String(entry.recordingId));
+      if (!matches.length && entry.videoId) matches = rows.filter(row => row.dataset.vid === entry.videoId);
+      matches.forEach(row => row.classList.add('now-playing'));
+      return;
+    }
     var data = window.playbackStatus.snapshot;
     highlight(data?.connected ? data.now_playing : null);
   }
   async function refreshPlays() {
     if (!readsActive || playsRequest || document.hidden) return;
     var rows = [...document.querySelectorAll('tr[data-vid]:has(.track-plays)')];
-    var videos = [...new Set(rows.map(row => row.dataset.vid).filter(Boolean))];
-    if (!videos.length) return;
+    var recordings = [...new Set(rows.map(row => Number(row.dataset.recordingId)).filter(id => id > 0))];
+    var videos = [...new Set(rows.filter(row => !row.dataset.recordingId).map(row => row.dataset.vid).filter(Boolean))];
+    if (!recordings.length && !videos.length) return;
     var request = playsRequest = new AbortController();
     try {
-      for (var offset = 0; offset < videos.length; offset += 500) {
-        request.signal.throwIfAborted();
-        var response = await fetch('/album/track-plays?videos=' + encodeURIComponent(videos.slice(offset, offset + 500).join(',')),
-          {signal: request.signal});
-        if (!response.ok) continue;
-        var counts = (await response.json()).plays || {};
-        request.signal.throwIfAborted();
-        rows.forEach(function (row) {
-          var count = counts[row.dataset.vid];
-          if (!row.isConnected || !Number.isInteger(count) || count < 0) return;
-          row.dataset.plays = count;
-          row.querySelector('.track-plays .track-cell').textContent = count || '';
-        });
-      }
+      var response = await fetch('/album/track-plays', {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({recordings, videos}),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(6000)])});
+      if (!response.ok) return;
+      var counts = await response.json();
+      request.signal.throwIfAborted();
+      rows.forEach(function (row) {
+        var count = row.dataset.recordingId ? counts.recordings?.[row.dataset.recordingId] : counts.plays?.[row.dataset.vid];
+        if (!row.isConnected || !Number.isInteger(count) || count < 0) return;
+        row.dataset.plays = count;
+        row.querySelector('.track-plays .track-cell').textContent = count || '';
+      });
+      var total = document.getElementById('playlist-total-plays');
+      if (total) total.textContent = [...document.querySelectorAll('#playlist-track-body tr[data-plays]')]
+        .reduce((sum, row) => sum + Number(row.dataset.plays || 0), 0);
     } catch (_) { /* Keep the last confirmed counts during a connection failure. */ }
     finally { if (playsRequest === request) playsRequest = null; }
   }
-  window.addEventListener('bridge-status', function (event) {
-    highlight(event.detail?.connected ? event.detail.now_playing : null);
-  });
+  window.addEventListener('bridge-status', highlightCurrent);
+  window.addEventListener('playback-state', highlightCurrent);
   function resumeReads() {
     readsActive = true;
-    highlightCurrent(); refreshCells(); refreshPlays();
+    highlightCurrent(); refreshCells(); refreshPlays(); syncTimers();
   }
   window.addEventListener('app-page-changed', resumeReads);
   window.addEventListener('pageshow', resumeReads);
-  document.addEventListener('htmx:afterSwap', function () { highlightCurrent(); refreshCells(); refreshPlays(); });
-  document.addEventListener('DOMContentLoaded', function () { highlightCurrent(); refreshCells(); }, {once: true});
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stopTimers();
+    else if (readsActive) { refreshCells(); refreshPlays(); syncTimers(); }
+  });
+  document.addEventListener('htmx:afterSwap', function () { highlightCurrent(); refreshCells(); refreshPlays(); syncTimers(); });
+  document.addEventListener('DOMContentLoaded', function () { highlightCurrent(); refreshCells(); syncTimers(); }, {once: true});
   highlightCurrent();
   refreshCells();
   refreshPlays();
-  setInterval(refreshCells, 2500);
-  setInterval(refreshPlays, 2500);
+  syncTimers();
 })();
 

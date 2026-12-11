@@ -1,5 +1,24 @@
-"""Installed vector order, conversion inputs and file heads; SQL only."""
-from .connection import ConnectionRepo
+"""Installed vector order, publication and file heads; SQL only."""
+import sqlite3
+
+from yt_playlist.repos import artist_catalog as artists
+from yt_playlist.core.embedding_policy import SPACES, descriptor, relation
+from yt_playlist.core.schema_contract import tokens
+from yt_playlist.repos.schema_inspection import definitions
+from yt_playlist.core.sql import in_placeholders
+
+
+def available(conn):
+    return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='recording_embedding_files'").fetchone() is not None
+
+
+def selected_documents(conn):
+    if available(conn):
+        sql = definitions(conn, ('recording_embedding_files',)).get('recording_embedding_files')
+        identity = 'file_id' if 'file_id' in tokens(sql) else 'NULL'
+        for kind in ('recording', 'artist'):
+            for publication, file_id in conn.execute(f'SELECT DISTINCT publication,{identity} FROM {kind}_embedding_files'):
+                yield kind, publication, file_id
 
 
 def publish_prepared(conn, kind, space, version, rows):
@@ -13,22 +32,108 @@ def publish_prepared(conn, kind, space, version, rows):
         'position=excluded.position,built_at=excluded.built_at,file_id=excluded.file_id', values)
 
 
-class EmbeddingSources(ConnectionRepo):
-    def __init__(self, conn):
-        super().__init__(conn)
-        with self._lock:
-            if not self.conn.in_transaction:
-                raise RuntimeError('Embedding file publication requires a writer reservation')
+def head(conn, name):
+    _kind, space, table, _column = descriptor(name)
+    row = conn.execute(f'SELECT model_version,dimensions FROM {table} WHERE space=? LIMIT 1',
+                       (space,)).fetchone()
+    return tuple(row) if row else None
 
-    def page(self, kind, limit):
-        if kind not in ('recording', 'artist'):
-            raise ValueError('Invalid embedding kind')
-        with self._lock:
-            return self.conn.execute(f'SELECT insertion_order,{kind}_id,space,model_version,dimensions,vector,built_at '
-                f'FROM {kind}_embeddings ORDER BY insertion_order LIMIT ?', (limit,)).fetchall()
 
-    def publish(self, kind, space, version, rows):
-        with self._lock:
-            self.conn.executemany(f'DELETE FROM {kind}_embeddings WHERE {kind}_id=? AND space=?',
-                                  [(row[0], space) for row in rows])
-            publish_prepared(self.conn, kind, space, version, rows)
+def row_facts(conn, name, *, keys=None):
+    kind, space, table, column = descriptor(name)
+    if kind == 'recording':
+        subject = 'recordings'
+        key = 's.identity_key'
+        active = 's.redirect_recording_id IS NULL'
+    else:
+        subject = 'artists'
+        key = "'@artist:'||s.id"
+        active = 's.redirect_artist_id IS NULL'
+    source = (f'{subject} s CROSS JOIN {table} e ON s.id=e.{column}' if keys is not None else
+              f'{table} e JOIN {subject} s ON s.id=e.{column}')
+    sql = (f'SELECT {key},e.dimensions,e.publication,e.position,e.file_id FROM {source} '
+           f'WHERE e.space=? AND {active}')
+    args = [space]
+    if keys is not None:
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return []
+        if kind == 'recording':
+            sql += ' AND s.identity_key IN (' + in_placeholders(keys) + ')'
+            args.extend(keys)
+        else:
+            subjects = [int(key[8:]) for key in keys
+                        if isinstance(key, str) and key.startswith('@artist:') and key[8:].isdigit()]
+            if not subjects:
+                return []
+            sql += ' AND s.id IN (' + in_placeholders(subjects) + ')'
+            args.extend(subjects)
+    # Source insertion order is part of the discovered cohort's tied rankings.
+    sql += ' ORDER BY e.insertion_order' if space == 'content_discovery' else f' ORDER BY {key}'
+    return [(key, None, dimensions, (publication, file_id) if file_id is not None else publication, position)
+            for key, dimensions, publication, position, file_id in conn.execute(sql, args)]
+
+
+def count(conn, name):
+    _kind, space, table, _column = descriptor(name)
+    return conn.execute(f'SELECT COUNT(*) FROM {table} WHERE space=?', (space,)).fetchone()[0]
+
+
+def owner(conn, kind, key):
+    if kind == 'recording':
+        row = conn.execute('SELECT r.id FROM recordings r WHERE r.identity_key=? '
+                           'AND r.redirect_recording_id IS NULL',
+                           (key,)).fetchone()
+        subject = row[0] if row else None
+    else:
+        subject = artists.lookup(conn, key)
+        if isinstance(key, int) or str(key).startswith('@artist:'):
+            try:
+                supplied = int(str(key).removeprefix('@artist:'))
+            except ValueError:
+                supplied = None
+            if supplied != subject:
+                subject = None
+    if subject is None:
+        raise sqlite3.IntegrityError(f'Unknown current {kind} owner: {key!r}')
+    return subject
+
+
+def retracted_subjects(conn, kind, removed):
+    retracted = []
+    for key in removed:
+        # A retired owner can be retracted without resolving it to a survivor.
+        if kind == 'recording':
+            row = conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
+            subject = row[0] if row else None
+        else:
+            subject = int(key[8:]) if str(key).startswith('@artist:') else artists.lookup(conn, key)
+        retracted.append(subject)
+    return retracted
+
+
+def current_orders(conn, name, subjects, retracted):
+    _kind, space, table, column = descriptor(name)
+    qs = in_placeholders(subjects)
+    orders = dict(conn.execute(f'SELECT {column},insertion_order FROM {table} '
+        f'WHERE space=? AND {column} IN ({qs})', (space, *subjects)))
+    removed_subjects = [subject for subject in retracted if subject is not None]
+    excluded = (f' AND {column} NOT IN (' + in_placeholders(removed_subjects) + ')'
+                if removed_subjects else '')
+    order = conn.execute(f'SELECT COALESCE(MAX(insertion_order),0) FROM {table} '
+        'WHERE space=?' + excluded, (space, *removed_subjects)).fetchone()[0]
+    return orders, order
+
+
+def install_publication(conn, publication):
+    """Only SQL references change after the snapshot has been revalidated."""
+    if not conn.in_transaction:
+        raise RuntimeError('Embedding publication requires an outer transaction')
+    kind, space, table, column = descriptor(publication.name)
+    removed = [(subject, space) for subject in publication.removed if subject is not None]
+    if publication.replace:
+        conn.execute(f'DELETE FROM {table} WHERE space=?', (space,))
+    if removed:
+        conn.executemany(f'DELETE FROM {table} WHERE {column}=? AND space=?', removed)
+    if publication.files is not None:
+        publish_prepared(conn, kind, space, publication.model_version, publication.files)

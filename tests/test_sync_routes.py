@@ -77,13 +77,14 @@ def test_sync_reports_failure_in_stream(store, monkeypatch, sync_routes_only):
         body = "".join(s.iter_text())
     events = [json.loads(line.removeprefix("data: ")) for line in body.splitlines()
               if line.startswith("data: ")]
-    assert any(event["type"] == "err" and "api down" in event["text"] for event in events)
+    assert any(event["type"] == "err" and "playlist library unavailable." in event["text"] for event in events)
+    assert "api down" not in body
     terminal = events[-1]
     assert terminal["type"] == "end" and terminal["outcome"] == "partial"
     assert terminal["error"]
     resources = terminal["result"]["accounts"][str(iid)]["resources"]
     assert resources["playlist_listing"]["status"] == "failed"
-    assert "api down" in resources["playlist_listing"]["message"]
+    assert resources["playlist_listing"]["message"] == "Playlist library unavailable."
     assert resources["history"]["status"] == resources["saved_albums"]["status"] == "complete"
     assert store.settings.get_setting("last_sync_at") is None
     assert provider.attempts == 3 and waits == [0.5, 1.0]
@@ -91,7 +92,7 @@ def test_sync_reports_failure_in_stream(store, monkeypatch, sync_routes_only):
 
 def test_sync_keeps_playlists_when_library_comes_back_empty(store):
     # Regression: an empty get_library_playlists (session glitch, not a 401) must NOT prune the store.
-    from yt_playlist.library import sync as sync_mod
+    from tests import sync_support as sync_mod
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Keep Me", 1, "h", 1.0)
     store.playlists.set_playlist_tracks(a, [store.tracks.upsert_track("v0", "S", "X", None, None, 1)])
@@ -101,7 +102,7 @@ def test_sync_keeps_playlists_when_library_comes_back_empty(store):
 
 def test_sync_flags_reauth_when_known_identity_returns_empty(store):
     # An identity that HAD playlists but now returns empty is flagged for re-auth (not silently empty).
-    from yt_playlist.library import sync as sync_mod
+    from tests import sync_support as sync_mod
     iid = store.accounts.upsert_account("main", None, True)
     store.playlists.upsert_playlist(iid, "PL1", "Keep Me", 1, "h", 1.0)
     expired = {}
@@ -111,14 +112,14 @@ def test_sync_flags_reauth_when_known_identity_returns_empty(store):
     assert [p.title for p in store.playlists.get_playlists()] == ["Keep Me"]   # still preserved
 
 
-def test_sync_prunes_when_library_is_real(store):
-    # A genuine, non-empty library still prunes playlists that are actually gone.
-    from yt_playlist.library import sync as sync_mod
+def test_sync_retains_local_copy_when_remote_listing_omits_playlist(store):
+    # Remote absence retires the provider projection, not the local playlist.
+    from tests import sync_support as sync_mod
     iid = store.accounts.upsert_account("main", None, True)
     store.playlists.upsert_playlist(iid, "GONE", "Deleted Remotely", 0, "h", 1.0)
     client = FakeClient(playlists=[{"playlistId": "PL2", "title": "New", "count": 1}],
                         tracks={"PL2": [_track("v1", "A", "X")]}, history=[])
     sync_mod.sync_identity(store, iid, client, now=2.0)
-    assert sorted(p.title for p in store.playlists.get_playlists()) == ["New"]    # GONE pruned, New added
+    assert sorted(p.title for p in store.playlists.get_playlists()) == ["Deleted Remotely", "New"]
 
 

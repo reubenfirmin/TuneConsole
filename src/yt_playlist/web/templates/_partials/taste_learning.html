@@ -1,40 +1,104 @@
 {% import "_partials/taste_learning_card.html" as lc %}
+{% import "_partials/taste_learning_event.html" as event_view %}
+{% import "_partials/taste_listening_effects.html" as listening_view %}
 <div id="taste-learning-readings" class="taste-learning">
   <header class="learning-intro">
     <h2>Recent &amp; learning</h2>
-    <p>Recent activity fades over time. Returning to a genre on different days can build a lasting preference. Use <a href="#recommendations" @click="select('recommendations')">Recommendations</a> to steer the current session.</p>
   </header>
 
-  <section aria-labelledby="learning-progress-title">
+  <section aria-labelledby="learning-listening-title">
     <div class="learning-section-head">
-      <h2 id="learning-progress-title">Learning progress</h2>
+      <h2 id="learning-listening-title">Listening now and today</h2>
+      <a href="#profile" @click.prevent="select('profile')">Taste profile</a>
     </div>
-    {% if learning.dated %}<p class="learning-note">A learned preference needs support on at least three separate listening days and episodes, with a deliberate choice or like. The meters show how close each preference is to that requirement.</p>
-    {% else %}<p class="learning-note">The last available readings stay visible while dated listening evidence prepares.</p>{% endif %}
-    <div class="learning-cards learning-progress-cards">
-      {% for group in learning.groups %}
-      {{ lc.card(group.axis, group.title, group.rows) }}
-      {% endfor %}
+    <p class="learning-note">Compare recommendations with and without the listening in each window.</p>
+    {% set has_listening = listening_layers.now.songs or listening_layers.session.songs %}
+    <div id="listening-comparison" class="listening-comparison"{% if has_listening %} hx-get="/taste/viz/listening-effects"
+         hx-trigger="intersect once, taste-retry consume" hx-swap="none" hx-request='{"timeout":20000}'
+         hx-on::before-request="this.dataset.failed='false'"
+         hx-on::after-request="if (event.detail.xhr.status !== 200) this.dataset.failed='true'"
+         hx-on::response-error="this.dataset.failed='true'"
+         hx-on::send-error="this.dataset.failed='true'"
+         hx-on::timeout="this.dataset.failed='true'"{% endif %}>
+    <div class="learning-windows">
+      {{ listening_view.window(listening_layers.now, 'Now', 'Current listening session', listening_layers.tracks, 'now') }}
+      {{ listening_view.window(listening_layers.session, 'Today', 'Since local midnight', listening_layers.tracks, 'today', exclude_keys=listening_layers.now.songs|map(attribute='key')|list) }}
+    </div>
+    {% if has_listening %}{{ listening_view.comparisons(listening_layers) }}{% endif %}
     </div>
   </section>
 
-  <section class="learning-other" aria-labelledby="learning-other-title">
-    <div class="learning-section-head"><h2 id="learning-other-title">Other learning</h2></div>
-    <p class="learning-note">Mix choices guide music groups, source weights balance the shortlist, and saved changes record completed learning steps.</p>
-    <div class="learning-cards">
-      {{ lc.card('choices', 'Mix choices', learning.choices.rows, kind='choices',
-          note='Choosing mixes on Home teaches the model which cross-genre music groups to draw from. Selections are learned in the context of how often each group was offered.',
-          footnote=learning.choices.picked ~ ' selections across ' ~ learning.choices.offered ~ ' offers. Confirmed outcomes can strengthen their originating choice.',
-          link_text='Explore mix choice learning') }}
-      {{ lc.card('sources', 'Sources', learning.source_weights.lanes, kind='sources', maximum=learning.source_weights.maximum,
-          note='Recommendation feedback and manual adjustments balance the sources supplying library mixes. Above ×1 means more shortlist places; below ×1 means fewer.',
-          footnote='The tick marks neutral ×1. Session adjustments expire when listening ends.',
-          link_text='See source details and controls') }}
-      {{ lc.card('changes', 'Saved changes', learning.changes, kind='changes',
-          note='Inspect published preference updates and the evidence behind them.',
-          footnote='Weights are shown as recorded when each update was published.') }}
+  <section class="learning-activity" aria-labelledby="learning-activity-title">
+    <div class="learning-section-head"><h2 id="learning-activity-title">Recent activity</h2><span class="learning-context">Last {{ '%g'|format(learning.horizon) }} days</span></div>
+    <p class="learning-note">These charts show how recent plays, likes, skips and More/Less choices affect recommendations. Older activity gradually counts less. Open Activity history to see the songs and dates.</p>
+    <div class="learning-sources">
+      {% for source in learning.activity %}
+      <article class="learning-source learning-source--{{ source.key }}">
+        <h3>{{ source.title }}</h3>
+        <div class="learning-source-total">
+          <strong>{{ source.count }}</strong>
+          <span>{% if source.key == 'play' %}different songs
+          {% elif source.key == 'like' %}likes with a recorded date
+          {% else %}in this period{% endif %}</span>
+        </div>
+        {% set peak = source.trend|max %}
+        <svg class="learning-trend" viewBox="0 0 300 100" preserveAspectRatio="none" role="img"
+             aria-label="{{ source.title }} influence from {{ '%g'|format(learning.horizon) }} days ago to today; {{ '%.3g'|format(source.trend[-1]) }} remains today">
+          <line x1="0" y1="92" x2="300" y2="92"/>
+          <polyline points="{% for value in source.trend %}{{ '%.2f'|format(300 * loop.index0 / (source.trend|length - 1)) }},{{ '%.2f'|format(92 - 78 * value / peak if peak else 92) }} {% endfor %}"/>
+        </svg>
+        <div class="learning-trend-axis"><span>{{ '%g'|format(learning.horizon) }} days ago</span><span>Today</span></div>
+        <p class="learning-half-life">Half the influence after {{ '%g'|format(source.half_days) }} {{ 'day' if source.half_days == 1 else 'days' }}</p>
+        <div class="learning-context">{% if source.remaining is not none %}{{ '%.0f'|format(source.remaining * 100) }}% of original influence remains{% elif source.count %}No effect on recommendations{% else %}No activity in this period{% endif %}</div>
+      </article>
+      {% endfor %}
     </div>
-    <p class="learning-reading-footnote learning-model-link">The model also learns which tracks belong together from your playlists. See <a href="#profile" @click.prevent="select('profile')">Taste profile</a> for playlist influence and <a href="#health" @click.prevent="select('health')">Model health</a> for its technical setup and prediction checks.</p>
+
+    {% if learning.events %}
+    <details class="learning-event-log" x-data="{source: 'all'}">
+      <summary>Activity history</summary>
+      {% if learning.activity|selectattr('count')|list|length > 1 %}
+      <label class="learning-event-filter">Activity type
+        <select x-model="source">
+          <option value="all">All activity</option>
+          {% for item in learning.activity if item.count %}<option value="{{ item.key }}">{{ item.title }}</option>{% endfor %}
+        </select>
+      </label>
+      {% endif %}
+      <div class="learning-events">
+        {% for event in learning.events %}
+        {% set recordings = event['keys'] %}
+        <details x-show="source === 'all' || source === '{{ event.kind }}'">
+          <summary>
+            <span>{{ {'play': 'Play', 'like': 'Like', 'mood': 'More/less request', 'skip': 'Skip'}[event.kind] }}
+            {% if recordings %} · {{ learning.tracks[recordings[0]].title }}{% endif %}{% if recordings|length > 1 %} + {{ recordings|length - 1 }} more{% endif %}</span>
+            {{ event_view.date(event) }}
+          </summary>
+          <div class="learning-event-detail">
+            {% if recordings %}<ul>{% for key in recordings %}<li>{{ event_view.track(learning.tracks[key]) }}</li>{% endfor %}</ul>{% endif %}
+            <p>{% if event.strength %}Favors {{ 'more' if event.direction > 0 else 'less' }} music like this. Its influence on recommendations for similar songs is {{ '%.3g'|format(event.strength) }} now, compared with {{ '%.3g'|format(event.original) }} when recorded. These numbers compare the strength of different activities; {{ '%.0f'|format(event.strength / event.original * 100) }}% of this one's original effect remains.
+              {% else %}No effect on recommendations{% endif %}</p>
+            {% if event.day %}<p>{{ {'ytm_history': 'YouTube Music history', 'spotify': 'Spotify history', 'spotify_export': 'Spotify history'}[event.source]|default('Imported history') }} · Only the day was recorded. This play affects recommendations {{ '%.0f'|format(event.confidence * 100) }}% as much as a play with an exact time.</p>{% endif %}
+            {% if event.completed_generated %}<p>Finished an automatically queued song. This affects recommendations {{ '%.0f'|format(event.confidence * 100) }}% as much as playing a song yourself.</p>{% endif %}
+            {% if event.kind == 'skip' %}<p>Applies to the song’s genre and era.</p>{% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
+    {% if learning.steering %}
+    <details class="learning-event-log">
+      <summary>Repeated More or Less adjustments</summary>
+      <p class="learning-note">More and Less change recommendations for the current session. Repeated choices across sessions can also become lasting preferences.</p>
+      <ul class="learning-facet-events">
+        {% for event in learning.steering %}
+        <li><div><strong>{{ 'More' if event.direction > 0 else 'Less' }} {{ event.axis.split(':', 1)[1]|title }}</strong>
+          <span>{{ event.source }} · {{ event_view.date(event) }}</span></div></li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
   </section>
 
   <section class="learning-activity" aria-labelledby="learning-sound-title">
@@ -46,24 +110,41 @@
     </div>
   </section>
 
-  <section class="learning-activity" aria-labelledby="learning-activity-title">
-    <div class="learning-section-head"><h2 id="learning-activity-title">Recent activity</h2><span class="learning-context">Influence fades with time</span></div>
-    <p class="learning-note">Counts show activity available to the recent recommendation model. Each curve shows how one new signal fades over 28 days, using your current settings.</p>
-    <div class="learning-sources">
-      {% for source in learning.activity %}
-      <article class="learning-source learning-source--{{ source.key }}">
-        <h3>{{ source.title }}</h3>
-        <strong class="learning-source-count">{{ '{:,}'.format(source.count) }}</strong>
-        <svg viewBox="0 0 200 70" preserveAspectRatio="none" aria-hidden="true">
-          <path class="learning-curve-guide" d="M 0 34 H 200 M 0 64 H 200"/>
-          <path class="learning-curve-fill" d="{{ source.fill }}"/>
-          <path class="learning-curve-line" d="{{ source.curve }}"/>
-        </svg>
-        <div class="learning-curve-axis" aria-hidden="true"><span>Today</span><span>28 days</span></div>
-        <p>Half the influence after <strong>{{ '%g'|format(source.half_days) }} {{ 'day' if source.half_days == 1 else 'days' }}</strong></p>
-      </article>
+  <section class="learning-activity" aria-labelledby="learning-progress-title">
+    <div class="learning-section-head"><h2 id="learning-progress-title">Preference activity</h2><span class="learning-context">Most recent activity first</span></div>
+    <p class="learning-note">{% if learning.dated %}The cards list preference activity by the last day you listened or made a choice. Each dial shows retained weighted daily votes as a percentage of the {{ learning.support_capacity }}-vote capacity, with the vote count beneath it. At most one vote counts per day. It measures activity, not recommendation strength. Repeated activity across at least three days, including a like or confirmed/repeated choice, can change recommendations. Finishing an automatically queued song counts half as much as playing one yourself.
+      {% else %}Earlier listening and choices are shown while lasting preferences are updated.{% endif %}</p>
+    <div class="learning-cards learning-progress-cards">
+      {% for group in learning.groups %}
+      {{ lc.card(group.axis, group.title, group.rows, evidence_through=learning.evidence_through) }}
       {% endfor %}
     </div>
-    {% if learning.dated_plays %}<p class="learning-source-note">{{ learning.dated_plays }} plays have a listening date and contribute with reduced confidence.</p>{% endif %}
+  </section>
+
+  {% if learning.playlist_feedback %}
+  <section class="learning-other" aria-labelledby="learning-playlist-title">
+    <div class="learning-section-head"><h2 id="learning-playlist-title">Feedback for specific playlists</h2></div>
+    {% for row in learning.playlist_feedback %}
+    <details class="learning-card">
+      <summary>{{ row.playlist.title }}</summary>
+      <ul class="learning-facet-events">
+        {% for axis, events in row.evidence.items() %}
+        {% for event in events %}
+        <li><strong>{{ event.source }}</strong> · {{ axis.split(':', 1)[1] }} · {{ event.day }}</li>
+        {% endfor %}
+        {% endfor %}
+      </ul>
+    </details>
+    {% endfor %}
+  </section>
+  {% endif %}
+
+  <section class="learning-other" aria-labelledby="learning-other-title">
+    <div class="learning-section-head"><h2 id="learning-other-title">Choices and adjustments</h2></div>
+    <div class="learning-cards">
+      {{ lc.card('choices', 'Mix choices', learning.choices.rows, kind='choices', link_text='See mix choices') }}
+      {{ lc.card('sources', 'Recommendation categories', learning.source_weights.lanes, kind='sources', link_text='Adjust recommendation categories', link_settings_section='mix', weight_range=learning.weight_range) }}
+      {{ lc.card('changes', 'Preference changes', learning.changes, kind='changes', weight_range=learning.weight_range) }}
+    </div>
   </section>
 </div>

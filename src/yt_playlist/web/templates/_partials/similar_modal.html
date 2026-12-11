@@ -4,7 +4,12 @@
 <div class="modal-backdrop" x-data="{ open: true }" x-show="open" x-cloak x-transition.opacity
      @click="open = false" @keydown.escape.window="open = false">
   <div class="modal modal-similar" @click.stop x-transition.scale.origin.center>
-    <h3>Songs like &ldquo;{{ seed.title or 'this track' }}&rdquo;</h3>
+    <header class="modal-head">
+      <h3>Songs like &ldquo;{{ seed.title or 'this track' }}&rdquo;</h3>
+      <button type="button" class="song-dialog-close" aria-label="Close" @click="open = false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+      </button>
+    </header>
     {% if items %}
     <p class="section-note">Similar songs from your library, including songs in other playlists.{% if pid %}
       Choose songs to add immediately after this track.{% endif %}</p>
@@ -14,15 +19,14 @@
         {% for f in items %}
         <label class="alt-row">
           {% if pid %}<input type="checkbox" name="track"
-                 value='{{ {"videoId": f.video_id, "title": f.title, "artist": f.artist,
+                 value='{{ {"videoId": f.video_id, "recording_id": f.recording_id, "title": f.title, "artist": f.artist,
                             "album": f.album, "thumbnail": f.thumbnail}|tojson }}'>{% endif %}
-          {% if f.thumbnail %}<img class="album-thumb" src="{{ f.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
+          {% from '_partials/thumbnails.html' import track_thumbnail %}
+          {{ track_thumbnail(f.thumbnail, f.title, recording_id=f.recording_id, video_id=f.video_id) }}
           <span class="alt-meta">
             <a class="alt-title" href="{{ track_url(f) }}" @click.stop>{{ f.title }}</a>
             <span class="alt-sub">{{ f.artist }}{% if f.album %} · {{ f.album }}{% endif %}</span>
           </span>
-          <a class="alink" href="https://music.youtube.com/watch?v={{ f.video_id }}"
-             target="_blank" rel="noopener" @click.stop title="Play on YouTube Music">Play {{ arrow_icon('external') }}</a>
         </label>
         {% endfor %}
       </div>
@@ -34,11 +38,12 @@
       It may be new, from a saved album, or in a generated playlist you have not promoted to your library.
       Sync your library to update the <a href="/taste">recommendation model</a>.</p>
     {% endif %}
+    {% if pid and items %}
     <div class="modal-actions">
-      {% if pid and items %}
-      <button type="button" hx-post="/playlist/{{ pid }}/add-tracks" hx-include="#similar-results">Add to playlist</button>
-      {% endif %}
-      <button type="button" class="btn-ghost" @click="open = false">Close</button>
+      <button type="button" hx-post="/playlist/{{ pid }}/add-tracks" hx-include="#similar-results"
+              hx-vals='{"confirmation_target":"similar"}'>Add to playlist</button>
     </div>
+    {% endif %}
+    <div id="similar-version-confirmation"></div>
   </div>
 </div>

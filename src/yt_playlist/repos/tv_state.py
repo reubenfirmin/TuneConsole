@@ -1,7 +1,12 @@
 """SQL persistence for TV artwork, measurements, receipts and initial intents."""
 from contextlib import contextmanager
 
-from yt_playlist.core import tv_artwork_state, tv_continuations, tv_launch_actions, tv_recommendation_state as state
+from yt_playlist.repos import (
+    tv_artwork_state,
+    tv_continuations,
+    tv_launch_actions,
+    tv_recommendation_state as state,
+)
 from yt_playlist.repos.base import Repo, synchronized, lookup_read
 
 

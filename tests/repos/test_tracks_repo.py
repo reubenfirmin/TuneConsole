@@ -43,6 +43,8 @@ def test_preferred_provider_fills_metadata_and_manual_choices_survive_refresh(st
     providers = ('musicbrainz', 'lastfm')
     store.enrichment.apply_provider_fields(t, 'musicbrainz', {'genre': 'House', 'year': '2001'}, providers=providers)
     store.enrichment.apply_provider_fields(t, 'lastfm', {'genre': 'Trance', 'year': '2002'}, providers=providers)
+    assert store.tracks.get_track_enrichment(t) == ("", "2001")
+    store.tracks.set_track_genre(t, 'House')
     assert store.tracks.get_track_enrichment(t) == ("House", "2001")
     store.tracks.set_track_genre(t, '')
     store.enrichment.apply_provider_fields(t, 'musicbrainz', {'genre': 'Techno', 'year': '2003'}, providers=providers)
@@ -56,6 +58,7 @@ def test_waterfall_selects_missing_genre_and_year_in_playlist_order(store):
     t2 = store.tracks.upsert_track("v2", "S2", "A", "Al", 100)
     store.playlists.set_playlist_tracks(p, [t1, t2])
     store.enrichment.apply_provider_fields(t1, 'musicbrainz', {'genre': 'House', 'year': '2001'})
+    store.tracks.set_track_genre(t1, 'House')
     store.enrichment.apply_provider_fields(t1, 'deezer', {'bpm': 120, 'energy': .5, 'danceability': .5})
     store.tracks.set_track_art(t1, 'https://example.com/cover.jpg')
     assert [r["id"] for r in store.tracks.tracks_for_waterfall(p)] == [t2]

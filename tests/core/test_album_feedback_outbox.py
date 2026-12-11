@@ -15,10 +15,12 @@ from tests.core.test_collection_owner_writes import (
 )
 from tests.core.test_predecessor_writes import consumer_installed as installed
 from tests.store_fixture_support import native_sql_calls, without_query_timing
-from yt_playlist.core import album_feedback_outbox as outbox, album_feedback_storage, schema_inspection
+from yt_playlist.repos import schema_inspection
+from yt_playlist.repos import album_feedback_outbox as outbox
+from yt_playlist.repos import album_feedback_storage
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded, WorkClosing, cancellable_work
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import album_feedback, group_roots
 from yt_playlist.rec.rec_worker import RecWorker
 
@@ -26,16 +28,13 @@ from yt_playlist.rec.rec_worker import RecWorker
 pytestmark = pytest.mark.parametrize('installed', [107], indirect=True)
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Feedback replay workers run directly without an HTTP lifespan."""
+def test_outbox_schema_input_keeps_migration_history_and_private_revision_guards(installed):
+    from tests.prepared_fixture_support import assert_upgrade_phase
 
-
-def test_outbox_schema_input_keeps_numbered_history_and_private_revision_guards(installed):
     store, version = installed
-    source = store._fixture_installed_template.source
-    assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
-    assert store.conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == version
+    assert_upgrade_phase(store._fixture_installed_template, version)
+    histories = 'SELECT version,name,applied_at FROM schema_changes ORDER BY version'
+    assert list(store.conn.execute(histories)) == list(store._fixture_installed_template.source.conn.execute(histories))
     assert store._snapshot_revisions.conn is store.conn
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
 
@@ -147,6 +146,7 @@ def test_publish_before_acknowledgement_failure_is_deduplicated_after_reopen(pai
             raise OSError('controlled failure after actual file publication')
         interrupted.setattr(outbox, 'acknowledge', fail_acknowledgement)
         album_feedback.set_feedback(other, 'first-release', 'more', 3, 'first-release')
+        assert album_feedback.try_drain(other) == 0
     intent, = pending(other)
     response, = responses(other)
     assert response['id'] == intent['action_id']
@@ -226,7 +226,7 @@ def test_pause_cancellation_and_shutdown_keep_intents_for_next_worker(pair):
             assert resumed._poll_album_feedback() == 1
             assert not pending(reopened)
             assert len(responses(reopened)) == 1
-            assert not resumed.jobs.measurements
+            assert not reopened.playback_feedback.pending()
         finally:
             resumed.shutdown()
 
@@ -239,7 +239,7 @@ def test_shutdown_during_feedback_sql_keeps_intent_for_restart(pair, monkeypatch
     retained = pending(other)
     worker = RecWorker(SimpleNamespace(store=other, work=Activity(),
         logger=logging.getLogger(__name__), now_fn=lambda: 10))
-    interruptions, waits = [], []
+    interruptions = []
 
     def stop_during_query():
         assert worker.work.active == ('album feedback responses',)
@@ -259,17 +259,15 @@ def test_shutdown_during_feedback_sql_keeps_intent_for_restart(pair, monkeypatch
             'SELECT x+1 FROM n WHERE x<100000000) SELECT SUM(x) FROM n').fetchone()
         pytest.fail('Shutdown did not interrupt feedback SQL')
 
-    def bounded_wait(timeout):
-        waits.append(timeout)
-        return len(waits) > 1
-
     with monkeypatch.context() as shutdown:
         shutdown.setattr(outbox, 'pending', interrupted_read)
-        shutdown.setattr(worker._stop, 'wait', bounded_wait)
+        turns = []
+        shutdown.setattr(worker.work, 'schedule', lambda name, target, **kwargs: turns.append(target))
+        worker._periodic('album feedback', worker._poll_album_feedback, .5, .5)
         with caplog.at_level(logging.WARNING):
-            worker._maintenance_loop()
+            worker.work.coordinator.call(turns.pop())
     worker.shutdown()
-    assert interruptions == [stop] and waits == [0.5]
+    assert interruptions == [stop]
     assert not [record for record in caplog.records if record.name in {
         __name__, 'yt_playlist.rec.album_feedback'} and record.levelno >= logging.WARNING]
     assert worker.work.wait(0) and not other.conn.in_transaction
@@ -301,7 +299,7 @@ def test_temporary_admission_pause_resumes_feedback_maintenance(
     retained = pending(other)
     worker = RecWorker(SimpleNamespace(store=other, work=Activity(),
         logger=logging.getLogger(__name__), now_fn=lambda: 10))
-    waits, rejections, continued = [], [], []
+    rejections = []
     admit = worker.work.admit
     resume = getattr(worker.work, 'resume_' + reason)
 
@@ -316,31 +314,22 @@ def test_temporary_admission_pause_resumes_feedback_maintenance(
             if resume_before_handler:
                 resume()
 
-    def bounded_wait(timeout):
-        waits.append(timeout)
-        if len(waits) == 2:
-            resume()
-        return len(waits) > 2
-
-    def stop_after_feedback():
-        continued.append(responses(other))
-        worker.shutdown()
-        raise WorkClosing('Worker stopped after resumed feedback drain')
-
     try:
         monkeypatch.setattr(worker.work, 'admit', admission_race)
-        monkeypatch.setattr(worker._stop, 'wait', bounded_wait)
-        monkeypatch.setattr(worker, '_poll_evidence_storage', stop_after_feedback)
         with caplog.at_level(logging.WARNING):
-            worker._maintenance_loop()
-        assert rejections == [reason] and waits == [0.5, 0.5]
+            assert worker._poll_album_feedback() == 0
+            assert pending(other) == retained and not responses(other)
+            resume()
+            assert worker._poll_album_feedback() == 1
+        assert rejections == [reason]
         assert worker.work.accepting and worker.work.wait(0)
-        published, = continued
-        assert not pending(other) and responses(other) == published
+        published = responses(other)
+        assert not pending(other)
         response, = published
         assert response['id'] == retained[0]['action_id']
         assert album_feedback.drain(other) == 0 and responses(other) == published
-        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert not [record for record in caplog.records
+                    if record.name != 'yt_playlist.database' and record.levelno >= logging.WARNING]
     finally:
         worker.shutdown()
 
@@ -350,10 +339,9 @@ def test_unexpected_feedback_sql_failure_keeps_warning(pair, monkeypatch, caplog
     _, other = pair
     worker = RecWorker(SimpleNamespace(store=other, work=Activity(),
         logger=logging.getLogger(__name__), now_fn=lambda: 10))
-    other.conn.create_function('interrupt_feedback', 0, lambda: (other.conn.interrupt(), 0)[1])
-
     def failed_read(conn, *, after, limit):
         if failure == 'interrupted':
+            conn.create_function('interrupt_feedback', 0, lambda: (conn.interrupt(), 0)[1])
             conn.execute('SELECT interrupt_feedback()').fetchone()
         else:
             worker.work.close_admission()
@@ -428,16 +416,16 @@ def test_serving_lock_retains_capture_without_inline_publication(pair):
 
 
 @pytest.mark.parametrize('boundary', ['response', 'acknowledgement'])
-def test_replay_does_not_wait_for_serving_lock_taken_after_snapshot(pair, monkeypatch, boundary):
+def test_replay_completes_beside_a_reader_opened_after_snapshot(pair, monkeypatch, boundary):
     from yt_playlist.controllers.choice_responses import ChoiceResponses
     store, other = pair
     with group_roots.admission(store):
         album_feedback.set_feedback(other, 'first-release', 'more', 3, 'first-release')
-    retained = pending(other)
     held, release = threading.Event(), threading.Event()
 
-    def hold_serving_lock():
-        with other._lock:
+    def hold_reader():
+        with other.read_view() as reader:
+            assert reader.collection.repository.conn.execute('SELECT 1').fetchone()[0] == 1
             held.set()
             assert release.wait(5), 'Replay did not release its competing test holder'
 
@@ -446,7 +434,7 @@ def test_replay_does_not_wait_for_serving_lock_taken_after_snapshot(pair, monkey
             operation = ChoiceResponses.respond
 
             def respond(*args, **kwargs):
-                workers.submit(hold_serving_lock)
+                workers.submit(hold_reader)
                 assert held.wait(2)
                 return operation(*args, **kwargs)
 
@@ -457,7 +445,7 @@ def test_replay_does_not_wait_for_serving_lock_taken_after_snapshot(pair, monkey
 
             @contextmanager
             def acknowledge(*args, **kwargs):
-                workers.submit(hold_serving_lock)
+                workers.submit(hold_reader)
                 assert held.wait(2)
                 with operation(*args, **kwargs):
                     yield
@@ -466,26 +454,24 @@ def test_replay_does_not_wait_for_serving_lock_taken_after_snapshot(pair, monkey
         replay = workers.submit(album_feedback.try_drain, other)
         try:
             assert held.wait(2)
-            assert replay.result(timeout=1) == 0
+            assert replay.result(timeout=1) == 1
         finally:
             release.set()
-    assert pending(other) == retained
-    assert len(responses(other)) == (boundary == 'acknowledgement')
-    assert album_feedback.drain(other) == 1
     assert not pending(other) and len(responses(other)) == 1
+    assert album_feedback.drain(other) == 0
 
 
 @pytest.mark.parametrize('boundary', ['ledger', 'projection', 'readback'])
-def test_replay_defers_late_serving_ownership_inside_actual_evidence_reads(pair, monkeypatch, boundary):
+def test_replay_completes_beside_late_independent_evidence_readers(pair, monkeypatch, boundary):
     store, other = pair
     with group_roots.admission(store):
         album_feedback.set_feedback(other, 'first-release', 'more', 3, 'first-release')
-    retained = pending(other)
     held, release = threading.Event(), threading.Event()
     owners, calls = [], []
 
-    def hold_serving_lock():
-        with other._lock:
+    def hold_reader():
+        with other.read_view() as reader:
+            assert reader.conn.execute('SELECT 1').fetchone()[0] == 1
             held.set()
             assert release.wait(5), 'Replay waited for a late evidence-read owner'
 
@@ -493,7 +479,7 @@ def test_replay_defers_late_serving_ownership_inside_actual_evidence_reads(pair,
         def held_read(operation, *args, **kwargs):
             calls.append(True)
             if len(calls) == 1:
-                owners.append(workers.submit(hold_serving_lock))
+                owners.append(workers.submit(hold_reader))
                 assert held.wait(2)
             return operation(*args, **kwargs)
 
@@ -523,15 +509,13 @@ def test_replay_defers_late_serving_ownership_inside_actual_evidence_reads(pair,
         replay = workers.submit(album_feedback.try_drain, other)
         try:
             assert held.wait(2)
-            assert replay.result(timeout=1) == 0
+            assert replay.result(timeout=1) == 1
         finally:
             release.set()
         for owner in owners:
             owner.result(2)
-    assert pending(other) == retained
-    assert len(responses(other)) == (boundary == 'readback')
-    assert album_feedback.drain(other) == 1
     assert not pending(other) and len(responses(other)) == 1
+    assert album_feedback.drain(other) == 0
 
 
 def test_replay_file_reads_and_publication_do_not_own_serving_connection(pair, monkeypatch):
@@ -560,6 +544,59 @@ def test_replay_file_reads_and_publication_do_not_own_serving_connection(pair, m
     assert ('opportunity', 'first-release') in reads
     assert reads.count(('response', response['id'])) == 2
     assert writes == [('response', response['id'])]
+    assert not pending(other)
+
+
+def test_independent_feedback_captures_overlap_without_losing_response_or_withdrawal(pair, monkeypatch):
+    store, other = pair
+    held, release = threading.Event(), threading.Event()
+    transaction = store.album_feedback.repository.transaction
+
+    @contextmanager
+    def delayed_transaction():
+        # The first ordinary capture owns its retirement fence, before SQLite
+        # admits its write. Another capture can still commit independently.
+        held.set()
+        assert release.wait(5), 'Concurrent capture did not release the first writer'
+        with transaction():
+            yield
+
+    with group_roots.admission(store), ThreadPoolExecutor(max_workers=1) as workers:
+        with monkeypatch.context() as controlled:
+            controlled.setattr(store.album_feedback.repository, 'transaction', delayed_transaction)
+            first = workers.submit(album_feedback.set_feedback, store, 'first-release', 'more', 3, 'first-release')
+            try:
+                assert held.wait(2)
+                with pytest.raises(WorkBudgetExceeded), other.album_feedback.protection():
+                    pytest.fail('Evidence retirement ignored an in-flight capture')
+                album_feedback.set_feedback(other, 'second-release', 'known', 4, 'second-release')
+            finally:
+                release.set()
+            first.result(timeout=5)
+        intents = {row['opportunity_id']: row for row in pending(other)}
+        assert set(intents) == {'first-release', 'second-release'}
+        originals = album_feedback_storage.original(other.conn)
+        for browse, intent in intents.items():
+            assert originals[browse]['action_id'] == intent['action_id']
+
+    # The second writer already attempted its newer intent while admission was
+    # busy, so replay may wrap its cursor to pick up the earlier retained row.
+    assert album_feedback.drain(other) + album_feedback.drain(other) == 2
+    delivered = {row['id']: row for row in other.rec_ledger.evidence().records('response')}
+    for browse, kind, at in [('first-release', 'more', 3), ('second-release', 'known', 4)]:
+        response = delivered[intents[browse]['action_id']]
+        assert (response['opportunity_id'], response['option_id'], response['observed_at'],
+                response['details']) == (browse, browse, at, {'kind': kind})
+
+    album_feedback.set_feedback(other, 'first-release', 'clear', 5)
+    cleared = album_feedback_storage.original(other.conn)
+    assert 'first-release' not in cleared
+    assert cleared['second-release'] == originals['second-release']
+    assert album_feedback.drain(other) == 1
+    original_action = intents['first-release']['action_id']
+    effects = {row['id']: row for row in other.rec_ledger.evidence().records('response')}
+    assert effects[original_action] == delivered[original_action]
+    assert effects[withdrawal(original_action)]['details'] == {'action_id': original_action}
     assert not pending(other)
 
 

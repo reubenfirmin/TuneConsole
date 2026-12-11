@@ -14,7 +14,8 @@ import sqlite3
 from threadpoolctl import threadpool_limits
 
 from experiments.audio_lab_tools.training import train_vibes as trainer
-from yt_playlist.core import audio_embedding, audio_vibe_metadata
+from yt_playlist.core import audio_embedding
+from yt_playlist.repos import audio_vibe_metadata
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model
 
 

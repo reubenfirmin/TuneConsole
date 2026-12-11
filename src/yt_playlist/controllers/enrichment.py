@@ -1,14 +1,13 @@
 """Transport-neutral enrichment queries and commands shared by resources."""
-from contextlib import nullcontext
-
 from yt_playlist.providers import waterfall
 from yt_playlist.core import enrichment_conflict_policy as policy
 from yt_playlist.core import enrichment_selection_policy as selections
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
-from yt_playlist.core.metadata_contract import clock, ALTERNATIVE_SECONDS
+from yt_playlist.core.metadata_contract import clock
 from yt_playlist.core.metadata_values import scope
 from yt_playlist.core.metadata_file_contract import describe
-from yt_playlist.core.metadata_observations import SubjectChanged
+from yt_playlist.repos.metadata_observations import SubjectChanged
+from yt_playlist.util import genre_catalog
 
 
 def worker_state(*, enabled, activity, busy, retries, remaining):
@@ -17,20 +16,21 @@ def worker_state(*, enabled, activity, busy, retries, remaining):
     if activity.get('state') in ('blocked', 'error'):
         return activity['state']
     if busy:
-        return 'waiting' if activity.get('state') == 'waiting' else 'running'
+        return activity['state'] if activity.get('state') in ('waiting', 'retrying') else 'running'
     return 'retry' if retries else 'queued' if remaining else 'idle'
 
 
 class EnrichmentCommands:
     def __init__(self, reports, queue, state, metadata, tracks, settings, *, now,
-                 worker=None, refresh=lambda **kwargs: None, jobs=None, logger=None, start_thread=None,
-                 start_enrichment=None, playlists=None):
+                 worker=None, refresh=lambda **kwargs: None, jobs=None, logger=None, start_worker=None,
+                 start_enrichment=None, playlists=None, album_entries=lambda browse: ()):
         self.reports, self.queue, self.state = reports, queue, state
         self.metadata, self.tracks, self.settings = metadata, tracks, settings
         self.now, self.worker, self.refresh = now, worker, refresh
-        self.jobs, self.logger, self.start_thread = jobs, logger, start_thread
+        self.jobs, self.logger, self.start_worker = jobs, logger, start_worker
         self.start_enrichment = start_enrichment
         self.playlists = playlists
+        self.album_entries = album_entries
 
     def start(self, *, playlist_id=None, album_browse=None):
         if playlist_id is not None and self.playlists is not None and self.playlists.get_playlist(playlist_id) is None:
@@ -39,8 +39,9 @@ class EnrichmentCommands:
 
     def conflicts(self, *, playlist_id=None, album_browse=None):
         if album_browse is not None:
-            return dict(conflicts=self.reports.unresolved_conflicts_for_album(album_browse),
-                        count_left=self.reports.conflict_count_for_album(album_browse))
+            entries = self.album_entries(album_browse)
+            conflicts = self.reports.unresolved_conflicts_for_entries(entries)
+            return dict(conflicts=conflicts, count_left=len(conflicts))
         return dict(conflicts=self.reports.unresolved_conflicts_for_playlist(playlist_id),
                     count_left=self.reports.conflict_count_for_playlist(playlist_id))
 
@@ -55,28 +56,33 @@ class EnrichmentCommands:
 
     def query(self):
         now = self.now()
-        coverage = self.reports.coverage_stats(include_discovery=True)
+        scopes = self.reports.scope_coverage()
+        coverage = scopes['all']
         queue = self.reports.queue_stats()
+        timeline = self.reports.processed_timeline()
         activity = self.worker.activity if self.worker else {}
         retry = self.state.enrichment_retry_status()
         enabled = self.settings.get_setting('enrich_worker_enabled', '1') == '1'
-        return dict(cov=coverage, queue=queue, remaining=queue['total'], activity=activity,
-                    retry=retry, art_retry=self.state.artwork_retry_status(), enabled=enabled,
+        active_run_id = self.settings.get_setting('enrich_active_run_id')
+        return dict(cov=coverage, library_cov=scopes['library'], discovery_cov=scopes['discovery'],
+                    queue=queue, enabled=enabled,
                     state=worker_state(enabled=enabled, activity=activity,
                         busy=bool(self.worker and self.worker.busy), retries=retry['count'], remaining=queue['total']),
-                    timeline=self.reports.processed_timeline(),
-                    progress=self.reports.enrichment_activity_stats(now),
+                    timeline=timeline, runs=self.reports.run_timelines(),
+                    active_run_id=active_run_id,
+                    run_coverage=self.reports.current_run_coverage(active_run_id) if active_run_id else None,
+                    recent_enriched=self.reports.recent_enrichment_count(now),
                     conflicts=self.reports.outstanding_conflicts())
 
     def detail(self, view, page):
         total = (self.reports.queue_remaining() if view == 'queue' else
-                 self.reports.coverage_stats(include_discovery=True)['processed'] if view == 'processed' else
+                 self.reports.checked_count() if view == 'processed' else
                  self.reports.outstanding_conflicts())
         size = 20 if view == 'conflicts' else 40
         pages = max(1, (total + size - 1) // size)
         page = min(page, pages)
         offset = (page - 1) * size
-        fetch = {'queue': self.queue.next_enrich_batch, 'processed': self.reports.enriched_tracks,
+        fetch = {'queue': self.queue.next_enrich_batch, 'processed': self.reports.checked_tracks,
                  'conflicts': self.reports.unresolved_enrichment_conflicts}[view]
         return dict(view=view, rows=fetch(size, offset), total=total, page=page, pages=pages,
                     start=offset + 1 if total else 0, end=min(offset + size, total))
@@ -99,63 +105,69 @@ class EnrichmentCommands:
             return None
         job = self.jobs.create()
         job.source = 'genre-lookup'
-        return waterfall.start_enrichment_job(store, self.logger, self.start_thread,
+        return waterfall.start_enrichment_job(store, self.logger, self.start_worker,
                                               job, True, lambda: [track])
 
 
+from yt_playlist.core.worker_coordinator import finalizer
+
+
 class Enrichment:
-    def __init__(self, repository, choices, files, artists=None):
+    def __init__(self, repository, choices, files, artists=None, *, enriched=lambda **context: None):
         self.repository, self.choices, self.files = repository, choices, files
         self.artists = artists
+        self.enriched = enriched
 
-    def refresh_genre(self, recording_id, answers, providers, *, now=None):
+    @finalizer
+    def refresh_genre(self, recording_id, answers, providers, *, now=None,
+                      source_tag=None, source_run_id=None):
         inputs = self.repository.genre_refresh_input(recording_id)
         if inputs is None:
             return
-        replacement = selections.refreshed_genre(inputs['source'], answers, providers)
+        if inputs['source'] in ('user', 'conflict_resolution'):
+            return
+        replacement = selections.selected_genre(answers, providers)
         if replacement is None:
             return
         genre, source = replacement
-        observations = self.reuse_provider_fields(inputs['entry_id'], source, {'genre': genre}, now=now, select=False) if inputs['attempts'] else {}
-        if inputs['attempts'] and 'genre' not in observations:
+        if inputs['genre'] == (genre_catalog.canonical_name(genre) or genre) and inputs['source'] == source:
             return
-        self.choices.select(inputs['entry_id'], 'genre', genre, source, now=now, observation_id=observations.get('genre'))
+        self.choices.select(inputs['entry_id'], 'genre', genre, source, now=now)
+        self.enriched(recording_id=recording_id, provider=source, fields={'genre': genre}, at=clock(now))
 
+    @finalizer
     def apply_provider_fields(self, track_id, provider, fields, *, providers=(), delivery_id=None, now=None):
         at = clock(now)
         facts = self.repository.provider_inputs(track_id, provider)
-        observations = {}
-        if facts['layout'] == 'runtime' and delivery_id is not None:
+        if delivery_id is not None:
             selections.validate_capture(facts, provider, fields, delivery_id)
             if facts['provider_at'] is not None and facts['provider_at'] >= delivery_id.at:
                 return {}
         captured = selections.canonical_fields(fields)
-        if facts['layout'] == 'evidence':
-            if delivery_id is not None:
-                observations = self.choices.result_evidence(facts['entry_id'], provider, delivery_id, fields)
-            elif captured:
-                _, observations = self.choices.capture_fields(facts['entry_id'], provider, captured, purpose='provider-fields',
-                    body={'format': 'catalog-provider-fields-1', 'fields': captured}, now=at)
-        self._select_provider_fields(facts, provider, captured, providers, observations, at)
+        selected = self._select_provider_fields(facts, provider, captured, providers, at)
         if self.artists is not None and fields.get('artist_credits'):
             import hashlib
             from yt_playlist.core.metadata_contract import Capture
             self.artists.enrich_credit(facts['entry_id'], fields['artist_credits'], provider, now=at,
                 delivery_key=('enrichment:' + str(delivery_id.at) + ':' + hashlib.sha256(delivery_id.encoded).hexdigest()
-                              if isinstance(delivery_id, Capture) else
-                              None),
-                metadata_delivery_id=delivery_id if type(delivery_id) is int else None)
-        return observations
+                              if isinstance(delivery_id, Capture) else None))
+            selected['artist_credits'] = fields['artist_credits']
+        if selected:
+            self.enriched(recording_id=facts['recording_id'], provider=provider, fields=selected, at=at)
+        return {}
 
-    def _select_provider_fields(self, facts, provider, fields, providers, observations, at):
+    def _select_provider_fields(self, facts, provider, fields, providers, at):
+        selected = {}
         for field, value in fields.items():
             if value in (None, ''):
                 continue
+            if field == 'genre':
+                continue
             if not selections.provider_wins(field, value, provider, facts['sources'].get(field), facts['genre'], providers):
                 continue
-            self.choices.select(facts['entry_id'], field, value, provider, now=at, observation_id=observations.get(field))
-            if facts['layout'] != 'runtime':
-                self.repository.retire_entry_hints(facts['entry_id'], field)
+            self.choices.select(facts['entry_id'], field, value, provider, now=at)
+            selected[field] = value
+        return selected
 
     def reuse_provider_fields(self, entry_id, provider, fields, *, providers=(), now=None, select=True):
         # Credits are selected with their original delivery. Reusing completed
@@ -163,34 +175,18 @@ class Enrichment:
         fields = {key: value for key, value in fields.items() if key != 'artist_credits'}
         at = clock(now)
         facts = self.repository.provider_inputs(entry_id, provider)
-        if facts['layout'] == 'runtime':
-            data = {}
-            reference = self.repository.alternative_references(facts['recording_id'], [provider]).get(provider)
-            if reference and reference['at'] > at - ALTERNATIVE_SECONDS:
-                data = self.files.read('alternatives', (facts['recording_id'], reference['provider_id']),
-                    float(reference['at']), missing=True, **({'reference': reference['file']} if reference.get('file') else {})) or {}
-            scoped = selections.scoped_fields(facts, data)
-            fields = {field: value for field, value in fields.items() if field in scoped and scoped[field] == value}
-        elif facts['attempts']:
-            observations = {}
-            rows = self.repository.reuse_inputs(facts['recording_id'], provider, fields)
-            for concept, value in fields.items():
-                field = 'mb_year' if concept == 'year' else concept
-                if not selections.canonical_fields({concept: value}):
-                    continue
-                row = rows.get(concept)
-                reuse = selections.reusable_observation(facts, field, value, row)
-                if reuse:
-                    observations[field] = (self.choices.reuse_recording_observation(facts['entry_id'], row['id'], now=at)
-                                           if reuse == 'transfer' else row['id'])
-            if select:
-                eligible = {field: value for field, value in selections.canonical_fields(fields).items() if field in observations}
-                self._select_provider_fields(facts, provider, eligible, providers, observations, at)
-            return observations
+        data = {}
+        reference = self.repository.alternative_references(facts['recording_id'], [provider]).get(provider)
+        if reference:
+            data = self.files.read('alternatives', (facts['recording_id'], reference['provider_id']),
+                float(reference['at']), missing=True, **({'reference': reference['file']} if reference.get('file') else {})) or {}
+        scoped = selections.scoped_fields(facts, data)
+        fields = {field: value for field, value in fields.items() if field in scoped and scoped[field] == value}
         if select:
             self.apply_provider_fields(facts['entry_id'], provider, fields, providers=providers, now=at)
         return None
 
+    @finalizer
     def replace_catalog_hints(self, track_id, fields):
         facts = self.repository.hint_inputs(track_id, fields)
         if facts is None:
@@ -201,66 +197,79 @@ class Enrichment:
             previous = facts['fields'][field]
             if selections.replaces_hint(facts['layout'], previous['source'], previous['current'], previous['hints']):
                 self.choices.select(facts['entry_id'], field, value, 'catalog_hint_replacement')
-                if previous['hints']:
-                    self.repository.retire_hints(field,
-                        [(hint['entry_id'], hint['source']) for hint in previous['hints']])
 
+    @finalizer
     def upsert_conflict(self, track_id, field, candidates, now=None, *, refreshed_providers=None):
         field, prepared = policy.prepare_candidates(field, candidates)
         at = clock(now)
         facts = self.repository.conflict_inputs(track_id, field)
         if facts is None:
             raise ValueError('Unknown metadata conflict input')
-        if facts['layout'] == 'evidence':
-            for candidate in prepared:
-                if candidate.get('observation_id') is None:
-                    _, observations = self.choices.capture_fields(facts['entry_id'], candidate['provider'],
-                        {field: candidate['value']}, purpose='conflict-offer:' + field,
-                        body={'format': 'metadata-conflict-offer-1', 'field': field, 'value': candidate['value']}, now=at)
-                    candidate['observation_id'] = observations[field]
         with self.files.retained():
             facts = self.repository.conflict_inputs(track_id, field)
             if facts is None:
                 raise SubjectChanged('Metadata conflict input disappeared')
             previous = next((row for row in facts['conflicts'] if row['entry_id'] == facts['entry_id']),
                             facts['conflicts'][0] if facts['conflicts'] else None)
-            old = self._candidates(previous, at) if previous else []
-            current = prepared
-            references = None
+            prior_document = self._conflict_document(previous) if previous else {}
+            old = policy.current_candidates(prior_document, previous['evidence'].get('updated_at'), at) if previous else []
+            current = []
             providers = sorted({candidate['provider'] for candidate in prepared})
-            if facts['layout'] == 'runtime':
-                references = self.repository.alternative_references(facts['recording_id'], providers)
-                current = []
-                for candidate in prepared:
-                    reference = references.get(candidate['provider'])
-                    supplied = {}
-                    if reference and reference['at'] > at - ALTERNATIVE_SECONDS:
-                        supplied = self.files.read('alternatives', (facts['recording_id'], reference['provider_id']),
-                            float(reference['at']), missing=True,
-                            **({'reference': reference['file']} if reference.get('file') else {})) or {}
-                    captured_at = candidate.get('at', supplied.get('at', at))
-                    if captured_at > at - ALTERNATIVE_SECONDS:
-                        current.append({'provider': candidate['provider'], 'value': candidate['value'], 'at': captured_at})
-            current = [*current, *policy.retain_candidates(old, prepared, refreshed_providers)]
+            references = self.repository.alternative_references(facts['recording_id'], providers)
+            for candidate in prepared:
+                reference = references.get(candidate['provider'])
+                supplied = {}
+                if reference:
+                    supplied = self.files.read('alternatives', (facts['recording_id'], reference['provider_id']),
+                        float(reference['at']), missing=True,
+                        **({'reference': reference['file']} if reference.get('file') else {})) or {}
+                captured_at = candidate.get('at', supplied.get('at', at))
+                current.append({'provider': candidate['provider'], 'value': candidate['value'], 'at': captured_at})
+            current = [*current, *policy.retain_candidates(old, prepared)]
             status = policy.refreshed_status(previous['status'] if previous else 0, old, current)
+            same_candidates = (
+                [(item['provider'], item['value']) for item in current]
+                == [(item['provider'], item['value']) for item in old]
+            )
+            if previous and same_candidates and status == previous['status']:
+                return
             identity = previous['id'] if previous else None
-            revision = None
-            record = None
-            if facts['layout'] == 'runtime':
-                with self.repository.file_reservation():
-                    identity = identity if identity is not None else self.repository.reserve_conflict_identity()
-                    revision = previous['revision'] + 1 if previous else 1
-                    record = describe('conflicts', (identity,), revision, {'candidates': current})
-                    record['file_id'] = self.repository.reserve_file(record)
-            with self.files.write_reserved([record]) if record else nullcontext():
+            with self.repository.file_reservation():
+                identity = identity if identity is not None else self.repository.reserve_conflict_identity()
+                revision = previous['revision'] + 1 if previous else 1
+                document = {'candidates': current}
+                if previous and prior_document.get('resolution') is not None:
+                    # A later provider offer does not undo a deliberate choice.
+                    document['resolution'] = prior_document['resolution']
+                history = policy.candidate_history(old, current, prior_document.get('history', ()))
+                if history:
+                    document['history'] = history
+                record = describe('conflicts', (identity,), revision, document)
+                record['file_id'] = self.repository.reserve_file(record)
+            with self.files.write_reserved([record]):
                 with self.repository.conflict_transaction():
                     if self.repository.conflict_inputs(track_id, field) != facts or (
-                            references is not None and self.repository.alternative_references(
-                                facts['recording_id'], providers) != references):
+                            self.repository.alternative_references(facts['recording_id'], providers) != references):
                         raise SubjectChanged('Metadata conflict changed during file publication')
                     self.repository.store_conflict(facts, field, current, status, at, scope=scope(field),
-                        identity=identity, revision=revision, **({'file_record': record} if record else {}))
+                        identity=identity, revision=revision, file_record=record)
 
+    def refresh_conflict_evidence(self, track_id, evidence, now=None):
+        """Repair open evidence even when this pass has only one surviving offer.
+
+        An explicit answer updates its provider's offer. A miss or retry cannot
+        withdraw a competing historical answer or settle a sparse conflict.
+        """
+        facts = self.repository.conflict_inputs(track_id)
+        if facts is None:
+            return
+        fields = {row['field'] for row in facts['conflicts'] if row['status'] == 0}
+        for field in fields:
+            candidates = evidence.get('year' if field == 'mb_year' else field, ())
+            if candidates:
+                self.upsert_conflict(track_id, field, candidates, now=now)
+
+    @finalizer
     def retire_agreed_conflicts(self, track_id, evidence, now=None):
         at = clock(now)
         with self.files.retained():
@@ -278,19 +287,30 @@ class Enrichment:
                 self.repository.mark_converged(facts['layout'], identities, at)
 
     def _candidates(self, row, now):
+        return policy.current_candidates(self._conflict_document(row), row['evidence'].get('updated_at'), now)
+
+    def _conflict_document(self, row):
         evidence = row['evidence']
-        if 'candidates' in evidence:
-            return evidence['candidates']
         identity, revision = evidence['reference']
-        document = self.files.read('conflicts', (identity,), revision,
+        return self.files.read('conflicts', (identity,), revision,
             **({'reference': evidence['file']} if evidence.get('file') else {}))
-        return policy.current_candidates(document, evidence['updated_at'], now)
 
     def resolve_conflict(self, track_id, field, value, now=None):
         column, prepared = policy.selected_value(field, value)
         at = clock(now)
         observation = self.choices.choose(track_id, column, prepared, source='conflict_resolution', now=at)
-        self.repository.mark_resolved(track_id, field, observation, at)
+        facts = self.repository.conflict_inputs(track_id, 'mb_year' if field == 'year' else field)
+        if facts and facts['conflicts']:
+            previous = facts['conflicts'][0]
+            document = dict(self._conflict_document(previous))
+            document['resolution'] = ['conflict_resolution', prepared, at]
+            revision = previous['revision'] + 1
+            with self.repository.file_reservation():
+                record = describe('conflicts', (previous['id'],), revision, document)
+                record['file_id'] = self.repository.reserve_file(record)
+            with self.files.write_reserved([record]):
+                self.repository.mark_resolved(track_id, field, observation, at,
+                                              revision=revision, file_record=record)
 
     def resolve_enrichment_candidate(self, track_id, field, value, now=None):
         spec = FIELD_COLUMN.get(field)

@@ -25,13 +25,17 @@ import numpy as np
 import pytest
 from threadpoolctl import threadpool_info
 
+from tests.library_image.schema_coordinates import read_schema
 from yt_playlist.core.numerics import limit_native_threads
 from yt_playlist.core import db_diagnostics, db_snapshot
 from yt_playlist.core.db_snapshot import ReadSnapshot
 from yt_playlist.core.db_revisions import Revisions
-from yt_playlist.core.store import Store
-from yt_playlist.core.model_state import ArtistModelUpdate, RecordingModelUpdate
-from yt_playlist.rec import embedding_training as training, mode_surfaces, model_refresh, trend_rollups
+from yt_playlist.composition.store import Store
+from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
+from yt_playlist.composition import mode_composition
+from yt_playlist.rec import embedding_training as training, model_refresh, trend_rollups
+from yt_playlist.repos import research_benchmarks as storage
+from yt_playlist.core import sqlite_lifecycle
 from yt_playlist.repos.rec_model import RecModelRepo
 from yt_playlist.util.matching import identity_key
 from yt_playlist.web.app import create_app
@@ -133,7 +137,7 @@ def measure(path, *, full_generation=False, refresh=None, projection=None, inlin
         limit_native_threads()
         started, cpu = time.monotonic(), time.thread_time()
         if projection:
-            build = {'trends': trend_rollups.build, 'bundles': mode_surfaces.prepare_bundles}[projection]
+            build = {'trends': trend_rollups.build, 'bundles': mode_composition.prepare_bundles}[projection]
             prepared = timed('projection', build)(store, float(os.environ.get('TUNECONSOLE_BENCH_NOW', time.time())))
             metadata.update(published=prepared is not None, tracks=store.rec_model.rec_vectors_count(),
                             background_wall_s=time.monotonic() - started,
@@ -261,12 +265,12 @@ def _backup_library(source, destination):
     from tests.file_custody_support import retained_readers
     with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
         reader.row_factory = sqlite3.Row
-        reader.execute('PRAGMA query_only=ON')
+        sqlite_lifecycle.enable_query_only(reader)
         # Pin a WAL read transaction: a busy live writer otherwise keeps restarting
         # SQLite's paged backup, which can take arbitrarily long to finish.
         with retained_readers(reader):
-            reader.execute("BEGIN")
-            source_schema = reader.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+            sqlite_lifecycle.begin_read(reader)
+            source_schema = read_schema(reader)["schema"]
             # Old action exports may retain an absolute human export name.
             # Only retained_filename is the physical file coordinate.
             logical = {('action_backups', 'filename')}
@@ -391,11 +395,7 @@ def test_compare_saved_library_publication_boundaries(tmp_path, monkeypatch, sce
                 "rec_artist_vectors": reader.rec_model.get_rec_artist_vectors(),
                 "rec_artist_content_vectors": reader.rec_model.get_rec_artist_content_vectors(),
             }
-            settings = {row[0]: row[1] for row in reader.conn.execute(
-                "SELECT key,value FROM settings WHERE key IN "
-                "('rec_fit_inputs','rec_content_model','rec_content_generation',"
-                "'rec_content_genre_revision','rec_content_inputs','rec_artist_fit_inputs',"
-                "'rec_artist_content_model','rec_mode_fit_inputs','rec_refresh_version')")}
+            settings = storage.recording_generation_settings(reader.conn)
             modes = reader.modes.list_modes()
         now = time.time()
         mode_rows = [
@@ -464,16 +464,9 @@ def test_compare_saved_library_publication_boundaries(tmp_path, monkeypatch, sce
                 stages['vector_changes'] = {table: {'upserts': len(delta.upserts), 'removed': len(delta.removed)}
                                             for table, delta in changes.items()}
 
-                def replace_all():
-                    # Exact pre-#252 atomic writer, retained here as the comparison control.
-                    for table, rows in payload.items():
-                        column = 'artist' if table.startswith('rec_artist_') else 'identity_key'
-                        store.conn.execute(f'DELETE FROM {table}')
-                        store.conn.executemany(f'INSERT INTO {table}({column},vec) VALUES (?,?)', rows)
-
                 def publish():
                     call(stages, 'vectors', lambda: store.rec_model.publish_training_generation(changes)
-                         if optimized else replace_all())
+                         if optimized else storage.replace_generation_vectors(store.conn, payload))
                     call(stages, "settings", lambda: store.settings.publish_values(settings))
                     call(stages, "modes", lambda: store.modes.publish_generation(mode_rows, []))
                     call(stages, "acknowledge", lambda: store.rec_refresh.acknowledge(revision))
@@ -488,8 +481,7 @@ def test_compare_saved_library_publication_boundaries(tmp_path, monkeypatch, sce
             stages = active_stages = {}
             atomic(stages, optimized)
             for table, expected in payload.items():
-                column = 'artist' if table.startswith('rec_artist_') else 'identity_key'
-                assert dict(store.conn.execute(f'SELECT {column},vec FROM {table}')) == dict(expected)
+                assert storage.generation_vectors(store.conn, table) == dict(expected)
             if optimized and scenario == 'unchanged':
                 assert stages['vector_changes'] == {}
             if optimized and scenario == 'partial':
@@ -501,11 +493,7 @@ def test_compare_saved_library_publication_boundaries(tmp_path, monkeypatch, sce
         # Isolate the cost of the newly added TEMP revision triggers. This is
         # strictly a diagnostic on the disposable connection, never a live fix.
         active_stages = {}
-        triggers = [row[0] for row in store.conn.execute(
-            "SELECT name FROM sqlite_temp_schema WHERE type='trigger' "
-            "AND name LIKE 'snapshot_revision_%'")]
-        for name in triggers:
-            store.conn.execute('DROP TRIGGER temp."' + name.replace('"', '""') + '"')
+        storage.drop_snapshot_revision_triggers(store.conn)
         for _ in range(2):
             stages = active_stages = {}
             prior(stages)

@@ -27,13 +27,13 @@ def test_upsert_tracks_change_detection(store):
     assert store.playlists.get_playlist(p).last_changed == 3.0
 
 
-def test_set_tracks_dedupes_and_orders(store):
+def test_set_tracks_preserves_occurrences_and_order(store):
     iid = store.accounts.upsert_account("me", None, True)
     p = store.playlists.upsert_playlist(iid, "P", "P", 0, "h", 0.0)
     a = store.tracks.upsert_track("v1", "A", "Ar", "Al", 100)
     b = store.tracks.upsert_track("v2", "B", "Ar", "Al", 100)
-    store.playlists.set_playlist_tracks(p, [a, b, a])                             # duplicate a dropped
-    assert store.playlists.get_playlist_track_ids(p) == [a, b]
+    store.playlists.set_playlist_tracks(p, [a, b, a])
+    assert store.playlists.get_playlist_track_ids(p) == [a, b, a]
 
 
 def test_initial_thumbnail_is_persisted_without_changing_playlist_dates(store):
@@ -65,10 +65,13 @@ def test_set_song_liked_toggles_lm_membership(store):
     store.tracks.upsert_track("v1", "Song", "Artist", "Al", 100)
     store.playlists.set_song_liked(iid, "v1", True)
     assert len(store.playlists.get_playlist_track_ids(lm)) == 1
+    assert store.playlists.get_playlist(lm).track_count == 1
     store.playlists.set_song_liked(iid, "v1", True)                               # idempotent, no dup
     assert len(store.playlists.get_playlist_track_ids(lm)) == 1
+    assert store.playlists.get_playlist(lm).track_count == 1
     store.playlists.set_song_liked(iid, "v1", False)
     assert store.playlists.get_playlist_track_ids(lm) == []
+    assert store.playlists.get_playlist(lm).track_count == 0
 
 
 def test_remove_playlist_prunes_links_keeps_group(store):

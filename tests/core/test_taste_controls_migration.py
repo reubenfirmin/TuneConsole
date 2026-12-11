@@ -4,7 +4,10 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import collection_recovery, collection_recovery_epoch, experiment_decision_state, taste_control_state
+from yt_playlist.repos import experiment_decision_state
+from yt_playlist.core.collection_owners import TASTE_CONTROLS
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos import taste_control_state
 from yt_playlist.core.migrations import current
 from yt_playlist.core.taste_settings import BASELINE, STATE_KEYS
 from yt_playlist.repos.collection_retention import OwnershipScan
@@ -31,7 +34,7 @@ def test_checkpoint_restore_uses_captured_axis_after_new_alias_and_merge(store):
     assert store.conn.execute('SELECT count(*) FROM taste_axes WHERE weight IS NOT NULL').fetchone()[0]==2
 
 
-def test_comparison_order_and_evidence_are_owned_and_backed_up(store,tmp_path):
+def test_comparison_order_and_evidence_are_owned_and_retained(store):
     for index in range(2):
         store.tracks.upsert_track(f'video{index}',f'Title {index}','Artist',None,100)
     keys = [store.tracks.identity_key_for_video(f'video{index}') for index in range(2)]
@@ -47,15 +50,12 @@ def test_comparison_order_and_evidence_are_owned_and_backed_up(store,tmp_path):
         store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()[0] for key in reversed(keys)]
     with pytest.raises(sqlite3.IntegrityError, match='saved mood or taste snapshot'), store.conn:
         store.conn.execute('UPDATE recordings SET id=id+100 WHERE id=?', (captured_ids[0],))
-    store.conn.execute('BEGIN')
-    manifest = collection_recovery.export(store.conn,tmp_path/'backup')
-    store.conn.rollback()
-    collection_recovery.restore(store.conn,manifest)
-    assert {row[0] for row in collection_recovery.references(store.conn)}=={
-        'taste_settings_checkpoints','taste_comparison_baselines'}
+    refs = {owner: store.conn.execute("SELECT value->>'recovery_filename' FROM settings WHERE key=?",
+                                      (key,)).fetchone()[0] for owner, key in TASTE_CONTROLS.items()}
+    assert set(refs) == {'taste_settings_checkpoints', 'taste_comparison_baselines'}
+    assert all(refs.values())
     assert experiment_decision_state.records(store.conn) == [decision(4)]
     assert json.loads(store.settings.get_setting(taste_control_state.BASELINE))==baseline
-    refs = {owner: filename for owner, _, _, filename, _, _ in collection_recovery.references(store.conn)}
     names = {refs['taste_settings_checkpoints'], refs['taste_comparison_baselines']}
     scan = OwnershipScan()
     assert scan.required(store.conn, names, 2) == names

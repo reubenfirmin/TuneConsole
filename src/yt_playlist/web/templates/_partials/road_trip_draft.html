@@ -4,7 +4,7 @@
      · a genre or era bar -> /road_trip/draft/{id}/tilt  (the SHARE that party should have, 0 = out)
      · releasing a bar    -> /road_trip/draft/{id}/unpin
      · ✕ on a row         -> /road_trip/draft/{id}/slot/{i}, refilled from the same side
-   Only "Save to YouTube" leaves the machine. Bars reuse the Home taste-bar styles (.fp-*), but not
+   Save creates an ordinary playlist. Bars reuse the Home taste-bar styles (.fp-*), but not
    its semantics: there a bar is a 0-2 steering weight, here it is the actual proportion. #}
 {% from "_partials/song_menu_button.html" import song_menu %}
 {% set s = draft.state %}
@@ -20,9 +20,11 @@
       <span><strong>{{ stats.minutes }}</strong> / {{ s.target_minutes }} min</span>
       <span class="rt-pool-counts"><strong>{{ stats.get('yours_count', stats.own_count) }}</strong> Yours · <strong>{{ stats.their_count }}</strong> Theirs · <strong>{{ stats.get('blend_count', 0) }}</strong> Blend</span>
     </div>
-    {% if s.saved_playlist_id %}
+    {% if s.saved_playlist_id and s.saved_playlist_id.startswith(('playlist:', 'device:')) %}
+    <a class="rt-status is-saved" href="{{ playlist_url(s.saved_playlist_id.split(':', 1)[1]) }}">Saved</a>
+    {% elif s.saved_playlist_id %}
     <a class="rt-status is-saved" href="https://music.youtube.com/playlist?list={{ s.saved_playlist_id }}"
-       target="_blank" rel="noopener" data-yt-info>Saved <svg class="rt-link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a>
+       target="_blank" rel="noopener" data-yt-info>Saved</a>
     {% elif s.building %}
     <span class="rt-status is-building">Building</span>
     {% else %}
@@ -72,15 +74,20 @@
             title="Another draw from the same candidates">Shuffle</button>
     <button type="button" class="btn btn-primary rt-save" hx-post="/road_trip/draft/{{ rid }}/save"
             hx-target="#rt-save-result-{{ rid }}" hx-swap="innerHTML" hx-disabled-elt="this"
+            hx-vals='{{ {"membership_revision": s.get("version_policy", {}).get("membership_revision", "0"), "draft_revision": s.revision}|tojson }}'
             onclick="genOpenYT('rt-draft-{{ rid }}')">
-      Save to YouTube <svg class="rt-link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
+      Save playlist
+    </button>
     {% endif %}
   </div>
   <div id="rt-save-result-{{ rid }}" role="status"></div>
   {% if not s.building %}
   <div class="rt-queue-notes">
+    {% if stats.get('version_short') %}
+    <p class="muted rt-short">There weren’t enough different songs to fill the requested time without repeating versions.</p>
+    {% endif %}
     <p class="section-note">Swap anything you don't want and the recipe fills the slot back in.
-      Nothing reaches YouTube until you save.</p>
+      </p>
     {% if stats.short.theirs or stats.short.mine %}
     <p class="muted rt-short">
       {% if stats.short.theirs %}Theirs is short of the requested share by about
@@ -102,18 +109,17 @@
   <ol class="rt-list">
     {% for t in draft.tracks %}
     {% set mix_source = t.get('mix_source', 'yours' if t.source == 'mine' else 'theirs') %}
-    <li class="rt-row is-{{ mix_source }}" data-vid="{{ t.video_id }}" data-mix-source="{{ mix_source }}"
+    <li class="rt-row is-{{ mix_source }}"{% if t.video_id %} data-vid="{{ t.video_id }}"{% endif %} data-mix-source="{{ mix_source }}"
         data-thumb="{{ t.thumbnail or '' }}">
-      <span class="rt-c-art{{ ' no-art' if not t.thumbnail }}">{% if t.thumbnail %}<img
-           src="{{ t.thumbnail }}" alt="" loading="lazy" referrerpolicy="no-referrer"
-           onerror="this.closest('.rt-c-art').classList.add('no-art'); this.remove()">{% endif %}</span>
+      {% from '_partials/thumbnails.html' import track_thumbnail %}
+      {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id, css='rt-c-art') }}
       <a class="rt-c-title" href="{{ track_url(t) }}" title="{{ t.title }} — track details">{{ t.title }}</a>
       <span class="rt-c-artist" title="{{ t.artist }}">{{ t.artist }}</span>
       <span class="rt-c-genre" title="{{ t.genre }}">{{ t.genre }}</span>
       <span class="rt-c-year">{{ t.year or '' }}</span>
       <span class="rt-c-src is-{{ mix_source }}"{% if mix_source == 'blend' %} title="Music that fits both tastes"{% endif %}>{{ mix_source | capitalize }}</span>
       <span class="song-inline-actions rt-track-actions">
-      {{ song_menu(t) }}
+      {% if t.video_id %}{{ song_menu(t) }}{% endif %}
       {% if not s.building %}
       <button type="button" class="rt-x" title="Swap this song"
               aria-label="Swap this song" hx-post="/road_trip/draft/{{ rid }}/slot/{{ loop.index0 }}"

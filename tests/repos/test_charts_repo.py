@@ -93,8 +93,49 @@ def test_playlist_tracks_detail_marks_liked(store):
     assert by_title["Alpha"]["plays"] == 2
 
 
+def test_playlist_track_detail_matches_full_playlist_tracks_detail(store):
+    _, pl = _seed(store)
+    full = store.charts.playlist_tracks_detail(pl)
+    for idx, expected in enumerate(full, 1):
+        assert store.charts.playlist_track_detail(pl, expected["video_id"]) == (idx, expected)
+    assert store.charts.playlist_track_detail(pl, "missing-video") is None
+
+
+def test_track_plays_include_generated_repeats_without_double_counting_history_days(store):
+    account, playlist = _seed(store)
+    model_counts = store.history.listening_day_counts()
+    store.playlists.mark_generated_playlist('P1')
+    # Two real Alpha plays on the same day replace that day's coarse history
+    # observation. The second history-only day remains one additional play.
+    for video, title, at in [('v1', 'Alpha', 1000), ('v2', 'Beta', 1400), ('v1', 'Alpha', 1800)]:
+        key = store.tracks.identity_key_for_video(video)
+        store.history.record_play_event(account, key, video, at, playlist_ytm_id='P1', source_timezone='UTC')
+    detail = store.charts.playlist_tracks_detail(playlist)
+    assert [track['plays'] for track in detail] == [3, 1]
+    assert all(row[0] == 1 for row in store.conn.execute('SELECT is_generated FROM play_events'))
+    # Descriptive counts must not change the model's independent-listening rule.
+    assert store.history.listening_day_counts() == model_counts
+    recording = detail[0]['recording_id']
+    assert store.charts.track_play_counts([recording], ['v2', 'unknown']) == {
+        'recordings': {str(recording): 3, str(detail[1]['recording_id']): 1},
+        'plays': {'v1': 3, 'v2': 1, 'unknown': 0}}
+
+
+def test_track_plays_share_counts_between_verified_videos(store):
+    account, playlist = _seed(store)
+    original = store.charts.playlist_tracks_detail(playlist)[0]
+    store.tracks.upsert_track('alternate', 'Alpha', 'Artist A', '', 200)
+    store.tracks.associate_youtube_item('alternate', original['recording_id'], source='verified',
+        evidence={'review': 'same recording'}, now=1)
+    store.history.record_play_event(account, original['identity_key'], 'alternate', 1000,
+                                    source_timezone='UTC', context_choice=True)
+    assert store.charts.playlist_tracks_detail(playlist)[0]['plays'] == 2
+    assert store.charts.track_play_counts([original['recording_id']], [])['recordings'] == {
+        str(original['recording_id']): 2}
+
+
 def test_video_details_keep_playback_order_and_metadata_without_playlist_membership(store):
-    from yt_playlist.core import catalog
+    from yt_playlist.repos import catalog_writes as catalog
 
     _, playlist = _seed(store)
     expected = store.charts.playlist_tracks_detail(playlist)
@@ -103,7 +144,12 @@ def test_video_details_keep_playback_order_and_metadata_without_playlist_members
         catalog.upsert(store.conn, "outside", "Outside library", "Guest", "", 180, library=False)
     detail = store.charts.video_tracks_detail(["v2", "outside", "v1"])
     assert [t["video_id"] for t in detail] == ["v2", "outside", "v1"]
-    assert detail[0] == expected[1] and detail[2] == expected[0]
+    # Video lookup preserves song metadata after the playlist is emptied; its
+    # rows have no playlist occurrence or playlist-specific availability.
+    for actual, previous in ((detail[0], expected[1]), (detail[2], expected[0])):
+        assert {key: actual[key] for key in ("recording_id", "title", "artist", "video_id", "liked", "plays")} == {
+            key: previous[key] for key in ("recording_id", "title", "artist", "video_id", "liked", "plays")}
+        assert actual["occurrence_id"] is None
     assert detail[1]["title"] == "Outside library"
     assert detail[2]["liked"] and detail[2]["plays"] == 2
     assert store.charts.video_tracks_detail([]) == []
@@ -155,8 +201,8 @@ def test_playlist_detail_flags_edited_title_artist(store):
     assert d["title_edited"] is True and d["artist_edited"] is False
 
 
-def test_story_songs_favor_recent_listens_including_spotify_and_collapse_uploads(store):
-    from yt_playlist.core import catalog
+def test_story_songs_favor_recent_listens_including_spotify_and_collapse_videos(store):
+    from yt_playlist.repos import catalog_writes as catalog
 
     now = 1_800_000_000
     day = 86400
@@ -167,16 +213,16 @@ def test_story_songs_favor_recent_listens_including_spotify_and_collapse_uploads
         entry = store.tracks.upsert_track(video, title, 'Band', '', 180)
         seed_enrichment(store, entry, 'Techno' if video=='wrong' else 'Shoegaze', None)
         keys[video] = entry
-    store.tracks.upsert_track('second-upload', 'Recent', 'Band', '', 180)
+    store.tracks.upsert_track('second-video', 'Recent', 'Band', '', 180)
     recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?',
                                    (keys['recent'],)).fetchone()[0]
-    store.tracks.associate_youtube_item('second-upload', recording, source='verified',
+    store.tracks.associate_youtube_item('second-video', recording, source='verified',
         evidence={'review': 'same recording'}, now=now)
     keys = {video: store.tracks.identity_key_for_video(video) for video in keys}
     unavailable = store.tracks.upsert_track('unavailable', 'Unavailable', 'Band', '', 180, available=False)
     seed_enrichment(store, unavailable, 'Shoegaze', None)
     with store.conn:
-        from yt_playlist.core import metadata
+        from yt_playlist.repos import metadata_writes as metadata
         outside = catalog.upsert(store.conn, 'outside', 'Outside library', 'Band', '', 180, library=False)
         metadata.select(store.conn,outside,'genre','Shoegaze','fixture')
     events = [(keys['recent'], None, now - day), (keys['recent'], None, now - 2 * day),

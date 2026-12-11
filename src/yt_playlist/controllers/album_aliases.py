@@ -1,6 +1,7 @@
 """Reconcile verified provider releases through their independent owners."""
 from yt_playlist.core import album_aliases as policy
 from yt_playlist.core.metadata_contract import clock
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class AlbumAliases:
@@ -9,6 +10,7 @@ class AlbumAliases:
         self.discovery = discovery
         self.merge_feedback, self.guard = merge_feedback, guard
 
+    @finalizer
     def observe(self, browse, album, *, now=None):
         with self.guard():
             existing = self.repository.fingerprint_inputs(browse)

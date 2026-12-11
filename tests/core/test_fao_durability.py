@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from yt_playlist.core import fao, profile_files, sample_files
+from yt_playlist.core import fao
+from yt_playlist.repos import profile_files, sample_files
 from tests.core.test_profile_files import payload, seed
 from tests.test_audio_vibes import sample
 

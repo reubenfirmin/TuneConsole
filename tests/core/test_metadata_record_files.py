@@ -5,7 +5,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao, metadata_file_contract as contract
-from yt_playlist.core.metadata_runtime_files import RuntimeMetadataFiles
+from yt_playlist.repos.metadata_runtime_files import RuntimeMetadataFiles
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

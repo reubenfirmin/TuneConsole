@@ -6,45 +6,17 @@ from pathlib import Path
 from yt_playlist.core import audio_embedding
 
 from ..studies.external_checkpoint import RUN
-from ..support.external_experiment import OUT, ROOT, digest, save, stamp
+from ..support.external_experiment import OUT, digest, save, stamp
 from ..evaluation.external_library_audit import audit
 from ..datasets.external_secondary import identity
-from ..evaluation.external_transfer import SNAPSHOT, VIBES
+from ..evaluation.external_transfer import VIBES
 
 
 def teacher_training_provenance(measurement_rows):
-    """Resolve known local-fit dependencies separately from measurement lineage."""
-    product_path = ROOT / 'experiments/audio_lab_tools/legacy/data/emotify-vibes.json'
-    product = json.loads(product_path.read_text())
-    historical = json.loads(SNAPSHOT.read_text())
-    if product['provenance']['snapshot_sha256'] != digest(SNAPSHOT):
-        raise ValueError('Product teacher training cohort does not match the preserved snapshot')
-    current_hash = digest(product_path)
-    old_teacher = historical['teacher']
-    local_ids, native_sources, unresolved = set(), set(), set()
-    for row in measurement_rows:
-        if row['source'] == 'provider_measurement':
-            # This path uses recording-level provider attributes and fixed
-            # heuristics, even though its version stamp includes the audio model.
-            continue
-        if row['source'] != 'audio_measurement':
-            unresolved.add(row['model_version'])
-            continue
-        version = row['model_version'].rsplit('/', 1)[-1]
-        if version == current_hash:
-            native_sources.add('emotify')
-            local_ids.update(row['video_id'] for row in historical['gold']
-                             if len(row.get('embedding_values', [])) == 200)
-        elif version == old_teacher['model_sha256']:
-            local_ids.update(old_teacher['training_video_ids'])
-            native_sources.add('deam')
-        elif version == 'heuristic':
-            native_sources.add('deam')
-        else:
-            unresolved.add(row['model_version'])
-    return {'local_training_video_ids': sorted(local_ids), 'native_training_corpora': sorted(native_sources),
-        'unresolved_model_versions': sorted(unresolved), 'known_fit_dependencies_complete': not unresolved,
-        'product_teacher_sha256': current_hash, 'historical_snapshot_sha256': digest(SNAPSHOT),
+    """Calculation lineage alone cannot identify the model's training cohort."""
+    unresolved = sorted(row['id'] for row in measurement_rows if row['source'] != 'provider_measurement')
+    return {'local_training_video_ids': [], 'native_training_corpora': [],
+        'unresolved_measurement_ids': unresolved, 'known_fit_dependencies_complete': not unresolved,
         'limitations': ['Provider classifier and MusiCNN upstream audio overlap remains unresolved.',
                        'Known fit dependencies do not prove independence from unknown upstream training audio.']}
 
@@ -98,7 +70,7 @@ def prepare():
             excluded.append({'recording_id': recording_id, 'reason': 'no_compatible_captured_embedding'})
             continue
         selected = sorted(points.values(), key=lambda pair: (pair[1]['position_seconds'], pair[0]['id']))
-        scores, complete, contributor_ids, teacher_versions = [], True, set(), set()
+        scores, complete, contributor_ids = [], True, set()
         sources = set()
         for vibe in VIBES:
             entry = served[recording_id].get(vibe)
@@ -107,12 +79,10 @@ def prepare():
                 break
             scores.append(entry['score'])
             sources.add(entry['source'])
-            teacher_versions.add(entry['inputs_version'])
             if entry['measurement_id'] is not None:
                 measurement = measurements.get(entry['measurement_id'])
                 if measurement:
                     contributor_ids.add(measurement['id'])
-                    teacher_versions.add(measurement['model_version'])
                 else:
                     complete = False
             elif entry['prediction_id'] is not None:
@@ -136,7 +106,7 @@ def prepare():
             'sample_captured_at': [capture['captured_at'] for capture, _ in selected],
             'teacher': {'vibes': list(VIBES), 'scores': scores if len(scores) == len(VIBES) else None,
                 'sources': sorted(sources), 'lineage_complete': bool(complete),
-                'model_versions': sorted(teacher_versions), 'measurement_ids': sorted(contributor_ids),
+                'measurement_ids': sorted(contributor_ids),
                 'training_provenance': training_provenance,
                 'contributor_recording_ids': sorted({measurements[key]['recording_id'] for key in contributor_ids
                                                     if key in measurements}),

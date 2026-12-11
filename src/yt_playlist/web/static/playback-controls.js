@@ -1,49 +1,8 @@
-// Document-wide keyboard and browser media controls share the existing extension commands.
+// Document-wide keyboard and browser media bindings.
 (function () {
-  if (window.playbackControls) return;
-  let nextPending = false, controlPending = false;
-
-  function command(action) {
-    if (window.tvPlaybackControls?.active()) return window.tvPlaybackControls.command(action);
-    const status = window.playbackStatus?.snapshot;
-    if (status?.last_known_player) return false;
-    const playing = status?.connected && (status.now_playing || status.resumable_player || status.radio_resume);
-    if (!playing?.video_id) return false;
-    const resume = !status.now_playing;
-    if (resume && action === 'next') return false;
-    if ((action === 'play' && playing.paused === false) ||
-        (action === 'pause' && playing.paused === true)) return true;
-    const next = action === 'next';
-    if (next ? nextPending : controlPending) return true;
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), 12000);
-    const options = {method: 'POST', signal: controller.signal};
-    if (next) {
-      nextPending = true;
-      options.headers = {'Content-Type': 'application/json'};
-      options.body = JSON.stringify({videoId: playing.video_id});
-    }
-    let url = next ? '/now-playing/next' : '/now-playing/toggle';
-    if (resume && !status.resumable_player) {
-      url = '/radio/resume';
-      options.headers = {'Content-Type': 'application/json'};
-      options.body = JSON.stringify({playlist_id: playing.playlist_ytm_id,
-        video_id: playing.video_id, episode_id: playing.radio_session_id});
-    } else if (!next && (resume || action !== 'toggle')) {
-      url += '?action=' + encodeURIComponent(action);
-      if (resume) url += '&resume=true&videoId=' + encodeURIComponent(playing.video_id);
-    }
-    if (!next) controlPending = true;
-    fetch(url, options)
-      .catch(() => {})
-      .finally(() => {
-        clearTimeout(deadline);
-        if (next) nextPending = false;
-        else controlPending = false;
-        window.playbackStatus.refresh();
-      });
-    return true;
-  }
+  if (window.__playbackBindings) return;
+  window.__playbackBindings = true;
+  const controller = window.playbackController;
 
   document.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing ||
@@ -52,50 +11,42 @@
     let action = media[event.key];
     const space = !action && (event.code === 'Space' || event.key === ' ');
     const onSelectedTab = space && event.target?.closest?.('[role="tab"][aria-selected="true"]');
+    const onTrackPlay = space && event.target?.closest?.('button.pl-play');
     if (event.repeat) {
       // A repeated keydown can rearm the native button click on keyup.
-      if (onSelectedTab) event.preventDefault();
+      if (onSelectedTab || onTrackPlay) event.preventDefault();
       return;
     }
     if (space) {
       // A selected tab can keep focus after navigation. Space can then control playback.
-      if (!onSelectedTab && event.target?.closest?.('input, textarea, select, button, summary, audio, video, '
+      if (!onSelectedTab && !onTrackPlay && event.target?.closest?.('input, textarea, select, button, summary, audio, video, '
           + '[contenteditable]:not([contenteditable="false"]), '
           + '[role="button"], [role="textbox"], [role="combobox"], [role="slider"], '
           + '[role="checkbox"], [role="switch"], [role="tab"], [role="menuitem"]')) return;
       action = 'toggle';
     }
-    if (action && command(action)) event.preventDefault();
+    if (action && controller.command(action)) event.preventDefault();
   });
 
   const session = window.navigator?.mediaSession;
   function updateMedia() {
     if (!session) return;
-    if (window.tvPlaybackControls?.active()) {
-      const video = window.tvPlaybackControls.snapshot();
-      session.playbackState = video.paused ? 'paused' : 'playing';
-      if (window.MediaMetadata) session.metadata = new window.MediaMetadata({title: video.title || '', artist: video.artist || ''});
-      return;
-    }
-    const status = window.playbackStatus?.snapshot;
-    const playing = status?.connected && !status.last_known_player &&
-      (status.now_playing || status.resumable_player || status.radio_resume);
-    const active = !!playing?.video_id;
-    session.playbackState = active && typeof playing.paused === 'boolean' ?
+    const playing = controller.mediaState();
+    session.playbackState = playing && typeof playing.paused === 'boolean' ?
       (playing.paused ? 'paused' : 'playing') : 'none';
-    if (window.MediaMetadata) session.metadata = active ?
+    if (window.MediaMetadata) session.metadata = playing ?
       new window.MediaMetadata({title: playing.title || '', artist: playing.artist || ''}) : null;
   }
   if (session) {
     for (const [name, action] of [['play','play'], ['pause','pause'], ['nexttrack','next']]) {
-      try { session.setActionHandler(name, () => command(action)); }
+      try { session.setActionHandler(name, () => controller.command(action)); }
       catch (_) { /* Browsers can support only a subset of media actions. */ }
     }
     window.addEventListener('bridge-status', updateMedia);
     window.addEventListener('tv-playback-state', updateMedia);
+    window.addEventListener('playback-state', updateMedia);
     updateMedia();
   }
-  window.playbackControls = {command};
 })();
 // Route every YouTube Music play/open link through the extension so it plays in the EXISTING YouTube
 // Music tab (in the background, you stay on TuneConsole). A bridge failure must not create another
@@ -115,17 +66,105 @@ function tcPlay(url, {signal} = {}) {
     tcPlaybackError('Couldn’t start playback. Check that TuneConsole and its browser extension are connected, then try again.');
     return false;
   };
-  return fetch('/play', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }), signal,
-  }).then(r => r.json()).then(d => {
+  return window.playbackController.playUrl(url, {signal}).then(d => {
     if (!d || !d.ok) return failed();
     window.dispatchEvent(new CustomEvent('playback-settled', {detail: {requestId, ok: true}}));
     document.getElementById('playback-error')?.remove();
-    if (d.tv_url) window.location.assign(d.tv_url);
+    window.playbackStatus?.refresh();
+    if (d.tv_url && requestId === window.tcPlaybackRequestSequence) window.location.assign(d.tv_url);
     return true;
   }).catch(failed);
 }
 window.tcPlay = tcPlay;
+
+// Ordinary track controls choose a recording. The server resolves its available
+// audio source; pages and menus do not choose a different workflow for files.
+async function tcPlaySong(song) {
+  if (song.searchQuery) return tcPlayMusic({video_id: song.video_id, query: song.searchQuery,
+    action_id: crypto.randomUUID()}, null, '/search/songs/play');
+  const recording = song.recording_id || song.recordingId;
+  if (!recording) {
+    const video = song.video_id || song.videoId;
+    if (!video) throw new Error('Track identity is missing');
+    if (!await tcPlay('https://music.youtube.com/watch?v=' + encodeURIComponent(video)))
+      throw new Error('Playback was not confirmed');
+    return;
+  }
+  return tcPlayMusic({kind: 'track', id: recording});
+}
+window.tcPlaySong = tcPlaySong;
+// Use the same TrackThumbnail markup as server and Alpine-rendered views.
+window.trackThumbnail = (song, css = '', onPlay = null) => {
+  const node = document.getElementById('track-thumbnail-template').content.firstElementChild.cloneNode(true);
+  if (css) node.classList.add(...css.split(/\s+/).filter(Boolean));
+  const image = song.thumbnail || song.artwork;
+  if (image) {
+    const art = document.createElement('img');
+    Object.assign(art, {className: 'pl-thumb', src: image, alt: '', loading: 'lazy', referrerPolicy: 'no-referrer'});
+    art.setAttribute('onerror', 'this.remove()');
+    node.insertBefore(art, node.querySelector('.pl-play'));
+  }
+  let play = node.querySelector('.pl-play');
+  play.setAttribute('aria-label', 'Play ' + (song.title || song.name || 'song'));
+  play.title = play.getAttribute('aria-label');
+  const recording = song.recording_id || song.recordingId;
+  const video = song.video_id || song.videoId;
+  if (recording || onPlay) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = play.className;
+    button.setAttribute('aria-label', play.getAttribute('aria-label'));
+    button.title = play.title;
+    button.append(...play.childNodes);
+    play.replaceWith(button);
+    play = button;
+    if (onPlay) play.addEventListener('click', event => { event.stopPropagation(); onPlay(); });
+    else play.dataset.playbackQueue = JSON.stringify({kind: 'track', id: recording});
+  } else if (video) play.href = 'https://music.youtube.com/watch?v=' + encodeURIComponent(video);
+  else play.remove();
+  return node;
+};
+async function tcPlayMusic(request, album = null, endpoint = '/api/music/play') {
+  const requestId = window.tcPlaybackRequestSequence = (window.tcPlaybackRequestSequence || 0) + 1;
+  window.dispatchEvent(new CustomEvent('playback-requested', {detail: {requestId}}));
+  const listening = album && request.kind === 'album' ? {...album, id: request.id} : null;
+  if (listening) window.dispatchEvent(new CustomEvent('album-listening-requested', {detail: listening}));
+  const response = await fetch(endpoint, {
+    method: 'POST', signal: AbortSignal.timeout(12000), headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(request),
+  });
+  const result = await response.json();
+  if (!response.ok || !['playing', 'dispatched'].includes(result.status)) throw new Error('Playback dispatch failed');
+  if (listening && requestId === window.tcPlaybackRequestSequence) {
+    window.dispatchEvent(new CustomEvent('album-play-started', {detail: listening}));
+  }
+}
+window.tcPlayMusic = tcPlayMusic;
+function tcPlayPlaylist(id, startIndex = 0) {
+  return tcPlayMusic({kind: 'playlist', id, start_index: startIndex});
+}
+window.tcPlayPlaylist = tcPlayPlaylist;
+// Capture phase so recording play buttons inside modals carrying @click.stop still trigger.
+if (!window.__musicPlayBound) {
+  window.__musicPlayBound = true;
+  document.addEventListener('click', async event => {
+    const button = event.target.closest?.('[data-playback-queue]');
+    if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
+    event.preventDefault();
+    // Keep keyboard focus on the ordinary play control during the request.
+    button.setAttribute('aria-disabled', 'true');
+    try {
+      const request = JSON.parse(button.dataset.playbackQueue);
+      if (request.kind === 'track' && button.closest('#music-search')) {
+        Object.assign(request, {origin: 'search', action_id: crypto.randomUUID()});
+      }
+      await tcPlayMusic(request,
+        button.dataset.albumListening ? JSON.parse(button.dataset.albumListening) : null);
+    }
+    catch (error) { console.debug('Playback was not confirmed', error); }
+    finally { button.removeAttribute('aria-disabled'); }
+  }, true);
+}
 // Capture phase (the `true` below) so we run BEFORE the target's own handlers: some play links live
 // inside modals and carry @click.stop, which would hide the click from a normal bubble listener.
 if (!window.__ytLinkBound) {

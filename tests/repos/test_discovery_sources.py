@@ -21,18 +21,18 @@ def test_rediscovery_keeps_all_sources_and_both_clocks(store):
     assert store.discovery.discovered_source_tokens('album') == {'album-a'}
 
 
-def test_recent_source_and_generated_hold_protect_old_candidates(store):
+def test_rediscovery_does_not_extend_initial_presentation_but_generated_hold_protects_it(store):
     key = discover(store, 'album-a', 0)
+    store.discovery.mark_offered('track', [key], 60 * 86400)
+    assert store.discovery.gc_discovery_pool(80 * 86400, 30, set())['tracks'] == 0
     discover(store, 'radio:seed', 99 * 86400)
     track = store.tracks.upsert_track('video', 'Song', 'Artist', None, 200)
     sources = store.discovery.discovery_sources_for_track(key)
     assert {row['source_token'] for row in sources} == {'album-a', 'radio:seed'}
-    assert store.discovery.gc_discovery_pool(100 * 86400, 30, set())['tracks'] == 0
-    assert store.discovery.discovery_sources_for_track(key) == sources
-    # The hold must protect the candidate after both sources have aged out.
-    assert store.discovery.gc_discovery_pool(131 * 86400, 30, {key})['tracks'] == 0
+    # A recent source does not reset expiry, but a live playlist still holds it.
+    assert store.discovery.gc_discovery_pool(100 * 86400, 30, {key})['tracks'] == 0
     assert len(store.discovery.get_discovered_tracks()) == 1
-    assert store.discovery.gc_discovery_pool(131 * 86400, 30, set())['tracks'] == 1
+    assert store.discovery.gc_discovery_pool(100 * 86400, 30, set())['tracks'] == 1
     assert store.discovery.get_discovered_tracks() == []
     assert store.discovery.discovery_sources_for_track(key) == sources
     assert store.tracks.catalog_subject(track)['video_id'] == 'video'

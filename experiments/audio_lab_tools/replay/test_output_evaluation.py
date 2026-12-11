@@ -1,4 +1,6 @@
 """Independent evidence-isolation and missing-reference checks for #587."""
+import json
+
 import pytest
 
 from experiments.audio_lab_tools.replay import output_evaluation as evaluation
@@ -84,22 +86,68 @@ def test_recording_identity_does_not_establish_a_matching_inference_window():
     assert result['exact_capture_window_labels'] == result['selected_vibe_window_positives'] == 1
 
 
-def test_account_clone_repoints_all_file_owners_and_preserves_the_frozen_source(tmp_path):
-    import json
+def test_account_clone_repoints_all_file_owners_and_preserves_the_frozen_source(tmp_path, monkeypatch):
     import sqlite3
     source = tmp_path / 'source.db'
     with sqlite3.connect(source) as conn:
         conn.execute('CREATE TABLE retained(filename TEXT,payload TEXT)')
-        conn.execute("INSERT INTO retained VALUES ('/native/file','unchanged')")
+        conn.executemany('INSERT INTO retained VALUES (?,?)', [
+            ('/native/file', 'first'), ('/private/copy', 'second'), ('/unmapped', 'third'),
+        ])
         conn.execute('CREATE TABLE sample_attributes(id TEXT,filename TEXT)')
+        conn.execute("INSERT INTO sample_attributes VALUES ('missing','/native/file')")
     (tmp_path / 'files.json').write_text(json.dumps({'columns': [['retained', 'filename']],
-        'files': {'/native/file': {'path': '/private/copy', 'sha256': 'checked'}}, 'missing': []}))
-    (tmp_path / 'samples.json').write_text('{"rows": [], "missing": []}')
+        'files': {'/native/file': {'path': '/private/copy', 'sha256': 'checked'},
+                  '/private/copy': {'path': '/other/copy', 'sha256': 'checked'}}, 'missing': []}))
+    (tmp_path / 'samples.json').write_text('{"rows": [], "missing": [{"id": "missing"}]}')
+
+    connect = sqlite3.connect
+
+    def connect_without_ddl(database):
+        conn = connect(database)
+        conn.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action in (
+            sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_TEMP_TABLE) else sqlite3.SQLITE_OK)
+        return conn
+
     before = evaluation.digest(source)
-    evaluation.clone(tmp_path, tmp_path / 'cloned.db')
+    cloned = tmp_path / 'cloned.db'
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, 'connect', connect_without_ddl)
+        evaluation.clone(tmp_path, cloned)
     assert evaluation.digest(source) == before
-    with sqlite3.connect(tmp_path / 'cloned.db') as conn:
-        assert conn.execute('SELECT * FROM retained').fetchone() == ('/private/copy', 'unchanged')
+    with sqlite3.connect(cloned) as conn:
+        assert conn.execute('SELECT * FROM retained ORDER BY rowid').fetchall() == [
+            ('/private/copy', 'first'), ('/other/copy', 'second'), ('/unmapped', 'third'),
+        ]
+        assert conn.execute('SELECT filename FROM sample_attributes').fetchone() == (
+            str(tmp_path / 'missing-samples' / 'missing'),)
+
+
+def test_plan_pins_query_sources_and_allows_revision_of_earlier_plans(tmp_path, monkeypatch):
+    (tmp_path / 'source.db').write_bytes(b'saved account')
+    (tmp_path / 'samples.json').write_text('{"rows":[]}')
+    (tmp_path / 'files.json').write_text('{"files":{}}')
+    runtime_files = {'src/yt_playlist/__init__.py': 'older frozen runtime'}
+    monkeypatch.setattr(evaluation.replay_runtime, 'runtime_hashes', lambda: runtime_files)
+    plan = {'runtime_files': runtime_files, 'script_sha256': evaluation.digest(evaluation.__file__),
+            'database_sha256': evaluation.digest(tmp_path / 'source.db'),
+            'samples_sha256': evaluation.digest(tmp_path / 'samples.json'),
+            'manifests_sha256': evaluation.digest(tmp_path / 'files.json'),
+            'helpers': {}, 'models': {}, 'query_sources': evaluation.repo_sources.source_hashes()}
+    plan_path = tmp_path / 'plan.json'
+    plan_path.write_text(json.dumps(plan))
+    assert evaluation.verify(tmp_path) == plan
+
+    changed = {**plan, 'query_sources': {**plan['query_sources'],
+               'src/yt_playlist/repos/research_replay.py': 'changed'}}
+    plan_path.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match='Pinned evaluation inputs changed'):
+        evaluation.verify(tmp_path, check_script=False)
+
+    del plan['query_sources']
+    plan['script_sha256'] = 'older adapter'
+    plan_path.write_text(json.dumps(plan))
+    assert evaluation.verify(tmp_path, check_script=False) == plan
 
 
 def test_changed_order_is_distinct_from_membership_and_missing_profiles_are_rejected():

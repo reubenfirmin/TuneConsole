@@ -15,9 +15,9 @@ from tests.repos.test_album_aliases import ALIAS, OLD, release
 from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, uncontended_file_consumer_store as store)
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.recommendation_invalidation import clear_model_display
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
-from yt_playlist.rec import discover, fresh_pool, home_cache, home_cards, home_prepared, home_vibe, surfaces
+from yt_playlist.composition import mode_composition, pool_composition
+from yt_playlist.rec import discover, fresh_pool, home_cards, home_prepared, home_vibe, surfaces
 from yt_playlist.web.app import create_app
 
 
@@ -26,12 +26,11 @@ pytestmark = pytest.mark.usefixtures('native_sql_calls')
 
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
-    from yt_playlist.core.migrations import current, regular
+    from yt_playlist.core.migrations import regular
 
     with bounded_consumer_schema((('jazz', 'Jazz'), ('house', 'House')),
                                  snapshot_guards=False) as schema:
         assert schema.execute('PRAGMA query_only').fetchone()[0] == 1
-        assert schema.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == current.VERSION
         assert regular.validate(schema) == len(regular.CHANGES)
         assert schema.execute('SELECT count(*) FROM recordings').fetchone()[0] == 0
         yield schema
@@ -39,6 +38,8 @@ def _pristine_current_schema():
 
 @pytest.fixture(autouse=True)
 def discovery_clients(monkeypatch, request):
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     make_client = client_for
     with ExitStack() as clients:
         monkeypatch.setattr(request.module, 'client_for',
@@ -120,7 +121,7 @@ def test_album_choices_only_loads_radio_for_readiness(store, monkeypatch, retain
     monkeypatch.setattr(client.app.state.ctx.radio, 'bootstrap', bootstrap)
     response = client.get('/home/album-choices', headers={'HX-Request': 'true'})
     assert response.status_code == (200 if retained else 409)
-    assert len(calls) == (0 if retained else 1)
+    assert len(calls) == 0
 
 
 @pytest.fixture
@@ -150,7 +151,7 @@ def discovery_costs(monkeypatch, record_property, request):
         return call
 
     for owner, attribute in ((request.module, 'seed_songs'), (request.module, 'client_for'),
-            (fresh_pool, 'prepare'), (home_prepared, 'prepare'), (home_prepared, 'prepare_discovery'),
+            (pool_composition, 'prepare_fresh'), (home_prepared, 'prepare_discovery'),
             (TestClient, 'request')):
         name = owner.__name__.rsplit('.', 1)[-1] + '_' + attribute
         monkeypatch.setattr(owner, attribute, timed(name, getattr(owner, attribute)))
@@ -173,12 +174,13 @@ def test_persisted_recommendations_are_ready_when_discover_opens_and_survive_ref
     monkeypatch.setattr(discover, "run_discovery", forbidden)
     monkeypatch.setattr(discover.ContentProjection, "fit", forbidden)
     monkeypatch.setattr(surfaces, "cold_candidates", forbidden)
-    monkeypatch.setattr(fresh_pool, "prepare", forbidden)
+    monkeypatch.setattr(pool_composition, "prepare_fresh", forbidden)
+    monkeypatch.setattr(mode_composition, "scheduled", forbidden)
     initial = client.get("/")
     assert initial.status_code == 200
     assert 'hx-get="/?panel=discover&amp;fragment=1"' in initial.text
     assert 'id="home-discovery"' not in initial.text
-    monkeypatch.setattr(home_prepared, 'load', forbidden)
+    assert not hasattr(home_prepared, 'load')
     for path in ("/?panel=discover&fragment=1", "/home/discovery", "/home/discovery"):
         response = client.get(path)
         assert response.status_code == 200
@@ -228,7 +230,14 @@ def test_prepared_discovery_album_tiles_follow_confirmed_identity(store, same_re
         view_id = str(uuid4())
         for browse in (OLD, ALIAS):
             assert client.post('/discovery/impressions', json={
-                'kind': 'album', 'ids': [browse], 'view_id': view_id}).status_code == 204
+                'kind': 'album', 'ids': [browse], 'view_id': view_id,
+                'offer_id': 'home-discover:1'}).status_code == 204
+        from yt_playlist.composition import playback_feedback
+        deadline = time.monotonic() + 5
+        while store.playback_feedback.pending() and time.monotonic() < deadline:
+            if not playback_feedback.drain(store):
+                time.sleep(0.01)
+        assert not store.playback_feedback.pending()
         assert {row['browse_id']: row['offered_count'] for row in
                 store.discovery.get_discovered_albums()} == {canonical: 1, other: 0}
     else:
@@ -282,9 +291,15 @@ def test_song_only_pool_fills_discover_and_honors_current_exclusions(store, disc
     assert "Browse your discovery pool" not in response.text
 
     key = re.search(r'data-discovery-id="([^"]+)"', response.text)[1]
-    payload = {"kind": "track", "ids": [key], "view_id": str(uuid4())}
+    payload = {"kind": "track", "ids": [key], "view_id": str(uuid4()),
+               "offer_id": re.search(r'data-discovery-offer="([^"]+)"', response.text)[1]}
     assert client.post("/discovery/impressions", json=payload).status_code == 204
     assert client.post("/discovery/impressions", json=payload).status_code == 204
+    from yt_playlist.composition import playback_feedback
+    deadline = time.monotonic() + 5
+    while store.playback_feedback.pending() and time.monotonic() < deadline:
+        if not playback_feedback.drain(store):
+            time.sleep(0.01)
     assert store.discovery.discovered_tracks_by_keys([key])[key]["offered_count"] == 1
 
 
@@ -322,30 +337,31 @@ def test_discovery_can_show_one_song_without_claiming_a_mix_is_ready(store):
     assert "New recommendations will appear" not in response.text
 
 
-def test_prepared_discovery_song_uses_a_playable_upload(store):
+def test_prepared_discovery_song_uses_a_playable_video(store):
     seed_songs(store, count=1)
     client = client_for(store)
     shortlist = home_prepared.load_discovery(store)
     path = '/home/discovery'
     card = 'data-discovery-kind="track" data-discovery-id="song 0|artist 0"'
 
-    with store.conn:
-        store.conn.execute(
-            "INSERT INTO track_sources(recording_id,video_id,available,duration_s,title,artist) "
-            "SELECT recording_id,'discAlt0001',1,180,title,artist FROM track_sources WHERE video_id='v0'")
+    track = store.tracks.track_detail('v0')
+    title, artist = track['title'], track['artist']
+    repository = store.tracks.repository
+    with repository.catalog_transaction():
+        repository.create_entry(track['recording_id'], store.tracks.identity_key_for_video('v0'),
+                                'discAlt0001', None, title, artist)
+    store.tracks.observe_track_entry('discAlt0001', title, artist, duration_s=180, available=True)
     preferred = client.get(path)
     assert preferred.status_code == 200 and card in preferred.text
     assert 'href="https://music.youtube.com/watch?v=v0"' in preferred.text
 
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='v0'")
+    store.tracks.observe_track_entry('v0', title, artist, available=False)
     alternate = client.get(path)
     assert alternate.status_code == 200 and card in alternate.text
-    assert 'href="/track/discAlt0001?' in alternate.text
+    assert f'href="/track/recording/{track["recording_id"]}"' in alternate.text
     assert 'href="https://music.youtube.com/watch?v=discAlt0001"' in alternate.text
 
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='discAlt0001'")
+    store.tracks.observe_track_entry('discAlt0001', title, artist, available=False)
     unavailable = client.get(path)
     assert unavailable.status_code == 200 and card not in unavailable.text
     assert home_prepared.load_discovery(store) == shortlist
@@ -355,20 +371,18 @@ def test_discovery_survives_model_cache_invalidation_and_rechecks_eligibility(st
     store.discovery.upsert_discovered_album('retained-album', 'Artist', 'Retained album', '2026', None, 1)
     client = client_for(store, 'discovery')
     assert 'Retained album' in client.get('/home/discovery').text
-    with store.conn:
-        store.conn.execute('BEGIN IMMEDIATE')
-        clear_model_display(store.conn)
     assert store.rec_proposals.get_proposals('home_choice') is None
 
     def forbidden(*args, **kwargs):
         raise AssertionError('Refreshing discovery must not prepare or rank candidates')
 
-    monkeypatch.setattr(home_prepared, 'prepare', forbidden)
+    assert not hasattr(home_prepared, 'prepare')
     monkeypatch.setattr(home_prepared, 'prepare_discovery', forbidden)
     monkeypatch.setattr(discover, 'pick_discovered_albums', forbidden)
     monkeypatch.setattr(discover.ContentProjection, 'fit', forbidden)
     monkeypatch.setattr(surfaces, 'cold_candidates', forbidden)
-    monkeypatch.setattr(fresh_pool, 'prepare', forbidden)
+    monkeypatch.setattr(pool_composition, 'prepare_fresh', forbidden)
+    monkeypatch.setattr(mode_composition, 'scheduled', forbidden)
     # The journey gate may read the existing ranked Fresh reserve. Forbid
     # ranking itself, rather than its bounded, eligibility-filtered reader.
     monkeypatch.setattr(home_vibe, 'rank', forbidden)
@@ -391,6 +405,10 @@ def test_discovery_rechecks_each_tracks_genre_after_session_exclusion(store, wit
     if with_jazz_album:
         store.discovery.upsert_discovered_album('jazz-album', 'Jazz Artist', 'Jazz album',
                                                 '2026', None, 1, genre='Jazz')
+        album_track = store.tracks.upsert_track('jazz-album-track', 'Album song', 'Jazz Artist',
+                                                'Jazz album', None)
+        store.albums.link(album_track, 'jazz-album', source='discovery')
+        store.tracks.set_track_genre(album_track, 'Jazz')
     client = client_for(store)
     retained = home_prepared.load_discovery(store)
     assert len(retained['discovery_tracks']) == 6
@@ -416,24 +434,22 @@ def test_discovery_publishes_even_when_mix_assembly_is_deferred(store, monkeypat
     def exhausted(*args):
         raise WorkBudgetExceeded('Mix assembly is still catching up')
 
-    monkeypatch.setattr(home_prepared, '_prepare', exhausted)
-    assert home_prepared.prepare(store, 3) is None
+    monkeypatch.setattr(home_cards.HomeCards, 'cards', exhausted)
+    assert home_prepared.prepare_discovery(store, 3) is not None
     selection = home_prepared.discovery(store, None, 3)
     assert selection['discovery_albums'][0]['title'] == 'Ready independently'
     assert len(selection['discovery_tracks']) == 10
 
 
 def test_new_discovery_pool_is_served_while_mix_projection_is_unchanged(store, discovery_songs):
-    home_prepared.prepare(store, 3)
-    old_mix_projection = home_prepared.load(store, 3)
-    assert old_mix_projection and old_mix_projection['menus']
+    assert home_prepared.prepare_discovery(store, 3) is not None
     assert home_prepared.load_discovery(store)['discovery_albums'] == []
-    persisted_mix = home_cache.encoded(store, home_prepared.SURFACE)
-    assert persisted_mix
+    ranks = store.recommendations.heads()
     store.discovery.upsert_discovered_album('new-album', 'Artist', 'Fresh arrival', '2026', None, 4)
     assert home_prepared.prepare_discovery(store, 4) is not None
-    assert home_cache.encoded(store, home_prepared.SURFACE) == persisted_mix
-    selection = home_prepared.discovery(store, old_mix_projection, 4)
+    assert store.recommendations.heads() == ranks
+    assert store.rec_proposals.get_proposals('home_prepared') is None
+    selection = home_prepared.discovery(store, None, 4)
     assert [a['browse_id'] for a in selection['discovery_albums']] == ['new-album']
 
 

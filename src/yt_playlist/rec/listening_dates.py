@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from yt_playlist.core.listening import machine_timezone
+from yt_playlist.repos.listening_writes import machine_timezone
 
 
 def timezone_name(value=None):

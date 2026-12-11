@@ -2,18 +2,30 @@
 (() => {
     const workerURL = new URL('listening-analytics-worker.js', document.currentScript.src);
     workerURL.search = new URL(document.currentScript.src).search;
-    const labels = { mixes: 'Mix tapes', albums: 'Long play', radio: 'On air', liked: 'Liked Music', other: 'Other' };
     const escape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const tip = description => `tabindex="0" aria-label="${escape(description)}" data-tip="${escape(JSON.stringify({text:description}))}"`;
+    const spark = (values, maximum, height=38) => {
+        const v = values.length === 1 ? [values[0],values[0]] : values;
+        const xy = v.map((value,i) => [i/(v.length-1)*600,height-value/maximum*(height-3)]);
+        const path = xy.map((p,i)=>(i?' L':'M')+p[0]+','+p[1]).join('');
+        return {path,area:path+' L600,'+height+' L0,'+height+' Z'};
+    };
+    const historyAxis = series => {
+        const long = series.at(-1).day.slice(0,4) !== series[0].day.slice(0,4);
+        return [0,.25,.5,.75,1].map(f => {
+            const i=Math.round(f*(series.length-1));
+            const label=new Date(series[i].day+'T00:00:00Z').toLocaleDateString(undefined,
+                {month:'short',...(long ? {year:'2-digit'} : {day:'numeric'}),timeZone:'UTC'});
+            return {i,x:f*100,label};
+        }).filter((item,i,all)=>all.findIndex(v=>v.i===item.i)===i);
+    };
     window.listeningAnalytics = (mode, initialWindow = '90d') => ({
-        mode, window: initialWindow, period: 'auto', artist: [], genre: [], format: [], overlay: 'artist', historyMetric: '',
-        start: '', end: '', track: [], measure: 'counts', compare: false, sort: 'plays', descending: true,
-        brushStart: null, onPop: null, onVisibility: null, onLeave: null,
-        detailPage: 0, periodPage: 0,
-        timezoneChoice: '', pendingTimezone: '', timezones: ['UTC',...(Intl.supportedValuesOf?.('timeZone') || [])],
+        mode, window: initialWindow, period: 'auto', overlay: 'artist', measure: 'counts',
+        onPop: null, onVisibility: null, onLeave: null,
         status: 'loading', busy: false, result: null, discovery: [], marks: [],
-        histories: [], formatHistories: [], feedbackBars: [], feedbackHistories: [], active: null, axis: [], scale: 1,
-        timeScale: 1, totalMarkup: '', feedbackMarkup: '',
+        histories: [], active: null, axis: [], discoveryAxis: [], scale: 1, totalMarkup: '',
+        discoveryActive: null, discoveryX: 0, discoveryDetail: '',
+        returnMarkup: '', returnColumns: 0, returnMaximum: 0,
         detail: '', error: '', request: 0, worker: null, timer: null, controller: null, alive: true,
         retryDelay: 1000,
         init() {
@@ -48,15 +60,12 @@
         },
         readURL() {
             const params=new URLSearchParams(location.search);
-            for(const key of ['artist','genre','format','track']) this[key]=params.getAll(key).filter(Boolean);
-            for(const key of ['start','end','historyMetric']) this[key]=params.get(key) || '';
             this.period=params.get('period') || 'auto'; this.overlay=params.get('overlay') || 'artist';
-            this.measure=params.get('measure') || 'counts'; this.compare=params.get('compare') === 'true';
-            this.window=params.get('window') || initialWindow;
+            this.measure=params.get('measure') || 'counts';
+            const selected=params.get('window') || initialWindow;
+            this.window=['7d','30d','90d','all'].includes(selected) ? selected : initialWindow;
         },
-        filters() { return { window: this.window, period: this.period, artist: [...this.artist], genre: [...this.genre],
-            format: [...this.format], overlay: this.overlay, historyMetric: this.historyMetric,
-            start:this.start,end:this.end,track:[...this.track],measure:this.measure,compare:this.compare,mode }; },
+        filters() { return { window: this.window, period: this.period, overlay: this.overlay, measure: this.measure, mode }; },
         queryURL(filters) {
             const params=new URLSearchParams({view:'analytics'});
             for(const [key,value] of Object.entries(filters)) {
@@ -103,9 +112,6 @@
                         if (event.data.error) { this.status = 'error'; this.error = event.data.error; return; }
                         this.retryDelay = 1000;
                         this.result = event.data.result; this.status = 'ready'; this.draw();
-                        if(this.pendingTimezone && this.result.timezone !== this.pendingTimezone) {
-                            this.status='preparing'; this.scheduleLoad(5000);
-                        } else { this.pendingTimezone=''; this.timezoneChoice=this.result.timezone; }
                     };
                     worker.onerror = error => {
                         if (this.worker !== worker || !this.visible()) return;
@@ -127,63 +133,18 @@
         },
         update(push = true) {
             this.detail = '';
-            this.detailPage=0; this.periodPage=0;
-            if (this.window === 'custom' && (!this.start || !this.end || this.end <= this.start)) {
-                ++this.request; this.busy=false;
-                this.error='Choose an end date after the start date. The end date itself is not included.'; this.status='error'; return;
-            }
+            this.clearDiscovery();
             this.status=this.result ? 'ready' : 'loading'; this.error='';
             if (this.worker) { this.busy = true; this.worker.postMessage({ id: ++this.request, filters: this.filters() }); }
             else if(!this.timer) this.load();
             if (push) history.pushState(null,'',this.queryURL(this.filters()));
         },
-        clear() { this.artist=[]; this.genre=[]; this.format=[]; this.track=[]; this.update(); },
-        reset() { this.artist=[]; this.genre=[]; this.format=[]; this.track=[]; this.window='30d';
-            this.period='auto'; this.measure='counts'; this.compare=false; this.overlay='artist'; this.historyMetric=''; this.update(); },
-        async changeTimezone() {
-            try {
-                const response=await fetch('/charts/listening-timezone',{method:'POST',headers:{'Content-Type':'application/json'},
-                    body:JSON.stringify({timezone:this.timezoneChoice})});
-                if(!response.ok) throw new Error();
-                this.pendingTimezone=this.timezoneChoice; this.status='preparing'; this.load(true);
-            } catch(_) { this.error='Could not change the reporting timezone.'; this.status='error'; }
-        },
-        custom() { this.start=this.result?.start || ''; this.end=this.result?.end || ''; this.window='custom'; },
-        sortedDetails() { return [...(this.result?.details || [])].sort((a,b)=>{
-            const d=typeof a[this.sort] === 'string' ? a[this.sort].localeCompare(b[this.sort]) : a[this.sort]-b[this.sort];
-            return this.descending ? -d : d;
-        }); },
-        pageDetails() { return this.sortedDetails().slice(this.detailPage*50,(this.detailPage+1)*50); },
-        pagePeriods() { return (this.result?.series || []).slice(this.periodPage*100,(this.periodPage+1)*100); },
-        order(key) { this.descending=this.sort === key ? !this.descending : !['name','artist'].includes(key); this.sort=key; },
-        exportCSV() {
-            const r=this.result, q=value => '"'+String(value ?? '').replace(/^[=+@-]/,"'$&").replaceAll('"','""')+'"';
-            const lines=[['Prepared',new Date(r.builtAt*1000).toISOString()],['Timezone',r.timezone],['Start inclusive',r.start],
-                ['End date (not included)',r.end],['Grouping',r.period],['Filters',JSON.stringify(this.filters())],
-                ['Units','Individual plays, daily song history entries, recorded listening seconds and saved ratings'],[],
-                ['Recording ID','Song','Artist','Plays','Daily history entries','Listening seconds','Additions to recorded track history','Plays of tracks added to this history in the past 28 days','Hearts given','Skulls given','Ratings removed'],
-                ...this.sortedDetails().map(v=>[v.id,v.name,v.artist,v.plays,v.sightings,v.seconds,v.new_tracks,v.recent_discoveries,v.hearts,v.skulls,v.clears])];
-            const url=URL.createObjectURL(new Blob([lines.map(line=>line.map(q).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
-            const link=document.createElement('a'); link.href=url; link.download=`listening-${r.start}-${r.end}.csv`; link.click(); URL.revokeObjectURL(url);
-        },
-        brush(event, finish=false) {
-            const bounds=event.currentTarget.getBoundingClientRect(), n=this.result.series.length;
-            const index=Math.max(0,Math.min(n-1,Math.floor((event.clientX-bounds.left)/bounds.width*n)));
-            if(!finish) { this.brushStart=index; event.currentTarget.setPointerCapture(event.pointerId); return; }
-            if(this.brushStart===null || index===this.brushStart) { this.brushStart=null; return; }
-            const lo=Math.min(index,this.brushStart), hi=Math.max(index,this.brushStart);
-            this.start=this.result.series[lo].day; this.end=this.result.series[hi+1]?.day || this.result.end;
-            this.brushStart=null; this.window='custom'; this.update();
-        },
+        reset() { this.window=initialWindow;
+            this.period='auto'; this.measure='counts'; this.overlay='artist'; this.update(); },
         count(value) { return Math.round(value || 0).toLocaleString(); },
-        percent(a, b) { return b ? Math.round(a / b * 100) + '%' : '—'; },
         duration(seconds) { return seconds >= 3600 ? (seconds/3600).toFixed(1) + ' h' :
             seconds > 0 && seconds < 60 ? Math.round(seconds) + ' s' : Math.round(seconds/60) + ' min'; },
-        label(key) { return labels[key]; },
         dateLabel(day) { return new Date(day + 'T00:00:00Z').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }); },
-        lastDay(day) { return new Date(new Date(day+'T00:00:00Z').getTime()-86400000).toISOString().slice(0,10); },
-        shortDate(day) { const long = this.result.series.at(-1).day.slice(0,4) !== this.result.series[0].day.slice(0,4);
-            return new Date(day + 'T00:00:00Z').toLocaleDateString(undefined, { month: 'short', ...(long ? {year:'2-digit'} : {day:'numeric'}), timeZone: 'UTC' }); },
         selectPeriod(index) { this.active = index; this.detail = this.marks[index]?.description || ''; },
         inspect(event) {
             const bounds = event.currentTarget.getBoundingClientRect();
@@ -194,72 +155,113 @@
             const amount = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
             if (amount) { event.preventDefault(); this.selectPeriod(Math.max(0,Math.min(this.marks.length-1,(this.active ?? 0)+amount))); }
         },
-        artistURL(name) {
-            return this.queryURL({...this.filters(),window:'custom',start:this.result.start,end:this.result.end,
-                [this.overlay === 'genre' ? 'genre' : 'artist']:[name]});
+        clearDiscovery() { this.discoveryActive = null; this.discoveryDetail = ''; },
+        selectDiscovery(index) {
+            const series = this.result.discovery.series;
+            if (!series.length) { this.clearDiscovery(); return; }
+            const i = Math.max(0, Math.min(series.length - 1, index)), bin = series[i];
+            this.discoveryActive = i;
+            this.discoveryX = series.length === 1 ? 300 : i / (series.length - 1) * 600;
+            const counts = this.discovery.map(curve => {
+                const known = bin[curve.denominator] > 0, value = bin[curve.field];
+                curve.point = {known, y: 81 - value / curve.maximum * 68};
+                return `${known ? this.count(value) : '—'} new ${curve.unit}${value === 1 && known ? '' : 's'}`;
+            });
+            this.discoveryDetail = [this.dateLabel(bin.day), ...counts].join(' · ');
+        },
+        inspectDiscovery(event) {
+            const box = event.currentTarget.getBoundingClientRect();
+            // The viewBox includes three units of padding at either end.
+            const x = ((event.clientX - box.left) / box.width * 606 - 3) / 600;
+            this.selectDiscovery(Math.round(x * (this.result.discovery.series.length - 1)));
+        },
+        inspectDiscoveryKey(event) {
+            const amount = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+            if (amount) {
+                event.preventDefault();
+                this.selectDiscovery((this.discoveryActive ?? 0) + amount);
+            }
+        },
+        leaveDiscovery(event) {
+            if (event.currentTarget !== document.activeElement) this.clearDiscovery();
         },
         draw() {
             const original = this.result.series;
-            if(this.periodPage*100>=original.length) this.periodPage=0;
-            if(this.detailPage*50>=this.result.details.length) this.detailPage=0;
-            if(!original.length) { this.histories=[]; this.marks=[]; this.axis=[]; this.discovery=[]; this.totalMarkup=''; return; }
+            this.clearDiscovery();
+            if(!original.length) { this.histories=[]; this.marks=[]; this.axis=[]; this.discoveryAxis=[]; this.discovery=[]; this.totalMarkup=''; this.returns=[]; this.returnMarkup=''; return; }
             const metric = this.result.historyMetric;
-            const ymax = Math.max(1, ...original.map(v => v.plays));
             this.marks = original.map(bin => ({ ...bin,
-                description: `${this.dateLabel(bin.day)} · ${this.count(bin.plays)} plays · ${this.count(bin.sightings)} daily history entries · ${this.count(bin.new_tracks)} tracks and ${this.count(bin.new_artists)} artists added to this recorded history` }));
+                description: `${this.dateLabel(bin.day)} · ${this.count(bin.plays)} plays · ${this.count(bin.sightings)} daily history entries · ${this.count(bin.new_tracks)} songs and ${this.count(bin.new_artists)} artists with a first recorded listen` }));
             // Aligned small multiples use the same time axis and the same scale
             // within each family. No interpolation invents activity between bins.
-            const points = values => values.length === 1 ? [values[0],values[0]] : values;
-            const spark = (values, maximum, height=38) => {
-                const v = points(values), xy = v.map((value,i) => [i/(v.length-1)*600,height-value/maximum*(height-3)]);
-                const path = xy.map((p,i)=>(i?' L':'M')+p[0]+','+p[1]).join('');
-                return { path, area:path+' L600,'+height+' L0,'+height+' Z' };
-            };
             this.scale = this.result.overlays.reduce((maximum,o)=>o.values.reduce((n,v)=>Math.max(n,v),maximum),1);
             this.histories = this.result.overlays.map(o => ({...o, ...spark(o.values,this.scale),
                 color:'var(--rose-'+([...o.name].reduce((v,c)=>v+c.codePointAt(0),0)%10)+')',
-                last:o.values.at(-1), url:this.artistURL(o.id) }));
+                last:o.values.at(-1) }));
             const totalMax = Math.max(1,...original.map(bin=>bin[metric]));
             this.totalMarkup = original.map((bin,i)=>bin[metric] ? `<rect class="lp-total-bar" x="${i*600/original.length}" y="${158-bin[metric]/totalMax*132}" width="${Math.max(.5,600/original.length-.7)}" height="${bin[metric]/totalMax*132}"/>` : '').join('');
-            const timeMax = Math.max(1,...original.flatMap(bin=>Object.values(bin.secondsByFormat)));
-            this.timeScale = timeMax;
-            this.formatHistories = this.result.time.map(v => ({...v,
-                ...spark(original.map(bin=>bin.secondsByFormat[v.key]),timeMax,48),
-                playPath:spark(original.map(bin=>bin.formats[v.key]),ymax,18).path }));
-            const width = 600/original.length;
-            this.feedbackBars = this.result.total.rated ? original.flatMap((bin,i)=>{
-                if(!bin.plays) return [];
-                const factor=132/ymax, bottom=158;
-                return [{day:bin.day,x:i*width,width:Math.max(.5,width-.7),
-                    likedHeight:bin.liked*factor, knownHeight:(bin.rated-bin.liked)*factor,
-                    unknownHeight:(bin.plays-bin.rated)*factor,
-                    likedY:bottom-bin.liked*factor, knownY:bottom-bin.rated*factor,
-                    unknownY:bottom-bin.plays*factor,
-                    description:`${this.dateLabel(bin.day)} · ${this.count(bin.liked)} already liked · ${this.count(bin.rated-bin.liked)} not liked · ${this.count(bin.plays-bin.rated)} unknown`}];
-            }) : [];
-            this.feedbackMarkup = this.feedbackBars.map(bar=>`<g ${tip(bar.description)}><rect class="lp-feedback-liked" x="${bar.x}" y="${bar.likedY}" width="${bar.width}" height="${bar.likedHeight}"/><rect class="lp-feedback-known" x="${bar.x}" y="${bar.knownY}" width="${bar.width}" height="${bar.knownHeight}"/><rect class="lp-feedback-unknown" x="${bar.x}" y="${bar.unknownY}" width="${bar.width}" height="${bar.unknownHeight}"/></g>`).join('');
-            const feedbackMax=Math.max(1,...original.flatMap(bin=>[bin.hearts,bin.skulls]));
-            this.feedbackHistories=['hearts','skulls'].map(key=>({key,total:this.result.total[key],
-                ...spark(original.map(bin=>bin[key]),feedbackMax,32)}));
-            this.axis=[0, .25, .5, .75, 1].map(f=>{
-                const i=Math.round(f*(original.length-1)); return {i,x:f*100,label:this.shortDate(original[i].day)};
-            }).filter((item,i,all)=>all.findIndex(v=>v.i===item.i)===i);
-            this.discovery = [{key:'tracks',name:'Tracks new to this history',field:'new_tracks',denominator:'plays'},
-                {key:'artists',name:'Artists new to this history',field:'new_artists',denominator:'artist_plays'},
-                {key:'recent',name:'Tracks added to this history in the past 28 days',field:'recent_discoveries',denominator:'plays'}]
+            this.axis=historyAxis(original);
+            const discoverySeries=this.result.discovery.series;
+            this.discoveryAxis=historyAxis(discoverySeries);
+            const discoveryMax = Math.max(1, ...discoverySeries.flatMap(bin=>[bin.new_tracks,bin.new_artists]));
+            this.discovery = [{key:'tracks',name:'New songs heard',unit:'song',field:'new_tracks',denominator:'plays'},
+                {key:'artists',name:'New artists heard',unit:'artist',field:'new_artists',denominator:'artist_plays'}]
                 .filter(v=>this.result.modules.discovery && this.result.discovery.total[v.denominator]>0).map(v=>{
-                    let path='',connected=false;
-                    const dots=this.result.discovery.series.map((bin,i)=>{
-                        const known=bin[v.denominator]>0, ratio=known ? bin[v.field]/bin[v.denominator] : 0;
-                        const px=original.length===1 ? 300 : i/(original.length-1)*600, py=81-ratio*68;
-                        if(known) { path+=(connected?' L':'M')+px+','+py; connected=true; } else connected=false;
-                        return {x:px,y:py,known,r:1.5+Math.sqrt(bin[v.denominator]/ymax)*2.5,
-                            description:`${this.dateLabel(bin.day)} · ${bin[v.field]} / ${bin[v.denominator]} · ${this.percent(bin[v.field],bin[v.denominator])}`};
+                    let path='', area='', segment=[];
+                    const finish = () => {
+                        if (!segment.length) return;
+                        const line = segment.map((point,i)=>(i?' L':'M')+point.x+','+point.y).join('');
+                        const first = segment[0], last = segment.at(-1);
+                        // A lone observed period still has a visible mark, but
+                        // never connects across periods without observations.
+                        path += segment.length === 1 ? `M${first.x},81 L${first.x},${first.y}` : line;
+                        area += line + ` L${last.x},81 L${first.x},81 Z`;
+                        segment=[];
+                    };
+                    discoverySeries.forEach((bin,i)=>{
+                        if (bin[v.denominator]>0) segment.push({
+                            x:discoverySeries.length===1 ? 300 : i/(discoverySeries.length-1)*600,
+                            y:81-bin[v.field]/discoveryMax*68});
+                        else finish();
                     });
-                    const dotsMarkup = dots.filter(dot=>dot.known).map(dot=>`<circle class="lp-discovery-dot" cx="${dot.x}" cy="${dot.y}" r="${dot.r}" ${tip(dot.description)}/>`).join('');
-                    return {...v,path,dotsMarkup,percent:this.percent(this.result.discovery.total[v.field],this.result.discovery.total[v.denominator])};
+                    finish();
+                    return {...v,path,area,point:{known:false,y:81},maximum:discoveryMax,total:this.result.discovery.total[v.field]};
                 });
+            const cohort=this.result.cohorts;
+            const bandLabel=band=>band.end===null ? `${this.count(band.start)}+` : band.start===band.end ? this.count(band.start) : `${this.count(band.start)}–${this.count(band.end)}`;
+            this.returnColumns=cohort.columns.length;
+            this.returnMaximum=Math.max(0,...cohort.rows.flatMap(row=>row.cells));
+            this.returnMarkup='<span class="lp-return-corner">Repeat listens</span>'+
+                cohort.columns.map(column=>`<span class="lp-return-column">${bandLabel(column)}</span>`).join('')+
+                cohort.rows.map(row=>`<span class="lp-return-row">${bandLabel(row)}</span>`+row.cells.map((value,i)=>{
+                    const column=cohort.columns[i];
+                    const description=`By day ${this.count(column.end)} after first listen · ${bandLabel(row)} repeat listens · ${this.count(value)} songs of ${this.count(column.observed)} observed this long`;
+                    const ink=value ? 12+Math.sqrt(value/this.returnMaximum)*68 : 0;
+                    return `<span class="lp-return-cell${value ? ' is-populated' : ''}" style="--lp-cell-ink:${ink}%" ${tip(description)}>${this.count(value)}</span>`;
+                }).join('')).join('')+
+                '<span class="lp-return-corner lp-return-observed">Songs observed</span>'+
+                cohort.columns.map(column=>`<span class="lp-return-observed">${this.count(column.observed)}</span>`).join('');
             this.active=null;
+        }
+    });
+    window.listeningFeedback = result => ({
+        result, feedbackMarkup:'', feedbackHistories:[], axis:[],
+        count(value) { return Math.round(value || 0).toLocaleString(); },
+        percent(a,b) { return b ? Math.round(a/b*100)+'%' : '—'; },
+        init() {
+            const original=result.series, ymax=Math.max(1,...original.map(bin=>bin.rated));
+            const width=600/original.length, factor=132/ymax, bottom=158;
+            this.feedbackMarkup=result.total.rated ? original.map((bin,i)=>{
+                if(!bin.rated) return '';
+                const day=new Date(bin.day+'T00:00:00Z').toLocaleDateString(undefined,
+                    {month:'short',day:'numeric',year:'numeric',timeZone:'UTC'});
+                const description=`${day} · ${this.count(bin.liked)} already liked · ${this.count(bin.rated-bin.liked)} not liked`;
+                return `<g ${tip(description)}><rect class="lp-feedback-liked" x="${i*width}" y="${bottom-bin.liked*factor}" width="${Math.max(.5,width-.7)}" height="${bin.liked*factor}"/><rect class="lp-feedback-known" x="${i*width}" y="${bottom-bin.rated*factor}" width="${Math.max(.5,width-.7)}" height="${(bin.rated-bin.liked)*factor}"/></g>`;
+            }).join('') : '';
+            const maximum=Math.max(1,...original.flatMap(bin=>[bin.hearts,bin.skulls]));
+            this.feedbackHistories=['hearts','skulls'].map(key=>({key,total:result.total[key],
+                ...spark(original.map(bin=>bin[key]),maximum,32)}));
+            this.axis=historyAxis(original);
         }
     });
 })();

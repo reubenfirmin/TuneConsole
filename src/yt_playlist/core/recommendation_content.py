@@ -1,12 +1,11 @@
 """Bounded recommendation documents and ID paths, with no database access."""
-from collections import OrderedDict
 import hashlib
 import json
 import math
 from pathlib import Path
-from threading import Lock
 
 from . import fao
+from .bounded_json import decode_json
 from .document_paths import record_id, record_path
 from .evidence_ledger import canonical
 
@@ -14,19 +13,12 @@ FORMAT = 'prepared-recommendation-output-1'
 MAX_BYTES = 1024 * 1024
 FILE_KIND = 'recommendation-output'
 FILE_IDENTITY = "json_extract(owner_id,'$[0]')"
-_HOME_SURFACES = frozenset({'home_prepared', 'home_tuned', 'home_choice'})
-_HOME_CACHE_BYTES = 16 * 1024 * 1024
-_home_parts = OrderedDict()
-_home_parts_lock = Lock()
 
 
-def decode_json(raw):
-    def invalid(value):
-        raise ValueError('Non-finite number in prepared output')
-    def number(value):
-        parsed = float(value)
-        return parsed if math.isfinite(parsed) else invalid(value)
-    return json.loads(raw, parse_float=number, parse_constant=invalid)
+def finite(value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError('Expected a finite numeric timestamp')
+    return value
 
 
 def encode(surface, chunk_key, value):
@@ -73,44 +65,23 @@ def read_encoded(filename, digest, size, *, surface=None, chunk_key=None, with_a
     if type(size) is not int or not 0 < size <= MAX_BYTES:
         raise ValueError('Invalid prepared output byte range')
     path = Path(filename)
-    with fao.read(path) as stream:
-        age = stream.info
-        encoded = stream.read(size + 1)
-    if ((record_id(path) is None and path.stem != digest)
-            or len(encoded) != size or hashlib.sha256(encoded).hexdigest() != digest):
+    if record_id(path) is None and path.stem != digest:
+        raise ValueError('Prepared output does not match its digest')
+    try:
+        with fao.read(path, max_bytes=size, digest=digest) as stream:
+            age = stream.info
+            encoded = stream.read(size + 1)
+    except (fao.CorruptFile, fao.FileBudgetExceeded) as exc:
+        raise ValueError('Prepared output does not match its digest') from exc
+    if len(encoded) != size:
         raise ValueError('Prepared output does not match its digest')
     if validate_document:
-        decode(encoded, surface, chunk_key)
+        decode(encoded, surface, chunk_key, require_canonical=False)
     return (encoded, age) if with_age else encoded
-
-
-def _file_identity(filename):
-    observed = Path(filename).stat()
-    return (observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns)
 
 
 def read(filename, digest, size, *, surface, chunk_key):
     if type(size) is not int or not 0 < size <= MAX_BYTES:
         raise ValueError('Invalid prepared output byte range')
-    def output():
-        encoded = read_encoded(filename, digest, size, validate_document=False)
-        # Home parts have already been canonicalized at publication and matched
-        # to their receipt above. Check the envelope without serializing it again.
-        return decode(encoded, surface, chunk_key, require_canonical=surface not in _HOME_SURFACES)['output']
-    if surface not in _HOME_SURFACES:
-        return output()
-    identity = _file_identity(filename)
-    key = (str(filename), digest, size, surface, chunk_key, identity)
-    with _home_parts_lock:
-        cached = _home_parts.get(key)
-        if cached is not None:
-            _home_parts.move_to_end(key)
-            return cached[0]
-    value = output()
-    if isinstance(value, str) and _file_identity(filename) == identity:
-        with _home_parts_lock:
-            _home_parts[key] = (value, len(value.encode()))
-            while (len(_home_parts) > 128
-                    or sum(item[1] for item in _home_parts.values()) > _HOME_CACHE_BYTES):
-                _home_parts.popitem(last=False)
-    return value
+    encoded = read_encoded(filename, digest, size, validate_document=False)
+    return decode(encoded, surface, chunk_key, require_canonical=False)['output']

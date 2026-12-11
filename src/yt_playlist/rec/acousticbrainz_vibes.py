@@ -60,14 +60,6 @@ def bundled():
     return {**artifact, 'identity': fingerprint(artifact)}
 
 
-def measurement_version():
-    from yt_playlist.rec import vibe_intensity
-    from yt_playlist.rec.vibe_score_versions import serving_prefix
-
-    artifact = bundled()
-    return serving_prefix() + '/'.join((artifact['arc_version'], vibe_intensity.VERSION, artifact['specialists']))
-
-
 def saved_model(raw):
     try:
         state = json.loads(raw) if raw else {}
@@ -81,18 +73,6 @@ def saved_model(raw):
 
 def coefficients(state):
     return state.get('coefficients', bundled()['coefficients'])
-
-
-def version_prefix():
-    return 'acousticbrainz/' + bundled()['identity'] + '/'
-
-
-def estimate_prefix():
-    return measurement_version() + '/' + version_prefix()
-
-
-def estimate_version(model):
-    return estimate_prefix() + fingerprint(model)
 
 
 def score(values, model):

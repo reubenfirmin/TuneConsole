@@ -12,14 +12,17 @@ from tests.prepared_fixture_support import prepared_template
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema
 from tests.rec.test_candidate_refresh import candidate, no_fit
-from yt_playlist.core.store import Store
-from yt_playlist.rec import candidate_refresh, embedding_training as embed, mode_inputs, mode_surfaces
+from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
+from yt_playlist.composition import mode_composition
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import candidate_refresh, embedding_training as embed, mode_inputs, mode_inputs as mode_surfaces
 from yt_playlist.rec.rec_worker import RecWorker
 
 
 @pytest.fixture(scope='module')
 def expiry_rankers():
-    from yt_playlist.rec import measurement, rec_params, surfaces, taste_modes, vibe_pools
+    from yt_playlist.composition import surface_composition
+    from yt_playlist.rec import measurement, rec_params, surfaces, vibe_pools
 
     # The subject is suppression expiry in Wheelhouse. Keep its real eligibility,
     # policy capture and typed publication; other lanes/presets have independent
@@ -30,31 +33,19 @@ def expiry_rankers():
     with pytest.MonkeyPatch.context() as patch, native_model_input_sql():
         rank = surfaces.for_you
         patch.setattr(surfaces, 'for_you',
-            lambda store, now, **kw: rank(store, now, limit=1))
+            lambda store, now, **kw: rank(store, now, limit=1, **{k: v for k, v in kw.items() if k != 'limit'}))
         # Fitted scores are a lower-layer input. Their derivation from playlist
         # taste, decayed weights and transient mood is owned by test_recommend,
         # test_playlist_taste and test_mood. The real ranker reads SQL candidates,
         # applies suppression and excludes removed/unavailable recordings.
-        patch.setattr(surfaces, 'playlist_taste', lambda *a, **kw: object())
-        patch.setattr(surfaces, '_score_candidates',
+        patch.setattr(surface_composition, 'playlist_taste', lambda *a, **kw: object())
+        patch.setattr(surface_composition, 'score_candidates',
             lambda store, pt, keys, vectors, index, now, **kw:
                 {key: float(i) for i, key in enumerate(keys)})
         for name in ('explore_for_you', 'comfort_listening', 'cold_candidates'):
             patch.setattr(surfaces, name, lambda *a, **kw: [])
-        # Expiry applies to the complete Wheelhouse pool independently of mode
-        # attribution. Mode buckets, Radio membership and temporal lanes have
-        # their own publication checks in test_ranking_playback_publication.
-        patch.setattr(taste_modes, 'live_modes', lambda *a, **kw: [])
         patch.setattr(vibe_pools, 'prepare', lambda *a, **kw: None)
-        # Retiring unrelated old policies is not part of feedback expiry. The
-        # retention and policy-storage modules own that lower-layer operation.
         patch.setattr(measurement, 'maintain_storage', lambda *a, **kw: None)
-        # Model/policy fingerprinting is independently covered by
-        # test_measurement_isolation and test_typed_policy_storage. Keep real
-        # suppression reads, policy records and publication here.
-        patch.setattr(measurement, 'serving_policy', lambda store, now, **kw:
-            ('expiry-inputs', {'schema': 4, 'algorithm': 'expiry-fixture',
-                              'suppressed': sorted(store.rec_model.suppressed_keys('for_you', now))}))
         # These checks never change result-shaping knobs. Their registry and
         # persisted overrides are covered by test_rec_params/candidate_refresh.
         defaults = {spec.name: int(spec.default) if spec.integer else spec.default
@@ -62,10 +53,10 @@ def expiry_rankers():
         patch.setattr(rec_params, 'get_param', lambda store, name: defaults[name])
         calculate = mode_inputs._calculate_bundles
 
-        def wheelhouse(reader, now, policies):
-            payload, _ = calculate(reader, now, policies)
+        def wheelhouse(reader, now):
+            payload, _ = calculate(reader, now)
             # Do not stage four unrelated empty surface pools on every clock
-            # transition. The selected pool, durable policies and deadline
+            # transition. The selected pool and deadline
             # settings still pass through the actual typed publisher.
             return {'all': {'wheelhouse': payload['all']['wheelhouse']},
                     '_meta': payload['_meta']}, None
@@ -93,11 +84,13 @@ def candidate_library_template(candidate_expiry_schema, expiry_rankers):
             account = store.accounts.upsert_account('Listener', None, True)
             # Expiry consumes completed catalog inputs. Keep all three subjects,
             # memberships and genres without provider delivery/artist inference.
+            videos = ['v0', 'v1', 'v2']
             seed_publication_subjects(store, [
                 {'key': f'expiry-{i}', 'title': f'Song {i}', 'artist': f'Artist {i}',
-                 'video_id': f'v{i}', 'genre': ('Techno', 'Jazz', 'Rock')[i]}
-                for i in range(3)])
-            tids = [row[0] for row in store.conn.execute('SELECT id FROM track_sources ORDER BY id')]
+                 'video_id': video, 'genre': ('Techno', 'Jazz', 'Rock')[i]}
+                for i, video in enumerate(videos)])
+            entries = store.tracks.track_ids_for_videos(videos)
+            tids = [entries[video] for video in videos]
             for i, members in enumerate((tids[:2], tids[1:])):
                 playlist = store.playlists.upsert_playlist(account, f'p{i}', f'Playlist {i}', len(members), '', 1)
                 store.playlists.set_playlist_tracks(playlist, members)
@@ -134,7 +127,7 @@ def store(candidate_library_template):
 def refresh(store, now=2000):
     # Feedback and expiry change ranking eligibility, not fitted inputs. These
     # cases own real reranking/publication; model rebuilding has separate owners.
-    assert mode_surfaces.prepare_bundles(store, now) is not None
+    assert mode_composition.prepare_bundles(store, now) is not None
 
 
 def snooze(store, key, until=3000.1, now=2100):
@@ -184,9 +177,8 @@ def test_old_deadline_respects_renewal_and_permanent_blocks(
 def test_expiry_preserves_unavailable_source(store, monkeypatch, candidate_library_template):
     key = candidate_library_template.result
     snooze(store, key)
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE recording_id='
-                           '(SELECT id FROM recordings WHERE identity_key=?)', (key,))
+    track = store.rec_query.tracks_by_keys([key])[key]
+    store.tracks.observe_track_entry(track['video_id'], track['title'], track['artist'], available=False)
     refresh(store, 2500)
     monkeypatch.setattr(embed, 'build_vectors_from_baskets', no_fit)
     refresh(store, 3100)
@@ -215,8 +207,7 @@ def test_expiry_preserves_removed_standalone_save(store, monkeypatch):
 def test_expiry_restores_playlist_owned_song_after_removal_attempt(
         store, monkeypatch, candidate_library_template):
     key = candidate_library_template.result
-    video = store.conn.execute('SELECT s.video_id FROM track_sources s JOIN recordings r '
-                               'ON r.id=s.recording_id WHERE r.identity_key=?', (key,)).fetchone()[0]
+    video = store.rec_query.tracks_by_keys([key])[key]['video_id']
     assert store.tracks.song_library_membership(video) == {'owned': True, 'retained': True}
     snooze(store, key)
     assert store.tracks.remove_song_library_membership(video) is False
@@ -264,18 +255,14 @@ def test_idle_worker_notices_expiry(store, monkeypatch, candidate_library_templa
     key = candidate_library_template.result
     snooze(store, key)
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 3100,
-        logger=logging.getLogger(__name__)), enabled=False)
-    ticks = iter((False, True))
-    monkeypatch.setattr(worker._stop, 'wait', lambda timeout: next(ticks))
-    monkeypatch.setattr(worker.projections, 'poll', lambda: None)
+        logger=logging.getLogger(__name__)))
+    monkeypatch.setattr(worker, '_prepare_mix_listening', lambda: None)
+    monkeypatch.setattr(worker, '_prepare_personal_scores', lambda: None)
     # This check isolates suppression expiry from independent content preparation.
     monkeypatch.setattr(worker.preparation, 'due', lambda now: False)
     monkeypatch.setattr(worker.preparation, 'full_due', lambda now: False)
-    monkeypatch.setattr(worker, '_poll_choices', lambda: None)
-    monkeypatch.setattr(worker, '_poll_evidence_storage', lambda: None)
-    monkeypatch.setattr(worker, '_poll_retention', lambda: None)
-    monkeypatch.setattr(worker, '_poll_tv', lambda: None)
+    monkeypatch.setattr(MaintenanceCommands, 'groups_due', lambda *_args, **_kwargs: False)
     triggers = []
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: triggers.append(kwargs))
-    worker._maintenance_loop()
-    assert triggers == [{'full': False, 'bundles': True}]
+    worker._groom()
+    assert len(triggers) == 1 and triggers[0]['bundles'] and not triggers[0]['full']

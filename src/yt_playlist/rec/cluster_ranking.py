@@ -62,8 +62,6 @@ def rank_candidates(store, pos_keys, neg_keys=(), exclude=None, topn=12, beta=No
                    include_new=False, seed_groups=None, candidate_seed_keys=(), artist_groups=None):
     """Read existing spaces and saved cluster controls; never fit a model on a request."""
     collab = vectors.load_vectors(store)
-    if collab[1] is None:
-        return []
     w = float(rec_params.get_param(store, "cluster_content_weight"))
     if beta is None:
         beta = float(rec_params.get_param(store, "cluster_beta"))
@@ -84,14 +82,12 @@ def expand_spaces(collab: VectorSpace, content: VectorSpace, pos_keys, neg_keys=
     Rank-normalize each space before blending so discovery competes fairly.
     """
     keys, V, idx = collab
-    if V is None:
-        return []
     ckeys, CV, cidx = content
     check_stopping()
     seed_only = (not pos_keys) and bool(allow)
     src = list(allow) if seed_only else pos_keys
-    collab_s = _branch_scores(src, neg_keys, beta, keys, V, idx, fanout, groups=seed_groups,
-                              artist_groups=artist_groups) or {}
+    collab_s = ({} if V is None else _branch_scores(src, neg_keys, beta, keys, V, idx,
+        fanout, groups=seed_groups, artist_groups=artist_groups) or {})
     content_s = ({} if (CV is None or w <= 0.0)
                  else (_branch_scores(src, neg_keys, beta, ckeys, CV, cidx, fanout, groups=seed_groups,
                                       artist_groups=artist_groups) or {}))

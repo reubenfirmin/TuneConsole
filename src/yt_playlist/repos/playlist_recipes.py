@@ -1,18 +1,20 @@
 """SQL owners and detached file references for saved playlist documents."""
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
-from yt_playlist.core import append_work, playlist_recipe_state, playlist_scopes
+from yt_playlist.repos import playlist_recipe_state
+from yt_playlist.repos import append_work
+from yt_playlist.repos import playlist_scopes
 from yt_playlist.repos import collection_file_writes
 
 
 class PlaylistRecipesRepo(Repo):
     @synchronized
     def reserve_file(self, kind, owner, integrity):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             return collection_file_writes.reserve(self.conn, kind, owner, integrity)
 
     @synchronized
     def document_owner(self, name, scope):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             scope = playlist_scopes.ensure(self.conn, scope)
             identity = playlist_recipe_state.reserve_identity(self.conn, scope, playlist_recipe_state.PREFIXES[name])
         return {'scope': scope, 'id': identity}
@@ -24,7 +26,7 @@ class PlaylistRecipesRepo(Repo):
     @synchronized
     def publish_recipe(self, owner, revision, value, facets, reference, append, now, *, file_id):
         identity = owner['id']
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             collection_file_writes.complete(self.conn, file_id, 'playlist-recipe', identity, reference)
             fields = playlist_recipe_state.facets(self.conn, value, facets)
             playlist_recipe_state.publish(self.conn, owner['scope'], 'recipe', identity, revision, now, reference, fields)
@@ -32,7 +34,7 @@ class PlaylistRecipesRepo(Repo):
 
     @synchronized
     def publish_canvas(self, owner, revision, reference, now, *, file_id):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             collection_file_writes.complete(self.conn, file_id, 'playlist-canvas', owner['id'], reference)
             playlist_recipe_state.publish(self.conn, owner['scope'], 'canvas', owner['id'], revision, now, reference)
 

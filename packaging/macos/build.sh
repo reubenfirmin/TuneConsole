@@ -7,7 +7,7 @@
 #   dist/TuneConsole.app
 #   dist/TuneConsole-<version>.dmg   (version comes from the git tag)
 #
-# Builds use ad-hoc signing unless a Developer ID identity is supplied.
+# Tagged builds require Developer ID. Untagged builds default to ad-hoc signing.
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
@@ -37,12 +37,17 @@ fi
 : "${SPARKLE_PUBLIC_ED_KEY:?Set SPARKLE_PUBLIC_ED_KEY to the release signing public key; see packaging/README.md}"
 export SPARKLE_PUBLIC_ED_KEY
 
+bash ./build-audio.sh
+
 # 1. Isolated build environment with the app + PyInstaller installed (so data/metadata collect).
 uv sync --project "$ROOT" --frozen --no-dev --group build --group macos --python 3.12 --no-install-project
 # Freeze a regular installed wheel, using only the locked build dependencies.
 uv sync --project "$ROOT" --frozen --no-dev --group build --group macos --python 3.12 --no-build-isolation --no-editable
 fi
 if [[ "${1:-}" == --prepare-only ]]; then exit 0; fi
+if [[ -n "${RELEASE_TAG:-}" ]]; then
+  : "${MACOS_SIGNING_IDENTITY:?Tagged builds require Developer ID signing; use build-release.sh}"
+fi
 : "${SPARKLE_PUBLIC_ED_KEY:?Set SPARKLE_PUBLIC_ED_KEY to the release signing public key}"
 export SPARKLE_PUBLIC_ED_KEY
 # shellcheck disable=SC1091

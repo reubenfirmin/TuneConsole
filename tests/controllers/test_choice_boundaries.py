@@ -12,13 +12,12 @@ from yt_playlist.controllers.choice_context import ChoiceContexts
 from yt_playlist.controllers.choice_evidence import ChoiceEvidence
 from yt_playlist.controllers.choice_learning import ChoiceLearning
 from yt_playlist.controllers.feedback_publication import FeedbackPublication
-from yt_playlist.controllers.group_preparation import GroupPreparation
 from yt_playlist.controllers.pending_roots import PendingRoots
 from yt_playlist.controllers.choice_storage import ChoiceStorage
 from yt_playlist.controllers.playback_choices import PlaybackChoices
+from yt_playlist.core import choice_contexts
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.rec import choice_context, choice_evidence, group_learning
-from yt_playlist.rec.group_preparation import Budget
+from yt_playlist.rec import choice_evidence, group_learning
 
 pytestmark = pytest.mark.usefixtures('no_database')
 PARAMETERS = dict(choice=.25, open=.1, start=.2, completion=.3, promotion=.4,
@@ -38,7 +37,7 @@ def visible(at=101):
 
 
 def learner(expand):
-    return ChoiceLearning(expand=expand, parameters=lambda: PARAMETERS, modes=lambda: [], axes=lambda _: {},
+    return ChoiceLearning(expand=expand, parameters=lambda: PARAMETERS, axes=lambda _: {},
                           rating_advances=lambda _: {})
 
 
@@ -88,9 +87,9 @@ def test_context_acquires_unique_components_before_pure_restoration_and_keeps_ne
     result = ChoiceContexts(ledger).resolve({'artifact': 'root'})
     assert result == {'a': component, 'b': component}
     assert ledger.get.call_args_list == [call('artifact', 'root'), call('artifact', 'part')]
-    assert choice_context.resolve_context(manifest, {'part': component}) == result
+    assert choice_contexts.resolve_context(manifest, {'part': component}) == result
     with pytest.raises(ValueError, match='no longer retained'):
-        choice_context.resolve_context(manifest, {})
+        choice_contexts.resolve_context(manifest, {})
 
 
 def test_mix_context_projects_large_unused_fields_before_publishing_any_artifact():
@@ -154,35 +153,6 @@ def test_pending_root_failed_release_leaves_reapable_marker_and_close_is_idempot
     command.release.assert_called_once()
 
 
-@pytest.mark.parametrize('accepted', [False, True])
-def test_group_generation_guard_controls_final_publication(accepted):
-    groups = Mock()
-    groups.staged_tables = frozenset({'staging'})
-    groups.head_generation.return_value = 'previous'
-    groups.stage.return_value = 'owner'
-    snapshot = SimpleNamespace(publish_ordered=Mock(side_effect=lambda target, **kw: (target() or True) if accepted else False))
-    command = GroupPreparation(groups, Mock(), Mock(), Mock(), capture=Mock(), report=Mock(),
-                               policy=Mock(), budget=Budget())
-    command._pending = snapshot, dict(generation='captured', serial=4)
-    assert command._publish_pending(100) is accepted
-    assert command._pending is None
-    assert groups.finish_preparation.call_count == int(accepted)
-    assert groups.abandon_staged.call_count == int(not accepted)
-    if accepted:
-        groups.finish_preparation.assert_called_once_with('captured', 'owner', 4, 100)
-
-
-def test_uncertain_head_publication_finishes_checkpoint_without_restaging():
-    groups = Mock()
-    groups.head_generation.return_value = 'captured'
-    command = GroupPreparation(groups, Mock(), Mock(), Mock(), capture=Mock(), report=Mock(),
-                               policy=Mock(), budget=Budget())
-    command._pending = Mock(), dict(generation='captured', serial=4)
-    assert command._publish_pending(100)
-    groups.stage.assert_not_called()
-    groups.checkpoint_preparation.assert_called_once_with('captured', 4, 100)
-
-
 @pytest.mark.parametrize('deferred', [False, True])
 def test_storage_intent_uses_evidence_owned_writes_without_an_outer_transaction(monkeypatch, deferred):
     evidence_files = Mock(spec_set=['update_maintenance'])
@@ -198,13 +168,6 @@ def test_storage_intent_uses_evidence_owned_writes_without_an_outer_transaction(
     assert evidence_files.update_maintenance.call_args_list == expected
     assert store._evidence_recovery_pending is deferred
     assert store._evidence_maintenance == 0
-
-
-def test_detached_group_state_rejects_future_and_expired_reports():
-    state = dict(policy=group_learning.POLICY, generation='g', parameters=PARAMETERS, at=100, expires_at=200)
-    assert group_learning.verified_state(state, 'g', 101, PARAMETERS) is state
-    assert group_learning.verified_state(state, 'g', 99, PARAMETERS) == {}
-    assert group_learning.verified_state(state, 'g', 200, PARAMETERS) == {}
 
 
 def test_storage_resumes_checkpoint_and_releases_protection_before_collection():
@@ -255,7 +218,7 @@ def test_playback_requires_a_verified_option_and_uses_once_only_player_identity(
 
 
 def test_album_capture_defers_response_acquisition_until_a_response_is_needed(monkeypatch):
-    from yt_playlist.library import choice_composition
+    from yt_playlist.composition import choice_composition
     from yt_playlist.rec import rec_params
 
     pending = dict(at=100, account_id=1, playlist='queue', browse='album', videos=['video'])
@@ -291,12 +254,11 @@ def test_raw_sql_snapshot_constructs_no_repositories_and_closes_after_failure():
     import threading
     from yt_playlist.core.db_reads import read_sql_snapshot
 
-    connection = Mock()
+    connection = Mock(in_transaction=False)
     source = SimpleNamespace(_db_path='private.db', _retained_readers=nullcontext,
         _make_reader=Mock(return_value=SimpleNamespace(conn=connection)), _lock=threading.RLock(),
         conn=SimpleNamespace(in_transaction=False), priority=SimpleNamespace(is_background=False),
-        _analytics_readers=threading.BoundedSemaphore(1), _reader_diagnostics=SimpleNamespace(
-            owner=lambda background: nullcontext()))
+        _background_readers=threading.BoundedSemaphore(1))
     with pytest.raises(ValueError, match='capture failed'):
         with read_sql_snapshot(source) as reader:
             assert reader is connection
@@ -338,7 +300,7 @@ def test_replay_rejects_future_context_before_loading_options_and_preserves_obse
 
 @pytest.mark.parametrize('change', [{'at': 200}, {'account_id': 2}, {'videos': ['other']}])
 def test_album_attribution_rejects_future_account_and_video_mismatches(change):
-    from yt_playlist.rec.choice_outcomes import album_context
+    from yt_playlist.core.playback_attribution import album_context
     pending = dict(at=100, account_id=1, playlist='queue', browse='album', videos=['video'])
     message = dict(playlist='queue', videoId='video')
     assert album_context({**pending, **change}, message, 110, account_id=1, horizon=3600) is None

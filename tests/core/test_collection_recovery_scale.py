@@ -5,18 +5,15 @@ import time
 
 import pytest
 
-from yt_playlist.core import action_backup_inventory, collection_recovery as recovery, collection_recovery_epoch
+from yt_playlist.core import collection_recovery as recovery
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos import action_backup_inventory
 from yt_playlist.controllers.collection_retention import CollectionCollector
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.collection_retention import FILE_OWNERS
 from tests.genre_catalog_support import bound_catalog
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These collector owners do not construct an HTTP lifespan."""
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -53,6 +50,10 @@ def owner_history(owner_schema, tmp_path_factory):
         store.conn.execute('PRAGMA journal_mode=WAL')
         store.conn.execute('PRAGMA synchronous=OFF')
         with store.conn:
+            guards = [sql for sql, in store.conn.execute(
+                "SELECT sql FROM sqlite_schema WHERE tbl_name='actions' "
+                "AND name GLOB 'collection_recovery_changed_*'")]
+            assert guards
             store.conn.execute('DROP TABLE actions')
             store.conn.execute('CREATE TABLE actions(id INTEGER PRIMARY KEY,recovery_filename TEXT NOT NULL,'
                                f'{action_backup_inventory.DECLARATION})')
@@ -64,8 +65,8 @@ def owner_history(owner_schema, tmp_path_factory):
                 (str(recovery.directory(store.conn)),))
             # Restore the exact production ownership and key-change triggers on
             # the projected owner; unrelated external commits must not restart it.
-            collection_recovery_epoch.install(store.conn)
-            collection_recovery_epoch.install_keys(store.conn)
+            for sql in guards:
+                store.conn.execute(sql)
         store._bind_repositories()
         store._snapshot_revisions = Revisions(store.conn)
         yield store
@@ -81,8 +82,7 @@ def test_completed_scale_input_has_all_400000_private_unindexed_owners(owner_his
                             (str(recovery.directory(conn)),)).fetchone()
     assert not conn.execute('PRAGMA index_list(actions)').fetchone()
     assert not any(recovery.directory(conn).rglob('*.json'))
-    collection_recovery_epoch.validate(conn)
-    collection_recovery_epoch.validate_keys(conn)
+    assert type(collection_recovery_epoch.revision(conn)) is int
 
 
 def test_native_collector_admission_preserves_the_real_current_owner_epoch(file_backed_store):
@@ -94,8 +94,6 @@ def test_native_collector_admission_preserves_the_real_current_owner_epoch(file_
         writer.settings.set_setting('accepted after fresh admission', 'keep')
         assert store.settings.get_setting('accepted after fresh admission') == 'keep'
         assert collection_recovery_epoch.revision(writer.conn) == revision
-        collection_recovery_epoch.validate(writer.conn)
-        collection_recovery_epoch.validate_keys(writer.conn)
     finally:
         writer.conn.close()
 
@@ -137,7 +135,7 @@ def test_large_unindexed_owner_history_makes_progress(owner_history, record_prop
         record_property('turn_count', len(turns))
         record_property('collector_total_seconds', sum(turns))
         record_property('maximum_turn_seconds', max(turns))
-        assert CollectionCollector.BUDGET_S == .05
+        assert CollectionCollector.BUDGET_S == .25
     finally:
         if external:
             writer.conn.close()

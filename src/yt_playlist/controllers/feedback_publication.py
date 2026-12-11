@@ -1,6 +1,7 @@
 """Publish durable feedback intents and acknowledge only matching immutable evidence."""
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.worker_coordinator import finalize
 
 
 class FeedbackPublication:
@@ -20,13 +21,17 @@ class FeedbackPublication:
             check_cancellable_work()
             if self.paused():
                 break
-            self.advance(row['id'])
             details = ({'kind': row['feedback_kind']} if row['kind'] == 'feedback'
                        else {'action_id': row['target_action_id']})
-            result = self.respond(row['opportunity_id'], row['kind'], row['observed_at'],
-                option_id=row['option_id'], action_id=row['action_id'], details=details, synchronous=True)
+            try:
+                result = self.respond(row['opportunity_id'], row['kind'], row['observed_at'],
+                    option_id=row['option_id'], action_id=row['action_id'], details=details, synchronous=True)
+            except ValueError:
+                self.advance(row['id'])
+                raise
             if result is None:
                 break
+            self.advance(row['id'])
             stored = self.evidence('response', row['action_id'])
             if stored is not None:
                 if (stored['opportunity_id'], stored['kind'], stored['option_id'], stored['details']) != (
@@ -34,6 +39,6 @@ class FeedbackPublication:
                     raise ValueError('Published album feedback differs from its durable intent')
                 if row['kind'] == 'feedback' and stored['at'] != row['observed_at']:
                     raise ValueError('Published album feedback differs from its durable intent')
-                self.repository.acknowledge_response(row['action_id'])
+                finalize(self.repository.acknowledge_response, row['action_id'])
                 completed += 1
         return completed

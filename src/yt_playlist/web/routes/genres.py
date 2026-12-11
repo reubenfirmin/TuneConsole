@@ -1,6 +1,7 @@
 """Enrichment's shared genre vocabulary and two-level recommendation hierarchy."""
 from fastapi import APIRouter, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse
+from yt_playlist.core.activity import activity_for
 
 from yt_playlist.providers import genres as genre_lib
 from yt_playlist.util import genre_catalog
@@ -46,15 +47,6 @@ def build(ctx) -> APIRouter:
         return templates.TemplateResponse(request, "_partials/genre_list.html",
                                           genre_list_context(store, query))
 
-    def _toast(request, message):
-        return templates.TemplateResponse(
-            request, "_partials/error_toast.html", {"message": message},
-            status_code=422, headers={"HX-Reswap": "none"})
-
-    @router.get("/genres")
-    def genres_page():
-        return RedirectResponse("/enrich?advanced=genres#recognized-genre-tags", status_code=303)
-
     @router.get("/genres/list")
     def genres_list(request: Request, q: str = ""):
         return _list(request, q)
@@ -64,20 +56,21 @@ def build(ctx) -> APIRouter:
         form = await request.form()
         name = (form.get("name") or "").strip()
         if not genre_catalog.normalize(name):
-            return _toast(request, "enter a genre name")
-        genre_lib.add(store, name)
+            return JSONResponse({"validation": "genre_name_required"},
+                                status_code=422, headers={"HX-Reswap": "none"})
+        await activity_for(ctx).to_thread(genre_lib.add, store, name)
         return _list(request, form.get("q") or "")
 
     @router.post("/genres/remove")
     async def genres_remove(request: Request):
         form = await request.form()
-        genre_lib.remove(store, form.get("name") or "")
+        await activity_for(ctx).to_thread(genre_lib.remove, store, form.get("name") or "")
         return _list(request, form.get("q") or "")
 
     @router.post("/genres/reset")
     async def genres_reset(request: Request):
         form = await request.form()
-        genre_lib.reset(store)
+        await activity_for(ctx).to_thread(genre_lib.reset, store)
         return _list(request, form.get("q") or "")
 
     return router

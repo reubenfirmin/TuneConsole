@@ -3,18 +3,29 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 
+from yt_playlist.controllers.taste import GENRE_PREFERENCES
+from yt_playlist.controllers.taste_experiments import PARAMETERS, ProfileSelectionError, TasteExperiments
 from yt_playlist.rec import experiments, rec_params, rose, scorecard
+from yt_playlist.util import genre_catalog
+from yt_playlist.core.activity import activity_for
 from yt_playlist.web.context import form_float, request_form
-from yt_playlist.library.taste_composition import taste as compose_taste
+from yt_playlist.composition.taste_composition import taste as compose_taste
+from yt_playlist.library import taste_experiment_preview
 
 
 def build(ctx) -> APIRouter:
     router = APIRouter()
     store, templates = ctx.store, ctx.templates
-    taste, queries = compose_taste(store)
+    taste, queries = compose_taste(store, rec_worker=ctx.rec_worker)
+    profiles = TasteExperiments(store.settings, store.rec_model)
 
     def _checkpoint_context():
         return {"checkpoint": taste.checkpoint()}
+
+    def _profile_context():
+        current = profiles.current()
+        saved = sorted(profiles.profiles().values(), key=lambda profile: profile['name'].casefold())
+        return {'profile_parameters': PARAMETERS, 'current_parameters': current, 'profiles': saved}
 
     # The three multiplier layers of a facet's chain, in the order the ranker composes them:
     # lasting bias (permanent weight x standing lean), the transient tilt, and their product.
@@ -49,24 +60,19 @@ def build(ctx) -> APIRouter:
         return rows
 
     def _viz_context(viz):
+        for row in viz["genres"]:
+            row["name"] = genre_catalog.family_label(row["name"])
         viz["genres"] = _chain_rows(viz["genres"])
         viz["eras"] = _chain_rows(viz["eras"])
         viz["artists"] = _chain_rows(viz["artists"], n=12, roses=False)
         return {"viz": viz}
 
-    def _refresh_rankings():
-        from yt_playlist.rec import candidate_refresh
-        if candidate_refresh.due(store, ctx.now()):
-            ctx.rec_worker.trigger_candidate_refresh()
-
     def _refresh():
-        _refresh_rankings()
         return Response(status_code=200, headers={"HX-Refresh": "true"})
 
     def _stale():
         # Save without reloading the page: just flag the live sample as out of date (the user
         # refreshes it manually). Avoids the full-page reload that made every bar re-animate.
-        _refresh_rankings()
         return Response(status_code=200, headers={"HX-Trigger": "taste-stale"})
 
     def _param_view(spec, controls):
@@ -118,7 +124,8 @@ def build(ctx) -> APIRouter:
 
     def _feature_sections(controls):
         tuning = controls['tuning']
-        genres = ', '.join(genre.removeprefix('other:').title() for genre in tuning['genres']) or 'All genres'
+        genres = ', '.join(genre_catalog.family_label(genre.removeprefix('other:').title())
+                           for genre in tuning['genres']) or 'All genres'
         return _settings_sections([
             ("album-menus", "Album menus", "teal",
              "Standing defaults for Home Albums. The Albums tuner overrides them for four hours and does not change lasting taste. "
@@ -157,7 +164,7 @@ def build(ctx) -> APIRouter:
                  ("", ("ppr_",)),
              ]),
             ("cleanup", "Generated playlist cleanup", "danger",
-             "Choose how long to keep generated playlists you haven’t listened to much.", [
+             "One play within this period keeps a generated playlist.", [
                  ("", ("generated_",)),
              ]),
         ], ("discovery",), controls)
@@ -165,31 +172,26 @@ def build(ctx) -> APIRouter:
     def _learning_sections(controls):
         return _settings_sections([
             ("influence", "Recent influence", "blue",
-             "Set how skips, mood choices, and recent genre, era, and artist preferences shift current picks. Overall influence from plays, likes, and sound is in Recommendations, under Main controls.", [
+             "Choose how much recent listening, skips, and More/Less requests change your picks. Move a control in the direction described beneath it. Separate controls for plays, likes, and sound are in Settings under Main controls.", [
                  ("", ("skip_transient_w", "facet_gain", "mood_alpha", "facet_mult_")),
              ]),
-            ("memory", "Listening memory", "teal",
-             "Choose how long recent activity matters and how much history to consider. Each half-life is the time until a signal has half its original influence.", [
+            ("memory", "Recent memory", "teal",
+             "Choose how quickly older plays, likes, skips, and More/Less requests matter less. A fade time is how long an event takes to have half as much effect on your picks. The lookback sets the oldest activity that can count at all.", [
                  ("", ("play_halflife_d", "mood_halflife_d", "like_halflife_d", "skip_halflife_d",
-                       "recent_play_limit", "recent_horizon_days")),
+                       "recent_horizon_days")),
              ]),
             ("session", "Current session", "violet",
-             "Set how much the current session and earlier listening today influence picks.", [
+             "Choose when the songs you are playing now start changing your picks, and how much earlier listening today still matters.", [
                  ("", ("now_min_events", "now_gain", "session_")),
              ]),
-        ], ("transient",), controls)
+            ("lasting", "Lasting preferences", "amber",
+             "Set how repeated evidence contributes to lasting genre, artist, and era preferences.", [
+                 ("", ("theme_threshold", "graduate_", "source_w_")),
+             ]),
+        ], ("transient", "graduation"), controls)
 
     def _model_context():
         return queries.model_status()
-
-    def _autotune_context(data=None, *, limit=6):
-        data = queries.selection(ctx.now(), limit=limit) if data is None else data
-        result = data['autotune_result']
-        if result and result.get("ran_at") is not None:
-            ran_at = datetime.fromtimestamp(result["ran_at"], timezone.utc)
-            result = {**result, "ran_at_iso": ran_at.isoformat(),
-                      "ran_at_label": ran_at.strftime("%b %d, %Y at %H:%M UTC")}
-        return {**data, 'autotune_result': result}
 
     def _feedback_context(data):
         now = ctx.now()
@@ -203,12 +205,14 @@ def build(ctx) -> APIRouter:
                                           if expiry else "No expiry"})
         return {**data, 'bans': tracks}
 
-    def _recommendation_context(data):
+    def _settings_context(data):
         controls = data.pop('controls')
+        learning_controls = data.pop('learning_controls')
         return {**data,
             "semantic_params": [_param_view(rec_params.PARAMS_BY_NAME[name], controls)
                                 for name in rec_params.SEMANTIC_PARAMS],
             "discovery_sections": _feature_sections(controls),
+            "learning_sections": _learning_sections(learning_controls),
         }
 
     @router.get("/taste")
@@ -220,7 +224,7 @@ def build(ctx) -> APIRouter:
     @router.get("/taste/panels/{panel}")
     def taste_panel(request: Request, panel: str):
         if panel == "experiment":
-            data = _checkpoint_context()
+            data = {**_profile_context(), **_checkpoint_context()}
         else:
             if panel not in queries.PANELS:
                 raise HTTPException(status_code=404)
@@ -229,12 +233,8 @@ def build(ctx) -> APIRouter:
             data['mode_refreshing'] = bool(ctx.rec_worker and ctx.rec_worker.busy)
         elif panel == 'profile':
             data.update(_viz_context(data['viz']))
-        elif panel == 'recommendations':
-            data = _recommendation_context(data)
-        elif panel == 'learning':
-            data['learning_sections'] = _learning_sections(data.pop('controls'))
-        elif panel == 'health':
-            data = _autotune_context(data)
+        elif panel == 'settings':
+            data = _settings_context(data)
         elif panel == 'feedback':
             data = _feedback_context(data)
         return templates.TemplateResponse(request, "_partials/taste_panel.html", {"panel": panel, **data})
@@ -242,6 +242,71 @@ def build(ctx) -> APIRouter:
     @router.get("/taste/checkpoint")
     def taste_checkpoint(request: Request):
         return templates.TemplateResponse(request, "_partials/taste_checkpoint.html", _checkpoint_context())
+
+    @router.get("/taste/learning/evidence")
+    def learning_evidence(request: Request, facet: str, through: float):
+        return templates.TemplateResponse(request, "_partials/taste_facet_evidence.html",
+                                          queries.facet_evidence(facet, through))
+
+    @router.get('/taste/experiment-profiles')
+    def experiment_profiles(request: Request):
+        return templates.TemplateResponse(request, '_partials/taste_experiment_profiles.html', _profile_context())
+
+    @router.post('/taste/experiment-profiles')
+    async def save_experiment_profile(request: Request, form=Depends(request_form)):
+        message = None
+        def _save():
+            with store._lock:
+                profiles.save(form.get('name', ''), form.get('id') or None)
+        try:
+            await activity_for(ctx).to_thread(_save)
+        except ValueError as exc:
+            message = str(exc)
+        return templates.TemplateResponse(request, '_partials/taste_experiment_profiles.html',
+            {**_profile_context(), 'profile_message': message},
+            headers={'HX-Trigger': 'taste-profiles-changed'} if message is None else {})
+
+    @router.delete('/taste/experiment-profiles/{identity}')
+    async def delete_experiment_profile(request: Request, identity: str, compare: bool = False):
+        def _delete():
+            with store._lock:
+                profiles.delete(identity)
+        await activity_for(ctx).to_thread(_delete)
+        if compare:
+            return templates.TemplateResponse(request, '_partials/taste_experiment_selection.html',
+                _profile_context(), headers={'HX-Trigger': 'taste-experiment-list-stale'})
+        return templates.TemplateResponse(request, '_partials/taste_experiment_profiles.html',
+            _profile_context(), headers={'HX-Trigger': 'taste-profiles-changed'})
+
+    @router.get('/taste/experiment-profiles/selection')
+    def select_experiment_profiles(request: Request):
+        return templates.TemplateResponse(request, '_partials/taste_experiment_selection.html', _profile_context())
+
+    @router.post('/taste/experiment-profiles/{identity}/apply')
+    async def apply_experiment_profile(request: Request, identity: str):
+        def _apply():
+            with store._lock:
+                values = profiles.captured_values(identity)
+                taste.apply_parameters(values, ctx.now())
+        try:
+            await activity_for(ctx).to_thread(_apply)
+        except ProfileSelectionError as exc:
+            return templates.TemplateResponse(request, '_partials/taste_experiment_selection.html',
+                {**_profile_context(), 'selection_message': str(exc)})
+        return _refresh()
+
+    @router.post('/taste/experiment-profiles/compare')
+    def compare_experiment_profiles(request: Request, form=Depends(request_form)):
+        try:
+            selected, rows = taste_experiment_preview.compare(store, ctx.now(), form.getlist('profile'))
+        except ProfileSelectionError as exc:
+            data = {'message': str(exc)}
+        else:
+            changed = [spec for spec in PARAMETERS if len({p['values'][spec.name] for p in selected}) > 1]
+            data = {'selected': selected, 'rows': rows, 'changed': changed, 'limit': taste_experiment_preview.LIMIT,
+                    'lane_labels': {name: label for name, label, _ in rec_params.LANES},
+                    **taste_experiment_preview.presentation(selected, rows)}
+        return templates.TemplateResponse(request, '_partials/taste_experiment_results.html', data)
 
     @router.get('/taste/grouping-preview')
     def grouping_preview(request: Request):
@@ -262,6 +327,11 @@ def build(ctx) -> APIRouter:
     def taste_recent_sound(request: Request):
         return templates.TemplateResponse(request, "_partials/taste_recent_sound.html",
                                           queries.recent_sound(ctx.now()))
+
+    @router.get("/taste/viz/listening-effects")
+    def taste_listening_effects(request: Request):
+        return templates.TemplateResponse(request, "_partials/taste_listening_comparison.html",
+                                          queries.listening_effects(ctx.now()))
 
     @router.get("/taste/viz/playlist-influence")
     def taste_playlist_influence(request: Request):
@@ -317,20 +387,6 @@ def build(ctx) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
-    def _comparison_context():
-        return queries.comparison(ctx.now())
-
-    @router.post("/taste/comparison/baseline")
-    def taste_comparison_baseline(request: Request):
-        taste.capture_baseline(ctx.now())
-        return templates.TemplateResponse(request, "_partials/taste_comparison.html",
-                                          {**_comparison_context(), "baseline_captured": True})
-
-    @router.get("/taste/comparison")
-    def taste_comparison(request: Request):
-        return templates.TemplateResponse(request, "_partials/taste_comparison.html",
-                                          _comparison_context())
-
     @router.post("/taste/weight")
     def taste_weight(request: Request, form=Depends(request_form)):
         axis, weight = form.get("axis"), form_float(form.get("weight"))
@@ -339,6 +395,17 @@ def build(ctx) -> APIRouter:
                 raise HTTPException(status_code=400, detail="Unknown recommendation source")
             taste.set_weight(axis, weight, ctx.now())
         return _stale()
+
+    @router.post("/taste/genre-preference")
+    def taste_genre_preference(request: Request, form=Depends(request_form)):
+        family, position = form.get('family'), form.get('choice')
+        choice = {'0': 'less', '1': 'usual', '2': 'more', 'exclude': 'exclude'}.get(position)
+        if not isinstance(family, str) or not family or choice not in GENRE_PREFERENCES:
+            raise HTTPException(400, 'Unknown genre preference')
+        now = ctx.now()
+        taste.set_genre_preference(family, choice, now, half_life=rec_params.get_param(store, 'weight_revert_halflife_d'))
+        return templates.TemplateResponse(request, "_partials/taste_genre_preference.html",
+            {"g": queries.genre_preference(family, now)}, headers={"HX-Trigger": "taste-stale"})
 
     @router.post("/taste/param")
     def taste_param(request: Request, form=Depends(request_form)):
@@ -362,7 +429,7 @@ def build(ctx) -> APIRouter:
         return _refresh()
 
     def _autotune_status(request):
-        data = _autotune_context()
+        data = queries.selection(ctx.now())
         resp = templates.TemplateResponse(request, "_partials/autotune_status.html",
                                           data)
         if (data["selection"]["state"] not in ("running", "restoring")
@@ -382,13 +449,11 @@ def build(ctx) -> APIRouter:
             taste.restore_selection()
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        ctx.rec_worker.trigger()
         return _autotune_status(request)
 
     @router.post("/taste/model-selection/pause")
     def pause_model_selection(request: Request):
         taste.pause_selection()
-        ctx.rec_worker.trigger()
         return _autotune_status(request)
 
     @router.post("/taste/model-selection/resume")
@@ -397,7 +462,6 @@ def build(ctx) -> APIRouter:
             taste.resume_selection()
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        ctx.rec_worker.trigger()
         return _autotune_status(request)
 
     @router.get("/taste/autotune-status")
@@ -406,7 +470,8 @@ def build(ctx) -> APIRouter:
 
     @router.get("/taste/model-selection/history")
     def model_selection_history(request: Request):
-        return templates.TemplateResponse(request, "model_selection_history.html", _autotune_context(limit=100))
+        return templates.TemplateResponse(request, "model_selection_history.html",
+                                          queries.selection(ctx.now(), limit=100))
 
     @router.get("/taste/model-status")
     def taste_model_status(request: Request):
@@ -417,11 +482,6 @@ def build(ctx) -> APIRouter:
     def taste_content_maintenance(request: Request):
         return templates.TemplateResponse(request, '_partials/content_maintenance.html',
                                           queries.maintenance())
-
-    @router.post("/taste/reset-weights")
-    def taste_reset_weights():
-        taste.reset_weights(ctx.now())
-        return _refresh()
 
     @router.post("/taste/clear-feedback")
     def taste_clear_feedback():

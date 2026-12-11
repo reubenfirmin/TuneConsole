@@ -10,10 +10,8 @@ import unicodedata
 from collections import defaultdict, deque
 from pathlib import Path
 
-from yt_playlist.core import fao
-
 _DATA = Path(__file__).parent.parent / "data"
-REVISION = "2026-10-20.2"
+REVISION = "2026-12-07.1"
 
 _FAMILY_LABELS = {
     "dnb": "Drum & Bass", "electro-synth": "Electronic & Synth",
@@ -24,13 +22,13 @@ _FAMILY_LABELS = {
 
 _GENRES = [
     # --- rock ---
-    ("Rock", []),
+    ("Rock", ["rock music"]),
     ("Classic Rock", []),
     ("Hard Rock", []),
     ("Soft Rock", []),
     ("Indie Rock", []),
     ("Indie", []),
-    ("Alternative Rock", ["alternative", "alt rock"]),
+    ("Alternative Rock", ["alternative", "alt rock", "alternativo"]),
     ("Punk", ["punk rock"]),
     ("Pop Punk", []),
     ("Post-Punk", []),
@@ -85,7 +83,9 @@ _GENRES = [
     ("Baroque Pop", []),
     ("Teen Pop", []),
     # --- electronic ---
-    ("Electronic", ["electronica", "electro"]),
+    # Wikidata P136 calls the same broad style "electronic music"; an exact
+    # recording claim also has independent MusicBrainz electronic evidence.
+    ("Electronic", ["electronica", "electro", "electronic music"]),
     ("House", []),
     ("Deep House", []),
     ("Tech House", []),
@@ -154,7 +154,7 @@ _GENRES = [
     ("Folk", []),
     ("Indie Folk", []),
     ("Folk Pop", []),
-    ("Singer-Songwriter", ["singer songwriter"]),
+    ("Singer-Songwriter", ["singer songwriter", "contemporary singer/songwriter"]),
     ("Americana", []),
     ("Country", []),
     ("Alt-Country", ["alt country"]),
@@ -199,6 +199,7 @@ _GENRES = [
 ]
 
 
+@functools.lru_cache(maxsize=16384)
 def normalize(text):
     """Ignore case/punctuation without erasing word boundaries or accents.
 
@@ -217,9 +218,14 @@ def legacy_entries():
     return _GENRES
 
 
+def family_label(value):
+    """Expand abbreviated family names for display, preserving other supplied labels."""
+    return _FAMILY_LABELS.get(value.casefold(), value)
+
+
 def family_labels():
-    families = json.loads(fao.read(_DATA / "genre_families.json").bytes)["families"]
-    return {key: _FAMILY_LABELS.get(key, key.title()) for key in families}
+    families = json.loads((_DATA / "genre_families.json").read_bytes())["families"]
+    return {key: family_label(key.title()) for key in families}
 
 
 # Reviewed equivalences where MusicBrainz uses a different primary name. In particular, electro,
@@ -246,8 +252,8 @@ def _display(name):
 @functools.lru_cache(maxsize=1)
 def catalog():
     """Immutable bundled identities and unambiguous labels, independent of the enabled list."""
-    snapshot = json.loads(fao.read(_DATA / "musicbrainz_genres.json").bytes)
-    family_data = json.loads(fao.read(_DATA / "genre_families.json").bytes)
+    snapshot = json.loads((_DATA / "musicbrainz_genres.json").read_bytes())
+    family_data = json.loads((_DATA / "genre_families.json").read_bytes())
     records = {normalize(name): {"key": normalize(name), "name": name, "mbid": None,
                                "source": "curated", "family": None, "family_source": None}
                for name, _ in _GENRES}
@@ -293,7 +299,7 @@ def catalog():
                 record.update(family=family, family_source="curated")
 
     parents = defaultdict(set)
-    parent_data = json.loads(fao.read(_DATA / "musicbrainz_genre_parents.json").bytes)
+    parent_data = json.loads((_DATA / "musicbrainz_genre_parents.json").read_bytes())
     for child, parent in parent_data["parents"]:
         child_label, parent_label = labels.get(normalize(child)), labels.get(normalize(parent))
         if child_label and parent_label and child_label[0] != parent_label[0]:
@@ -327,7 +333,7 @@ def _parents():
     """Documented genre ancestry, separate from the looser recommendation families."""
     _, labels = catalog()
     parents = defaultdict(set)
-    data = json.loads(fao.read(_DATA / "musicbrainz_genre_parents.json").bytes)
+    data = json.loads((_DATA / "musicbrainz_genre_parents.json").read_bytes())
     for child, parent in data['parents']:
         child_label, parent_label = labels.get(normalize(child)), labels.get(normalize(parent))
         if child_label and parent_label and child_label[0] != parent_label[0]:

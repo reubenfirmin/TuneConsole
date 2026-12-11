@@ -1,6 +1,6 @@
 """Database facts and collection-row changes for verified album aliases."""
-from yt_playlist.core import album_memberships, album_tracklists
-from yt_playlist.core.album_queries import FETCH_STATE
+from yt_playlist.repos import album_memberships, album_tracklists
+from yt_playlist.repos.album_queries import FETCH_STATE
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 
 

@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.library.playback_inbox_composition import inbox_for_database
+from yt_playlist.composition.playback_inbox_composition import inbox_for_database
 
 
 def test_fresh_queue_and_normal_queue_operations_open_no_sqlite_connection(

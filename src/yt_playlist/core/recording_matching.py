@@ -1,0 +1,311 @@
+"""Metadata evidence for the same recording, shared by imports and local audio.
+
+YouTube supplies descriptions, not audio fingerprints. A name match never creates
+a verified MusicBrainz identity. Explicit versions and conflicting durations veto
+a match; absent metadata does not. Several uploads can describe one recording.
+"""
+import math
+import re
+import unicodedata
+
+from yt_playlist.util.duration import parse_duration
+from yt_playlist.util.matching import recording_duration_matches
+from yt_playlist.util.recording_names import full_title
+
+
+def text_key(value):
+    value = unicodedata.normalize('NFKD', str(value or '')).casefold()
+    value = ''.join(c for c in value if not unicodedata.combining(c))
+    value = value.translate(str.maketrans({'ø': 'o', 'ł': 'l', 'đ': 'd', 'ð': 'd', 'æ': 'ae', 'œ': 'oe'}))
+    value = re.sub(r"[’'‘]", '', value)
+    value = re.sub(r'(?<!\w)(?:[^\W\d_]\.)+[^\W\d_]\w*|(?<!\w)(?:[^\W\d_]\.){2,}',
+                   lambda match: match[0].replace('.', ''), value)
+    value = re.sub(r'\b(?:and)\b|&', ' and ', value)
+    return ' '.join(''.join(c if c.isalnum() else ' ' for c in value).split())
+
+
+def title_key(value):
+    """Keep named mixes, edits, live performances and mixed/unmixed distinctions."""
+    title = full_title(value)
+    title = re.sub(r'\s*[\[(](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]',
+                   lambda match: match[0] if re.search(r'\b(?:remix|mix|edit)\b', match[0], re.I) else '',
+                   title, flags=re.I)
+    # A guest suffix is disposable; a remixer's credit is part of the version.
+    if not re.search(r'\b(?:feat\.?|ft\.?|featuring)\s+.*\b(?:remix|mix|edit)\b', title, re.I):
+        title = re.sub(r'\s*\b(?:feat\.?|ft\.?|featuring)\s+.*$', '', title, flags=re.I)
+    title = re.sub(r'\s*[\[(](?:official\s+)?(?:audio|video|music video|lyrics?|lyric video)[)\]]\s*$', '', title, flags=re.I)
+    # Dash, bracket and parenthesis versions describe the same words. Keep all
+    # named qualifiers rather than treating every bracket as disposable noise.
+    title = re.sub(r'\b(?:\d{4}\s*[-–]?\s*)?remaster(?:ed)?(?:\s+\d{4})?\b', '', title, flags=re.I)
+    title = re.sub(r'\boriginal\s+(?:\d{4}\s+)?(?:album\s+)?(?:mix|version)\b|\balbum version\b', '', title, flags=re.I)
+    title = re.sub(r'\s*(?:[-–—]\s*|[\[(]\s*)original\s*[\])]?$', '', title, flags=re.I)
+    title = re.sub(r'([\[(])\s*mix cut\s*([\])])', r'\1Mixed\2', title, flags=re.I)
+    title = re.sub(r'\s+[-–—]\s+mix cut\s*$', ' - Mixed', title, flags=re.I)
+    key = text_key(title).replace(' vs ', ' versus ')
+    key = re.sub(r'\b(?:pt|part)\s*(\d+)\b', r'part \1', key)
+    key = re.sub(r'\b(vocal|instrumental) mix\b', r'\1', key)
+    return key, ''
+
+
+def duration(row):
+    value = row.get('duration_s') or row.get('duration_seconds') or row.get('duration')
+    if isinstance(value, str):
+        value = parse_duration(value)
+    return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+
+
+def artist_key(value):
+    key = text_key(value).removeprefix('the ').replace('μ', 'u')
+    # Initialisms written with separators are the same name: M/A/R/R/S, MARRS.
+    return ''.join(key.split()) if all(len(word) == 1 for word in key.split()) else key
+
+
+def artists(row, aliases=None):
+    credits = row.get('credits') or row.get('artists') or []
+    names = [c.get('name') or c.get('credit') for c in credits
+             if isinstance(c, dict) and (c.get('name') or c.get('credit'))]
+    if not names:
+        names = [row.get('artist') or '']
+    names = [part for name in names for part in re.split(
+        r'\s*[,;]\s*|(?<=\w)\s*&\s*(?=\w)|\s+(?:and|x|feat\.?|ft\.?|featuring|with|vs\.?)\s+',
+        name, flags=re.I)]
+    aliases = aliases or {}
+    return frozenset(aliases.get(key, key) for name in names if (key := artist_key(name)))
+
+
+def album(row):
+    value = row.get('album') or ''
+    return value.get('name') or '' if isinstance(value, dict) else value
+
+
+def title_keys(row):
+    """Index literal descriptions and a credited performer's video-title prefix."""
+    keys = {title_key(row)}
+    descriptions = [full_title(row)]
+    if row.get('provider_title'):
+        keys.add(title_key({**row, 'title': row['provider_title'], 'version': ''}))
+        descriptions.append(row['provider_title'])
+    credits = row.get('credits') or row.get('artists') or []
+    names = [row.get('artist') or '', *[c.get('name') or c.get('credit') or ''
+                                      for c in credits if isinstance(c, dict)]]
+    prefixes = {text_key(name) for name in names if name}
+    for title in descriptions:
+        credit = re.fullmatch(r'(.+?)\s*[\[(]([^()\[\]]+)[)\]]', title)
+        if (credit and len(artists(row)) > 1
+                and not re.search(r'\b(?:remix|mix|edit|live|instrumental|demo|acoustic)\b', credit[2], re.I)
+                and artists({'artist': credit[2]}) == artists(row)):
+            keys.add(title_key({'title': credit[1]}))
+        parts = re.split(r'\s+[-–—]\s+|\s*:\s*', title, maxsplit=1)
+        if len(parts) == 2 and text_key(parts[0]) in prefixes:
+            keys.add(title_key({'title': parts[1]}))
+    return keys
+
+
+def _unqualified_keys(row):
+    # Only a separately written generic edition can be omitted. Named remixes,
+    # mixed excerpts and instrumental/live versions remain explicit identity.
+    title = re.sub(r'\s*(?:[-–—]\s*|[\[(]\s*)(?:single(?: mix| version)?|radio (?:edit|mix|version)|edit)\s*[\])]?$',
+                   '', full_title(row), flags=re.I)
+    return title_keys({**row, 'title': title, 'version': ''}) if title != full_title(row) else set()
+
+
+def index_keys(row):
+    return title_keys(row) | _unqualified_keys(row)
+
+
+def _titles_agree(wanted, candidate, measured):
+    left, right = title_keys(wanted), title_keys(candidate)
+    if left & right:
+        return True
+    if not measured:
+        return False
+    first, second = _unqualified_keys(wanted), _unqualified_keys(candidate)
+    # An absent label can be supported by duration; two conflicting explicit
+    # editions cannot be made equal by removing both labels.
+    return bool(first & right if not second else second & left if not first else False)
+
+
+def comparison(wanted, candidate, *, aliases=None, require_duration=False):
+    if (not wanted.get('title') or not candidate.get('title')
+            or any(text_key(row.get('title')) in ('deleted video', 'private video')
+                   for row in (wanted, candidate))):
+        return 'missing_title'
+    first, second = duration(wanted), duration(candidate)
+    if (require_duration or candidate.get('metadata_basis') == 'video_title') and (first is None or second is None):
+        return 'missing_duration'
+    if not recording_duration_matches(first, second):
+        return 'different_duration'
+    if not _titles_agree(wanted, candidate, first is not None and second is not None):
+        return 'different_title_or_version'
+    support = (first is not None and second is not None
+               or bool(album(wanted)) and text_key(album(wanted)) == text_key(album(candidate)))
+    return performer_comparison(wanted, candidate, aliases=aliases, supported=support)
+
+
+def performer_comparison(wanted, candidate, *, aliases=None, supported=False):
+    """Compare complete credits, allowing provider grouping with independent support."""
+    wanted_ids, candidate_ids = wanted.get('performer_ids'), candidate.get('performer_ids')
+    if wanted_ids and candidate_ids:
+        return 'matched' if set(wanted_ids) == set(candidate_ids) else 'different_performers'
+    left, right = artists(wanted, aliases), artists(candidate, aliases)
+    if not left or not right:
+        return 'missing_artist'
+    if left == right:
+        return 'matched'
+    # Providers sometimes omit guest credits. A shared primary artist alone is
+    # insufficient: require agreeing release or duration as independent support.
+    same_credit = (sorted(word for name in left for word in name.split())
+                   == sorted(word for name in right for word in name.split()))
+    return 'matched' if supported and (left < right or right < left or same_credit) else 'different_performers'
+
+
+def unavailable_source(row):
+    return (row.get('isAvailable') is False or row.get('available') in (False, 0)
+            or text_key(row.get('title')) in ('deleted video', 'private video'))
+
+
+def agrees(wanted, candidate, *, aliases=None, require_duration=False):
+    return comparison(wanted, candidate, aliases=aliases, require_duration=require_duration) == 'matched'
+
+
+def select(wanted, rows, *, aliases=None, youtube=False, compare=None):
+    compare = compare or (lambda left, right: comparison(left, right, aliases=aliases))
+    compared = [(row, compare(wanted, row)) for row in rows]
+    if youtube:
+        compared = [(row, 'unavailable' if reason == 'matched' and unavailable_source(row)
+                     else reason) for row, reason in compared]
+    evidence = [dict(recording_id=row.get('recording_id'), video_id=row.get('videoId') or row.get('video_id'),
+                     title=full_title(row), artists=sorted(artists(row, aliases)), album=album(row),
+                     duration_s=duration(row), reason=reason,
+                     **{field: row[field] for field in ('provider_title', 'provider_artists', 'metadata_basis',
+                                                       'uploaders', 'unclassified_credits')
+                        if field in row})
+                for row, reason in compared]
+    def result(status, match=None):
+        return {'status': status, 'match': match, 'comparisons': evidence}
+    matching = [row for row, reason in compared if reason == 'matched']
+    # Historical attribution identifies a recording even when its audio source
+    # is no longer playable. Availability only limits a requested YouTube source.
+    usable = [row for row in matching if not youtube or (row.get('videoId') or row.get('video_id'))]
+    if not usable:
+        return result('unavailable' if matching or any(reason == 'unavailable'
+                      for _, reason in compared) else 'unmatched')
+    def identities(rows):
+        return {row.get('recording_id') or row.get('videoId') or row.get('video_id')
+                or row.get('identity_key') for row in rows}
+    groups = identities(usable)
+    if len(groups) > 1:
+        supported = [row for row in usable if album(wanted)
+                     and text_key(album(wanted)) == text_key(album(row))]
+        if supported:
+            usable = supported
+        # Equal titles alone cannot collapse different recordings. An agreeing
+        # source duration or shared release supports equivalent provider uploads;
+        # every upload must still agree in title, performers and measured length.
+        first = usable[0]
+        release_support = album(first) and all(text_key(album(first)) == text_key(album(row))
+                                                for row in usable[1:])
+        equivalent = (youtube and not any(row.get('recording_id') for row in usable)
+                      and (duration(wanted) or release_support)
+                      and all(agrees(left, right, aliases=aliases, require_duration=True)
+                              for index, left in enumerate(usable) for right in usable[index + 1:]))
+        if len(identities(usable)) > 1 and not equivalent:
+            return result('ambiguous')
+    def preference(row):
+        return (row.get('metadata_basis') == 'video_title',
+                text_key(album(row)) != text_key(album(wanted)),
+                abs(duration(wanted) - duration(row)) if duration(wanted) and duration(row) else math.inf,
+                str(row.get('videoId') or row.get('video_id') or row.get('recording_id')))
+    return result('matched', min(usable, key=preference))
+
+
+def description_key(row):
+    return frozenset(title_keys(row)), artists(row), text_key(album(row)), duration(row)
+
+
+def same_playlist(source, target, *, aliases=None, equivalent=None):
+    """Compare every occurrence, preserving multiplicity and recording versions."""
+    if len(source) != len(target):
+        return False
+    equivalent = equivalent or (lambda left, right: agrees(left, right, aliases=aliases))
+    possible = [[index for index, candidate in enumerate(target)
+                 if equivalent(row, candidate)] for row in source]
+    assigned = {}
+    def place(index, seen):
+        for slot in possible[index]:
+            if slot in seen:
+                continue
+            seen.add(slot)
+            if slot not in assigned or place(assigned[slot], seen):
+                assigned[slot] = index
+                return True
+        return False
+    return all(place(index, set()) for index in sorted(range(len(source)), key=lambda i: len(possible[i])))
+
+
+def provider_description(payload):
+    """Project MusicBrainz facts without promoting a search lead to an identity."""
+    credits = [credit for credit in payload.get('artist-credit', ()) if isinstance(credit, dict)]
+    identifiers = [credit['artist']['id'] for credit in credits
+                   if isinstance(credit.get('artist'), dict) and credit['artist'].get('id')]
+    return dict(title=payload.get('title'),
+        artists=[{'name': credit.get('name') or (credit.get('artist') or {}).get('name')}
+                 for credit in credits],
+        performer_ids=identifiers if len(identifiers) == len(credits) else [],
+        duration_s=payload['length'] / 1000 if type(payload.get('length')) is int else None)
+
+
+def corroborates(row, payload, *, aliases=None):
+    """Require the lead's own release and measured recording description to agree."""
+    release = text_key(str(album(row)).replace('.', ''))
+    releases = {text_key(item.get('title', '').replace('.', ''))
+                for item in payload.get('releases', ()) if isinstance(item, dict)}
+    qualifier = payload.get('disambiguation') or ''
+    # A bare provider title must not conceal a conflicting live/mix/edit label.
+    if re.search(r'\b(?:remix|mix|edit|live|instrumental|demo|alternate|acoustic)\b', qualifier, re.I):
+        described = {**provider_description(payload), 'version': qualifier}
+        if not _titles_agree(row, described, False):
+            return False
+    return bool(release and release in releases
+                and agrees(row, provider_description(payload), aliases=aliases, require_duration=True))
+
+
+def playlist_remaster_equivalent(wanted, candidate, first, second, *, aliases=None):
+    """Original/remaster equivalence is playlist membership, not audio identity.
+
+    Each provider description must independently fit its source. Shared work
+    alone is insufficient: require the same performers, release and version,
+    plus an explicit remaster and whole-performance relationships on both sides.
+    """
+    if (not corroborates(wanted, first, aliases=aliases)
+            or not corroborates(candidate, second, aliases=aliases)
+            or not album(wanted) or text_key(album(wanted)) != text_key(album(candidate))
+            or not _titles_agree(wanted, candidate, False)):
+        return False
+    left, right = provider_description(first), provider_description(second)
+    if not left['performer_ids'] or set(left['performer_ids']) != set(right['performer_ids']):
+        return False
+    qualifiers = [payload.get('disambiguation') or '' for payload in (first, second)]
+    if (not any(re.search(r'\bremaster(?:ed)?\b', value, re.I) for value in qualifiers)
+            or any(re.search(r'\b(?:remix|mix|edit|live|instrumental|demo|alternate|acoustic)\b', value, re.I)
+                   for value in qualifiers)):
+        return False
+    def works(payload):
+        return {relation['work']['id'] for relation in payload.get('relations', ())
+                if isinstance(relation, dict) and relation.get('type') == 'performance'
+                and relation.get('direction') == 'forward' and relation.get('attributes') == []
+                and isinstance(relation.get('work'), dict) and relation['work'].get('id')}
+    left_works, right_works = works(first), works(second)
+    return len(left_works) == 1 and left_works == right_works
+
+
+def youtube_row(row):
+    """Adapt catalog facts to the existing provider write interface."""
+    return {'videoId': row['video_id'], 'title': full_title(row),
+            'artists': row.get('credits') or [{'name': row.get('artist') or ''}],
+            'album': {'name': album(row), 'id': row.get('album_browse_id')},
+            'duration_seconds': duration(row), 'isAvailable': row.get('available'),
+            'videoType': row.get('video_type'),
+            'thumbnails': [{'url': row['thumbnail']}] if row.get('thumbnail') else [],
+            **{field: row[field] for field in ('provider_title', 'provider_artists', 'metadata_basis',
+                                              'uploaders', 'unclassified_credits') if field in row}}

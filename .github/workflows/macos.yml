@@ -1,6 +1,17 @@
 name: macOS candidate
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag (e.g. v0.1.22) for a Developer ID signed and notarized build
+        required: false
+        default: ''
+        type: string
+      version:
+        description: Optional package version (defaults to the tag version, or 0.0.0.dev0 when untagged)
+        required: false
+        default: ''
+        type: string
   workflow_call:
     inputs:
       version:
@@ -14,6 +25,14 @@ on:
         type: string
     secrets:
       SPARKLE_PRIVATE_ED_KEY:
+        required: false
+      MACOS_CERTIFICATE_P12:
+        required: false
+      MACOS_CERTIFICATE_PASSWORD:
+        required: false
+      MACOS_NOTARY_APPLE_ID:
+        required: false
+      MACOS_NOTARY_APP_PASSWORD:
         required: false
 permissions:
   contents: read
@@ -37,6 +56,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Resolve version from manual release tag
+        if: inputs.tag != '' && inputs.version == ''
+        run: |
+          output=$(python3 packaging/release_policy.py "$RELEASE_TAG")
+          version=$(printf '%s\n' "$output" | awk -F= '$1 == "version" {print $2; exit}')
+          test -n "$version"
+          printf 'SETUPTOOLS_SCM_PRETEND_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -45,21 +71,41 @@ jobs:
         with:
           path: packaging/macos/.sparkle/distribution.tar.xz
           key: sparkle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/macos/build.sh') }}
+      - uses: actions/cache@v4
+        with:
+          path: packaging/macos/.audio
+          key: audio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/macos/audio-versions.env', 'packaging/macos/build-audio.sh') }}
       - name: Prepare locked dependencies within their own budget
         timeout-minutes: 9
         run: python3 packaging/ci_stage.py --timeout 240 --attempts 2 macos-dependencies -- packaging/macos/build.sh --prepare-only
-      - name: Build app and DMG
+      - name: Build development app and DMG
+        if: inputs.tag == ''
         timeout-minutes: 6
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
           packaging/macos/build.sh --build-only
+      - name: Build, notarize and verify the Developer ID release
+        if: inputs.tag != ''
+        timeout-minutes: 40
+        env:
+          MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
+          MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_APP_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          packaging/macos/build-release.sh
       - name: Smoke-test frozen app and DMG
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
         timeout-minutes: 2
         run: packaging/macos/smoke.sh
       - name: Stage architecture-specific downloads
         run: |
-          cp packaging/macos/dist/TuneConsole-*.dmg "TuneConsole-macos-${{ matrix.arch }}.dmg"
+          if [[ -z "$RELEASE_TAG" ]]; then
+            cp packaging/macos/dist/TuneConsole-*.dmg "TuneConsole-macos-${{ matrix.arch }}.dmg"
+          fi
           if [[ '${{ matrix.arch }}' == arm64 ]]; then cp TuneConsole-macos-arm64.dmg TuneConsole-macos.dmg; fi
       - name: Sign and verify the immutable update feed
         if: inputs.tag != ''
@@ -83,6 +129,16 @@ jobs:
           name: macos-timings-${{ matrix.arch }}-${{ github.run_attempt }}
           path: ci-stage-timings.json
           if-no-files-found: ignore
+      - name: Retain Apple notarization diagnostics
+        if: always() && inputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-notarization-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: |
+            TuneConsole-macos-*.notary-log.json
+            macos-notarization-*.json
+          if-no-files-found: ignore
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-${{ matrix.arch }}
@@ -92,3 +148,4 @@ jobs:
           path: |
             TuneConsole-macos*.dmg
             appcast-macos-*.xml
+            macos-notarization-*.json

@@ -7,13 +7,12 @@ class Recap:
         self.repository, self.genres = repository, genres
 
     def snapshot(self, since, until):
-        plays = self.repository.plays(since, until, taste_filter=evidence.TASTE_FILTER,
-                                      quarantine_group=evidence.QUARANTINE_GROUP)
+        plays = self.repository.plays(since, until, quarantine_group=evidence.QUARANTINE_GROUP)
         sources = self.repository.play_sources([row['id'] for row in plays])
         plays = [{**{key: value for key, value in row.items() if key != 'id'},
                   'sources': tuple(sorted(sources.get(row['id'], ())))} for row in plays]
         first = evidence.first_heard(self.repository.first_plays(
-            until, taste_filter=evidence.TASTE_FILTER, quarantine_group=evidence.QUARANTINE_GROUP),
+            until, quarantine_group=evidence.QUARANTINE_GROUP),
             self.repository.first_observations(until))
         meta = evidence.metadata(self.repository.track_metadata(), self.repository.track_albums(),
                                  self.repository.track_artists())

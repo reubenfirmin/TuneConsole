@@ -1,13 +1,16 @@
 """Coordinate discovery selection, scheduling, provenance and pool maintenance."""
 import json
+import logging
 from uuid import uuid4
 
 from yt_playlist.core import discovery_policy as policy
-from yt_playlist.core import discovery_cache_policy
 from yt_playlist.core import artist_reconciliation
 from yt_playlist.core import discovery_origin_policy
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.db_diagnostics import database_operation
+from yt_playlist.util.music_catalog import source_fields
+
+logger = logging.getLogger(__name__)
 
 
 class Discovery:
@@ -26,12 +29,13 @@ class Discovery:
             membership_found=found, association=association)
 
     def __init__(self, repository, artists, eligibility, files, *, tracks, albums, genres,
-                 metadata, keys, proposals=None):
+                 metadata, keys, proposals=None, progress=None):
         self.repository, self.artists = repository, artists
         self.eligibility, self.files = eligibility, files
         self.proposals = proposals
         self.tracks, self.albums, self.genres = tracks, albums, genres
         self.metadata, self.keys = metadata, keys
+        self.progress = progress
 
     def _origin(self, token, *, account_id=None, import_key=None):
         if not isinstance(token, str) or not token:
@@ -62,7 +66,10 @@ class Discovery:
         origin = self._origin(source) if selected else None
         self.repository.set_starter_artist(identity, thumbnail, selected, now,
             score=policy.STARTER_SCORE, maximum=policy.STARTER_LIMIT, origin=origin)
-        return self.starter_artists()
+        artists = self.starter_artists()
+        if self.progress is not None:
+            self.progress.record(now, facts={'has_artist_picks': len(artists) >= 3})
+        return artists
 
     def starter_artists(self):
         return self.repository.starter_artists()
@@ -72,7 +79,10 @@ class Discovery:
         return policy.starter_tracks(rows)
 
     def select_starter_song(self, video_id, now):
-        return self.repository.select_starter_song(video_id, now)
+        result = self.repository.select_starter_song(video_id, now)
+        if self.progress is not None and self.starter_tracks():
+            self.progress.record(now, usable=('first',))
+        return result
 
     def starter_songs(self):
         return self.repository.starter_songs()
@@ -116,8 +126,7 @@ class Discovery:
             return result
 
     def discovery_track_view(self, now, gc_days):
-        return [{**row, 'gc_at': policy.expiry(row['first_shown'] if row['first_shown'] is not None
-                                              else row['found_at'], gc_days)}
+        return [{**row, 'gc_at': policy.expiry(row['first_shown'], gc_days)}
                 for row in self.repository.discovery_track_rows()]
 
     def discovery_album_view(self, now, gc_days):
@@ -134,11 +143,30 @@ class Discovery:
     def mark_shown(self, kind, ids, now):
         return self.mark_offered(kind, ids, now)
 
-    def record_discovery_impressions(self, kind, ids, view_id, now):
-        return self.repository.record_discovery_impressions(kind, ids, view_id, now)
+    def record_discovery_impressions(self, kind, ids, view_id, now, *, recording_ids=(), surface=None, offer_id=None):
+        """Record actual visible recommendations or confirmed plays, never queue assembly.
 
-    def remove_spotify_origins(self):
-        return self.repository.remove_spotify_origins()
+        Every feature uses these retained presentation facts. Playback supplies
+        the exact recording and listen ID. Visible recommendations retain the
+        existing publication, starter menu, stream or playlist ID, so returning
+        to the same offer cannot count again. The page ID is only diagnostic.
+        Playback establishes exposure for expiry but does
+        not count as a recommendation shown. Already-played history is not a
+        recommendation. Later exposure never restarts the expiry clock.
+        """
+        presentation_id = 'offer:' + offer_id if offer_id is not None else view_id
+        added = self.repository.record_discovery_impressions(kind, ids, presentation_id, now,
+                                                             recording_ids=recording_ids)
+        if added or not str(view_id).startswith('play:'):
+            logger.info('Discovery presentation: kind=%s view=%s offer=%s surface=%s ids=%s recordings=%s added=%s',
+                        kind, view_id, offer_id, surface or ('playback' if str(view_id).startswith('play:') else None),
+                        ids, recording_ids, added)
+        return added
+
+    def record_track_played(self, recording_id, listen_id, now):
+        if recording_id is not None:
+            return self.record_discovery_impressions('track', (), 'play:' + str(listen_id), now,
+                                                     recording_ids=(recording_id,))
 
     def merge_albums(self, previous, target):
         memberships = self.repository.album_merge_inputs(previous, target)
@@ -170,7 +198,7 @@ class Discovery:
         self.repository.add_album_membership(identity, now)
 
     def upsert_discovered_artist(self, artist, score, because, fits, thumbnail, now, genre=None, *, artist_id=None,
-                                 source='discovery', sources=None):
+                                 source='discovery', sources=None, takeout_import_id=None):
         explanation = {'because': because or [], 'fits': fits or []}
         if sources:
             explanation['sources'] = sources
@@ -178,7 +206,8 @@ class Discovery:
         genre_key = self.genres.resolve(genre)[0] if genre is not None else None
         identity = self.artists.state_id(artist_id if artist_id is not None else artist)
         with self.files.retained():
-            origin = self._origin(source)
+            origin = (self._takeout_origin(takeout_import_id) if takeout_import_id is not None
+                      else self._origin(source))
             integrity = self.files.describe('discovery-candidate', identity, explanation)
             file_id = self.repository.reserve_explanation_file(identity, integrity)
             reference = self.files.publish_reserved(file_id, 'discovery-candidate', identity, explanation,
@@ -200,6 +229,32 @@ class Discovery:
         return self.repository.seed_spotify_artists(rows, now, origin=origin,
             excluded_kinds=('spotify_export',))
 
+    @staticmethod
+    def _takeout_origin(import_id):
+        return dict(kind='takeout_export', takeout_import_id=import_id, resolution_status='resolved')
+
+    def seed_takeout_artists(self, import_id, counts, now, *, min_plays):
+        """Keep import attribution without changing candidate ranking or explanations."""
+        origin = self._takeout_origin(import_id)
+        # Also retain an origin for imports that contribute no artists: a known
+        # zero differs from an older import whose artists were never attributed.
+        self.repository.retain_artist_import_origin(origin)
+        existing = {a.get('artist', '') for a in (self.get_discovered_artists() or [])}
+        seeded = 0
+        for artist, plays in counts.items():
+            if plays < min_plays:
+                continue
+            if artist in existing:
+                identity = self.artists.resolve_exact(artist)
+                if identity is not None:
+                    self.repository.retain_discovered_artist(identity, plays, origin=origin,
+                        excluded_kinds=('spotify_export', 'spotify_model'))
+            else:
+                self.upsert_discovered_artist(artist, plays, None, None, None, now,
+                                             takeout_import_id=import_id)
+                seeded += 1
+        return seeded
+
     def get_discovered_albums(self):
         return self.repository.get_discovered_albums()
 
@@ -208,9 +263,13 @@ class Discovery:
                                                   recheck_artist_ownership=recheck_artist_ownership)
 
     def upsert_discovered_track(self, identity_key, video_id, title, artist, album, thumbnail,
-                                genre, year, source_browse_id, now, audio=None, *, credits=None, duration_s=None):
-        entry = self.tracks.upsert_track(video_id, title, artist, album, thumbnail=thumbnail, created_at=now,
-            library=False, preferred_key=identity_key, credits=credits, duration_s=duration_s)
+                                genre, year, source_browse_id, now, audio=None, *, credits=None, duration_s=None,
+                                source_row=None):
+        fields = source_fields({**(source_row or {}), 'credits': credits or (source_row or {}).get('credits')})
+        fields['album'] = fields['album'] or album
+        fields['duration_s'] = fields['duration_s'] or duration_s
+        entry = self.tracks.upsert_track(video_id, title, artist, thumbnail=thumbnail, created_at=now,
+            library=False, preferred_key=identity_key, **fields)
         subject = self.tracks.catalog_subject(entry)['recording_id']
         self.keys.add_alias(identity_key, subject, 'discovery')
         self.repository.add_track_membership(subject, entry, now)
@@ -219,7 +278,9 @@ class Discovery:
             self.repository.retain_track_source(subject, video_id or None, now, origin)
             if self.repository.pooled_album(source_browse_id):
                 self.albums.link(entry, source_browse_id, source='discovery')
-        fields = {'genre': genre, 'mb_year': year, **{field: value for field, value in (audio or {}).items() if field in policy.TRACK_AUDIO_FIELDS}}
+        # Discovery album and artist genres describe other subjects. This track's
+        # genre is selected only from its own enrichment or an explicit user edit.
+        fields = {'mb_year': year, **{field: value for field, value in (audio or {}).items() if field in policy.TRACK_AUDIO_FIELDS}}
         self.metadata.fill_import(entry, fields, 'discovery_import', hint_source=source_browse_id or 'discovery', now=now)
         return self.tracks.catalog_subject(entry)['identity_key']
 
@@ -262,18 +323,16 @@ class Discovery:
             held = set(held_track_keys or ()) | reader.rec_eligibility.generated_track_keys()
             gone = set(expired['tracks']) - held
             sources = repository.cleanup_source_tokens(gone)
-            cached = reader.rec_proposals.cache_rows() if gone else []
             snapshot.release_reader()
-            prepared = discovery_cache_policy.prepare(cached, gone) if gone else []
 
             def publish():
-                # Keep memberships until the cache and refill-prevention writes succeed.
+                # Remember sources before removing memberships so a later refill
+                # cannot immediately rediscover a recording just removed here.
                 if gone:
-                    self.proposals.publish_pruned_cache(prepared)
                     self.repository.remember_source_tokens(sources)
                 self.repository.delete_pool_entries(expired['albums'], expired['artists'], gone)
 
-            if not snapshot.publish_ordered(publish):
+            if not snapshot.publish_ordered(publish, validate_inputs=True):
                 raise WorkBudgetExceeded('Discovery pool cleanup inputs changed; retry cleanup')
             return {kind: len(expired[kind]) for kind in ('albums', 'artists')} | {'tracks': len(gone)}
 

@@ -16,6 +16,6 @@ def sample_tracks(rows, n, rng):
             row = family.pop()
             result.append({'video_id': row['vid'], 'title': row['title'], 'artist': row['artist'],
                 'album': row['album'] or '', 'thumbnail': row['thumb'], 'key': row['k'],
-                'duration': row['duration']})
+                'duration': row['duration'], 'recording_id': row.get('recording_id')})
         index += 1
     return result

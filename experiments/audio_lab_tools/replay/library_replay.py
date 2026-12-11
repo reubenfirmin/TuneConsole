@@ -25,6 +25,9 @@ from .external_propagation import cohorts, current_inputs
 from ..evaluation.external_transfer import VIBES
 from ..studies.heldout_cohort import candidate_predictions, inference_hashes
 from .replay_runtime import freeze as freeze_runtime, runtime_hashes, runtime_identity
+from . import repo_sources
+
+audio_rows, replay_rows = repo_sources.audio, repo_sources.replay
 
 WORK = RUN / 'library-replay'
 
@@ -218,6 +221,7 @@ def paired(database, capture_seconds, publication_seconds):
         'models': {name: {'path': str(path), 'sha256': digest(path), 'method': method}
             for name, method in choices for path in [paths[name]]},
         'runtime_code_sha256': before, 'adapter_sha256': digest(__file__),
+        'query_sources': repo_sources.source_hashes(),
         'input_manifest_sha256': digest(RUN / 'inputs/manifest.json'),
         'complete_compatible_audio_recordings': len(acoustic), 'excluded_incomplete_audio': excluded,
         'capture_seconds_per_copy': 0,
@@ -297,7 +301,7 @@ def paired(database, capture_seconds, publication_seconds):
 def consumer_constraints(database, output, genres, *, common_seed_track):
     """Exercise explicit filters with actual saved-library candidates."""
     from yt_playlist.core.activity import cancellable_work
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.rec import home_vibe, musical_character, radio_tuning, vibe_pools
     from yt_playlist.rec.radio_candidates import RadioCandidates
     from yt_playlist.rec.radio_genres import GenrePolicy, genre
@@ -415,20 +419,12 @@ def compare_outputs(target, names, *, paths=None):
 
 
 def reset_derived(store):
-    from yt_playlist.core.model_state import RecordingModelUpdate
+    from yt_playlist.repos.model_state import RecordingModelUpdate
     from yt_playlist.rec import progressive
-    deleted = {}
     # Original samples, provider observations and immutable measurement history
     # remain intact. Their serving pointers and derived profiles start empty.
     with store.conn:
-        for table in ('recording_vibes', 'rec_vibe_pending', 'rec_musical_profiles',
-                      'rec_musical_source_profiles', 'rec_musical_pending',
-                      'prepared_recording_inputs', 'unresolved_preparation_inputs', 'rec_content_pending'):
-            deleted[table] = store.conn.execute('DELETE FROM ' + table).rowcount
-        deleted['content_embeddings'] = store.conn.execute(
-            "DELETE FROM recording_embeddings WHERE space IN ('content_library','content_discovery')").rowcount
-        store.conn.execute('INSERT INTO rec_musical_pending(source_key,revision) '
-                           'SELECT source_key,revision FROM rec_musical_sources ORDER BY source_key')
+        deleted = replay_rows.clear_derived_preparation(store.conn)
     store.rec_model.publish_model_state(recording=RecordingModelUpdate(
         encoder=None, generation=None, genre_revision=None, input_fingerprint=None))
     for key in ('rec_vibe_version', progressive.BASIS_STATE, progressive.FIT_STATE):
@@ -439,13 +435,14 @@ def reset_derived(store):
 def startup(database, seconds):
     from tests.library_image.fixtures import benchmark_library
     from yt_playlist.core.activity import cancellable_work
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from experiments.audio_lab_tools.legacy import audio_vibe_model
     from yt_playlist.rec import musical_preparation, progressive, vibe_preparation
     before = runtime_hashes()
     target = WORK / ('startup-' + stamp().replace(':', '').replace('+', '_'))
     target.mkdir(parents=True)
     report = {'created_at': stamp(), 'runtime_code_sha256': before, 'script_sha256': digest(__file__),
+        'query_sources': repo_sources.source_hashes(),
         **runtime_identity(),
         'limit_s': seconds, 'first_profiles': None, 'first_content_vectors': None,
         'limitations': ['Cold derived content/profiles on a populated library; collaborative history and mode definitions are retained. This does not prove complete fresh-account startup.',
@@ -475,7 +472,7 @@ def startup(database, seconds):
                     preparation.capture(now + step * 5)
                     if report['first_content_vectors'] is None:
                         preparation.fit(now + step * 5)
-                profiles = store.conn.execute('SELECT COUNT(*) FROM rec_musical_profiles').fetchone()[0]
+                profiles = audio_rows.profile_count(store.conn)
                 if profiles and report['first_profiles'] is None:
                     report['first_profiles'] = {'wall_s': time.monotonic() - start, 'profiles': profiles}
                 status = preparation.status()
@@ -487,8 +484,7 @@ def startup(database, seconds):
                 if not (store.prepared_content.has_pending() or musical_preparation.due(store) or vibe_preparation.due(store)):
                     break
             report.update(steps=step + 1, wall_s=time.monotonic() - start, cpu_s=time.process_time() - cpu,
-                after=preparation.status(), pending={table: store.conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-                for table in ('rec_musical_pending', 'rec_content_pending', 'rec_vibe_pending')})
+                after=preparation.status(), pending=replay_rows.preparation_counts(store.conn, musical_first=True))
             report['complete'] = not any(report['pending'].values())
         finally:
             store.conn.close()
@@ -505,7 +501,7 @@ def startup(database, seconds):
 def fresh(seconds):
     """Start with no prepared state, then admit real captured evidence in stages."""
     from yt_playlist.core.activity import cancellable_work
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from experiments.audio_lab_tools.legacy import audio_vibe_model
     from yt_playlist.rec import musical_character, musical_preparation, progressive, vibe_preparation
     library, samples = frozen_inputs()
@@ -521,7 +517,7 @@ def fresh(seconds):
     target = WORK / ('fresh-' + stamp().replace(':', '').replace('+', '_'))
     target.mkdir(parents=True)
     report = {'created_at': stamp(), 'runtime_code_sha256': before, 'script_sha256': digest(__file__),
-        **runtime_identity(),
+        **runtime_identity(), 'query_sources': repo_sources.source_hashes(),
         'input_manifest_sha256': digest(RUN / 'inputs/manifest.json'),
         'checkpoint_sha256': digest(paths['checkpoint']), 'real_recordings': len(selected),
         'real_sample_ids': sorted(metadata['id'] for metadata, _sample in inputs), 'phases': phases,
@@ -552,7 +548,7 @@ def fresh(seconds):
                     if stage['first_vectors_s'] is None:
                         preparation.fit(1793260800. + admission * 5)
                 admission += 1
-                count = store.conn.execute('SELECT COUNT(*) FROM rec_musical_profiles').fetchone()[0]
+                count = audio_rows.profile_count(store.conn)
                 status = preparation.status()
                 if count and stage['first_profiles_s'] is None:
                     stage['first_profiles_s'] = time.monotonic() - started
@@ -562,8 +558,8 @@ def fresh(seconds):
                     stage['complete'] = True
                     break
             stage.update(steps=step + 1, wall_s=time.monotonic() - started, cpu_s=time.process_time() - cpu,
-                status=preparation.status(), measurements=store.conn.execute('SELECT COUNT(*) FROM measurements').fetchone()[0],
-                current_sources=dict(store.conn.execute('SELECT source,COUNT(*) FROM recording_vibes GROUP BY source')),
+                status=preparation.status(), measurements=audio_rows.measurement_count(store.conn),
+                current_sources=audio_rows.measurement_source_counts(store.conn),
                 profiles=musical_character.load(store, [*keys.values(), control_key]))
             save(target / 'report.json', report)
             if not stage['complete']:
@@ -572,8 +568,7 @@ def fresh(seconds):
         try:
             store.init_schema()
             preparation = progressive.Preparation(store)
-            report['initial_counts'] = {table: store.conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-                for table in ('recordings', 'sample_attributes', 'measurements', 'predictions', 'recording_embeddings', 'audio_annotations')}
+            report['initial_counts'] = replay_rows.initial_replay_counts(store.conn)
             if any(report['initial_counts'].values()):
                 raise ValueError('Fresh replay unexpectedly contains prior state')
             for rid in sorted(selected):
@@ -592,20 +587,18 @@ def fresh(seconds):
                 if metadata['point'] != 'thirty':
                     store.audio_vibes.save_sample(sample, metadata['captured_at'])
             drain('three_excerpts_per_recording')
-            measured_before = {row[0] for row in store.conn.execute('SELECT id FROM measurements')}
+            measured_before = audio_rows.measurement_ids(store.conn)
             # Only private copied evidence is removed; immutable historical
             # measurement rows remain. A normal collection retry restores it.
             rid = min(selected)
-            private = list(store.conn.execute('SELECT id,filename FROM sample_attributes WHERE recording_id=('
-                'SELECT id FROM recordings WHERE identity_key=?)', (keys[rid],)))
+            private = replay_rows.recording_sample_references(store.conn, keys[rid])
             saved_bytes = [(Path(row['filename']), Path(row['filename']).read_bytes()) for row in private]
             if len(saved_bytes) != 3:
                 raise ValueError('Missing-file control did not resolve one complete recording')
             for path, _raw in saved_bytes:
                 path.unlink()
             with store.conn:
-                store.conn.execute('INSERT INTO rec_content_pending(identity_key) VALUES (?) '
-                    'ON CONFLICT(identity_key) DO UPDATE SET revision=revision+1', (keys[rid],))
+                replay_rows.requeue_recording(store.conn, keys[rid])
             drain('missing_original_files')
             for metadata, sample in inputs:
                 if metadata['recording_id'] == rid:
@@ -620,10 +613,9 @@ def fresh(seconds):
                 vibe: fit['source'] for vibe, fit in phases['missing_original_files']['profiles'][keys[rid]]['vibes']['fits'].items()}
             report['empty_artist_control_sources'] = {
                 vibe: fit['source'] for vibe, fit in restored[control_key]['vibes']['fits'].items()}
-            report['immutable_measurement_history_preserved'] = measured_before <= {
-                row[0] for row in store.conn.execute('SELECT id FROM measurements')}
-            report['foreign_key_errors'] = [tuple(row) for row in store.conn.execute('PRAGMA foreign_key_check')]
-            report['development_annotations'] = store.conn.execute('SELECT COUNT(*) FROM audio_annotations').fetchone()[0]
+            report['immutable_measurement_history_preserved'] = measured_before <= audio_rows.measurement_ids(store.conn)
+            report['foreign_key_errors'] = [tuple(row) for row in audio_rows.foreign_key_violations(store.conn)]
+            report['development_annotations'] = replay_rows.annotation_count(store.conn)
             if not report['immutable_measurement_history_preserved'] or report['foreign_key_errors'] or report['development_annotations']:
                 raise ValueError('Fresh replay violated history, relational integrity or label isolation')
             if (report['retry_maximum_score_delta'] > 1e-10 or

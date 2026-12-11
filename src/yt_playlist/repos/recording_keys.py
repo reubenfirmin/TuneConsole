@@ -1,6 +1,8 @@
 """Recording aliases and their stored references, without document I/O."""
-from yt_playlist.core import album_tracklists, legacy_mode_payloads, mood, recommendation_impressions
-from yt_playlist.core.catalog_keys import resolve_recording
+from yt_playlist.repos import album_tracklists
+from yt_playlist.repos import mood
+from yt_playlist.repos import recommendation_impressions
+from yt_playlist.repos.catalog_keys import resolve_recording
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 
 
@@ -15,11 +17,10 @@ class RecordingKeysRepo(Repo):
     @snapshot_read
     def rekey_inputs(self, recording):
         return {'feedback': [dict(row) for row in self.conn.execute(
-            'SELECT rowid,* FROM rec_feedback WHERE recording_id=?', (recording,))],
-            'modes': [dict(row) for row in self.conn.execute(f'SELECT mode_id,rep_keys FROM {legacy_mode_payloads.VIEW}')]}
+            'SELECT rowid,* FROM rec_feedback WHERE recording_id=?', (recording,))]}
 
     @synchronized
-    def apply_rekey(self, old_key, new_key, recording, feedback, modes, *, previous=None, association=None):
+    def apply_rekey(self, old_key, new_key, recording, feedback, *, previous=None, association=None):
         subject = recording if previous is None else previous
         with self.conn.atomic(join=True):
             album_tracklists.reassociate(self.conn, subject, recording)
@@ -41,10 +42,9 @@ class RecordingKeysRepo(Repo):
                     (row['surface'], new_key, row['kind'], row['reason'], row['scope'], row['until'],
                      row['created_at'], row['target_type'], recording))
             recommendation_impressions.rekey(self.conn, old_key, new_key)
-            self.conn.executemany('UPDATE taste_groups SET mode_rep_keys=? WHERE legacy_mode_id=?', modes)
             if previous is None:
                 self.conn.execute('UPDATE recordings SET identity_key=? WHERE id=?', (new_key, recording))
-            from yt_playlist.core.association_work import complete
+            from yt_playlist.repos.association_work import complete
             complete(self.conn, association, 'keys')
 
     @lookup_read
@@ -78,6 +78,6 @@ class RecordingKeysRepo(Repo):
 
     @synchronized
     def invalidate_catalog(self):
-        from yt_playlist.core import recommendation_invalidation
+        from yt_playlist.repos import recommendation_invalidation
         with self.conn.atomic(join=True):
             recommendation_invalidation.catalog_changed(self.conn)

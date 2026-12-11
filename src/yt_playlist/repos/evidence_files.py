@@ -1,7 +1,9 @@
 """Listening evidence receipts, independent of captured JSON and file access."""
-from yt_playlist.core import evidence_maintenance, playback_bindings
+from yt_playlist.repos import playback_bindings
+from yt_playlist.repos import evidence_maintenance
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos import evidence_file_writes as writes
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class EvidenceFileRepo(Repo):
@@ -25,6 +27,7 @@ class EvidenceFileRepo(Repo):
             if playback is not None:
                 playback_bindings.attach(self.conn, records['response', playback['id']][0], playback)
 
+    @finalizer
     @synchronized
     def retire_files(self, identities):
         with self.conn.atomic():
@@ -36,6 +39,7 @@ class EvidenceFileRepo(Repo):
     def maintenance_state(self):
         return evidence_maintenance.state(self.conn)
 
+    @finalizer
     @synchronized
     def update_maintenance(self, *, pending=None, phase=None, checkpoint_after=None):
         with self.conn.atomic():

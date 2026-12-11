@@ -34,17 +34,19 @@ function albumListening() {
     request(detail) {
       if (!detail?.browse) return;
       this.clear();
-      this.pending = {browse: detail.browse, until: Date.now() + 20000};
+      this.pending = {browse: detail.browse, id: detail.id, until: Date.now() + 20000};
     },
     accept(detail) {
-      if (!detail?.browse || detail.browse !== this.pending?.browse || Date.now() > this.pending.until) return;
-      this.candidate = {browse: detail.browse, playlist: detail.playlist || '', title: detail.title || '',
+      if (!detail?.browse || detail.browse !== this.pending?.browse || detail.id !== this.pending.id ||
+          Date.now() > this.pending.until) return;
+      this.candidate = {browse: detail.browse, id: detail.id, playlist: detail.playlist || '', title: detail.title || '',
         artist: detail.artist || '', thumbnail: detail.thumbnail || ''};
       window.playbackStatus?.refresh();
       this.update(window.playbackStatus?.snapshot);
     },
     matches(album, song) {
-      if (!song?.video_id || ['radio', 'tv'].includes(song.source?.kind)) return false;
+      if (!(song?.video_id || song?.recording_id) || ['radio', 'tv'].includes(song.source?.kind)) return false;
+      if (album.id !== undefined) return song.album_id === album.id;
       if (album.playlist) return song.playlist_ytm_id === album.playlist;
       if (song.album_browse_id === album.browse) return true;
       if (song.source?.kind !== 'album' || !song.source.url) return false;
@@ -55,9 +57,13 @@ function albumListening() {
     },
     update(status) {
       if (window.tvPlaybackControls?.active()) { this.clear(); return; }
-      const song = status?.connected && (status.now_playing || status.resumable_player);
+      const owned = window.playbackController.state();
+      const song = owned?.entry ? {video_id: owned.entry.videoId, recording_id: owned.entry.recordingId,
+        album_id: owned.entry.albumId, paused: owned.paused !== false || owned.starting || !!owned.failed,
+        source: owned.entry.radio ? {kind: 'radio'} : owned.entry.playbackContext} :
+        status?.connected && (status.now_playing || status.resumable_player);
       // A brief missing observation must not discard an album or reopen a dismissed view.
-      if (!song?.video_id) { this.announce(false); return; }
+      if (!(song?.video_id || song?.recording_id)) { this.announce(false); return; }
       if (this.pending && Date.now() > this.pending.until) this.pending = this.candidate = null;
       if (this.candidate && this.matches(this.candidate, song) && song.paused === false) {
         this.album = this.candidate;

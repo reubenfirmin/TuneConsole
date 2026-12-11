@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from yt_playlist.controllers.road_trip_transitions import RoadTripFacts
-from yt_playlist.rec import rec_params, road_trip, road_trip_candidates as candidates
+from yt_playlist.rec import rec_params, road_trip_candidates as candidates
+from tests import road_trip_support as road_trip
 from tests.conftest import FakeClient
 from tests.retained_rating_support import apply_model_ratings
 from tests.road_trip_support import _recipe, _stub_pools, complete_draft, no_network
@@ -61,7 +62,7 @@ def test_driver_taste_shapes_redraw_and_reroll_within_pinned_shares(store, monke
 
 
 def test_canonical_passenger_seeds_use_credited_tracks_before_and_after_acquisition(store):
-    from yt_playlist.library.road_trip_composition import transitions
+    from yt_playlist.composition.road_trip_composition import transitions
 
     right, left = 'UCRightArtist', 'UCLeftArtist'
     tracks = [
@@ -98,7 +99,7 @@ def test_canonical_passenger_seeds_use_credited_tracks_before_and_after_acquisit
 @pytest.mark.parametrize('age', [180, 4200], ids=['active-session', 'earlier-today'])
 def test_content_only_driver_fit_uses_supported_listening_without_a_taste_context(store, age):
     from tests.conftest import seed_catalog_track
-    from yt_playlist.library.road_trip_composition import _rank
+    from yt_playlist.composition.road_trip_composition import _rank
 
     now = 100 * 86400 + 12 * 3600
     account = store.accounts.upsert_account('main', None, True)

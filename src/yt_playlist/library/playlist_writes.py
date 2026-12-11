@@ -3,12 +3,25 @@ import logging
 from collections import Counter
 from dataclasses import dataclass
 
-from yt_playlist.library.playlist_snapshot import validate_playlist
-from yt_playlist.util.retry import with_retry
+from yt_playlist.library.playlist_snapshot import read_playlist, saved_video
 from yt_playlist.util.matching import track_artist
+from yt_playlist.util.music_catalog import source_fields
 from yt_playlist.util.thumbnails import best_thumb
 
 logger = logging.getLogger(__name__)
+
+
+def observe_snapshot_sources(store, snapshot):
+    """Retain source evidence from a complete readback without changing playlist membership."""
+    track_ids = []
+    for track in snapshot["tracks"]:
+        # A playback substitute can differ from the saved playlist source.
+        # These metadata fields describe the returned playable video ID.
+        video = track["videoId"]
+        track_ids.append(store.tracks.upsert_track(
+            video, track.get("title") or "", track.get("artist") or track_artist(track),
+            **source_fields(track), thumbnail=track.get("thumbnail") or best_thumb(track.get("thumbnails"))))
+    return list(dict.fromkeys(track_ids))
 
 
 def retain_addition_snapshot(store, playlist_id, addition, now):
@@ -26,14 +39,7 @@ def retain_addition_snapshot(store, playlist_id, addition, now):
         store.playlists.set_playlist_tracks(playlist_id, ids)
         store.playlists.set_playlist_track_count(playlist_id, len(ids), now)
         return
-    track_ids = []
-    for track in snapshot["tracks"]:
-        album = track.get("album") or {}
-        track_ids.append(store.tracks.upsert_track(
-            track["videoId"], track.get("title") or "", track_artist(track),
-            album.get("name") if isinstance(album, dict) else album,
-            track.get("duration_seconds"), thumbnail=best_thumb(track.get("thumbnails"))))
-    track_ids = list(dict.fromkeys(track_ids))
+    track_ids = observe_snapshot_sources(store, snapshot)
     store.playlists.set_playlist_tracks(playlist_id, track_ids)
     store.playlists.set_playlist_track_count(playlist_id, len(track_ids), now)
     store.playlists.ensure_playlist_thumbnail(playlist_id)
@@ -93,8 +99,7 @@ def account_additions(writer, client, playlist_id, video_ids, **kwargs):
 
 
 def _read(client, playlist_id):
-    detail = with_retry(lambda: client.get_playlist(playlist_id, limit=None))
-    return validate_playlist(detail)
+    return read_playlist(client, playlist_id)
 
 
 def add_items(client, provider_playlist_id, video_ids, set_video_ids=None, *, prior_tracks=None):
@@ -112,7 +117,7 @@ def _add_batches(client, playlist_id, ids, batch_size, handles, prior_tracks):
     if not ids:
         return 0, []
     tracks = _read(client, playlist_id)["tracks"] if prior_tracks is None else prior_tracks
-    counts = Counter(t["videoId"] for t in tracks)
+    counts = Counter(saved_video(t) for t in tracks)
     confirmed, skipped = [], []
 
     def add(batch, *, fallback):
@@ -138,7 +143,7 @@ def _add_batches(client, playlist_id, ids, batch_size, handles, prior_tracks):
             current = snapshot["tracks"]
         except Exception as exc:
             raise PlaylistAddUncertain(playlist_id, confirmed, skipped, batch) from exc
-        available = Counter(t["videoId"] for t in current) - counts
+        available = Counter(saved_video(t) for t in current) - counts
         missing, delivered = [], []
         for video in batch:
             if available[video]:
@@ -151,8 +156,8 @@ def _add_batches(client, playlist_id, ids, batch_size, handles, prior_tracks):
         if handles is not None:
             # The new occurrence is appended after any pre-existing occurrences of this video.
             for row in current:
-                if row["videoId"] in delivered and row.get("setVideoId"):
-                    handles[row["videoId"]] = row["setVideoId"]
+                if saved_video(row) in delivered and row.get("setVideoId"):
+                    handles[saved_video(row)] = row["setVideoId"]
         if not missing:
             return
         if status != "STATUS_FAILED":

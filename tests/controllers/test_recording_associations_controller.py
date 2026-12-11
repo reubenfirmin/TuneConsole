@@ -21,7 +21,7 @@ def associations():
     repo.association_subjects.return_value = dict(previous=7, target=12, previous_key='old', target_key='target', remaining=None)
     repo.rating_rows.return_value = []
     repo.rating_feedback_rows.return_value = []
-    repo.has_upload_rating.return_value = False
+    repo.has_youtube_rating.return_value = False
     repo.record_association.return_value = 20
     repo.association_work.return_value = None
     repo.redirect_recording.return_value = ['alias']
@@ -36,7 +36,7 @@ def associations():
 
 
 @pytest.mark.parametrize('equivalent', [False, True])
-def test_only_explicit_equivalence_merges_the_last_uploads_recording(associations, equivalent):
+def test_only_explicit_equivalence_merges_the_last_videos_recording(associations, equivalent):
     associations.associate('video', 10, source='review', evidence={'matched': True}, now=100, same_recording=equivalent)
     if equivalent:
         associations.metadata.reuse_recording_selections.assert_called_once_with(7, 12)
@@ -52,7 +52,7 @@ def test_only_explicit_equivalence_merges_the_last_uploads_recording(association
     associations.model.reassociate_rating_feedback.assert_called_once_with({}, {'old': [], 'target': []}, association=20)
 
 
-def test_file_preparation_finishes_before_changing_the_upload(associations):
+def test_file_preparation_finishes_before_changing_the_video(associations):
     order = Mock()
     for action, name in ((associations.discovery.prepare_track_reassociation, 'discovery'),
                          (associations.keys.prepare_reassociation, 'documents'),

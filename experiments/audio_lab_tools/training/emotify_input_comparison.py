@@ -13,9 +13,12 @@ from statistics import median
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.core import audio_embedding, audio_vibe_metadata, sample_files
+from yt_playlist.core import audio_embedding
+from yt_playlist.repos import audio_vibe_metadata, sample_files
 from experiments.audio_lab_tools.legacy import audio_vibe_external, audio_vibe_model
 from yt_playlist.rec import home_vibe, musical_profiles
+from yt_playlist.repos import research_audio
+from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 
 from ..support.external_experiment import OUT, digest, normalize, save, stamp
 from ..evaluation.external_ranking import average_precision
@@ -93,10 +96,10 @@ def gold_inputs(snapshot, conn, attribute_names, mood_names, *, sample_root, sam
                 sha256 = sample_index[sample_id]
                 filename = sample_root / sha256[:2] / (sha256 + '.json')
             else:
-                stored = conn.execute('SELECT filename FROM sample_attributes WHERE id=?', (sample_id,)).fetchone()
+                stored = research_audio.sample_filename(conn, sample_id)
                 if stored is None:
                     raise ValueError('Frozen gold sample not present: ' + sample_id)
-                filename = Path(stored[0])
+                filename = Path(stored)
             sample = sample_files.read(filename, expected={'id': sample_id, 'video_id': row['video_id']})
             if audio_embedding.signature(sample) != row['embedding_signature']:
                 raise ValueError('Gold sample embedding signature differs from frozen snapshot')
@@ -143,8 +146,8 @@ def evaluate(db):
                sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=5))
     with context as conn:
         if conn is not None:
-            conn.execute('PRAGMA query_only=ON')
-            conn.execute('BEGIN')
+            enable_query_only(conn)
+            begin_read(conn)
         gold, gx, sample_hashes, missing = gold_inputs(snapshot, conn, names['attributes'], mood_names,
             sample_root=db.resolve().parent / 'sample-attributes', sample_index=sample_index)
     native_example = json.loads(Path(native[0]['feature_file']).read_text())['prediction']
@@ -247,11 +250,9 @@ def summarize(db):
     model_hash = digest(audio_vibe_model.DEFAULT_PATH)
     with sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=5) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA query_only=ON')
-        conn.execute('BEGIN')
-        from yt_playlist.core.catalog_query import LIBRARY_RECORDINGS_SQL, PLAYABLE_LIBRARY_SQL
-
-        library = conn.execute(f'SELECT recording_id,video_id FROM ({PLAYABLE_LIBRARY_SQL})').fetchall()
+        enable_query_only(conn)
+        begin_read(conn)
+        library = research_audio.playable_library_videos(conn)
         availability = {key: 0 for key in SHARED}
         all_shared = any_shared = 0
         for row in library:
@@ -261,42 +262,31 @@ def summarize(db):
             for key, valid in zip(SHARED, present): availability[key] += int(valid)
             all_shared += all(present)
             any_shared += any(present)
-        counts = conn.execute('SELECT source,COUNT(DISTINCT recording_id) n FROM vibe_recording_fits '
-                              f'WHERE recording_id IN (SELECT recording_id FROM ({LIBRARY_RECORDINGS_SQL})) GROUP BY source').fetchall()
-        version_counts = conn.execute('SELECT source,COUNT(DISTINCT recording_id) n FROM vibe_recording_fits '
-            f'WHERE recording_id IN (SELECT recording_id FROM ({LIBRARY_RECORDINGS_SQL})) '
-            'AND inputs_version LIKE ? GROUP BY source',
-            ('%/' + model_hash,)).fetchall()
-        runs = conn.execute('WITH complete AS (SELECT recording_id,video_id,run_id,MAX(captured_at) captured '
-            'FROM sample_attributes GROUP BY recording_id,video_id,run_id HAVING COUNT(*)=3), ranked AS ('
-            'SELECT *,ROW_NUMBER() OVER (PARTITION BY recording_id ORDER BY captured DESC,video_id DESC,run_id DESC) n FROM complete) '
-            f'SELECT * FROM ranked WHERE n=1 AND recording_id IN (SELECT recording_id FROM ({LIBRARY_RECORDINGS_SQL}))').fetchall()
+        counts = research_audio.library_source_counts(conn)
+        runs = research_audio.latest_complete_library_runs(conn)
         compatible = matched = stale = invalid = 0
         maximum_error = 0.
         for run in runs:
             try:
                 samples = [sample_files.read(row['filename'], expected={'run_id': run['run_id'], 'id': row['id']})
-                           for row in conn.execute('SELECT id,filename FROM sample_attributes WHERE run_id=?', (run['run_id'],))]
+                           for row in research_audio.sample_files_in_run(conn, run['run_id'])]
                 expected = audio_vibe_external.scores(model, samples)
             except (OSError, ValueError, KeyError):
                 invalid += 1
                 continue
             compatible += 1
-            current = conn.execute('SELECT vibe,score,source,inputs_version '
-                                   'FROM vibe_recording_fits WHERE recording_id=?',
-                                   (run['recording_id'],)).fetchall()
+            current = research_audio.recording_fits(conn, run['recording_id'])
             current = [row for row in current if row['vibe'] in model['labels']]
             if {row['vibe'] for row in current} == set(model['labels']) and all(
-                                         row['source'] == 'audio_measurement' and row['inputs_version'].endswith('/' + model_hash)
-                                         for row in current):
+                    row['source'] == 'audio_measurement' for row in current):
                 error = max(abs(row['score'] - expected[row['vibe']]) for row in current)
                 maximum_error = max(maximum_error, error)
                 matched += int(error < 1e-12)
+                stale += int(error >= 1e-12)
             else: stale += 1
         report['actual_library'] = {'observed_at': stamp(), 'library_recordings_with_video': len(library),
             'provider_shared_field_counts': availability, 'all_shared_fields': all_shared, 'any_shared_field': any_shared,
             'prepared_source_counts': {row['source']: row['n'] for row in counts},
-            'current_model_version_source_counts': {row['source']: row['n'] for row in version_counts},
             'complete_capture_recordings': len(runs), 'compatible_capture_recordings': compatible,
             'incompatible_capture_recordings': invalid, 'prepared_current_model_matches': matched,
             'prepared_stale_or_missing': stale, 'maximum_current_model_score_error': maximum_error,

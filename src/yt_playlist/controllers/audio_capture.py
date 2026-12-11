@@ -35,11 +35,10 @@ class AudioCapture:
             video_id = playback['video_id'] if playback else video_id
             feedback = self.captures.feedback(run_id)
             previous = self.captures.latest_feedback(video_id, exclude_run_id=run_id) if video_id and feedback is None else None
-            legacy = self.captures.earlier_feedback(run_id)
         return dict(run_id=run_id, playback=playback, samples=samples, choices=self.choices,
             taxonomy_version=audio_vibe_prediction.TAXONOMY_VERSION,
             prediction=self.predict(samples, metadata=metadata, require_complete=False), feedback=feedback,
-            previous_feedback=previous, legacy_feedback=legacy)
+            previous_feedback=previous)
 
     def started(self, value):
         self.captures.save_playback(**value, now=self.now())

@@ -3,10 +3,10 @@ from copy import deepcopy
 
 import pytest
 
-from yt_playlist.core import playlist_reconciliation as reconciliation
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
+from yt_playlist.integrations import youtube_music_reconciliation as reconciliation
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 from yt_playlist.library.playlist_snapshot import is_complete_playlist
-from yt_playlist.library.sync import _complete_rating_context
+from tests.sync_support import _complete_rating_context
 
 
 def music():
@@ -22,7 +22,7 @@ def youtube():
         {'setVideoId': 'first', 'videoId': 'youtube-original'},
         {'setVideoId': 'hidden', 'videoId': 'repeated',
          'title': {'simpleText': 'Hidden track'},
-         'shortBylineText': {'runs': [{'text': 'Uploader'}]}, 'lengthSeconds': '123'},
+         'shortBylineText': {'runs': [{'text': 'Video channel'}]}, 'lengthSeconds': '123'},
         {'setVideoId': 'last', 'videoId': 'repeated'}]}
 
 

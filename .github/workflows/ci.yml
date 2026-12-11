@@ -1,4 +1,4 @@
-# Tests run only on PRs. Maintainer PRs retain the final packages for deployment.
+# Tests run only on PRs. Packaging and release candidates run in separate workflows.
 #
 # Unit tests use eight isolated runners; browser tests use four. Each runs serial pytest.
 name: PR checks
@@ -32,6 +32,7 @@ jobs:
     needs: plan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -67,7 +68,7 @@ jobs:
       - name: Run the unit / route suite
         env:
           SHARD_BASELINE: ${{ needs.plan.outputs.timing_artifact != '' && 'shard-baseline' || '.github/test-durations.json' }}
-        run: uv run pytest --test-progress=evidence/progress.jsonl --ci-suite=unit --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml
+        run: uv run pytest --test-progress=evidence/progress.jsonl --test-case-timeout=120 --ci-suite=unit --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -79,6 +80,7 @@ jobs:
     needs: plan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container:
       # Match the locked Playwright version; browsers and OS dependencies are preinstalled.
       image: mcr.microsoft.com/playwright/python:v1.60.0-noble
@@ -111,7 +113,7 @@ jobs:
       - name: Run the live-browser suite
         env:
           SHARD_BASELINE: ${{ needs.plan.outputs.timing_artifact != '' && 'shard-baseline' || '.github/test-durations.json' }}
-        run: uv run pytest tests/browser -m browser --test-progress=evidence/progress.jsonl --ci-suite=browser --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml --tracing=retain-on-failure --output=evidence/browser-traces
+        run: uv run pytest tests/browser -m browser --test-progress=evidence/progress.jsonl --test-case-timeout=120 --ci-suite=browser --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml --screenshot=only-on-failure --output=evidence/browser-traces
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -194,109 +196,3 @@ jobs:
           path: ci-test-metrics.json
           if-no-files-found: ignore
           retention-days: 30
-
-  release-version:
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login == github.repository_owner &&
-      github.event.pull_request.base.ref == 'main'
-    runs-on: ubuntu-24.04
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Plan the next patch version from the PR base
-        id: version
-        run: git tag --merged HEAD^1 | python3 packaging/release_policy.py --next-patch
-
-  release-candidate:
-    needs: [checks, release-version]
-    if: >-
-      !cancelled() && needs.checks.result == 'success' &&
-      needs.release-version.result == 'success'
-    uses: ./.github/workflows/prepared-candidates.yml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    with:
-      version: ${{ needs.release-version.outputs.version }}
-      tag: ${{ needs.release-version.outputs.tag }}
-      revision: ${{ github.sha }}
-    secrets:
-      FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
-      SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
-
-  containers:
-    needs: [checks, release-version]
-    if: >-
-      !cancelled() && needs.checks.result == 'success' &&
-      needs.release-version.result == 'skipped'
-    uses: ./.github/workflows/container.yml
-    with:
-      version: '0.0.0.dev0'
-
-  publisher-contract:
-    needs: checks
-    # Only same-repository PRs receive the token needed for the isolated rehearsal.
-    if: >-
-      ${{ !cancelled() && needs.checks.result == 'success' &&
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      packages: write
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      REHEARSAL_TAG: publisher-contract-ci-${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Exercise authenticated draft and resumed asset lifecycle
-        run: python3 packaging/rehearse_publisher.py "$REHEARSAL_TAG"
-      - name: Exercise authenticated GHCR blob upload lifecycle
-        run: python3 packaging/release_services.py registry
-      - name: Clean up isolated draft even after failure
-        if: always()
-        run: python3 packaging/rehearse_publisher.py "$REHEARSAL_TAG" --cleanup-only
-
-  macos:
-    needs: [checks, release-version]
-    if: >-
-      !cancelled() && needs.checks.result == 'success' &&
-      needs.release-version.result == 'skipped'
-    uses: ./.github/workflows/macos.yml
-    with:
-      version: '0.0.0.dev0'
-      tag: ''
-
-  wheel:
-    needs: [checks, release-version]
-    if: >-
-      !cancelled() && needs.checks.result == 'success' &&
-      needs.release-version.result == 'skipped'
-    runs-on: ubuntu-latest
-    env:
-      SETUPTOOLS_SCM_PRETEND_VERSION: '0.0.0.dev0'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync --locked --only-group build --no-install-project
-      - run: uv build --wheel --no-build-isolation --python .venv/bin/python
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ci-wheel
-          path: dist/*.whl
-          if-no-files-found: error
-
-  flatpak:
-    needs: [checks, wheel]
-    uses: ./.github/workflows/flatpak.yml
-    with:
-      version: '0.0.0.dev0'
-      wheel-artifact: ci-wheel

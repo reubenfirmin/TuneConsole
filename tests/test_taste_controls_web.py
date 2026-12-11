@@ -72,11 +72,14 @@ def test_preference_binding_knob_is_on_the_page_and_round_trips(store):
     from yt_playlist.rec.scoring import AXIS_WEIGHT_UNBOUNDED
     c = _client(store)
 
-    html = c.get("/taste/panels/recommendations").text
+    html = c.get("/taste/panels/settings").text
     assert 'aria-label="Ranking &amp; feedback"' in html
     assert "Fine-tune your preferences" not in html
     assert "Preference strength" in html
     assert 'id="param-axis_weight_cap"' in html
+    assert 'id="param-bandit_window_d"' in html
+    assert 'id="param-bandit_exploration"' not in html
+    assert 'id="param-bandit_size_power"' not in html
     assert rec_params.get_param(store, "axis_weight_cap") == 1.4
 
     assert c.post("/taste/param", data={"name": "axis_weight_cap", "value": "1.4"}).status_code == 200
@@ -87,28 +90,31 @@ def test_preference_binding_knob_is_on_the_page_and_round_trips(store):
 
 
 def test_taste_page_separates_semantic_controls_from_topic_settings(store):
-    html = _client(store).get("/taste/panels/recommendations").text
+    html = _client(store).get("/taste/panels/settings").text
     assert "Main controls" in html
-    assert html.count('role="tablist"') == 2
-    assert 'aria-label="Recommendation settings"' in html
+    assert html.count('role="tablist"') == 3
+    assert 'aria-label="Settings sections"' in html
     assert 'aria-label="Features"' in html
-    for topic in ("intro", "main", "genres", "features"):
-        assert f'id="taste-recommendation-{topic}-tab"' in html
-        assert f'id="taste-recommendation-{topic}-panel"' in html
-    assert "Home and Discover" in html and 'href="#experiment"' in html
+    for topic in ("main", "genres", "features", "learning", "mix"):
+        assert f'id="taste-settings-{topic}-tab"' in html
+        assert f'id="taste-settings-{topic}-panel"' in html
+    assert "Use Experiment to compare" in html
+    assert 'id="taste-settings-reset-tab"' not in html
     assert 'id="taste-checkpoint"' not in html
     assert 'id="taste-preview"' not in html
     assert "/taste/reset-all" not in html
+    assert 'id="taste-mix-settings"' in html
+    assert 'id="taste-learning-controls-settings"' in html
     for name in rec_params.SEMANTIC_PARAMS:
         assert html.count(f'id="param-{name}"') == 1
 
 
 def test_maximum_track_length_setting_controls_generated_playlists(duration_store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
 
     store = duration_store
     client = _client(store)
-    html = client.get("/taste/panels/recommendations").text
+    html = client.get("/taste/panels/settings").text
     panel = html.split('id="taste-feature-home"', 1)[1].split('</section>', 1)[0]
     assert 'id="param-max_track_minutes"' in panel
     assert "Maximum track length (minutes)" in panel
@@ -117,12 +123,15 @@ def test_maximum_track_length_setting_controls_generated_playlists(duration_stor
 
     remote = FakeClient(catalog={'concert': _track('concert', 'Concert', 'Artist')},
                         song_durations={"concert": 7200})
-    result = create_generated_playlist(store, "Gen", [{"video_id": "concert"}], remote, 1)
+    account_id = store.accounts.upsert_account("main", None, True)
+    result = create_generated_playlist(store, "Gen", [{"video_id": "concert"}], remote, 1,
+                                       account_id=account_id)
     assert result["added"] == 1
     assert client.post("/taste/reset-param", data={"name": "max_track_minutes"}).status_code == 200
     assert rec_params.get_param(store, "max_track_minutes") == 20
     with pytest.raises(ValueError, match="maximum track length"):
-        create_generated_playlist(store, "Gen", [{"video_id": "concert"}], remote, 2)
+        create_generated_playlist(store, "Gen", [{"video_id": "concert"}], remote, 2,
+                                  account_id=account_id)
     assert len(remote.created) == 1
 
 
@@ -130,30 +139,33 @@ def test_taste_page_uses_sliders_not_number_fields(store):
     iid = store.accounts.upsert_account("main", None, True)
     c = TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0),
                    base_url="http://127.0.0.1")
-    html = c.get("/taste/panels/recommendations").text
+    html = c.get("/taste/panels/settings").text
     assert 'type="range"' in html                 # knobs are sliders now
     assert 'type="number"' not in html            # ...not typed number fields
     assert "/taste/param" in html                 # scalar knobs post here
-    assert "Source weights" in c.get("/taste/panels/generated").text
-    assert "Settings by feature" in html
+    assert "Mix source weights" in html
+    assert "Mix source weights" not in c.get("/taste/panels/generated").text
+    assert "By feature" in html
 
 
-def test_taste_page_renders_genre_slider_for_tagged_library(store):
+def test_taste_page_renders_steering_and_exclusion_for_tagged_library(store):
     iid = store.accounts.upsert_account("main", None, True)
     t = store.tracks.upsert_track("v1", "Song", "Band", None, None)
     store.tracks.set_track_genre(t, "Techno")
     store.history.record_history_plays(iid, 1.0, ["song|band"], source_timezone="UTC")
     c = TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0),
                    base_url="http://127.0.0.1")
-    html = c.get("/taste/panels/recommendations").text
-    assert 'genre:techno' in html                 # a per-genre-family weight control is rendered
+    html = c.get("/taste/panels/settings").text
+    assert 'id="genre-preference-techno"' in html
+    assert 'aria-label="Exclude Techno for this session"' in html
+    assert '100% of listening with genre tags' in html
 
 
 def test_taste_controls_round_trip(store):
     c = _client(store)
     assert c.post("/taste/weight", data={"axis": "lane:deep_cut", "weight": "0.5"}).status_code == 200
     assert store.rec_model.get_weights(now=1.0)["lane:deep_cut"] == 0.5
-    assert c.post("/taste/reset-weights").status_code == 200
+    assert c.post("/taste/reset-all").status_code == 200
     assert store.rec_model.get_weights() == {}
     store.rec_model.record_feedback("for_you", "a|b", "dismiss", now=1.0)
     assert c.post("/taste/clear-feedback").status_code == 200
@@ -202,7 +214,7 @@ def test_retired_genre_familiarity_control_cannot_be_saved_or_restored(store):
         'saved_at': 1.0, 'params': {key: '1.5', 'rec_param:breadth_bias': '-0.5'},
         'weights': [],
     }))
-    html = c.get('/taste/panels/recommendations').text
+    html = c.get('/taste/panels/settings').text
     assert 'Favor familiar genres' not in html
     assert 'palette_absence_penalty' not in html
     assert c.post('/taste/param', data={'name': 'palette_absence_penalty', 'value': '1.5'}).status_code == 200
@@ -223,7 +235,7 @@ def test_retired_onboarding_control_cannot_be_saved_or_restored(store):
                                   'rec_param:erosion_view_cap': '5'},
         "weights": [],
     }))
-    html = c.get("/taste/panels/recommendations").text
+    html = c.get("/taste/panels/settings").text
     assert 'Getting started' not in html
     for name in retired:
         assert name not in html
@@ -243,6 +255,41 @@ def test_taste_genre_weight_uses_genre_band(store):
     # a genre axis may be muted to 0 (band [0,2]); the lane band [0.2,3.0] must not floor it
     assert c.post("/taste/weight", data={"axis": "genre:rock", "weight": "0"}).status_code == 200
     assert store.rec_model.get_weights(now=1.0)["genre:rock"] == 0.0
+
+
+def test_genre_preference_steers_relative_to_learned_taste_and_clears_only_one_axis(store, checkpoint_controls):
+    client = _client(store)
+    store.rec_model.set_weight('genre:rock', 1.4, now=1)
+    store.rec_model.set_weight('genre:jazz', 0, lo=0, now=1)
+    store.rec_model.set_session_weight('genre:pop', .6, now=1, lo=0)
+    store.rec_model.set_session_weight('genre:rock', .75, now=1, lo=0)
+    records = store.rec_model.weight_records()
+
+    def choose(family, choice):
+        position = {'less': '0', 'usual': '1', 'more': '2', 'exclude': 'exclude'}[choice]
+        return client.post('/taste/genre-preference', data={'family': family, 'choice': position})
+
+    for choice, expected in [('more', 1.75), ('less', 1.12), ('exclude', 0.), ('usual', 1.4)]:
+        assert choose('rock', choice).status_code == 200
+        assert store.rec_model.get_weights(now=1)['genre:rock'] == pytest.approx(expected)
+    assert client.post('/taste/genre-preference', data={'family': 'rock', 'choice': '3'}).status_code == 400
+    assert 'Excluded by a saved preference' in choose('jazz', 'more').text
+    assert store.rec_model.get_session_weights(now=1) == {'genre:pop': .6}
+    assert store.rec_model.weight_records() == records
+
+
+@pytest.mark.parametrize('baseline', [.2, 2.4, 3.])
+def test_genre_preference_stays_directional_across_saved_weights(store, checkpoint_controls, baseline):
+    client = _client(store)
+    axis = 'genre:techno'
+    store.rec_model.set_weight(axis, baseline, now=1)
+
+    for position, expected in [('2', baseline * 1.25), ('0', baseline * .8), ('1', baseline)]:
+        response = client.post('/taste/genre-preference', data={'family': 'techno', 'choice': position})
+        assert response.status_code == 200
+        assert f'value="{position}"' in response.text
+        assert store.rec_model.get_weights(now=1)[axis] == pytest.approx(expected)
+    assert store.rec_model.weight_records()[axis]['weight'] == baseline
 
 
 def test_taste_reset_param_restores_default(store):
@@ -285,10 +332,10 @@ def test_recommendation_controls_are_all_available_and_rendered_once(
     client = _client(store)
     for query in ["", "?radio=false", "?radio=0", "?radio=true", "?radio=1"]:
         panel = RecommendationPanel()
-        html = client.get("/taste/panels/recommendations" + query).text
+        html = client.get("/taste/panels/settings" + query).text
         panel.feed(html)
         assert panel.details == []
-        assert [section['id'] for section in panel.features] == [f'taste-feature-{key}' for key in (
+        assert [section['id'] for section in panel.features if section['id'].startswith('taste-feature-')] == [f'taste-feature-{key}' for key in (
             'album-menus', 'home', 'discovery', 'preferences', 'artists', 'clusters', 'ranking', 'cleanup')]
         assert all(f.get("role") == "tabpanel" and f.get("aria-labelledby") == f'{f["id"]}-tab'
                    for f in panel.features)
@@ -299,7 +346,7 @@ def test_recommendation_controls_are_all_available_and_rendered_once(
         assert 'id="param-radio_' not in html.lower()
         assert 'taste-home-format' not in html
         assert 'Start Home with' not in html
-        assert 'hx-get="/taste/panels/recommendations"' in client.get("/taste" + query).text
+        assert 'hx-get="/taste/panels/settings"' in client.get("/taste" + query).text
 
 
 def test_first_change_saves_recovery_point_and_later_changes_keep_it(
@@ -332,7 +379,7 @@ def test_first_change_saves_recovery_point_and_later_changes_keep_it(
     assert store.rec_model.suppressed_keys("for_you", now=1) == {"song|artist"}
     assert store.rec_model.rec_vectors_count() == 1
     # Reopening the page/app does not discard the checkpoint.
-    assert "Starting point saved" in _client(store).get("/taste/checkpoint").text
+    assert "Settings backup saved" in _client(store).get("/taste/checkpoint").text
 
 
 def test_checkpoint_can_be_replaced_and_survives_reset_all(store):

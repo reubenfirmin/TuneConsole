@@ -2,9 +2,15 @@
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos import collection_file_writes, recommendation_file_writes
-from yt_playlist.core import (album_tuning_state, content_preparation_state, experiment_decision_state,
-                              group_preparation_state, model_selection_heads,
-                              ranking_checkpoints, spotify_job_state, sync_state, recommendation_setting_outputs, taste_control_state, workflow_settings)
+from yt_playlist.repos import content_preparation_state, experiment_decision_state, ranking_checkpoints, recommendation_setting_outputs
+from yt_playlist.repos import (
+    spotify_job_state,
+    sync_state,
+    workflow_settings,
+)
+from yt_playlist.repos import album_tuning_state
+from yt_playlist.repos import taste_control_state
+from yt_playlist.repos import model_selection_heads
 
 
 class SettingsRepo(Repo):
@@ -96,10 +102,6 @@ class SettingsRepo(Repo):
         if checkpoints:
             content_preparation_state.put(self.conn,checkpoints)
             values = {key:value for key,value in values.items() if key not in checkpoints}
-        jobs = {key:value for key,value in values.items() if key in group_preparation_state.KEYS}
-        if jobs:
-            group_preparation_state.put(self.conn,jobs)
-            values = {key:value for key,value in values.items() if key not in jobs}
         stamps = values.keys() & sync_state.STAMPS.keys()
         for key in stamps:
             sync_state.set_stamp(self.conn, key, values[key])
@@ -139,14 +141,40 @@ class SettingsRepo(Repo):
         with setting_reads(self._store, (key,)):
             return self._get_setting(key, default)
 
+    @lookup_read
+    def get_settings(self, keys):
+        names = tuple(dict.fromkeys(keys))
+        if not names:
+            return {}
+        with setting_reads(self._store, names):
+            result = {}
+            plain = []
+            for key in names:
+                for owner in (album_tuning_state, model_selection_heads, ranking_checkpoints, experiment_decision_state):
+                    if key in owner.KEYS:
+                        result[key] = owner.get(self.conn, key, None)
+                        break
+                else:
+                    if key in content_preparation_state.KEYS:
+                        result[key] = content_preparation_state.get(self.conn, key, None)
+                    elif key in sync_state.STAMPS:
+                        result[key] = sync_state.stamp(self.conn, key, None)
+                    else:
+                        plain.append(key)
+            if plain:
+                marks = ','.join('?' for _ in plain)
+                rows = dict(self.conn.execute(
+                    f"SELECT key, value FROM settings WHERE key IN ({marks})", plain).fetchall())
+                for key in plain:
+                    result[key] = rows.get(key)
+            return result
+
     def _get_setting(self, key, default):
         for owner in (album_tuning_state,model_selection_heads,ranking_checkpoints,experiment_decision_state):
             if key in owner.KEYS:
                 return owner.get(self.conn,key,default)
         if key in content_preparation_state.KEYS:
             return content_preparation_state.get(self.conn,key,default)
-        if key in group_preparation_state.KEYS:
-            return group_preparation_state.get(self.conn,key,default)
         if key in sync_state.STAMPS:
             return sync_state.stamp(self.conn,key,default)
         row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -164,10 +192,6 @@ class SettingsRepo(Repo):
         if key in content_preparation_state.KEYS:
             with self.conn:
                 content_preparation_state.put(self.conn,{key:value})
-            return
-        if key in group_preparation_state.KEYS:
-            with self.conn:
-                group_preparation_state.put(self.conn,{key:value})
             return
         if key in sync_state.STAMPS:
             with self.conn:
@@ -190,10 +214,6 @@ class SettingsRepo(Repo):
         if key in content_preparation_state.KEYS:
             with self.conn:
                 content_preparation_state.put(self.conn,{key:None})
-            return
-        if key in group_preparation_state.KEYS:
-            with self.conn:
-                group_preparation_state.put(self.conn,{key:None})
             return
         if key in sync_state.STAMPS:
             with self.conn:

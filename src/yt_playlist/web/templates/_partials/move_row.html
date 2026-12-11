@@ -6,8 +6,6 @@
     </td>
     <td class="move-title">
       <a href="{{ playlist_url(p.id) }}" title="YouTube playlist ID: {{ p.provider_playlist_id }}">{{ p.title }}</a>
-      {% if message %}<span class="muted">{{ message }}</span>{% endif %}
-      {% if error %}<span class="err">{{ error }}</span>{% endif %}
     </td>
     <td class="num">{{ p.track_count }}</td>
   </tr>

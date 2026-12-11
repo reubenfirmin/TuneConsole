@@ -15,7 +15,8 @@ coverage.xml
 node_modules/
 dist/
 build/
-docs/
+/docs/*
+!/docs/commands.md
 /.codex/
 
 # Local app data (personal DB, backups, logs), e.g. when run with YT_PLAYLIST_HOME set to the repo
@@ -37,6 +38,7 @@ packaging/flatpak/rbuild/
 packaging/flatpak/build-dir/
 packaging/flatpak/.flatpak-builder/
 
-# macOS packaging dependencies and cached Sparkle distribution (never signing keys).
+# macOS packaging dependencies and build inputs (never signing keys).
 packaging/macos/.build-venv/
 packaging/macos/.sparkle/
+packaging/macos/.audio/

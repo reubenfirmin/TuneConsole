@@ -5,16 +5,43 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import activity
+from yt_playlist.core import activity, work_budget
+from yt_playlist.core.db_handles import connect
 from yt_playlist.core.db_revisions import Revisions
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These real SQL readers do not construct an HTTP app or its workers."""
+def test_retry_initializes_attachment_after_image_load_is_interrupted(monkeypatch):
+    with closing(connect(':memory:')) as conn:
+        conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)')
+
+        def interrupted(*_args, **_kwargs):
+            raise sqlite3.OperationalError('workspace load interrupted')
+
+        with monkeypatch.context() as patched:
+            patched.setattr(conn, 'deserialize', interrupted)
+            with pytest.raises(sqlite3.OperationalError, match='workspace load interrupted'):
+                Revisions(conn)
+        assert not conn.in_transaction
+
+        deserialize = conn.deserialize
+        tx_during_deserialize = []
+
+        def checked_deserialize(*args, **kwargs):
+            tx_during_deserialize.append(conn.in_transaction)
+            return deserialize(*args, **kwargs)
+
+        with monkeypatch.context() as checked:
+            checked.setattr(conn, 'deserialize', checked_deserialize)
+            revisions = Revisions(conn)
+        assert tx_during_deserialize == [False]
+        conn.execute("INSERT INTO settings VALUES ('guard-input', 'committed')")
+        counters = revisions.capture()
+        assert counters['settings', 'key:guard-input'] > 0
+        Revisions.attach_workspace(conn)
+        assert revisions.capture() == counters
 
 
-@pytest.mark.parametrize('database', ['store', 'file_backed_store'])
+@pytest.mark.parametrize('database', ['memory_store', 'file_backed_store'])
 @pytest.mark.parametrize('failure', ['begin-cancel', 'cancel', 'timeout', 'schema-denied', 'trigger-denied'])
 def test_failed_revision_binding_retries_without_writes_or_restart(
         request, monkeypatch, database, failure):
@@ -22,7 +49,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
     store.settings.set_setting('guard-input', 'committed')
     clock = [0.0]
     if failure == 'timeout':
-        monkeypatch.setattr(activity, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(work_budget, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
 
     with store.read_snapshot() as older:
         assert older.store.settings.get_setting('guard-input') == 'committed'
@@ -93,7 +120,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
             assert state['triggers'] == 2
         assert not store.conn.in_transaction
         assert not store.conn.execute(
-            "SELECT 1 FROM sqlite_temp_schema WHERE name='snapshot_revisions'").fetchone()
+            "SELECT 1 FROM sqlite_temp_schema WHERE name LIKE 'snapshot_revision_%'").fetchone()
 
         # Neither retry may require an unrelated write to release a transaction.
         store._snapshot_revisions = Revisions(store.conn)
@@ -107,7 +134,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
                         for table in store._snapshot_revisions.tables
                         for operation in ('insert', 'update', 'delete')} <= guards
                 assert retry.publish(lambda: None)
-        assert not older.publish(lambda: pytest.fail('Published across database admission'))
+        assert not older.publish(lambda: pytest.fail('Published across database admission'), validate_inputs=True)
         assert not older.publish(lambda: pytest.fail('Published across database admission'), validate_inputs=False)
 
     with store.read_snapshot() as retry:
@@ -115,7 +142,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
         assert not retry.store.conn.execute('SELECT * FROM guard_new_owner').fetchall()
         with store.conn:
             store.conn.execute("INSERT INTO guard_new_owner VALUES ('continuing write')")
-        assert not retry.publish(lambda: pytest.fail('Published changed inputs after retry'))
+        assert not retry.publish(lambda: pytest.fail('Published changed inputs after retry'), validate_inputs=True)
     with store.read_snapshot() as current:
         assert current.store.conn.execute('SELECT value FROM guard_new_owner').fetchone()[0] == 'continuing write'
         assert current.publish(lambda: None)
@@ -129,22 +156,24 @@ def test_snapshots_and_tracked_views_use_admitted_guards(file_backed_store):
     store.conn.set_trace_callback(queries.append)
     try:
         for _ in range(2):
-            with store.read_view(tracked=True, seconds=None) as view:
+            with store.read_view(seconds=None) as view:
                 view.settings.get_setting('guard-input')
             with store.read_snapshot() as snapshot:
                 snapshot.store.settings.get_setting('guard-input')
-                assert snapshot.publish(lambda: None)
+                assert snapshot.publish(lambda: None, validate_inputs=True)
             with store.read_snapshot() as snapshot:
                 assert snapshot.publish(lambda: None, validate_inputs=False)
         with store.discovery.repository.cleanup_snapshot() as snapshot:
-            assert snapshot.publish(lambda: None)
+            assert snapshot.publish(lambda: None, validate_inputs=True)
         assert not onboarding.setup_completed(store)
         store.recording_keys.invalidate_catalog()
     finally:
         store.conn.set_trace_callback(None)
     assert queries
+    # Captured-result publication checks PRAGMA main.schema_version (an O(1)
+    # header integer) without inspecting sqlite_schema or rebuilding guards.
     assert not [sql for sql in queries if any(word in sql.lower() for word in (
-        'sqlite_schema', 'sqlite_master', 'schema_version', 'user_version', 'table_info', 'table_xinfo', 'table_list'))]
+        'sqlite_schema', 'sqlite_master', 'user_version', 'table_info', 'table_xinfo', 'table_list'))]
 
 
 @pytest.mark.parametrize('fail', [False, True])

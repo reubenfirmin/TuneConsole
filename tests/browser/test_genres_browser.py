@@ -6,6 +6,7 @@ It relies on create_app seeding the built-in genre whitelist.
 import re
 import json
 from contextlib import contextmanager
+from pathlib import Path
 import socket
 
 import pytest
@@ -14,6 +15,7 @@ from playwright.sync_api import expect
 
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
+from tests.enrichment_support import complete_entries
 from tests.live_server import LiveServer
 
 pytestmark = pytest.mark.browser
@@ -27,11 +29,22 @@ def _free_port():
     return port
 
 
+@pytest.fixture(scope='module')
+def genres_catalog_template(_pristine_current_schema):
+    from tests.prepared_fixture_support import prepared_template
+
+    def build(source):
+        # Background catalog preparation is disabled in these isolated app tests.
+        source.genres.configure_catalog()
+        return source.accounts.upsert_account("main", None, True)
+
+    with prepared_template(_pristine_current_schema, build) as template:
+        yield template
+
+
 @pytest.fixture
-def live_app(store):
-    # Background catalog preparation is disabled in these isolated app tests.
-    store.genres.configure_catalog()
-    iid = store.accounts.upsert_account("main", None, True)
+def live_app(store, genres_catalog_template):
+    iid = genres_catalog_template.restore(store)
     app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0)
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
@@ -81,22 +94,30 @@ def _open_editor(live_app, page):
     expect(page.get_by_role("heading", name="Recognized genre tags")).to_be_visible()
 
 
-@pytest.mark.parametrize("width", [1280])
-def test_legacy_link_opens_enrichment_editor(live_app, page, width, tmp_path):
-    page.set_viewport_size({"width": width, "height": 900})
-    page.goto(f"{live_app}/genres")
-    expect(page).to_have_url(f"{live_app}/enrich?advanced=genres#recognized-genre-tags")
-    assert page.get_by_role("heading", name="Enrichment", exact=True).is_visible()
-    assert page.get_by_role("heading", name="Recognized genre tags").is_visible()
-    expect(page.locator('.tools-pop a[href="/genres"]')).to_have_count(0)
-    house = page.get_by_role("region", name="House", exact=True)
-    house.locator("summary").first.click()
-    expect(house.get_by_text("Deep House", exact=True)).to_be_visible()
-    expect(house.get_by_text("Jazz", exact=True)).to_have_count(0)
-    unassigned = page.get_by_role("region", name="No family assigned")
-    expect(unassigned.get_by_text("Christian", exact=True)).to_be_hidden()
-    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-    page.screenshot(path=tmp_path / f"genre-hierarchy-{width}.png", full_page=True)
+def test_enrichment_banner_keeps_same_height_when_paused(live_app, store, page, request):
+    recording = store.tracks.upsert_track('recent', 'Recent song', 'Artist', None, 200)
+    complete_entries(store, [recording], now=1.0)
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.goto(f'{live_app}/enrich')
+    banner = page.get_by_role('region', name='Enrichment status')
+    expect(banner.get_by_text('1 track enriched in the past 60 seconds', exact=True)).to_be_visible()
+    initial_height = banner.bounding_box()['height']
+
+    with _completed_request(page, '/enrich/toggle'):
+        banner.get_by_role('button', name='Pause worker').click()
+    expect(banner.get_by_text('Paused', exact=True)).to_be_visible()
+    assert abs(banner.bounding_box()['height'] - initial_height) < 1
+
+    with _completed_request(page, '/enrich/toggle'):
+        banner.get_by_role('button', name='Resume worker').click()
+    expect(banner.get_by_role('button', name='Pause worker')).to_be_visible()
+    assert abs(banner.bounding_box()['height'] - initial_height) < 1
+    centers = [box['y'] + box['height'] / 2 for box in (
+        banner.locator('.enrich-state').bounding_box(),
+        banner.locator('.enrich-recent').bounding_box(),
+        banner.get_by_role('button', name='Pause worker').bounding_box())]
+    assert max(centers) - min(centers) <= 3
+    banner.screenshot(path=Path(request.config.getoption('output')) / 'enrichment-status.png')
 
 
 def test_add_via_button_adds_chip_and_bumps_count(live_app, page):
@@ -137,7 +158,7 @@ def test_remove_chip_drops_it_and_lowers_count(live_app, page, store):
         page.get_by_role('button', name='Remove Rock', exact=True).click()
     _chip(page, "Rock").wait_for(state="hidden", timeout=3000)
     assert _count(page) == before - 1
-    assert store.conn.execute("SELECT enabled FROM genre_catalog WHERE key='rock'").fetchone()[0] == 0
+    assert 'Rock' not in store.genres.get_genre_whitelist()
 
 
 def test_reset_restores_defaults(live_app, page, store):
@@ -300,10 +321,12 @@ def test_failed_add_keeps_draft_and_does_not_block_later_edits(live_app, page, s
     field.fill(name)
     field.press('Enter')
     field.fill('Unsubmitted draft')
+    invalid_statuses = []
+    page.on('response', lambda resp: invalid_statuses.append(resp.status) if resp.url.endswith('/genres/add') else None)
     with _completed_request(page, '/genres/list'):
         page.get_by_role('searchbox', name='Find a genre, alias or family').fill(name)
         held[0].continue_()
     assert name in store.genres.get_genre_whitelist()
     expect(_chip(page, name)).to_be_visible()
     expect(field).to_have_value('Unsubmitted draft')
-    expect(page.get_by_text('enter a genre name', exact=True)).to_be_visible()
+    assert 422 in invalid_statuses

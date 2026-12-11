@@ -16,11 +16,11 @@ import pytest
 
 from tests.genre_catalog_support import isolate_catalog_caches
 from tests.store_fixture_support import bounded_consumer_schema, consumer_schema, initialize_consumer, reuse_reporting_reader
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.util import genre_catalog
 
 import yt_playlist.providers.genres as g
-from yt_playlist.web.app import create_app
+from tests.web_support import make_client
 
 
 @pytest.fixture(autouse=True)
@@ -92,9 +92,7 @@ def full_editor_schema():
 
 def _client(store):
     store.genres.configure_catalog()
-    # base_url is local so state-changing POSTs pass the cross-origin guard.
-    return TestClient(create_app(store, lambda: {}, now_fn=lambda: 1.0),
-                      base_url="http://127.0.0.1")
+    return make_client(store, lambda: {})
 
 
 @pytest.fixture
@@ -132,7 +130,6 @@ def test_page_renders_chip_list_zone(_repository_client):
     from yt_playlist.repos.settings import SettingsRepo
     from yt_playlist.web.icons import arrow_icon
     from yt_playlist.web.routes import enrich
-    from yt_playlist.web.theme import mix_launch_tokens
 
     repository, c, store = _repository_client
     repository.get_genre_whitelist.return_value = ['Rock']
@@ -140,12 +137,15 @@ def test_page_renders_chip_list_zone(_repository_client):
         'families': {'rock': 'Rock'}, 'aliases': [], 'redirects': {},
         'genres': [('rock', 'Rock', 'rock')]}
     reports = Mock(spec_set=EnrichmentReportsRepo)
-    reports.coverage_stats.return_value = dict.fromkeys(
-        ('total', 'processed', 'genre', 'year', 'bpm', 'energy', 'danceability'), 0)
+    coverage = dict.fromkeys(('total', 'processed', 'genre', 'year', 'bpm', 'danceability'), 0)
+    reports.coverage_stats.return_value = coverage
+    reports.scope_coverage.return_value = {'all': coverage, 'library': coverage, 'discovery': coverage}
     reports.queue_stats.return_value = {'total': 0, 'first_pass': 0, 'refresh': 0}
-    reports.activity_stats.return_value = {'latest': None, 'recent': 0}
     reports.processed_timestamps.return_value = []
+    reports.run_histories.return_value = []
+    reports.memoized_history.side_effect = lambda _key, calculate: calculate(reports)
     reports.outstanding_conflicts.return_value = 0
+    reports.recent_enrichment_count.return_value = 0
     state = Mock(spec_set=EnrichmentStateRepo)
     state.retry_status_inputs.return_value = None
     state.artwork_retry_status.return_value = {'count': 0, 'retry_at': None}
@@ -155,23 +155,21 @@ def test_page_renders_chip_list_zone(_repository_client):
     store.enrichment_queue = Mock(spec_set=['next_enrich_batch'])
     store.enrichment = Mock(spec_set=['resolve_conflict'])
     store.tracks = Mock(spec_set=['metadata_for_video'])
-    store.enrichment_state = EnrichmentState(state, None, None, None, None, None, None)
+    store.enrichment_state = EnrichmentState(state, None, None, None, None)
     store.settings = Settings(settings, None, None)
     ctx = c.app.state.ctx
     ctx.now_fn, ctx.enrich_worker = lambda: 1.0, None
     ctx.jobs, ctx.rec_worker, ctx.logger = None, None, Mock(spec_set=['warning', 'exception'])
     # Global shell helpers are outside this genre-editor rendering contract.
     ctx.templates.env.globals.update(
-        asset_v='test', arrow_icon=arrow_icon, mix_launch_tokens=mix_launch_tokens,
+        asset_v='test', arrow_icon=arrow_icon,
         storage_maintenance_status=lambda: {'active': False, 'warning': False},
         initial_setup_pending=lambda: False, has_multiple_identities=lambda: False,
-        auth_expired={})
+        auth_expired={}, guest_active=lambda: False)
     ctx.templates.env.globals['early_adopter_notice'] = lambda: False
     c.app.include_router(enrich.build(ctx))
-    redirect = c.get("/genres", follow_redirects=False)
-    assert redirect.status_code == 303
-    assert redirect.headers["location"] == "/enrich?advanced=genres#recognized-genre-tags"
-    response = c.get(redirect.headers["location"])
+    assert c.get("/genres", follow_redirects=False).status_code == 404
+    response = c.get("/enrich?advanced=genres")
     assert response.status_code == 200
     body = response.text
     assert "<h1>Enrichment</h1>" in body
@@ -224,13 +222,13 @@ def test_reset_restores_defaults(store):
     assert store.genres.get_genre_whitelist() == defaults
 
 
-def test_empty_add_returns_oob_toast(_repository_client):
+def test_empty_add_rejects_without_global_toast(_repository_client):
     repository, c, _ = _repository_client
     r = c.post("/genres/add", data={"name": "   "})
     assert r.status_code == 422
     assert r.headers.get("hx-reswap") == "none"
-    assert 'hx-swap-oob="afterbegin:#toasts"' in r.text
-    assert "enter a genre name" in r.text
+    assert r.json() == {"validation": "genre_name_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert repository.mock_calls == []  # Validation must not reach persistence.
 
 
@@ -295,7 +293,7 @@ def test_current_taxonomy_controls_read_historical_names_aliases_families_and_re
 
 def test_preference_edits_do_not_reconfigure_the_catalog(store, monkeypatch):
     client = _client(store)
-    before = dict(store.conn.execute('SELECT key,enabled FROM genre_catalog WHERE preference_origin IS NOT NULL'))
+    before = store.genres.repository.saved_preferences()
 
     def unexpected_rebuild(**kwargs):
         raise AssertionError('Preference edits must only reload the matcher')
@@ -303,13 +301,13 @@ def test_preference_edits_do_not_reconfigure_the_catalog(store, monkeypatch):
     monkeypatch.setattr(store.genres, 'configure_catalog', unexpected_rebuild)
     assert client.post('/genres/add', data={'name':'Custom sound'}).status_code == 200
     assert client.post('/genres/remove', data={'name':'rap'}).status_code == 200
-    after = dict(store.conn.execute('SELECT key,enabled FROM genre_catalog WHERE preference_origin IS NOT NULL'))
+    after = store.genres.repository.saved_preferences()
     assert after == {**before, 'custom sound':1, 'hip hop':0}
 
 
 def test_full_editor_reads_taxonomy_without_per_genre_queries(store):
     client = _client(store)
-    count = store.conn.execute('SELECT count(*) FROM genre_catalog').fetchone()[0]
+    count = len(store.genres.taxonomy()['genres'])
     assert count > 2000
     queries = []
     store.conn.set_trace_callback(queries.append)

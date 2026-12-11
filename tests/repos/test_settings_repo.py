@@ -43,27 +43,27 @@ def test_namespace_lookup_treats_sql_pattern_characters_literally(store):
 
 
 def test_saved_output_file_failure_preserves_both_output_and_ordinary_settings(store, monkeypatch):
-    from yt_playlist.core.recommendation_outputs import autotune_reference
+    from yt_playlist.repos.recommendation_outputs import RADIO_SEED_OWNER, saved_reference
 
-    store.settings.set_values({'rec_autotune_result': '{"ran_at": 10}', 'personal': 'before'})
-    original = autotune_reference(store.conn)
-    assert original['observed_at'] == 10
+    store.settings.set_values({'radio_seed_offer': '{"tracks": [], "menu_id": "m1"}', 'personal': 'before'})
+    original = saved_reference(store.conn, RADIO_SEED_OWNER)
+    assert original['menu_id'] == 'm1'
     def failed(*args, **kwargs):
         assert not store.conn.in_transaction
         raise OSError('disk full')
     with monkeypatch.context() as patch:
         patch.setattr(store.settings.files, 'publish_reserved', failed)
         with pytest.raises(OSError, match='disk full'):
-            store.settings.set_values({'rec_autotune_result': '{"ran_at": 11}', 'personal': 'after'})
-    assert autotune_reference(store.conn) == original
-    assert store.settings.get_setting('rec_autotune_result') == '{"ran_at": 10}'
+            store.settings.set_values({'radio_seed_offer': '{"tracks": [], "menu_id": "m2"}', 'personal': 'after'})
+    assert saved_reference(store.conn, RADIO_SEED_OWNER) == original
+    assert store.settings.get_setting('radio_seed_offer') == '{"tracks": [], "menu_id": "m1"}'
     assert store.settings.get_setting('personal') == 'before'
     assert not store.conn.in_transaction
     with store.read_snapshot() as snapshot:
-        assert snapshot.store.settings.get_setting('rec_autotune_result') == '{"ran_at": 10}'
+        assert snapshot.store.settings.get_setting('radio_seed_offer') == '{"tracks": [], "menu_id": "m1"}'
     with store._lock, store.conn.atomic():
         store.settings.set_setting('after-failure', 'confirmed')
-    assert store.settings.get_setting('rec_autotune_result') == '{"ran_at": 10}'
+    assert store.settings.get_setting('radio_seed_offer') == '{"tracks": [], "menu_id": "m1"}'
     assert store.settings.get_setting('personal') == 'before'
 
 

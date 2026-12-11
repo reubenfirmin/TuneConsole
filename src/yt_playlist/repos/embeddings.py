@@ -1,32 +1,92 @@
-"""Canonical embedding subjects, heads and prepared SQL publication."""
-from yt_playlist.core import artists, embedding_files, embeddings
+"""Canonical embedding owners and atomic publication of a single basis per space.
+
+Text keys are accepted at the repository boundary. They are resolved before a
+write; stored relationships and joins always use recording or artist IDs.
+"""
+import math
+import time
+import uuid
+
+from yt_playlist.core.embedding_policy import Publication, SPACES, descriptor, dimensions, model_dimensions, version
+from yt_playlist.repos import embedding_files
+from yt_playlist.repos.embedding_file_references import (
+    count, current_orders, head, install_publication as publish_prepared,
+    owner, retracted_subjects, row_facts,
+)
+
+
+def rows(conn, name, *, keys=None):
+    kind, _space, _table, _column = descriptor(name)
+    return embedding_files.load_many(conn, kind, row_facts(conn, name, keys=keys))
+
+
+def prepare(conn, name, upserts, removed=(), *, replace=False, model_version=None, now=None):
+    """Resolve owners, ordering and immutable bytes on the guarded reader."""
+    kind, _space, _table, _column = descriptor(name)
+    admitted, seen, size = [], set(), None
+    for key, vector in upserts:
+        subject = owner(conn, kind, key)
+        if subject in seen:
+            raise ValueError('Duplicate training vector owner')
+        seen.add(subject)
+        dim = dimensions(vector)
+        if size is not None and dim != size:
+            raise ValueError('Mixed dimensions in an embedding space')
+        size = dim
+        admitted.append((subject, vector))
+    previous = head(conn, name)
+    model_version = model_version or (previous[0] if previous and not replace else 'manual:' + uuid.uuid4().hex)
+    now = time.time() if now is None else now
+    if type(now) not in (int, float) or not math.isfinite(now):
+        raise ValueError('Embedding publication time must be finite')
+    retracted = retracted_subjects(conn, kind, removed)
+    files = None
+    if admitted:
+        orders, order = {}, 0
+        if not replace:
+            subjects = [subject for subject, _vector in admitted]
+            orders, order = current_orders(conn, name, subjects, retracted)
+        # Retractions happen before appending new rows, as in the writer API.
+        for subject in retracted:
+            orders.pop(subject, None)
+        values = []
+        for subject, vector in admitted:
+            previous_order = orders.get(subject)
+            if previous_order is None:
+                order += 1
+            values.append((subject, vector, now, previous_order if previous_order is not None else order))
+        files = embedding_files.prepare(conn, kind, size, values)
+    return Publication(name, model_version, tuple(admitted), tuple(retracted), replace, now, size, files)
+
+
+def publish(conn, name, upserts, removed=(), *, replace=False, model_version=None, now=None):
+    """Caller owns the transaction; validate before removing the previous basis."""
+    if not conn.in_transaction:
+        raise RuntimeError('Embedding publication requires an outer transaction')
+    publish_prepared(conn, prepare(conn, name, upserts, removed,
+                                  replace=replace, model_version=model_version, now=now))
+
+
 from yt_playlist.core.db_revisions import column_group_reads
-from yt_playlist.repos.base import Repo, synchronized, lookup_read
+from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.repos import artist_catalog as _artists
+from yt_playlist.repos import embedding_file_references as _references
+from yt_playlist.repos.base import Repo as _Repo, lookup_read, synchronized
 
 
-class EmbeddingRepo(Repo):
-    @synchronized
-    def delete_spaces(self, recording_spaces, artist_spaces):
-        with self.conn.atomic():
-            for table, spaces in (('recording_embedding_files', recording_spaces),
-                                  ('artist_embedding_files', artist_spaces)):
-                if spaces is None:
-                    self.conn.execute(f'DELETE FROM {table}')
-                else:
-                    self.conn.executemany(f'DELETE FROM {table} WHERE space=?', [(space,) for space in spaces])
-
+class EmbeddingRepo(_Repo):
     @lookup_read
     def rows(self, name, keys=None):
         with column_group_reads(self._store, 'recordings', 'identity'):
-            return embeddings.row_facts(self.conn, name, keys=keys)
+            return _references.row_facts(self.conn, name, keys=keys)
 
     @lookup_read
     def head(self, name):
-        return embeddings.head(self.conn, name)
+        return _references.head(self.conn, name)
 
     @lookup_read
     def count(self, name):
-        return embeddings.count(self.conn, name)
+        return _references.count(self.conn, name)
 
     @lookup_read
     def subjects(self, kind, keys, *, retired=False):
@@ -40,7 +100,7 @@ class EmbeddingRepo(Repo):
             elif retired and str(key).startswith('@artist:'):
                 result[key] = int(key[8:])
             else:
-                subject = artists.lookup(self.conn, key)
+                subject = _artists.lookup(self.conn, key)
                 if isinstance(key, int) or str(key).startswith('@artist:'):
                     try:
                         supplied = int(str(key).removeprefix('@artist:'))
@@ -53,14 +113,13 @@ class EmbeddingRepo(Repo):
 
     @lookup_read
     def insertion_orders(self, kind, space, subjects, removed):
-        logical, column = embedding_files.relation(kind), kind + '_id'
+        logical, column = _references.relation(kind), kind + '_id'
         orders = {}
-        for start in range(0, len(subjects), 500):
-            batch = subjects[start:start + 500]
+        for batch in chunked(subjects):
             orders.update(self.conn.execute(f'SELECT {column},insertion_order FROM {logical} '
-                'WHERE space=? AND ' + column + ' IN (' + ','.join('?' for _ in batch) + ')', (space, *batch)))
+                'WHERE space=? AND ' + column + ' IN (' + in_placeholders(batch) + ')', (space, *batch)))
         removed = [subject for subject in removed if subject is not None]
-        excluded = (' AND ' + column + ' NOT IN (' + ','.join('?' for _ in removed) + ')') if removed else ''
+        excluded = (' AND ' + column + ' NOT IN (' + in_placeholders(removed) + ')') if removed else ''
         order = self.conn.execute(f'SELECT COALESCE(MAX(insertion_order),0) FROM {logical} '
                                   'WHERE space=?' + excluded, (space, *removed)).fetchone()[0]
         return orders, order
@@ -69,7 +128,7 @@ class EmbeddingRepo(Repo):
     def publish(self, publications):
         with self.conn.atomic():
             for publication in publications:
-                embeddings.publish_prepared(self.conn, publication)
+                _references.install_publication(self.conn, publication)
 
     @synchronized
     def file_required(self, kind, reference):
@@ -79,7 +138,6 @@ class EmbeddingRepo(Repo):
         return self.conn.execute(f'SELECT 1 FROM {kind}_embedding_files WHERE {clause} LIMIT 1',
                                  (reference,)).fetchone() is not None
 
-    @lookup_read
     def assert_reader(self):
         if not getattr(self._store, '_read_only', False):
             raise RuntimeError('Training changes require a read snapshot')

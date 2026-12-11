@@ -1,15 +1,16 @@
 {% extends "base.html" %}
 {% from "_partials/song_menu_button.html" import song_menu %}
 {% from '_partials/artist_links.html' import artist_credit with context %}
+{% from '_album_actions.html' import album_save_control %}
 {% block title %}{{ track.title }} · TuneConsole{% endblock %}
 {% block page_class %}page-track{% endblock %}
 {% block body %}
-<article class="track-detail" x-data='trackDetails({{ track.video_id|tojson }}, {{ rating|tojson }})'
+<article class="track-detail" x-data='trackDetails({{ video_id|tojson }}, {{ rating|tojson }}, {{ track.recording_id|default(none)|tojson }})'
          @track-like-changed.window="ratingChanged($event.detail)"
-         @song-metadata-updated.window="if ($event.detail.videoId === videoId) location.replace(location.href)">
+         @song-metadata-updated.window="if ($event.detail.recordingId === recordingId || $event.detail.videoId === videoId) location.replace(location.href)">
   <header class="artist-head pl-head library-hero release-hero track-release-hero">
     <span class="pl-art">
-    <img class="track-detail-art" src="{{ cover|default(track.thumbnail) }}" data-fallback="{{ track.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="if(this.src !== new window.URL(this.dataset.fallback, location.href).href) this.src = this.dataset.fallback; else this.style.visibility='hidden'">
+    <img class="track-detail-art" src="{{ cover or track.thumbnail or '/static/onboarding-welcome.webp' }}" data-fallback="{{ track.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="if(this.src !== new window.URL(this.dataset.fallback, location.href).href) this.src = this.dataset.fallback; else this.style.visibility='hidden'">
     </span>
     <div class="pl-headmain">
     <div class="track-detail-heading">
@@ -20,18 +21,19 @@
         <span class="muted">From the album</span>
         {% if track.album_browse %}
           <a class="track-album-name" href="{{ album_url(track.album_browse) }}">{{ track.album or 'Open album' }}</a>
-          {% if is_upload %}<span class="track-album-status muted">In your uploaded collection</span>
-          {% elif saved %}<span class="track-album-status muted">Saved to collection</span>
-          {% else %}<form hx-post="/collection/save-album" hx-swap="none"><input type="hidden" name="browse_id" value="{{ track.album_browse }}"><button class="btn-ghost track-text-action" type="submit">Save album to collection</button></form>{% endif %}
+          {% if is_owned_youtube_album %}<span class="track-album-status muted">Saved to collection</span>
+          {% else %}{{ album_save_control(track.album_browse, saved, saved_owners.get(track.album_browse, []), local=track.album_browse.startswith('local-'), css='btn-ghost track-text-action', save_only=true) }}{% endif %}
         {% else %}<span class="track-album-name">{{ track.album }}</span>{% endif %}
       </div>
       {% endif %}
     </div>
       <div class="track-detail-actions">
-        <a class="track-icon track-play" href="https://music.youtube.com/watch?v={{ track.video_id|urlencode }}" target="_blank" rel="noopener" aria-label="Play on YouTube Music" title="Play on YouTube Music"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 3v18l15-9z"/></svg></a>
-        <button type="button" class="track-icon track-heart" @click="rate('LIKE')" :aria-pressed="status === 'LIKE'" :disabled="busy" :aria-busy="busy" aria-label="Like" title="Like">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+        <button type="button" class="track-icon track-play" aria-label="Play" title="Play" @click="play()" :disabled="playingRequest">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 3v18l15-9z"/></svg>
         </button>
+        {% if can_like %}<button type="button" class="track-icon track-heart" @click="rate('LIKE')" :aria-pressed="status === 'LIKE'" :disabled="busy" :aria-busy="busy" aria-label="Like" title="Like">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+        </button>{% endif %}
         <button type="button" class="track-icon track-skull" @click="rate('DISLIKE')" :aria-pressed="status === 'DISLIKE'" :disabled="busy" :aria-busy="busy" aria-label="Dislike" title="Dislike">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C7.58 2 4 5.58 4 10c0 2.4 1.06 4.55 2.73 6.02.17.15.27.36.27.59V19c0 .55.45 1 1 1h.5v.5a1 1 0 1 0 2 0V20h1v.5a1 1 0 1 0 2 0V20h.5c.55 0 1-.45 1-1v-2.39c0-.23.1-.44.27-.59A7.99 7.99 0 0 0 20 10c0-4.42-3.58-8-8-8ZM9 8.5A1.5 1.5 0 1 0 9 11.5 1.5 1.5 0 0 0 9 8.5Zm6 0A1.5 1.5 0 1 0 15 11.5 1.5 1.5 0 0 0 15 8.5Z"/></svg>
         </button>
@@ -54,25 +56,25 @@
     </dl>
     {% include '_partials/track_musical_evidence.html' %}
   </section>
+  {% include '_partials/track_metadata_sources.html' %}
+  {% if variant_tracks %}{% include '_partials/track_variants.html' %}{% endif %}
   <div class="track-library-context">
+    {% if playlist_rows %}
     <section class="track-detail-section" aria-labelledby="track-playlists-title">
-      <div class="track-section-head"><h2 id="track-playlists-title">In playlists{% if track.playlists %} <span class="count">{{ track.playlists|length }}</span>{% endif %}</h2></div>
-      {% if track.playlists %}<ul class="track-memberships">{% for playlist in track.playlists %}
-        <li><a href="{{ playlist_url(playlist.id) }}">{{ playlist.title }}</a></li>
-      {% endfor %}</ul>{% else %}<p class="muted">This upload is not in any synced playlists.</p>{% endif %}
-      <div class="track-detail-actions">
-        <button type="button" class="btn-ghost track-text-action" data-song='{{ track|tojson }}' data-song-action="create" data-song-context='{"refresh_on_save":true}'>Create playlist with song</button>
-        <button type="button" class="btn-ghost track-text-action" data-song='{{ track|tojson }}' data-song-action="add" data-song-context='{"refresh_on_save":true}'>Add to playlist</button>
+      <div class="track-section-head"><h2 id="track-playlists-title">Playlists</h2></div>
+      {% from '_partials/playlist_index.html' import pl_head, pl_row with context %}
+      <div x-data='playlistsTab({{ playlist_rows|tojson }}, null, false)' class="card library-table-card playlist-table-card{% if not has_groups %} playlists-no-groups{% endif %}">
+        <table class="playlist-index" aria-label="Playlists containing this song">
+          {{ pl_head(sortable=True, selectable=False) }}
+          <tbody><template x-for="r in sorted()" :key="r.id">{{ pl_row(selectable=False) }}</template></tbody>
+        </table>
       </div>
     </section>
-  {% if track.playback_upload %}
-  <section class="track-detail-section" aria-labelledby="track-playback-upload-title">
-    <h2 id="track-playback-upload-title">Playback upload</h2>
-    <ul class="track-memberships">
-      <li><a href="{{ track_url(track.playback_upload.video_id) }}">{{ track.playback_upload.title }}</a><span class="muted">{{ track.playback_upload.artist }}</span></li>
-    </ul>
+    {% endif %}
+  <section class="track-detail-section" aria-labelledby="track-albums-title">
+    <h2 id="track-albums-title">Albums</h2>
+    {% if albums %}{% with album_year_sortable=false %}{% include '_partials/artist_albums.html' %}{% endwith %}{% else %}<p class="muted">none</p>{% endif %}
   </section>
-  {% endif %}
   </div>
   {% include '_partials/track_history.html' %}
 </article>

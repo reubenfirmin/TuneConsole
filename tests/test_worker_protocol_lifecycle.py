@@ -16,12 +16,7 @@ import uvicorn
 from _pytest.runner import SetupState
 
 from tests.live_server import LiveServer
-from yt_playlist.core.store import Store
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These native protocol servers own their app and start no web workers."""
+from yt_playlist.composition.store import Store
 
 
 @pytest.mark.parametrize('phase', ['pace', 'deadline', 'setup', 'teardown', 'interrupt'])

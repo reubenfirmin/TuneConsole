@@ -1,6 +1,7 @@
 from tests.file_content_support import age_file
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import time
 
 import pytest
 
@@ -10,7 +11,7 @@ from tests.store_fixture_support import (
 from yt_playlist.core.evidence_ledger import (
     EvidenceBudgetExceeded, EvidenceConflict, EvidenceLedger, canonical, library_byte_budget,
 )
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core import fao
 
 
@@ -42,6 +43,24 @@ def test_competing_publications_are_atomic_and_artifacts_are_shared(tmp_path):
     first = ledger.artifact(value)
     assert ledger.artifact(value) == first
     assert len(ledger.records("artifact")) == 1
+
+
+def test_album_pool_survives_optional_context_and_retires_with_last_menu(tmp_path):
+    ledger = EvidenceLedger(tmp_path, byte_budget=1024 * 1024)
+    pool = ledger.artifact({'album': {'feature': [.2, .8], 'title': 'Original'}})
+    model = ledger.artifact({'at': 90, 'model': 'original'})
+    for identity in ('first', 'second'):
+        ledger.put('opportunity', identity, {'id': identity, 'format': 'albums',
+            'at': 100, 'observed_at': 100, 'context': model, 'album_pool': pool, 'options': [{'id': 'album'}]})
+    ledger.maintain(0, orphan_before=time.time() + 100, context_before=200, compacted_contexts={model})
+    assert ledger.get('artifact', model) is None
+    assert ledger.get('artifact', pool)['album']['feature'] == [.2, .8]
+    ledger.maintain(200, orphan_before=time.time() + 100, protected_opportunities={'second'})
+    assert ledger.get('opportunity', 'first') is None
+    assert ledger.get('artifact', pool) is not None
+    ledger.maintain(200, orphan_before=time.time() + 100)
+    assert ledger.get('opportunity', 'second') is None
+    assert ledger.get('artifact', pool) is None
 
 
 def test_failed_publication_keeps_previous_evidence(tmp_path, monkeypatch):
@@ -283,8 +302,8 @@ def test_capacity_tracks_library_growth_without_counting_discovery_or_duplicate_
     store.tracks.observe_track_entry('discovery', 'Other song', 'Other artist')
     with store.conn:
         duplicate = store.conn.execute(
-            "INSERT INTO track_sources(recording_id,source_ref) "
-            "SELECT recording_id,'second-source' FROM track_sources WHERE id=?", (entry,)).lastrowid
+            "INSERT INTO track_sources(recording_id,source_ref,source_type) "
+            "SELECT recording_id,'second-source','unresolved' FROM track_sources WHERE id=?", (entry,)).lastrowid
         store.conn.execute("UPDATE track_sources SET library_origin='second-source',library_added_at=1 WHERE id=? AND library_origin IS NULL", (duplicate,))
     grown = store.rec_ledger.evidence()
     assert grown.byte_budget == library_byte_budget(1)

@@ -4,13 +4,8 @@ import sqlite3
 import pytest
 
 from tests.store_fixture_support import without_query_timing
-from yt_playlist.core import taste_axes
+from yt_playlist.repos import taste_axes
 from yt_playlist.rec import mix_tuning
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These SQL checks do not construct an HTTP application."""
 
 
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')

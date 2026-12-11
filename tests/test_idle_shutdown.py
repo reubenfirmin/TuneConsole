@@ -142,12 +142,12 @@ def test_routes_keep_page_leases_separate_and_monitor_eventually_stops(idle_app,
 def test_monitor_waits_for_background_work(idle_app, clock, monkeypatch, work):
     app, monitor = idle_app
     ctx = SimpleNamespace(updater=SimpleNamespace(busy=work == "update"),
-                          spotify_import_lock=threading.Lock(), sync_lock=threading.Lock(),
+                          spotify_import_lock=threading.Lock(), work=Activity(),
                           jobs=SyncJobs())
     if work == "spotify_import":
         ctx.spotify_import_lock.acquire()
     if work == "library_sync":
-        ctx.sync_lock.acquire()
+        finish_sync = ctx.work.admit('library sync')
     app.state.ctx = ctx
     clock[0] = 200
     kills = []
@@ -159,8 +159,8 @@ def test_monitor_waits_for_background_work(idle_app, clock, monkeypatch, work):
             ctx.updater.busy = False
             if ctx.spotify_import_lock.locked():
                 ctx.spotify_import_lock.release()
-            if ctx.sync_lock.locked():
-                ctx.sync_lock.release()
+            if work == 'library_sync':
+                finish_sync()
         if clock[0] == 202:
             assert not ctx.work.accepting
 
@@ -174,7 +174,7 @@ def test_monitor_waits_for_background_work(idle_app, clock, monkeypatch, work):
 def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatch, kind):
     app, monitor = idle_app
     from yt_playlist.web import jobs
-    ctx = SimpleNamespace(updater=None, work=Activity(), sync_lock=threading.Lock(),
+    ctx = SimpleNamespace(updater=None, work=Activity(),
         spotify_import_lock=threading.Lock(), jobs=SyncJobs(), client_provider=lambda: {},
         store=SimpleNamespace(tracks=SimpleNamespace()), templates=SimpleNamespace(),
         logger=SimpleNamespace(warning=lambda *a, **kw: None))
@@ -210,10 +210,11 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
         else:
             from yt_playlist.controllers.enrichment import EnrichmentCommands
             from yt_playlist.web.routes import album
-            ctx.store.tracks.album_tracks_for_waterfall = pending_for
+            ctx.store.tracks.entries_for_waterfall = lambda entries: pending_for('BID')
             commands = EnrichmentCommands(None, None, None, None, ctx.store.tracks, None,
                 now=lambda: clock[0], start_enrichment=lambda **scope: jobs.waterfall.start_or_rejoin_enrichment(
-                    ctx.jobs, ctx.store, ctx.logger, ctx.work.start_thread, **scope))
+                    ctx.jobs, ctx.store, ctx.logger, ctx.work.start_worker,
+                    album_entries=lambda browse: [track['id'] for track in pending_for(browse)], **scope))
             # This resource only starts enrichment; album landing queries are unrelated.
             monkeypatch.setattr(album.Ctx, 'album_commands', lambda context: SimpleNamespace())
             monkeypatch.setattr(album.Ctx, 'enrichment_commands', lambda context: commands)
@@ -223,7 +224,7 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
             job = ctx.jobs.get(response.json()["job_id"])
             assert job.album_browse == "BID" and job.playlist_id is None
     elif kind == "fresh_pool":
-        from yt_playlist.library import mode_composition, pool_composition
+        from yt_playlist.composition import mode_composition, pool_composition
 
         def head(kind):
             assert kind == 'fresh' and stages == ["populating", "populated"]
@@ -252,7 +253,7 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
         job = jobs.start_fresh_pool(ctx, {})
     else:
         # Worker loops themselves are idle; only a currently executing batch owns activity.
-        ctx.work.start_thread(blocking, name="enrichment batch")
+        ctx.work.start_worker(blocking, name="enrichment batch")
         job = None
     assert started.wait(5)
     assert ctx.work.active
@@ -283,16 +284,18 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
         monitor()
         assert kills == [(203, signal.SIGTERM)]
         if kind == "fresh_pool":
-            assert stages == ["populating", "populated", "prepared", "refreshed"]
+            assert stages == ["populating", "populated", "prepared"]
             assert job.result == {'generation': 'published-fresh', 'requested_at': 1000}
     finally:
         finish.set()
         assert ctx.work.wait(5)
+        ctx.work.coordinator.shutdown()
+        assert ctx.work.coordinator.join(5)
 
 
 def test_returning_ui_cancels_idle_drain(idle_app, clock, monkeypatch):
     app, monitor = idle_app
-    ctx = SimpleNamespace(updater=None, work=Activity(), sync_lock=threading.Lock(),
+    ctx = SimpleNamespace(updater=None, work=Activity(),
         spotify_import_lock=threading.Lock(), jobs=SyncJobs())
     app.state.ctx = ctx
     release = ctx.work.admit("pool build")

@@ -1,19 +1,18 @@
 """Road Trip tab: saved recipes blending your taste-weighted tracks with popular tracks pulled from
 YouTube for other people's artists/genres.
 
-Building a recipe produces an on-screen DRAFT, not a YouTube playlist: the expensive pool assembly
+Building a recipe produces an on-screen draft: the expensive pool assembly
 runs once (/build), and every control after it - the mine/theirs mix, the familiarity lean, the
 per-party genre and era sliders, crossing a slot out - re-picks from the stored pool with no network
-(rec/road_trip.py). Only "Save to YouTube" materializes it, the same way every other generated
-playlist is made (Generated group, GC, taste-model quarantine) via playlist_generated.create_generated_playlist.
+(rec/road_trip.py). Saving makes an ordinary app playlist through the shared
+recording-playlist save path.
 
 Editor endpoints re-render the whole page body (draft + recipe list) into #road-trip-body. The
 two are coupled - saving a draft updates its recipe's "last generated" link, deleting a recipe drops
-its draft - so one swap keeps them consistent. Saving to YouTube uses the standard generated-playlist
+its draft - so one swap keeps them consistent. Saving uses the standard generated-playlist
 result, which closes the loading screen and opens the saved playlist.
 """
 import json
-import threading
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -21,12 +20,7 @@ from fastapi.responses import JSONResponse
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.road_trip_contract import MIN_TARGET_MINUTES, MAX_TARGET_MINUTES
 from yt_playlist.web.context import Ctx, request_form
-from yt_playlist.library.road_trip_composition import drafts as compose_drafts
-
-
-def _spawn(fn):
-    """Run a build worker off the request thread. Module-level so tests can run it inline."""
-    threading.Thread(target=fn, daemon=True).start()
+from yt_playlist.composition.road_trip_composition import drafts as compose_drafts
 
 
 def _clean_list(raw):
@@ -47,7 +41,8 @@ def _pct(raw, default):
 def build(ctx) -> APIRouter:
     router = APIRouter()
     store, templates = ctx.store, ctx.templates
-    drafts = compose_drafts(store, now=ctx.now_fn, work=activity_for(ctx), spawn=lambda run: _spawn(run))
+    work = activity_for(ctx)
+    drafts = compose_drafts(store, now=ctx.now_fn, work=work, spawn=work.start_worker)
     commands = Ctx.road_trip_commands(ctx, drafts)
 
     def _body(request, recipe_id=None, error=None, blank=False):
@@ -124,7 +119,6 @@ def build(ctx) -> APIRouter:
         return _body(request, recipe_id)
 
     @router.post("/road_trip/draft/{recipe_id}/tilt")
-    @router.post("/road_trip/draft/{recipe_id}/tilt/v2")
     def tilt_draft(request: Request, recipe_id: int, form=Depends(request_form)):
         """Set the requested percentage and proportionally rebalance the rest of its slider group.
         The controls retain these targets while the worker finds matching tracks."""
@@ -158,10 +152,10 @@ def build(ctx) -> APIRouter:
 
     @router.post("/road_trip/draft/{recipe_id}/save")
     async def save_draft(request: Request, recipe_id: int, form=Depends(request_form)):
-        """Materialize exactly what's on screen as a YouTube playlist (Generated group: quarantined
-        from the taste model and GC'd on the normal schedule), using the shared save/play feedback."""
-        intent = commands.admit_save()
-        result = await activity_for(ctx).to_thread(commands.save, recipe_id, intent, form.get('launch_id', ''))
+        """Save the on-screen order locally; its YouTube projection follows the shared mirror worker."""
+        intent = None if form.get('draft_revision') else commands.admit_save()
+        opts = {key: form[key] for key in ('membership_revision', 'draft_revision') if key in form}
+        result = await activity_for(ctx).to_thread(commands.save, recipe_id, intent, form.get('launch_id', ''), **opts)
         return templates.TemplateResponse(request, '_partials/generated_result.html', result)
 
     @router.get("/road_trip/artist_genre")

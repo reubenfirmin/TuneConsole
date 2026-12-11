@@ -17,6 +17,9 @@ from collections import Counter
 from yt_playlist.core.activity import check_cancellable_work
 from .evidence_contract import artifact_components as _components, canonical
 from .evidence_paths import record_id
+from yt_playlist.core import file_paths
+from yt_playlist.core.fao import _sync_directory
+from yt_playlist.core.sqlite_lifecycle import database_path
 
 
 class EvidenceConflict(ValueError):
@@ -34,13 +37,11 @@ class EvidenceBudgetExceeded(ValueError):
 
 
 def root_for_database(path, memory_key):
-    return (Path(path).with_name(Path(path).name + '.evidence') if path else
-            Path(tempfile.gettempdir()) / 'tuneconsole-evidence' / str(memory_key))
+    return file_paths.root_for_database(path, memory_key, 'evidence')
 
 
 def directory(conn):
-    return root_for_database(conn.execute('PRAGMA database_list').fetchone()[2],
-                             getattr(conn, '_policy_memory_key', id(conn)))
+    return file_paths.directory(conn, 'evidence')
 
 
 def library_byte_budget(recordings):
@@ -51,15 +52,6 @@ def library_byte_budget(recordings):
     There is no fixed upper ceiling; orphan collection remains independent of capacity.
     """
     return 32 * 1024 * 1024 + max(0, recordings) * 32 * 1024
-
-
-def _sync_directory(path):
-    if hasattr(os, 'O_DIRECTORY'):
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
 
 def _mkdir(path):
@@ -304,6 +296,14 @@ class EvidenceLedger:
                     pinned.update(edges[path])
             references = Counter(closure(pinned))
             references.update(path for path in artifacts if inventory[path]['mtime'] >= orphan_before)
+            # Album descriptors are attribution inputs, like mix descriptors.
+            # They survive release of optional model replay context and are
+            # released only after their last retained menu is retired.
+            descriptors = {oid: closure([offer['album_pool']]) if offer.get('album_pool') else set()
+                           for oid, offer in offers.items()}
+            for oid, paths in descriptors.items():
+                if oid not in retired:
+                    references.update(paths)
             # A caller acknowledges compact, correction-capable inputs only after
             # successful learning publication. Raw contexts then become optional diagnostics.
             compacted_contexts = (set(compacted_contexts) if compacted_contexts is not None else
@@ -388,10 +388,11 @@ class EvidenceLedger:
                     retired.add(oid)
                     pressure_retired.add(oid)
                     freed = set(retired_paths(oid))
-                    for path in contexts[oid]:
-                        references[path] -= 1
-                        if not references[path]:
-                            freed.add(path)
+                    for paths in (contexts[oid], descriptors[oid]):
+                        for path in paths:
+                            references[path] -= 1
+                            if not references[path]:
+                                freed.add(path)
                     used -= sum(sizes.get(path, 0) for path in freed - removed)
                     removed.update(freed)
             surviving_contexts = {offer['context'] for oid, offer in offers.items() if oid not in retired}
@@ -419,6 +420,8 @@ class EvidenceLedger:
                     if oid in offers:
                         identity = offers[oid]['context']
                         pending_roots.add(identity)
+                        if offers[oid].get('album_pool'):
+                            pending_roots.add(offers[oid]['album_pool'])
                         pending_paths.add(self._path('checkpoint', identity))
                 pending_artifact_paths = closure(pending_roots)
                 pending_paths.update(pending_artifact_paths)

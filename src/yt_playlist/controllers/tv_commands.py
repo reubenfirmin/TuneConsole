@@ -32,7 +32,8 @@ def playback_message(playlist, items, accounts, form):
 class TVCommands:
     def __init__(self, playlists, recipes, accounts, settings, sessions, proposals, *,
                  contents, status, queue, preparation_message, cached, artwork, request_artwork,
-                 inspect, access, start, refill, refresh, observe, player, paused, now, logger):
+                 inspect, access, start, refill, refresh, observe, player, paused, now, logger,
+                 refill_lock=None):
         self.playlists, self.recipes, self.accounts = playlists, recipes, accounts
         self.settings, self.sessions, self.proposals = settings, sessions, proposals
         self.contents, self.query_status, self.queue = contents, status, queue
@@ -40,7 +41,7 @@ class TVCommands:
         self.artwork, self.request_artwork, self.inspect = artwork, request_artwork, inspect
         self.access, self.start_session, self.refill_session, self.refresh = access, start, refill, refresh
         self.observe, self.player, self.paused, self.now, self.logger = observe, player, paused, now, logger
-        self.refill_lock = Lock()
+        self.refill_lock = Lock() if refill_lock is None else refill_lock
 
     def status(self):
         return self.query_status()
@@ -161,6 +162,7 @@ class TVCommands:
         return {'ok': True}
 
     async def takeover(self):
+        self.player.begin_playback_intent()
         try:
             status, body = await self.player.request_control({'type': 'pause-for-tv'}, timeout=8)
             result = json.loads(body)

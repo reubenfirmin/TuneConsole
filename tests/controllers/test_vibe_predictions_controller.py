@@ -7,15 +7,15 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.genres import Genres
-from yt_playlist.controllers.prepared_content import PreparedContent
 from yt_playlist.controllers.recommendation_refresh import RecommendationRefresh
 from yt_playlist.controllers.vibe_predictions import VibePredictions
 from yt_playlist.controllers.vibe_models import VibeModels
 from yt_playlist.core import vibe_publication
-from yt_playlist.core.audio_metadata_files import AudioMetadataFiles
+from yt_playlist.repos.audio_metadata_files import AudioMetadataFiles
+from yt_playlist.core.audio_vibe_contract import INTENSITY_ENERGIZE
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core.sample_files import SampleFiles
-from yt_playlist.core.vibe_provenance import ProvenanceFiles
+from yt_playlist.repos.sample_files import SampleFiles
+from yt_playlist.composition.vibe_provenance import ProvenanceFiles
 from yt_playlist.repos.vibe_predictions import VibePredictionsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -30,7 +30,6 @@ def predictions():
         create_autospec(AudioMetadataFiles, instance=True, spec_set=True),
         create_autospec(VibeModels, instance=True, spec_set=True),
         create_autospec(RecommendationRefresh, instance=True, spec_set=True),
-        create_autospec(PreparedContent, instance=True, spec_set=True),
         create_autospec(Genres, instance=True, spec_set=True))
     service.metadata.retained.side_effect = nullcontext
     service.samples.retained.side_effect = nullcontext
@@ -48,22 +47,22 @@ def facts():
 
 
 def track():
-    return {'evidence': None, 'artist': '[4]', 'genre': 'techno', 'version': 'v'}
+    return {'evidence': None, 'artist': '[4]', 'genre': 'techno'}
 
 
 def fit(**changes):
     return {'source': 'artist', 'score': .8, 'support': .6, 'inputs': {'one': 1, 'two': 2}, **changes}
 
 
-def previous(pid=9, version='v'):
+def previous(pid=9):
     return dict(recording_id=3, vibe='relax', score=.8, support=.6, source='artist', measurement_id=None,
-                prediction_id=pid, inputs_version=version, artist_key='[4]', subgenre_key='techno',
-                recordings=None, variance=None)
+                prediction_id=pid, artist_key='[4]', subgenre_key='techno',
+                recordings=None, variance=None, interval90=None)
 
 
 def test_prediction_admission_and_file_preparation_use_detached_sql_facts(predictions):
     plan = predictions.prepare_publication({'song': track()}, {'song': {'relax': fit()}}, {'cohort'}, 20)
-    assert plan.predictions == [(10, 3, 'relax', .8, .6, None, 'artist', 'v', 20)]
+    assert plan.predictions == [(10, 3, 'relax', .8, .6, None, 'artist', 20)]
     assert plan.provenance == [(10, {1, 2}, [4])]
     predictions.repository.publication_facts.assert_called_once_with(['song'], [], {1, 2}, {4})
     predictions.provenance.describe.assert_called_once_with(plan.provenance)
@@ -114,12 +113,14 @@ def test_failed_history_commit_preserves_cursor_and_skips_file_collection(predic
 
 
 def test_file_collection_checks_detached_sql_owners_before_pruning(predictions):
+    from yt_playlist.core.file_collection import ORPHAN_GRACE_SECONDS
+
     predictions.provenance.garbage.side_effect = lambda **kw: nullcontext(iter([('path', 'content', 41, None)]))
     predictions.repository.provenance_owners.return_value = True, None
     assert predictions.collect_provenance(50, 2) == 1
     predictions.repository.provenance_owners.assert_called_once_with(41, None)
     predictions.provenance.prune.assert_called_once_with('path', 'content', file_id=41, ready=True, owned=None,
-                                                        before=50 - 30 * 86400)
+                                                        before=50 - ORPHAN_GRACE_SECONDS)
 
 
 @pytest.mark.parametrize('originals', [{1: ('relax', 3), 2: ('relax', 2)},
@@ -153,46 +154,31 @@ def test_identical_prediction_reuses_calculation_without_reading_provenance_file
     predictions.provenance.stage_reserved.assert_not_called()
 
 
-def test_changed_joint_conditioning_allocates_a_new_receipt(predictions):
-    from yt_playlist.core import vibe_model_files
-
-    generation = 'a' * 64
-    receipt = vibe_model_files.receipt(generation, [4], .01, .1, conditioning={'genre': 'techno', 'album': 'old'})
-    saved = predictions.repository.publication_facts.return_value
-    saved['previous'] = {3: {'relax': previous(version='v/model')}}
-    saved['provenance'] = {9: (hashlib.sha256(canonical(receipt)).digest(), 'ready', generation)}
-    resolved = fit(generation=generation, model_version='model', mean_variance=.01, new_track_variance=.1,
-                   conditioning={'genre': 'techno', 'album': 'new'})
-    plan = predictions.prepare_publication({'song': track()}, {'song': {'relax': resolved}}, [], 20)
-    assert plan.predictions[0][0] == 10
-    assert plan.provenance[0][1]['conditioning']['album'] == 'new'
-
-
 @pytest.mark.parametrize('stored', [(.1, .6, 'provider_measurement'),
     (.8000000000000002, .6, 'provider_measurement'), (.8, .6000000000000001, 'provider_measurement'),
     (.8, .6, 'audio_measurement')])
-def test_original_measurement_identity_cannot_change_its_score(predictions, stored):
+def test_changed_measurement_gets_a_new_calculation(predictions, stored):
     saved = predictions.repository.publication_facts.return_value
-    saved['measurements'] = {(3, 'relax'): (7, *stored)}
+    saved['measurements'] = {(3, 'relax', *stored): (7, *stored)}
+    saved['next_measurement'] = 8
     value = {**track(), 'evidence': {'source': 'provider_measurement', 'input_digest': 'digest',
                                     'fits': {'relax': {'score': .8, 'support': .6}}}}
-    with pytest.raises(ValueError, match='changed its score'):
-        predictions.prepare_publication({'song': value}, {'song': {}}, [], 20)
-    predictions.provenance.describe.assert_not_called()
+    plan = predictions.prepare_publication({'song': value}, {'song': {}}, [], 20)
+    assert len(plan.measurements) == 1
+    assert plan.measurements[0][0] != 7
+    assert plan.measurements[0][3:6] == (.8, .6, 'provider_measurement')
 
 
 def test_file_publication_precedes_sql_and_notification(predictions):
     events = []
     file = Mock()
     file.publish.side_effect = lambda: events.append('file')
-    plan = vibe_publication.PreparedVibes([], [], [], [('score',)], [], {'ordinary', '!joint:relax'}, staged=[file])
+    plan = vibe_publication.PreparedVibes([], [], [], [('score',)], [], {'@joint-artist:relax:4'}, staged=[file])
     predictions.repository.publish_prepared.side_effect = lambda *args, **kwargs: events.append('sql')
-    predictions.repository.clear_joint_outcomes.side_effect = lambda channels: events.append('clear')
     predictions.refresh.publish_notification.side_effect = lambda: events.append('notify')
     predictions.publish_prepared(plan)
-    assert events == ['file', 'sql', 'clear', 'notify']
-    predictions.repository.publish_prepared.assert_called_once_with(plan, cohorts=['ordinary'])
-    predictions.repository.clear_joint_outcomes.assert_called_once_with({'relax'})
+    assert events == ['file', 'sql', 'notify']
+    predictions.repository.publish_prepared.assert_called_once_with(plan, cohorts=['@joint-artist:relax:4'])
 
 
 def test_failed_file_does_not_write_sql_or_acknowledge_predictions(predictions):
@@ -202,15 +188,7 @@ def test_failed_file_does_not_write_sql_or_acknowledge_predictions(predictions):
     with pytest.raises(OSError, match='full'):
         predictions.publish_prepared(plan)
     predictions.repository.publish_prepared.assert_not_called()
-    predictions.repository.clear_joint_outcomes.assert_not_called()
     predictions.refresh.publish_notification.assert_not_called()
-
-
-def test_policy_rebuild_is_owned_by_the_rebuild_repository(predictions):
-    predictions.repository.ensure_version.side_effect = [True, False]
-    assert predictions.ensure_version('new')
-    assert not predictions.ensure_version('new')
-    assert predictions.repository.ensure_version.call_args_list == [call('new'), call('new')]
 
 
 def test_broken_sample_run_falls_back_to_the_next_complete_playback(predictions):
@@ -228,31 +206,6 @@ def test_broken_sample_run_falls_back_to_the_next_complete_playback(predictions)
     assert not value['needs_fresh_audio']
 
 
-def test_joint_profile_capture_is_explicitly_coordinated_with_content_service(predictions):
-    predictions.repository.joint_profile_keys.return_value = {3: 'song'}
-    predictions.prepared_content.capture.return_value = ['raw']
-    assert predictions.joint_profile_rows([3]) == ({3: 'song'}, ['raw'])
-    predictions.prepared_content.capture.assert_called_once_with([('song', 0)], mask_numeric=True)
-
-
-def test_joint_model_uses_the_validated_model_service(predictions):
-    predictions.models.read.return_value = {'vibe': 'relax', 'inputs': []}
-    assert predictions.joint_model('generation') == {'vibe': 'relax', 'inputs': []}
-    predictions.models.read.assert_called_once_with('generation')
-
-
-def test_joint_head_is_published_after_model_file_and_measurement_roots(predictions):
-    events, staged = [], Mock()
-    predictions.models.publish.side_effect = lambda value: events.append('file')
-    predictions.repository.install_joint_model.side_effect = lambda *args, **kwargs: events.append('model')
-    outcome = {'outcome': 'ready'}
-    predictions.publish_joint_model('relax', 'generation', outcome, [7], staged, True, artists=[8])
-    assert events == ['file', 'model']
-    predictions.models.publish.assert_called_once_with(staged)
-    predictions.repository.install_joint_model.assert_called_once_with('relax', 'generation', outcome, [7], True,
-                                                                      artists=[8])
-
-
 def test_cohort_statistics_accumulate_weighted_originals_across_pages(predictions):
     rows = [(i, str(i), i, 'relax', .8, .5) for i in range(1, 129)]
     predictions.repository.cohort_rows.side_effect = [rows, [(129, '129', 129, 'relax', .2, 1.)]]
@@ -260,3 +213,28 @@ def test_cohort_statistics_accumulate_weighted_originals_across_pages(prediction
     assert value['stats']['relax'] == pytest.approx([129, 65, 51.4, 41.0])
     assert len(value['inputs']['relax']) == 129
     assert predictions.repository.cohort_rows.call_args_list[1].args == ('cohort', (128, 'relax'), 128)
+
+
+@pytest.mark.parametrize('channel', [None, 'relax', INTENSITY_ENERGIZE])
+def test_retained_profile_scores_are_replaced_or_removed_from_sql_rows(predictions, channel):
+    dimensions = {'relaxed': {'value': .3, 'support': 1}}
+    profiles = {'song': {'version': 'older-profile', 'dimensions': dimensions,
+        'vibes': {'fits': {'relax': {'score': .99}},
+                  'intensity_fits': {'energize': {'score': .99}}}}}
+    predictions.repository.overlay_rows.return_value = [] if channel is None else [('song', {
+        'vibe': channel, 'score': 0., 'support': .7, 'source': 'artist',
+        'recordings': 3,
+        'variance': .01, 'prediction_id': 42})]
+
+    result = predictions.overlay(profiles)['song']
+
+    assert result['version'] == 'older-profile'
+    assert result['dimensions'] is dimensions
+    if channel is None:
+        assert 'vibes' not in result
+    else:
+        section, key = ('intensity_fits', 'energize') if channel == INTENSITY_ENERGIZE else ('fits', channel)
+        assert result['vibes'][section][key]['score'] == 0.
+        assert 'inputs_version' not in result['vibes'][section][key]
+        assert all(fit['score'] != .99 for section in ('fits', 'intensity_fits')
+                   for fit in result['vibes'].get(section, {}).values())

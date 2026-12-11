@@ -1,16 +1,20 @@
 """Taste changes and fixed-baseline comparisons over explicit capabilities."""
 import json
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
+from yt_playlist.core.rec_model_policy import WEIGHT_MAX
 from yt_playlist.rec import parameter_specs as rec_params
 
 COMPARISON_SETTING = 'taste_comparison_baseline_v2'
+GENRE_PREFERENCES = {'less': .8, 'usual': 1., 'more': 1.25, 'exclude': 0.}
 
 
 class Taste:
-    def __init__(self, settings, model, *, ranked=None, selection=None):
+    def __init__(self, settings, model, *, ranked=None, selection=None, steering=None, adjusting=nullcontext):
         self.settings, self.model = settings, model
         self.ranked, self.selection = ranked, selection
+        self.steering, self.adjusting = steering, adjusting
 
     def checkpoint(self):
         raw = self.settings.get_setting(rec_params.CHECKPOINT_SETTING)
@@ -29,11 +33,37 @@ class Taste:
         bounds = dict(lo=rec_params.GENRE_MIN, hi=rec_params.GENRE_MAX) if axis.startswith('genre:') else {}
         self.model.set_session_weight(axis, weight, now, **bounds)
 
+    def set_genre_preference(self, family, choice, now, *, half_life):
+        axis = f'genre:{family}'
+        with self.adjusting():
+            previous = self.model.get_session_weights(now).get(axis) if self.steering is not None else None
+            if choice == 'usual':
+                if previous is not None:
+                    self.steering(axis, 'taste_genres', 0, now, self.model.active_session(now))
+                self.model.clear_session_weight(axis)
+                return
+            baseline = self.model.baseline_weights(now, half_life).get(axis, 1.)
+            if baseline == 0.:
+                return
+            value = baseline * GENRE_PREFERENCES[choice]
+            if self.steering is not None and value != previous and (choice != 'exclude' or previous is not None):
+                self.steering(axis, 'taste_genres', {'more': 1, 'less': -1, 'exclude': 0}[choice], now,
+                              self.model.active_session(now))
+            # The relative control includes the entire saved-weight range.
+            # The ranking cap is applied downstream when calculating scores.
+            self.model.set_session_weight(axis, value, now,
+                                          lo=0., hi=WEIGHT_MAX * GENRE_PREFERENCES['more'])
+
     def set_param(self, name, value, now):
         self.save_checkpoint(now)
         if value not in (None, ''):
             spec = rec_params.PARAMS_BY_NAME[name]
             self.settings.set_setting(rec_params.SETTING_PREFIX + name, str(rec_params._clamp(spec, value)))
+
+    def apply_parameters(self, values, now):
+        self.save_checkpoint(now)
+        self.settings.set_values({rec_params.SETTING_PREFIX + name: str(value)
+                                  for name, value in values.items()})
 
     def reset_param(self, name, now):
         self.save_checkpoint(now)

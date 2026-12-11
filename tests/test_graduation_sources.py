@@ -1,6 +1,6 @@
 import pytest
 
-from yt_playlist.core import radio_provenance
+from yt_playlist.repos import radio_provenance
 from yt_playlist.rec import graduation, scoring, rec_params
 from yt_playlist.util import genre_map
 from yt_playlist.util.matching import identity_key

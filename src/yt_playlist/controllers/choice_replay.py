@@ -11,9 +11,10 @@ class ChoiceReplay:
 
     def run(self, now, predictor=None):
         offers = {row['id']: row for row in self.ledger.records('opportunity')
-                  if row['observed_at'] <= now and row['at'] <= now}
+                  if row['observed_at'] <= now and row['at'] <= now and row['format'] != 'search'}
         events = sorted((row for row in self.ledger.records('response')
-                         if row['observed_at'] <= now and row['at'] <= now),
+                         if row['observed_at'] <= now and row['at'] <= now
+                         and row['opportunity_id'] in offers),
                         key=lambda row: (row['observed_at'], row['id']))
         captured = {}
         for identity, offer in offers.items():

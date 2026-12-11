@@ -136,10 +136,6 @@ def pytest_addoption(parser):
     from pytest_fixture_storage import addoption
 
     addoption(parser)
-    parser.addoption('--listening-acceptance-url', default=None, metavar='URL',
-        help='Inspect Charts in an already running app without recording review impressions.')
-    parser.addoption('--listening-acceptance-db', default=None, metavar='PATH',
-        help='Run listening visual acceptance against a read-only copy of this saved database.')
     parser.addoption('--group-readonly-db', default=None, metavar='PATH',
         help='Benchmark musical groups using read-only prepared inputs from this database.')
     parser.addoption('--group-snapshot', default=None, metavar='PATH',

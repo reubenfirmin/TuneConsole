@@ -1,0 +1,48 @@
+<section id="taste-vibe-accuracy" class="taste-vibe-accuracy" aria-labelledby="taste-vibe-accuracy-title">
+  <h2 id="taste-vibe-accuracy-title">Vibe prediction error</h2>
+  <p>The last two predictions before a song's first audio score are compared with that score, grouped by when it was sampled. Each pair uses the same songs, with the earlier prediction above the latest; coverage shows songs with two, one or no prior predictions.</p>
+  <h3>Prediction compared with audio</h3>
+  <div class="taste-vibe-error-scale"><strong>Difference · percentage points</strong><div class="taste-vibe-error-band-key">{% for band in vibe_accuracy[0].bands %}<span class="error-band-{{ loop.index0 }}">{{ band }}</span>{% endfor %}</div><span>Closer prediction</span><span class="taste-vibe-error-high-label">Larger difference</span></div>
+  <div class="taste-vibe-error-grid" aria-label="Vibe predictions checked against audio">
+    {% for item in vibe_accuracy %}
+    <section class="taste-vibe-error-panel" data-vibe="{{ item.key }}" aria-label="{{ item.label }} prediction checks">
+      <h4>{{ item.label }}<small>{{ item.total }} songs compared{% if item.eligible_total %} · by {{ item.unit }}{% endif %}</small></h4>
+      {% for period in item.periods if period.count %}
+      {% if loop.first or period.date[:4] != loop.previtem.date[:4] %}<div class="taste-vibe-error-year">{{ period.date[:4] }}</div>{% endif %}
+      <div class="taste-vibe-error-day" data-vibe="{{ item.key }}" data-date="{{ period.date }}">
+        <div class="taste-vibe-error-date"><time datetime="{{ period.date }}">{{ period.label }}</time><small>{{ period.count }} {{ 'song' if period.count == 1 else 'songs' }}</small></div>
+        <div class="taste-vibe-error-pair">
+          {% for prediction in ('earlier', 'latest') %}{% set index = loop.index0 %}
+          <figure class="taste-vibe-error-histogram" data-prediction="{{ prediction }}" aria-label="{{ period.label }}: {{ prediction }} predictions for {{ period.count }} songs; average difference {{ period.mean_errors[index] }} percentage points">
+            {% for count in period.errors[index] %}<i class="taste-vibe-error-bin error-band-{{ loop.index0 }}" data-count="{{ count }}" style="width: {{ count / period.count * 100 }}%" aria-label="{{ item.bands[loop.index0] }} percentage points: {{ count }} songs"></i>{% endfor %}
+          </figure>
+          {% endfor %}
+        </div>
+      </div>
+      {% else %}<div class="taste-vibe-error-empty">{{ 'No songs with two prior predictions' if item.eligible_total else 'No first audio scores yet' }}</div>{% endfor %}
+    </section>
+    {% endfor %}
+  </div>
+  <h3>Prediction coverage</h3>
+  <div class="taste-vibe-error-key taste-vibe-error-coverage-key"><span class="paired">Two predictions</span><span class="single">One prediction</span><span class="none">No prior prediction</span><strong>Height: songs sampled · Dates: UTC</strong></div>
+  <div class="taste-vibe-error-grid">
+    {% for item in vibe_accuracy %}
+    <section class="taste-vibe-error-panel" aria-label="{{ item.label }} prediction coverage" data-vibe="{{ item.key }}">
+      <h4>{{ item.label }}<small>{{ item.total }} of {{ item.eligible_total }} songs compared</small></h4>
+      {% if item.periods %}
+      <figure class="taste-vibe-error-coverage-chart" aria-label="Sampled songs and available predictions by {{ item.unit }}">
+        <div class="taste-vibe-error-coverage-max">{{ item.coverage_max }}</div>
+        <div class="taste-vibe-error-coverage-bars" style="grid-template-columns: repeat({{ item.coverage_span }}, minmax(0, 1fr))">
+          {% for period in item.periods %}
+          <div class="taste-vibe-error-coverage" style="grid-column: {{ item.coverage_span - period.offset }}" data-vibe="{{ item.key }}" data-date="{{ period.date }}" data-compared="{{ period.count }}" data-eligible="{{ period.eligible }}" aria-label="{{ period.label }}: {{ period.count }} of {{ period.eligible }} songs compared; {{ period.single }} with one prior prediction; {{ period.missing }} without a prior prediction">
+            <div class="taste-vibe-error-coverage-bar" style="height: {{ period.eligible / item.coverage_max * 100 }}%"><i class="paired" style="height: {{ period.count / period.eligible * 100 }}%"></i><i class="single" style="height: {{ period.single / period.eligible * 100 }}%"></i><i class="none" style="height: {{ period.missing / period.eligible * 100 }}%"></i></div>
+          </div>
+          {% endfor %}
+        </div>
+        <figcaption><time datetime="{{ item.periods[0].date }}">{{ item.periods[0].label }}</time><time datetime="{{ item.periods[-1].date }}">{{ item.periods[-1].label }}</time></figcaption>
+      </figure>
+      {% else %}<div class="taste-vibe-error-empty">No first audio scores yet</div>{% endif %}
+    </section>
+    {% endfor %}
+  </div>
+</section>

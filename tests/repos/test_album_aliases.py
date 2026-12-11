@@ -7,10 +7,12 @@ import pytest
 from tests.store_fixture_support import (
     bounded_consumer_schema, file_consumer_store as store, without_query_timing,
 )
-from yt_playlist.core import album_aliases, album_playback_context, albums, album_tracklists
+from yt_playlist.core import album_aliases
+from yt_playlist.repos import album_playback_context
+from yt_playlist.repos import album_catalog as albums, album_tracklists
 from yt_playlist.core.migrations import registry
 from yt_playlist.core.migrations.runner import validate_version
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 OLD = 'MPREb_KUo26z3y6bY'
@@ -20,17 +22,9 @@ ALIAS = 'MPREb_JVmmhCojzaW'
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Album SQL and worker races do not start application background jobs."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    # Alias reconciliation consumes album identities and tracklists. Genre
-    # inference and application admission have independent owning tests.
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def test_alias_input_keeps_empty_album_owners_and_real_guards(_pristine_current_schema, store):
@@ -110,7 +104,7 @@ def test_equal_titles_do_not_establish_aliases(store, difference):
         changed['tracks'].append({**changed['tracks'][-1], 'videoId': 'bonus'})
         changed['trackCount'] = 10
     elif difference == 'video':
-        changed['tracks'][0]['videoId'] = 'different-upload'
+        changed['tracks'][0]['videoId'] = 'different-video'
     elif difference == 'duration':
         changed['tracks'][0]['duration'] = '3:02'
     elif difference == 'explicit':
@@ -156,7 +150,7 @@ def test_retained_replaced_release_order_prevents_alias_merge(store):
 
 
 def test_interrupted_collection_merge_keeps_identity_and_memberships_retryable(store, monkeypatch):
-    from yt_playlist.core import album_memberships
+    from yt_playlist.repos import album_memberships
 
     payload = release()
     for bid in (OLD, ALIAS):

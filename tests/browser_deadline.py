@@ -40,7 +40,7 @@ def supervise_journey(request, browser_name, report, *, seconds=120):
                '--browser=' + browser_name, '--tb=short',
                '-o', 'faulthandler_timeout=90',
                '--junitxml=' + str(report / 'worker.xml'),
-               '--output=' + str(report / 'playwright'), '--tracing=retain-on-failure']
+               '--output=' + str(report / 'playwright'), '--screenshot=only-on-failure']
     channel = request.config.getoption('browser_channel')
     if channel:
         command.append('--browser-channel=' + channel)

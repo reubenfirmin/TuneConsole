@@ -1,26 +1,41 @@
 {% import "_partials/_viz_tip.html" as vt %}
-<p class="section-note">Compare the sound of today's listening with the last few weeks.
-  Both bars use a scale from −1 to +1. Teal favors a genre's sound and red moves away from it.
-  TODAY resets at local midnight, and its influence halves every {{ '%.0f'|format(tilt.halflife_h) }} hours.</p>
 {% if tilt.families %}
-<div class="chain-bars">
-  <div class="chain-row chain-head tilt-row">
-    <span></span><span>TODAY</span><span>RECENT</span>
+<div class="sound-key" aria-label="Comparison periods">
+  <span class="sound-period sound-period--today">Today · since midnight</span>
+  <span class="sound-period sound-period--recent">Recent · last {{ '%g'|format(tilt.horizon_days) }} days</span>
+</div>
+<div class="sound-chart">
+  <div class="sound-row sound-head">
+    <span>Genre</span>
+    <div class="sound-axis" aria-label="Sound match score from {{ '%g'|format(-tilt.scale) }} to {{ '%g'|format(tilt.scale) }}">
+      <span>−{{ '%g'|format(tilt.scale) }}</span><span>0</span><span>+{{ '%g'|format(tilt.scale) }}</span>
+      <small>Sound match · shared scale</small>
+    </div>
+    <span>Today</span>
+    <span>Recent</span>
   </div>
   {% for f in tilt.families %}
-  <div class="chain-row tilt-row" {{ vt.tilt_tip(f, tilt.halflife_h, tilt.play_halflife_d) }}>
-    <span class="vb-name">{{ f.name }}</span>
-    {% for v in [f.session, f.transient] %}
-    {% if v is none %}<span class="vb-div vb-absent"></span>
-    {% else %}<span class="vb-div"><i class="{{ 'pos' if v > 0 else 'neg' }}" style="width:{{ '%.0f'|format(v|abs*50) }}%"></i></span>{% endif %}
+  <div class="sound-row" tabindex="0" role="group" aria-label="{{ f.label }}" {{ vt.tilt_tip(f) }}>
+    <div class="sound-genre">{{ f.label }}
+      <small>{{ f.examples }} library {{ 'example' if f.examples == 1 else 'examples' }}</small>
+    </div>
+    <div class="sound-pair" aria-hidden="true">
+      {% if f.session is not none %}<i class="sound-dot sound-dot--today" style="left:{{ '%.6f'|format(f.session_position) }}%"></i>{% endif %}
+      {% if f.transient is not none %}<i class="sound-dot sound-dot--recent" style="left:{{ '%.6f'|format(f.transient_position) }}%"></i>{% endif %}
+    </div>
+    {% for label, score, activity in [('Today', f.session, f.session_activity), ('Recent', f.transient, f.transient_activity)] %}
+    <div class="sound-reading sound-reading--{{ label|lower }}" role="group" aria-label="{{ label }}">
+      {% if score is not none %}
+      <strong>{{ '%+.3g'|format(score) }}</strong>
+      {% else %}<span class="sound-no-result">No comparison</span>
+      {% endif %}
+      {% if activity %}<small>{{ vt.tagged_activity(activity) }}</small>
+      {% elif score is not none %}<small>No songs from this genre in this period</small>{% endif %}
+    </div>
     {% endfor %}
   </div>
   {% endfor %}
 </div>
-<p class="vb-legend"><span class="muted">
-  {%- if not tilt.has_session %}TODAY needs more plays from the current local day. {% endif -%}
-  {%- if not tilt.has_transient %}No recent activity is changing track similarity scores. {% endif -%}
-  See <a href="#profile" @click.prevent="select('profile')">Listening styles in Taste profile</a> for the active NOW session.</span></p>
 {% else %}
-<p class="section-note">Not enough recent listening to compare sounds yet.</p>
+<p class="section-note">No listening or choices with genre information yet.</p>
 {% endif %}

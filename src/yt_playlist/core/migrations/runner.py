@@ -1,20 +1,15 @@
 """Current-release bootstrap and ordinary, bounded schema changes."""
-import json
 import time
 from dataclasses import dataclass
 from typing import Callable
-from uuid import uuid4
 
 from yt_playlist.core.schema_contract import MigrationError
 
-# v0.1.19, published 2026-11-12: earlier installations reinitialize locally.
+from .. import destination_schema
+from . import rebuild_history
+
+# The numbered ledger shipped through v0.1.21 is retired by regular change 229.
 RELEASE_VERSION = 107
-RELEASE_CHANGES = 37
-NOTICE = 'early_adopter_notice'
-
-
-class PreparationChanged(Exception):
-    """The pending change must finish or refresh preparation before it can install."""
 
 
 @dataclass(frozen=True)
@@ -48,6 +43,20 @@ def history(conn, registry):
     return len(rows)
 
 
+def release_version(conn, changes):
+    """A validated retirement entry supersedes the frozen release ledger."""
+    from .registry import MIGRATIONS
+    from .regular import NUMBERED_RETIREMENT_CHANGE
+
+    if changes >= NUMBERED_RETIREMENT_CHANGE:
+        rebuild_history.validate_numbered_retirement(conn)
+        return RELEASE_VERSION
+    version = history(conn, MIGRATIONS)
+    if changes >= destination_schema.RELEASE_CHANGE and version != RELEASE_VERSION:
+        raise MigrationError('Released database has incomplete numbered migration history')
+    return version
+
+
 def validate_version(conn, version, *, foreign_keys=True, data=True):
     from . import current
     if version != RELEASE_VERSION:
@@ -56,7 +65,7 @@ def validate_version(conn, version, *, foreign_keys=True, data=True):
 
 
 def _release_changes(conn, changes=None):
-    """Read the ledger before choosing reset; unknown/newer histories fail closed."""
+    """Read and validate the regular change ledger."""
     from . import regular
     from ..schema_contract import tokens
     row = conn.execute("SELECT type,sql FROM sqlite_schema WHERE name='schema_changes'").fetchone()
@@ -77,68 +86,22 @@ def history_table(conn, table, registry):
     return len(rows)
 
 
-def _account_bindings(conn):
-    """Keep the IDs referenced by config files and durable playback observations."""
-    required = ('id', 'label', 'brand_account_id', 'is_master')
-    for table in ('accounts', 'identities'):
-        columns = {row[1] for row in conn.execute('PRAGMA table_info('+table+')')}
-        if set(required) <= columns:
-            fields = required + ('active' if 'active' in columns else '1',
-                                 'bindings_saved' if 'bindings_saved' in columns else '0')
-            return conn.execute('SELECT '+','.join(fields)+' FROM '+table+' ORDER BY id').fetchall()
-    return []
-
-
-def _initialize(conn, clock, *, reset=False):
-    from . import account_binding_receipt, current, rebuild_history, regular
+def _initialize(conn, clock):
+    from . import current, regular, schema_bootstrap
     from .registry import MIGRATIONS
-    from .. import schema_bootstrap
-    highwaters = []
-    accounts, account_settings = [], {}
-    if reset:
-        provenance = rebuild_history.snapshot(conn)
-        accounts = _account_bindings(conn)
-        columns = {row[1] for row in conn.execute('PRAGMA table_info(settings)')}
-        if {'key', 'value'} <= columns:
-            account_settings = dict(conn.execute("SELECT key,value FROM settings WHERE key IN ('bridge_paired',?)",
-                                                 (account_binding_receipt.OLD_KEY,)))
-        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone():
-            highwaters = conn.execute('SELECT name,seq FROM sqlite_sequence').fetchall()
-        for table in ('schema_migrations', 'schema_changes'):
-            if conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (table,)).fetchone():
-                provenance[table] = [tuple(row) for row in conn.execute('SELECT * FROM '+table)]
-        # One SQLite transaction owns removal, bootstrap and the notice. A failed
-        # bootstrap or interrupted process leaves the complete old database.
-        objects = conn.execute("SELECT type,name FROM sqlite_schema WHERE sql IS NOT NULL "
-            "AND type IN ('trigger','view','table') AND name NOT GLOB 'sqlite_*' "
-            "ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END").fetchall()
-        for kind, name in objects:
-            conn.execute('DROP '+kind+' IF EXISTS "'+name.replace('"', '""')+'"')
     schema_bootstrap.bootstrap(conn, MIGRATIONS, regular.CHANGES, clock(), validation=current.validate)
     regular.validate(conn)
-    if reset:
-        conn.executemany('INSERT INTO accounts(id,label,brand_account_id,is_master,active,bindings_saved) '
-                         'VALUES (?,?,?,?,?,?)', accounts)
-        if account_binding_receipt.OLD_KEY in account_settings:
-            account_settings.pop(account_binding_receipt.OLD_KEY)
-            conn.execute('UPDATE accounts SET bindings_saved=1 WHERE id=(SELECT min(id) FROM accounts)')
-        conn.executemany('INSERT INTO settings(key,value) VALUES (?,?)', account_settings.items())
-        # File receipts use monotonically allocated SQL IDs. Orphaned files
-        # from the discarded database must never acquire a new owner after reset.
-        for table, value in highwaters:
-            sql = conn.execute('SELECT sql FROM sqlite_schema WHERE type=\'table\' AND name=?', (table,)).fetchone()
-            if sql and 'AUTOINCREMENT' in sql[0].upper():
-                conn.execute('DELETE FROM sqlite_sequence WHERE name=?', (table,))
-                conn.execute('INSERT INTO sqlite_sequence VALUES (?,?)', (table, value))
-        conn.executemany('INSERT INTO settings(key,value) VALUES (?,?)', (
-            (NOTICE, uuid4().hex), (rebuild_history.KEY, json.dumps(provenance))))
 
 
-def migrate(conn, *, registry=None, clock=time.time):
-    from . import current, regular
+def _empty(conn):
+    return conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' "
+                        "AND name NOT GLOB 'sqlite_*' LIMIT 1").fetchone() is None
+
+
+def migrate(conn, *, registry=None, clock=time.time, prepare_change=None):
+    from . import regular
     from .registry import MIGRATIONS
-    from .. import destination_schema
-    from ..schema_inspection import reuse_objects, reuse_tables
+    from yt_playlist.repos.schema_inspection import reuse_objects, reuse_tables
     if registry is not None and tuple(registry) != MIGRATIONS:
         raise MigrationError('Historical migration replay has been retired')
     if conn.in_transaction:
@@ -146,42 +109,33 @@ def migrate(conn, *, registry=None, clock=time.time):
     planned = [[change.version, change.name] for change in regular.CHANGES]
     if planned != destination_schema.definition()['regular_history'][:len(planned)]:
         raise MigrationError('The shipped destination definition does not match the regular schema registry')
-    regular.finish_source_table_upgrade(conn, clock=clock)
-    foreign_keys = conn.execute('PRAGMA foreign_keys').fetchone()[0]
     try:
         with reuse_tables(conn) as inspections:
             conn.execute('BEGIN')
-            version = history(conn, MIGRATIONS)
-            changes = _release_changes(conn)
-            fresh = not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' "
-                                     "AND name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
-            if not fresh and version == RELEASE_VERSION and changes >= RELEASE_CHANGES:
+            if not _empty(conn):
+                changes = _release_changes(conn)
+                if changes < destination_schema.RELEASE_CHANGE:
+                    raise MigrationError('This database predates the v0.1.21 schema baseline')
+                version = release_version(conn, changes)
                 with reuse_objects(conn):
                     validate_version(conn, version, foreign_keys=False, data=False)
                     regular.validate(conn)
                 conn.rollback()
                 if changes < len(regular.CHANGES):
-                    regular.migrate(conn, clock=clock)
+                    regular.migrate(conn, clock=clock, prepare_change=prepare_change)
                 return False
             conn.rollback()
-            # Disable FK actions before the reset transaction; DROP must never
-            # cascade into another owner while replacing the old layout.
-            conn.execute('PRAGMA foreign_keys=OFF')
+            from yt_playlist.core.sqlite_lifecycle import enable_incremental_auto_vacuum
+            enable_incremental_auto_vacuum(conn)
             conn.execute('BEGIN IMMEDIATE')
             inspections.refresh()
-            fresh = not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' "
-                                     "AND name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
             # Recheck under the write reservation in case another startup won.
-            if history(conn, MIGRATIONS) == RELEASE_VERSION and _release_changes(conn) >= RELEASE_CHANGES:
+            if not _empty(conn):
                 conn.rollback()
-                return migrate(conn, clock=clock)
-            _initialize(conn, clock, reset=not fresh)
-            if conn.execute('PRAGMA foreign_key_check').fetchone():
-                raise MigrationError('Invalid initialized foreign-key reference')
+                return migrate(conn, clock=clock, prepare_change=prepare_change)
+            _initialize(conn, clock)
             conn.commit()
             return False
     except BaseException:
         conn.rollback()
         raise
-    finally:
-        conn.execute('PRAGMA foreign_keys='+str(foreign_keys))

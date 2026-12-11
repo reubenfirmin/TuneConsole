@@ -20,10 +20,9 @@ pytestmark = pytest.mark.usefixtures(
     'home_routes_only', 'without_metadata_providers', 'without_query_timing')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema((), snapshot_guards=False) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema_unguarded):
+    return _pristine_empty_schema_unguarded
 
 
 @pytest.fixture(autouse=True)
@@ -77,7 +76,7 @@ class EmptyLibraryCatalog(Catalog):
 
     def get_playlist(self, playlistId, limit=100):
         if playlistId == 'LM' and not self.likes_readable:
-            from yt_playlist.core.album_snapshot import LibrarySnapshotError
+            from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
             raise LibrarySnapshotError('playlist', 'unsupported or incomplete track page (header_count=1)', {}, 1)
         return {'tracks': [], 'trackCount': 0}
 
@@ -87,7 +86,7 @@ class EmptyLibraryCatalog(Catalog):
 
     def get_library_albums(self, limit=25):
         if not self.albums_readable:
-            from yt_playlist.core.album_snapshot import LibrarySnapshotError
+            from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
             raise LibrarySnapshotError('saved-album', 'snapshot has no complete grid', {}, 1)
         return []
 
@@ -103,13 +102,13 @@ def test_empty_sync_requires_artist_setup_even_after_legacy_dismissal(store):
     client = client_for(store, fake)
     assert not artist_start.required(store)  # no false empty account during the initial sync
     store.settings.set_setting('last_sync_at', '999')
-    store.settings.set_setting('onboard_setup_complete', '1')
+    store.onboarding_progress.record(1, setup_complete=True)
     store.settings.set_setting('onboard_dismissed', '1')
     assert artist_start.required(store)
     html = client.get('/').text
     assert 'festival-intro' in html and 'id="onboarding-feed"' in html
     assert 'artist-start-page' not in html
-    assert '/static/artist-start.js' in html and '/static/artist-start.css' in html
+    assert '/static/artist-start.js' in html and '/static/app-styles.css' in html
     fragment = client.get('/home/onboard/start').text
     assert 'Start with songs or artists you love.' in fragment
     assert 'Coming from Spotify?' in fragment
@@ -144,9 +143,9 @@ def immediate_sync_retries(monkeypatch):
 def test_empty_owned_library_with_incidental_history_reaches_artist_setup(
         store, likes_readable, albums_readable, live_plays, immediate_sync_retries):
     from types import SimpleNamespace
-    from yt_playlist.core import sync_state
+    from yt_playlist.repos import sync_state
     from yt_playlist.library import live_plays as live_ingestion
-    from yt_playlist.library.sync import sync_all
+    from tests.sync_support import sync_all
 
     fake = EmptyLibraryCatalog()
     fake.likes_readable = likes_readable
@@ -155,7 +154,7 @@ def test_empty_owned_library_with_incidental_history_reaches_artist_setup(
     result = sync_all(store, {1: fake}, 1000.)
     assert result['status'] == ('complete' if likes_readable else 'partial')
     assert set(dict(store.history.recent_plays_with_ts())) == {'one past song|past artist'}
-    assert store.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0] == 0
+    assert not store.history.play_events_since(0, include_live=True)
     assert not store.readiness.playable_owned()
     for index in range(live_plays):
         assert live_ingestion.handle_play_event(SimpleNamespace(store=store), {
@@ -181,7 +180,7 @@ def test_empty_owned_library_with_incidental_history_reaches_artist_setup(
 
 
 def test_artist_setup_requires_picks_and_live_play_from_the_generated_first_set(store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
 
     fake = Catalog()
     for page in fake._artists.values():
@@ -211,7 +210,7 @@ def test_artist_setup_requires_picks_and_live_play_from_the_generated_first_set(
 
 @pytest.mark.parametrize('source', ['spotify_export', 'takeout'])
 def test_imported_exact_history_is_not_a_live_first_listen(store, source):
-    from yt_playlist.core import listening
+    from yt_playlist.repos import listening_writes as listening
 
     client_for(store, Catalog())
     store.settings.set_setting('last_sync_at', '999')
@@ -260,12 +259,9 @@ def test_artist_setup_waits_for_a_connected_listing_but_not_unavailable_albums(
         accounts=accounts,
         readiness=Readiness(readiness, Mock(maximum_duration=Mock(return_value=1200))),
         sync=LibrarySync(sync, Mock(retained=nullcontext, read=Mock(return_value={'accounts': {'1': {'resources': resources}}}))))
-    store = SimpleNamespace(_read_only=False, read_view=Mock(return_value=nullcontext(reader)))
-
-    assert artist_start.required(store) == (unavailable == 'saved_albums')
+    assert artist_start.required(reader) == (unavailable == 'saved_albums')
     settings.get_setting.assert_any_call('last_sync_at')
     readiness.playable_owned.assert_called_once_with(exclude_generated=True, maximum_duration=1200)
-    store.read_view.assert_called_once_with()
 
 
 def test_search_deduplicates_provider_ids_and_does_not_select_suggestions(store):
@@ -294,8 +290,9 @@ def test_exact_artist_seeds_and_real_songs_survive_a_service_restart(store):
     assert len(tracks) == 12
     assert [row['artist'] for row in tracks[:3]] == ['Artist 0', 'Artist 1', 'Artist 2']
     assert store.rec_query.tracks_total() == 0
-    assert store.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0] == 0
-    assert store.conn.execute('SELECT COUNT(*) FROM item_ratings').fetchone()[0] == 0
+    assert not store.history.play_events_since(0, include_live=True)
+    assert all(not store.tracks.retained_rating_statuses(account.id, [], newer_than=0)
+               for account in store.accounts.get_accounts())
     assert {row['browse_id'] for row in store.discovery.interested_artists()} == {
         'UCartist0', 'UCartist1', 'UCartist2'}
     # Another process can reconstruct the state without session flags or caches.
@@ -307,7 +304,7 @@ def test_exact_artist_seeds_and_real_songs_survive_a_service_restart(store):
 
 
 def test_starter_suggestions_keep_local_neighbors_when_artist_page_fails(store):
-    from yt_playlist.core.artists import token
+    from yt_playlist.repos.artist_catalog import token
 
     seed = store.artists.ensure_artist('Seed', provider='youtube', provider_id='UCseed0000')
     peer = store.artists.ensure_artist('Peer', provider='youtube', provider_id='UCpeer0000')
@@ -403,9 +400,8 @@ def test_cleanup_retains_explicit_artist_input_and_playable_first_set(store, mon
     service = artist_start.ArtistCatalog(lambda: {1: Catalog()})
     for index in range(3):
         service.select(store, f'UCartist{index}', True, 1000.)
-    with store.conn:
-        store.conn.execute('UPDATE artists SET discovery_first_shown=1001 WHERE discovery_candidate=1')
-        store.conn.execute('UPDATE recordings SET discovery_first_shown=1001 WHERE discovery_entry_id IS NOT NULL')
+    store.discovery.mark_shown('artist', [artist['artist_id'] for artist in store.discovery.starter_artists()], 1001)
+    store.discovery.mark_shown('track', [track['key'] for track in store.discovery.starter_tracks()], 1001)
     expired = store.discovery.gc_discovery_pool(1000 + 40 * 86400, 30, set())
     assert expired['artists'] == expired['tracks'] == 0
     assert len(store.discovery.starter_artists()) == 3

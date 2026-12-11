@@ -3,7 +3,8 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import catalog, metadata
+from yt_playlist.repos import metadata_writes as metadata
+from yt_playlist.repos import catalog_writes as catalog
 
 
 def test_catalog_projections_are_read_only_and_owner_constraints_remain(store):
@@ -18,7 +19,8 @@ def test_catalog_projections_are_read_only_and_owner_constraints_remain(store):
         with pytest.raises(sqlite3.OperationalError,match='view'):
             store.conn.execute(sql)
     with pytest.raises(sqlite3.IntegrityError):
-        store.conn.execute('INSERT INTO playlist_items VALUES (?, ?, -1)',(playlist,track))
+        store.conn.execute('INSERT INTO playlist_items(playlist_id,track_source_id,position) '
+                           'VALUES (?, ?, -1)', (playlist,track))
     store.conn.rollback()
     assert store.playlists.get_playlist_track_ids(playlist)==[track]
 
@@ -58,7 +60,7 @@ def test_playlist_replacement_validates_before_deleting_and_preserves_mixed_orde
     known = store.tracks.upsert_track('video','Song','Artist',None,200)
     unresolved = store.tracks.upsert_track(None,'Unresolved','Artist',None,200)
     store.playlists.set_playlist_tracks(pid,[known,unresolved,known])
-    assert store.playlists.get_playlist_track_ids(pid)==[known,unresolved]
+    assert store.playlists.get_playlist_track_ids(pid)==[known,unresolved,known]
     before = list(store.conn.iterdump())
     with pytest.raises(ValueError,match='Unknown track reference'):
         store.playlists.set_playlist_tracks(pid,[unresolved,999999])

@@ -1,0 +1,13 @@
+{% if suggestion %}
+<p role="status">{{ message }}</p>
+<button type="button" class="btn-ghost" hx-get="/playlist/{{ pid }}/suggestions"
+        hx-target="closest .pl-suggest">Refresh suggestions</button>
+{% else %}
+<form hx-post="/playlist/{{ pid }}/add-tracks" hx-target="this" hx-swap="outerHTML">
+  {% for row in tracks %}<input type="hidden" name="track" value='{{ row|tojson }}'>{% endfor %}
+  {% if after_video_id %}<input type="hidden" name="after_video_id" value="{{ after_video_id }}">{% endif %}
+  <input type="hidden" name="allow_version_conflict" value="1">
+  <p role="status">{{ message }}</p>
+  <button type="submit" class="btn-ghost">Add anyway</button>
+</form>
+{% endif %}

@@ -2,9 +2,10 @@
 from contextlib import contextmanager
 import json
 
-from yt_playlist.core import action_backup_inventory, action_work, playlist_scopes
-from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos import action_backup_inventory, action_work, playlist_scopes
+from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos import collection_file_writes
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class ActionRepo(Repo):
@@ -25,15 +26,11 @@ class ActionRepo(Repo):
 
     @synchronized
     def publish_record(self, prepared):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             return self._publish_record(prepared)
 
-    @synchronized
-    def publish_radio_copy(self, prepared, *, scope, account):
-        return self._publish_record(prepared, copy_destination=(scope, account))
-
-    def _publish_record(self, prepared, *, copy_destination=None):
-        prior = self.prior_intent(prepared['idempotency_key']) if copy_destination is None else None
+    def _publish_record(self, prepared):
+        prior = self.prior_intent(prepared['idempotency_key'])
         if prior is not None:
             if prior['intent_digest'] != prepared['intent_digest']:
                 raise ValueError('Idempotency key belongs to another action intent')
@@ -52,22 +49,12 @@ class ActionRepo(Repo):
             reference=reference, reviewed=reviewed, signature=prepared['signature'])
         if draft:
             return identity
-        if copy_destination is None:
-            self._store_progress(identity, prepared['progress'])
-        else:
-            scope, account = copy_destination
-            targets = prepared['progress']['targets']
-            if targets != [('destination', 0, {'account': account, 'remote': scope})]:
-                raise ValueError('Radio Undo does not match the confirmed destination')
-            self.conn.execute(
-                'INSERT INTO action_targets(action_id,role,position,account_id,playlist_scope_id,'
-                "provider_playlist_id_snapshot) VALUES (?,'destination',0,?,?,?)",
-                (identity, account, scope, scope))
+        self._store_progress(identity, prepared['progress'])
         return identity
 
     @synchronized
     def publish_update(self, prepared, *, execution_token=None, require_execution=False):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             self._publish_update(prepared, execution_token=execution_token, require_execution=require_execution)
 
     def _publish_update(self, prepared, *, execution_token=None, require_execution=False):
@@ -144,13 +131,21 @@ class ActionRepo(Repo):
                 records[row['id']] = dict(row=owner, targets=[], steps=[], backups=backups)
             # Reuse the selected IDs and read the associated rows on the same
             # snapshot, even if another process updates the action's status.
-            selection = ' WHERE action_id IN (SELECT value FROM json_each(?))' if where else ''
-            ids = (json.dumps(list(records)),) if where else ()
-            for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
-                for child in conn.execute(f'SELECT * FROM action_{table}{selection} ORDER BY action_id,{child_order}',
-                                          ids):
-                    if child['action_id'] in records:
-                        records[child['action_id']][table].append(dict(child))
+            if where:
+                action_ids = list(records)
+                for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
+                    for batch in chunked(action_ids):
+                        for child in conn.execute(
+                            f'SELECT * FROM action_{table} WHERE action_id IN ({in_placeholders(batch)}) '
+                            f'ORDER BY action_id,{child_order}',
+                            batch,
+                        ):
+                            records[child['action_id']][table].append(dict(child))
+            else:
+                for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
+                    for child in conn.execute(f'SELECT * FROM action_{table} ORDER BY action_id,{child_order}'):
+                        if child['action_id'] in records:
+                            records[child['action_id']][table].append(dict(child))
             return list(records.values())
         finally:
             if not borrowed:
@@ -183,9 +178,25 @@ class ActionRepo(Repo):
             (status, account, remote, status))
         return rows[0] if rows else None
 
+    @lookup_read
+    def has_completed_deletion(self, account, remote):
+        return self.conn.execute(
+            'SELECT 1 FROM action_targets t '
+            'JOIN action_steps s ON s.target_id=t.id '
+            'JOIN actions a ON a.id=s.action_id '
+            "WHERE t.account_id=? AND t.provider_playlist_id_snapshot=? "
+            "AND s.operation='delete_playlist' AND s.phase='complete' AND a.status='executed' LIMIT 1",
+            (account, remote),
+        ).fetchone() is not None
+
     @synchronized
     def pending_actions(self, kind):
         return self._owned_records("WHERE kind=? AND status='pending'", (kind,), order='id')
+
+    @synchronized
+    def playlist_deletions(self, status, include_merges=False):
+        clause = "kind IN ('delete_playlist','apply_merge')" if include_merges else "kind='delete_playlist'"
+        return self._owned_records(f"WHERE {clause} AND status=?", (status,), order='id')
 
     @synchronized
     def pending_placements(self, membership):
@@ -221,6 +232,19 @@ class ActionRepo(Repo):
         if self.conn.execute('SELECT 1 FROM actions WHERE reviewed_draft_id=? AND reviewed_draft_revision=?', (identity, revision)).fetchone():
             raise ValueError('This draft revision already has an action. Check the Action Log before continuing.')
         return dict(row)
+
+    @synchronized
+    def merge_attempt(self, draft_id):
+        row = self.conn.execute("SELECT id FROM actions WHERE reviewed_draft_id=? AND kind='apply_merge' "
+            "AND status NOT IN ('undone','cancelled') ORDER BY EXISTS (SELECT 1 FROM action_steps s "
+            "WHERE s.action_id=actions.id AND s.outcome='unknown') DESC, id DESC LIMIT 1", (draft_id,)).fetchone()
+        return self.get_action(row['id']) if row else None
+
+    @synchronized
+    def latest_merge_for_signature(self, signature):
+        row = self.conn.execute("SELECT id FROM actions WHERE reviewed_draft_signature=? AND kind='apply_merge' "
+            "AND status IN ('executed','delete_pending') ORDER BY id DESC LIMIT 1", (signature,)).fetchone()
+        return self.get_action(row['id']) if row else None
 
     @synchronized
     def insert_action(self, kind, status, created_at, *, identity, revision, idempotency_key, intent_digest,
@@ -310,13 +334,8 @@ class ActionRepo(Repo):
             'ORDER BY t.account_id,t.playlist_scope_id,t.id', (action,role))]
 
     @synchronized
-    def target_lock_keys(self, action, role):
-        return list(self.conn.execute('SELECT DISTINCT account_id,provider_playlist_id_snapshot FROM action_targets '
-            'WHERE action_id=? AND role=? AND account_id IS NOT NULL ORDER BY account_id,provider_playlist_id_snapshot', (action,role)))
-
-    @synchronized
     def uncertain_owner(self, account, remote, finished):
-        marks = ','.join('?' for _ in finished)
+        marks = in_placeholders(finished)
         row = self.conn.execute('SELECT s.action_id FROM action_targets t JOIN action_steps s ON s.target_id=t.id '
             'JOIN actions a ON a.id=s.action_id WHERE t.account_id=? AND t.provider_playlist_id_snapshot=? '
             f'AND a.status NOT IN ({marks}) '

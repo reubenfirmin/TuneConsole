@@ -9,8 +9,10 @@ function mountNowPlayingDock() {
   const measure = () => {
     document.body.style.setProperty('--app-topbar-height',
       (document.querySelector('.topbar')?.getBoundingClientRect().height || 0) + 'px');
-    const height = document.body.classList.contains('app-standalone') && card.getClientRects().length
-      ? origin.getBoundingClientRect().height : 0;
+    const floating = document.body.classList.contains('app-standalone') ||
+      window.matchMedia('(max-width: 64.999rem)').matches;
+    const height = floating && card.getClientRects().length
+      ? Math.max(0, window.innerHeight - origin.getBoundingClientRect().top) : 0;
     document.body.style.setProperty('--playback-dock-height', height + 'px');
   };
   measure();
@@ -33,15 +35,19 @@ function playerStatus() {
     resumeMode: null,
     timing: {position: null, duration: null},
     metadataOverrides: {},
-    pendingRating: null,
-    ratingSequence: 0,
     ratingTail: null,
-    confirmedRatings: {},
+    ratingRead: null,
     skipping: false,
     toggling: false,
-    artworkFailed: '',
     albumArtworkAvailable: false,
     currentLocation: location.href,
+    mixedEntry: null,
+    playbackStarting: false,
+    playbackRestored: false,
+    pauseRequested: false,
+    controlPaused() {
+      return this.playbackStarting || this.playbackRestored ? this.pauseRequested : this.nowPlaying?.paused;
+    },
     sourceLinkVisible() {
       const source = this.nowPlaying && this.nowPlaying.source;
       if (!source || source.external || !source.url) return false;
@@ -56,25 +62,44 @@ function playerStatus() {
     },
     sourceName() {
       const kind = this.nowPlaying?.source?.kind || '';
-      return kind === 'radio' ? 'Radio' : kind === 'tv' ? 'TV' : kind;
+      return kind === 'radio' ? 'radio' : kind === 'tv' ? 'TV' : kind;
     },
     init() {
       window.playbackStatus.start();
-      if (window.playbackStatus.snapshot) this.apply(window.playbackStatus.snapshot);
+      const current = window.playbackController.state();
+      if (current) this.applyQueue(current);
+      else if (window.playbackStatus.snapshot) this.apply(window.playbackStatus.snapshot);
     },
     publishLike() {
-      if (!this.nowPlaying || !this.nowPlaying.video_id) return;
+      if (!this.nowPlaying || !(this.nowPlaying.video_id || this.nowPlaying.recording_id)) return;
       window.dispatchEvent(new CustomEvent('track-like-changed', { detail: {
         videoId: this.nowPlaying.video_id,
+        recordingId: this.nowPlaying.recording_id,
         liked: this.nowPlaying.likeStatus === 'LIKE',
         likeStatus: this.nowPlaying.likeStatus,
       }}));
     },
+    refreshLike() {
+      if (this.statusPending || !this.nowPlaying) return;
+      const recordingId = this.mixedEntry?.recordingId;
+      // Either the incoming HTML or the persistent player can predate a saved
+      // rating. Read it again after navigation rather than broadcasting a cache
+      // over fresh HTML or losing a confirmed click made while that HTML loaded.
+      // A local pending choice stays visible until its existing write settles.
+      if (window.tcRatings.pending({recordingId: this.nowPlaying.recording_id,
+          videoId: this.nowPlaying.video_id})) this.publishLike();
+      else if (recordingId) this.loadQueueRating(recordingId);
+      else window.playbackStatus.refresh();
+    },
     updateMetadata(detail) {
-      this.metadataOverrides[detail.videoId] = { title: detail.title, artist: detail.artist };
-      if (this.nowPlaying?.video_id === detail.videoId) Object.assign(this.nowPlaying, this.metadataOverrides[detail.videoId]);
+      const key = detail.recordingId ? 'recording:' + detail.recordingId : detail.videoId;
+      if (!key) return;
+      const metadata = this.metadataOverrides[key] = { title: detail.title, artist: detail.artist };
+      if (this.nowPlaying && (detail.recordingId && this.nowPlaying.recording_id === detail.recordingId ||
+          detail.videoId && this.nowPlaying.video_id === detail.videoId)) Object.assign(this.nowPlaying, metadata);
     },
     applyProgress(progress) {
+      if (this.mixedEntry && !this.mixedEntry.videoId) return;
       this.timing = progress && progress.videoId === this.nowPlaying?.video_id ? progress :
         {position: null, duration: null};
     },
@@ -85,160 +110,158 @@ function playerStatus() {
       return minutes >= 60 ? Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0') + ':' + tail :
         minutes + ':' + tail;
     },
+    setFavicon(playing) {
+      const icon = document.querySelector('link[rel="icon"][data-playing-href]');
+      if (!icon) return;
+      icon.dataset.idleHref ||= icon.getAttribute('href');
+      const href = playing ? icon.dataset.playingHref : icon.dataset.idleHref;
+      if (icon.getAttribute('href') !== href) icon.setAttribute('href', href);
+    },
     apply(d) {
+      if (this.mixedEntry) return;
       this.connected = !!d.connected;
       const live = this.connected && d.now_playing;
       const lastKnown = this.connected && d.last_known_player;
-      const paused = this.connected && d.resumable_player;
-      const player = live || lastKnown || paused || d.radio_resume;
+      const paused = this.connected && d.resumable_player?.ended !== true && d.resumable_player;
+      const player = live || lastKnown || paused;
       this.statusPending = !live && !!lastKnown;
-      this.resumeMode = live || lastKnown ? null : paused ? 'player' : player ? 'radio' : null;
+      this.resumeMode = live || lastKnown ? null : paused ? 'player' : null;
       const next = player ? { ...player } : null;
-      if (next) Object.assign(next, this.metadataOverrides[next.video_id]);
-      if (next && !this.statusPending && !this.pendingRating) this.confirmedRatings[next.video_id] = next.likeStatus;
-      const pending = this.pendingRating;
-      if (pending) {
-        if (!this.connected || !next || next.video_id !== pending.videoId ||
-            (!this.statusPending && pending.settled &&
-             (next.likeStatus === pending.likeStatus || Date.now() >= pending.expires))) {
-          this.pendingRating = null;
-        } else {
-          // A status request can finish before the rating API write. Keep both hearts on the
-          // requested state until the backend confirms it, with a bounded wait.
-          next.likeStatus = pending.likeStatus;
-        }
+      if (next) {
+        const subject = {recordingId: next.recording_id, videoId: next.video_id};
+        if (!this.statusPending) window.tcRatings.observe(subject, next.likeStatus, d.ratingVersion ?? 0);
+        next.likeStatus = window.tcRatings.current(subject) || next.likeStatus;
       }
+      if (next) Object.assign(next, this.metadataOverrides['recording:' + next.recording_id] ||
+        this.metadataOverrides[next.video_id]);
       this.nowPlaying = next;
       this.applyProgress(window.playbackStatus.progress());
-      const icon = document.querySelector('link[rel="icon"][data-playing-href]');
-      if (icon) {
-        icon.dataset.idleHref ||= icon.getAttribute('href');
-        const playing = live?.paused === false && !!live.video_id;
-        const href = playing ? icon.dataset.playingHref : icon.dataset.idleHref;
-        if (icon.getAttribute('href') !== href) icon.setAttribute('href', href);
-      }
+      this.setFavicon(live?.paused === false && !!live.video_id);
       if (!this.statusPending) this.publishLike();
     },
-    requestLike(event) {
-      const { videoId, liked } = event.detail;
-      if (!this.connected || !this.nowPlaying || this.nowPlaying.video_id !== videoId) return;
-      // Share the backend rating action with the sidebar so both hearts update together.
-      event.preventDefault();
-      if (this.statusPending) return;
-      this.rate('like', liked ? 'LIKE' : 'INDIFFERENT');
+    applyQueue({entry, paused, failed, starting, restored, pauseRequested, position}) {
+      // YouTube reports its own actual song. Queue metadata is only the
+      // playback source for local audio; it must never replace that report.
+      if (entry?.source === 'youtube') entry = null;
+      const changedTrack = this.mixedEntry?.recordingId !== entry?.recordingId ||
+        this.mixedEntry?.mediaUrl !== entry?.mediaUrl || this.mixedEntry?.videoId !== entry?.videoId;
+      this.mixedEntry = entry ?? null;
+      this.playbackStarting = !!starting;
+      this.playbackRestored = !!restored;
+      this.pauseRequested = !!pauseRequested;
+      if (!entry) {
+        this.apply(window.playbackStatus.snapshot || {connected: false});
+        return;
+      }
+      this.setFavicon(paused === false && !failed && !starting && !restored && !pauseRequested);
+      this.connected = true;
+      this.statusPending = false;
+      this.resumeMode = null;
+      const duration = Number.isFinite(entry.duration) && entry.duration > 0 ? entry.duration : null;
+      if (changedTrack || this.timing.duration === null && duration !== null) {
+        const initialPosition = duration === null ? null : Number.isFinite(position) ? position : 0;
+        this.timing = {position: initialPosition, duration};
+      } else if (paused && Number.isFinite(position) && this.timing.position !== position) {
+        this.timing = {...this.timing, position};
+      }
+      this.nowPlaying = {title: entry.title, artist: entry.artist, thumbnail: entry.thumbnail,
+        recording_id: entry.recordingId, video_id: entry.videoId, paused: paused ?? !!failed,
+        source: entry.radio ? {kind: 'radio', title: 'On Air', url: '/#radio'} : entry.playbackContext || null,
+        likeStatus: window.tcRatings.current(entry) || 'INDIFFERENT'};
+      if (entry.videoId) this.applyProgress(window.playbackStatus.progress());
+      if (changedTrack && entry.recordingId) this.loadQueueRating(entry.recordingId);
+    },
+    async loadQueueRating(recordingId) {
+      const version = window.tcRatings.version();
+      this.ratingRead?.abort();
+      const request = this.ratingRead = new AbortController();
+      try {
+        const response = await fetch(`/track/recording/${recordingId}/rating`, {
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]), cache: 'no-store',
+        });
+        if (!response.ok) return;
+        const result = await response.json();
+        if (request.signal.aborted || this.ratingRead !== request ||
+            this.mixedEntry?.recordingId !== recordingId) return;
+        const subject = {recordingId, videoId: this.nowPlaying.video_id};
+        window.tcRatings.observe(subject, result.status, version);
+        this.nowPlaying.likeStatus = window.tcRatings.current(subject) || this.nowPlaying.likeStatus;
+      } catch (error) {
+        if (!request.signal.aborted) console.debug('Track rating unavailable', error);
+      } finally {
+        if (this.ratingRead === request) this.ratingRead = null;
+      }
+    },
+    ratingChanged(detail) {
+      if (this.nowPlaying && (detail.recordingId && this.nowPlaying.recording_id
+          ? detail.recordingId === this.nowPlaying.recording_id
+          : detail.videoId && detail.videoId === this.nowPlaying.video_id)) {
+        this.nowPlaying.likeStatus = detail.likeStatus;
+      }
     },
     rate(action, desiredStatus = null) {
       if (!this.nowPlaying || this.statusPending || this.skipping) return;
       const want = action === 'like' ? 'LIKE' : 'DISLIKE';
       const previous = this.nowPlaying.likeStatus;
       const videoId = this.nowPlaying.video_id;
-      if (!(videoId in this.confirmedRatings)) this.confirmedRatings[videoId] = previous;
-      const sequence = ++this.ratingSequence;
+      const queued = window.playbackController?.state?.()?.entry;
+      const entry = this.mixedEntry;
+      const matchingQueued = !entry && queued?.source === 'youtube' && queued.videoId === videoId &&
+        (queued.actualRecordingId === this.nowPlaying.recording_id ||
+          queued.recordingId === this.nowPlaying.recording_id) ? queued : null;
+      const recordingId = entry?.recordingId || this.nowPlaying.recording_id;
       this.nowPlaying.likeStatus = desiredStatus || (previous === want ? 'INDIFFERENT' : want);
       const likeStatus = this.nowPlaying.likeStatus;
       const advancing = likeStatus === 'DISLIKE';
       if (advancing) this.skipping = true;
-      this.pendingRating = { sequence, videoId, likeStatus: this.nowPlaying.likeStatus,
-                             settled: false, expires: Date.now() + 10000 };
-      this.publishLike();
-      const revert = () => {
-        if (this.pendingRating?.sequence !== sequence) return;
-        this.pendingRating = null;
-        if (this.nowPlaying?.video_id === videoId) {
-          this.nowPlaying.likeStatus = this.confirmedRatings[videoId];
-          this.publishLike();
-        }
-      };
-      // Preserve click order before HTTP dispatch too. All backend operations instances share
-      // a per-account/upload queue, including API retries and native thumb reconciliation.
-      const send = () => fetch('/now-playing/rate', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, videoId, likeStatus }) });
-      const task = (this.ratingTail || Promise.resolve()).then(send)
-        .then(r => r.json()).then(d => {
-          if (!d.ok) {
-            console.debug('[Rating] update rejected', videoId, d.error);
-            revert();
-          } else {
-            this.confirmedRatings[videoId] = likeStatus;
+      const task = window.tcRatings.enqueue({recordingId, videoId, likeStatus,
+          advance: false, listeningChoice: (entry || matchingQueued)?.listeningChoice || ''})
+        .then(ok => {
+          if (ok) {
+            if (this.nowPlaying && (recordingId ? this.nowPlaying.recording_id === recordingId :
+                this.nowPlaying.video_id === videoId))
+              this.nowPlaying.likeStatus = window.tcRatings.current({recordingId, videoId}) || likeStatus;
             if (window.tvPlaybackControls?.active()) window.tvPlaybackControls.rated(videoId, likeStatus);
-            if (d.player_error) console.debug('[Rating] native player update not confirmed', videoId, d.player_error);
           }
-        }).catch(error => {
-          console.debug('[Rating] request interrupted', videoId, error);
-          // A lost response does not prove the remote write was cancelled. Refresh retained
-          // evidence instead of rolling back to an earlier optimistic choice.
-          if (this.pendingRating?.sequence === sequence) this.pendingRating = null;
-        }).finally(() => {
-          if (this.pendingRating?.sequence === sequence) {
-            this.pendingRating.settled = true;
-            this.pendingRating.expires = Date.now() + 10000;
-          }
-          if (advancing) this.skipping = false;
-          window.playbackStatus.refresh();
-          if (this.ratingTail === task) this.ratingTail = null;
         });
-      this.ratingTail = task;
-      return task;
+      const skip = advancing
+        ? Promise.resolve(window.playbackController?.command('next', entry ? undefined : videoId))
+            .catch(() => false)
+        : Promise.resolve();
+      const done = Promise.all([task, skip]).finally(() => {
+        if (advancing) this.skipping = false;
+        window.playbackStatus.refresh();
+        if (this.ratingTail === done) this.ratingTail = null;
+      });
+      this.ratingTail = done;
+      return done;
     },
     async next() {
-      if (!this.connected || this.statusPending || this.resumeMode || !this.nowPlaying?.video_id || this.skipping) return;
-      if (window.tvPlaybackControls?.active()) return window.tvPlaybackControls.command('next');
-      const videoId = this.nowPlaying.video_id;
+      const controller = window.playbackController;
+      if (this.mixedEntry) return controller.command('next');
+      if (!this.connected || this.statusPending || this.resumeMode || this.skipping) return;
+      const videoId = this.nowPlaying?.video_id;
+      const entry = controller.state()?.entry;
+      if (videoId && entry?.source === 'youtube' && entry.videoId === videoId)
+        return controller.command('next', videoId);
       this.skipping = true;
       try {
-        const response = await fetch('/now-playing/next', { method: 'POST',
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ videoId }) });
-        const result = await response.json();
-        if (!result.ok) throw new Error(result.error);
-      } catch (error) {
-        console.debug('[Playback] skip not yet confirmed', videoId, error);
+        await controller.command('next', videoId);
       } finally {
         this.skipping = false;
       }
     },
     async toggle() {
+      const controller = window.playbackController;
       if (!this.connected || this.statusPending || !this.nowPlaying || this.toggling) return;
-      if (window.tvPlaybackControls?.active()) return window.tvPlaybackControls.command('toggle');
-      if (!this.nowPlaying.video_id) {
-        window.tcPlaybackError('The playing song is still loading. Try again in a moment.');
-        return;
-      }
-      const videoId = this.nowPlaying.video_id;
-      const action = this.nowPlaying.paused ? 'play' : 'pause';
       this.toggling = true;
-      const controller = new AbortController();
-      const deadline = setTimeout(() => controller.abort(), 12000);
-      let errorMessage = 'Playback was not confirmed. Check YouTube Music before trying again.';
       try {
-        const radio = this.resumeMode === 'radio';
-        const params = new URLSearchParams({action, videoId, confirm: 'true'});
-        if (this.resumeMode === 'player') params.set('resume', 'true');
-        if (!radio && action === 'play' && this.nowPlaying.playlist_ytm_id) {
-          params.set('playlist', this.nowPlaying.playlist_ytm_id);
-          const index = this.nowPlaying.queue_item?.index;
-          if (Number.isSafeInteger(index)) params.set('queueIndex', index);
-        }
-        const options = {method: 'POST', signal: controller.signal};
-        if (radio) {
-          options.headers = {'Content-Type': 'application/json'};
-          options.body = JSON.stringify({playlist_id: this.nowPlaying.playlist_ytm_id,
-            video_id: videoId, episode_id: this.nowPlaying.radio_session_id});
-        }
-        const response = await fetch(radio ? '/radio/resume' : '/now-playing/toggle?' + params, options);
-        if (!response.ok) throw new Error('Playback was not confirmed. Open YouTube Music and try again.');
-        const result = await response.json();
-        if (!result.ok) {
-          errorMessage = result.error || errorMessage;
-          throw new Error(errorMessage);
-        }
-        document.getElementById('playback-error')?.remove();
-      } catch (error) {
-        window.tcPlaybackError(errorMessage);
+        // Keep the action the listener clicked even if a heartbeat updates the
+        // controller while it acquires ownership of playback.
+        return await controller.command(this.controlPaused() ? 'play' : 'pause',
+          this.mixedEntry ? undefined : this.nowPlaying.video_id);
       } finally {
-        clearTimeout(deadline);
         this.toggling = false;
-        window.playbackStatus.refresh();
       }
     },
   };

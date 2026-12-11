@@ -57,6 +57,14 @@ def _order(t):
     return [track["videoId"] for track in t[3]._tracks[t[3].created[0][0]]]
 
 
+def _settle(t, *, movable=None):
+    from tests.test_playlist_mirroring import settle_mirror
+
+    store, identity, _, client = t
+    playlist, = store.playlists.get_playlists()
+    return settle_mirror(store.playlists, playlist.id, {identity: client}, movable_video_ids=movable)
+
+
 def _state(t):
     store, identity, _, _ = t
     return next(iter(json.loads(store.settings.get_setting(f"spotify_library_imported_playlists:{identity}")).values()))
@@ -74,6 +82,7 @@ def test_first_or_middle_lookup_recovers_source_order_idempotently(transfer, fai
     assert len(t[3].added) == additions
     t[3].failed_title = None
     assert _run(t, 102)["playlists_imported"] == 1
+    assert _settle(t) == "confirmed"
     assert _order(t) == ["yt-One", "yt-Two", "yt-Three"]
     assert _state(t)["source_video_ids"] == _order(t)
     assert _state(t)["complete"] and _state(t)["order_verified"]
@@ -94,9 +103,11 @@ def test_recovery_after_lost_response_reuses_destination_and_does_not_duplicate(
         assert recovered["playlists_failed"] == 1
         assert not _state(t)["complete"]
         assert _run(t, 102)["playlists_imported"] == 1
+        assert _settle(t) == "confirmed"
     else:
         # A complete ordered read confirms a move even when its reply was lost.
         assert recovered["playlists_imported"] == 1
+        assert _settle(t) == "confirmed"
         assert _state(t)["complete"] and _state(t)["order_verified"]
         writes = len(t[3].added), len(t[3].edited)
         assert _run(t, 102)["playlists_skipped"] == 1
@@ -120,22 +131,24 @@ def test_destination_additions_and_duplicate_occurrences_keep_their_slots(transf
         _track("user-z", "Z", "User", set_video_id="z")]
     client.failed_title = None
     assert _run(t, 101)["playlists_imported"] == 1
+    assert _settle(t, movable={"yt-One", "yt-Two", "yt-Three"}) == "confirmed"
     assert _order(t) == ["user-x", "yt-One", "user-y", "yt-Two", "user-x", "user-z", "yt-Three"]
     assert not client.removed and not client.deleted
     assert all(kwargs["moveItem"][0].startswith("set-yt-")
                for _, kwargs in client.edited if isinstance(kwargs["moveItem"], tuple))
 
 
-def test_previous_source_positions_survive_a_different_failed_lookup_on_retry(transfer):
+def test_retry_reuses_previous_recordings_when_their_provider_search_would_fail(transfer):
     t = transfer
     t[3].failed_title = "Two"
     _run(t)
     t[3].failed_title = "One"
-    assert _run(t, 101)["playlists_failed"] == 1
+    assert _run(t, 101)["playlists_imported"] == 1
+    assert _settle(t) == "confirmed"
     assert _order(t) == ["yt-One", "yt-Two", "yt-Three"]
-    assert not _state(t)["complete"]
+    assert _state(t)["complete"]
     t[3].failed_title = None
-    assert _run(t, 102)["playlists_imported"] == 1
+    assert _run(t, 102)["playlists_skipped"] == 1
     assert len(t[3].created) == 1
 
 
@@ -174,12 +187,19 @@ def test_unresolved_remote_order_stays_retryable(transfer, monkeypatch, problem)
 
     if problem == "silent-move":
         client.reject_move = True
+        assert _run(t, 101)["playlists_imported"] == 1
+        store, identity, _, _ = t
+        playlist, = store.playlists.get_playlists()
+        assert store.playlists.reconcile_mirror(playlist.id, {identity: client}) == "pending_update"
+        assert _order(t) != ["yt-One", "yt-Two", "yt-Three"]
+        client.reject_move = False
+        assert _settle(t) == "confirmed"
     else:
         monkeypatch.setattr(client, "get_playlist", broken_read)
-    assert _run(t, 101)["playlists_failed"] == 1
-    assert not _state(t)["complete"]
-    monkeypatch.setattr(client, "get_playlist", read)
-    client.reject_move = False
-    assert _run(t, 102)["playlists_imported"] == 1
+        assert _run(t, 101)["playlists_failed"] == 1
+        assert not _state(t)["complete"]
+        monkeypatch.setattr(client, "get_playlist", read)
+        assert _run(t, 102)["playlists_imported"] == 1
+        assert _settle(t) == "confirmed"
     assert _order(t) == ["yt-One", "yt-Two", "yt-Three"]
     assert len(client.created) == 1

@@ -22,8 +22,10 @@ CHOICES = (('checkpoint', 'prediction'), ('core_consensus', 'selected_candidate'
 
 
 def code_hashes():
+    from .repo_sources import SOURCES
+
     paths = [__file__, library_replay.__file__, consumer_replay.__file__, replay_runtime.__file__, replay_storage.__file__,
-             ROOT / 'experiments/run.py', *library_replay.inference_hashes()]
+             ROOT / 'experiments/run.py', *SOURCES, *library_replay.inference_hashes()]
     return {str(Path(path).relative_to(ROOT)): digest(path) for path in paths}
 
 

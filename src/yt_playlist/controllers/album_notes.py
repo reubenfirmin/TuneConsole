@@ -1,6 +1,7 @@
 """Editorial demand and publication, independent of SQL and file storage details."""
-from yt_playlist.core import album_note_outputs, album_note_requests
-from yt_playlist.core.recommendation_work import finite
+from yt_playlist.repos import album_note_outputs, album_note_requests
+from yt_playlist.repos.recommendation_work import finite
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class AlbumNotes:
@@ -38,6 +39,10 @@ class AlbumNotes:
             return
         cache = self.proposals.get_proposals('album_notes') or {}
         finite(now)
+        return self._request(albums, cache, now, current_only=current_only, visible=visible)
+
+    @finalizer
+    def _request(self, albums, cache, now, *, current_only, visible):
         with self.repository.transaction():
             previous = self.repository.requests()
             queued = self._demand(albums, cache, dict(previous), now, current_only, visible)
@@ -46,6 +51,16 @@ class AlbumNotes:
                 self.repository.remove_request(browse)
             for fields in records:
                 self.repository.store_request(fields)
+
+    def capture_request(self, capture, albums, now, *, visible=False):
+        """Navigation records demand; only the coordinator mutates requests."""
+        if self.paused():
+            return set()
+        cache = self.proposals.get_proposals('album_notes') or {}
+        needed = self._demand(albums, cache, {}, now, False, visible)
+        if needed:
+            capture.record('album_notes', {'albums': list(needed.values()), 'visible': visible}, now)
+        return set(needed)
 
     def publish(self, browse, note, now, *, expected_request=None):
         if self.paused():

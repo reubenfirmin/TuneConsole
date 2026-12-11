@@ -1,81 +1,81 @@
-{# Live enrichment stats: worker state + pause, coverage bars, queue/conflict tiles, trend sparkline.
+{# Live enrichment stats: worker state + pause, coverage bars, queue/conflict tiles, and dated runs.
    Re-rendered standalone by /enrich/stats (the page polls it) and by /enrich/toggle. #}
 {% from "_partials/_viz_tip.html" import tip %}
-<section class="card workflow-console enrich-status-card" aria-labelledby="enrich-status-heading">
-<div class="enrich-head">
-  <div class="enrich-status-title">
-  <h2 id="enrich-status-heading">Status</h2>
-  <span class="enrich-state state-{{ state }}">
-    {% if state == 'running' %}Enriching{% elif state == 'paused' %}Paused
-    {% elif state == 'queued' %}Queued{% elif state == 'waiting' %}Waiting for another lookup
-    {% elif state == 'blocked' %}Needs setup{% elif state == 'error' %}Retrying after an error
-    {% elif state == 'retry' %}Waiting to retry
-    {% else %}Caught up{% endif %}
-  </span>
+<section class="card workflow-console enrich-status-card" aria-label="Enrichment status">
+  <div class="enrich-status-summary" role="status">
+    <strong class="enrich-state state-{{ state }}">
+      {% if state == 'running' %}Enriching
+      {% elif state == 'retrying' %}Retrying
+      {% elif state == 'paused' %}Paused
+      {% elif state == 'queued' %}Queued
+      {% elif state == 'blocked' %}<a href="/setup?tab=enrichment">Needs setup</a>
+      {% elif state in ['waiting', 'retry', 'error'] %}Sleeping
+      {% else %}Caught up{% endif %}
+    </strong>
+    <span class="section-note enrich-recent">
+      {{ '{:,}'.format(recent_enriched) }} {{ 'track' if recent_enriched == 1 else 'tracks' }} enriched in the past 60 seconds
+    </span>
   </div>
   <button type="button" class="btn-sm" hx-post="/enrich/toggle" hx-target="#enrich-stats" hx-swap="innerHTML">
     {{ 'Pause worker' if enabled else 'Resume worker' }}
   </button>
-</div>
-
-<div class="enrich-activity" aria-live="polite" role="status">
-  {% if state == 'paused' %}
-  <p>Automatic lookups are paused. A track already in progress will finish first.</p>
-  {% elif state in ['running', 'waiting', 'blocked', 'error'] %}
-  <p>{{ activity.text }}{% if state == 'running' %} <span class="section-note">Updated {{ activity_age }}.</span>{% endif %}</p>
-  {% if activity.scope == 'refresh' %}<p class="section-note">Refreshing older tracks with missing metadata.</p>{% endif %}
-  {% elif state == 'retry' %}
-  <p>{{ retry.count }} provider lookup(s) await retry. Next attempt in {{ retry_seconds }} seconds.</p>
-  {% if retry.error %}<p class="enrich-warning">{{ retry.error }}</p>{% endif %}
-  {% elif state == 'queued' %}
-  <p>Waiting for the worker to start its next lookup.</p>
-  {% else %}
-  <p>Every track has had a provider pass. Missing metadata is retried periodically.</p>
-  {% endif %}
-  {% if activity.warning and enabled %}<p class="enrich-warning">{{ activity.warning }}</p>{% endif %}
-  {% if art_retry.count %}<p class="section-note">Artwork retries: {{ art_retry.count }}.
-    Next attempt in {{ art_retry_seconds }} seconds. Artwork retries run separately from metadata.</p>{% endif %}
-  <p class="section-note">
-    {% if progress.latest is not none %}Last track completed {{ age(progress.latest) }}.{% else %}No tracks completed yet.{% endif %}
-    {{ '{:,}'.format(progress.recent) }} tracks checked in the past 15 minutes.
-    {% if state in ['blocked', 'error'] %}<a href="{{ '/setup?tab=enrichment' if state == 'blocked' else '/network' }}">{{ 'Check providers' if state == 'blocked' else 'View requests' }}</a>{% endif %}
-  </p>
-</div>
-
 </section>
 <section class="card workflow-console enrich-coverage-card" aria-label="Enrichment coverage">
 <div class="enrich-tiles">
-  <a class="metric" href="/enrich/queue"><span class="v">{{ '{:,}'.format(remaining) }}</span><span class="l">In queue {{ arrow_icon('right') }}</span><span class="section-note">{{ '{:,}'.format(queue.first_pass) }} awaiting first enrichment<br>{{ '{:,}'.format(queue.refresh) }} queued for re-enrichment</span></a>
-  <a class="metric" href="/enrich/processed"><span class="v">{{ '%g'|format(pct.processed) }}%</span><span class="l">Processed {{ arrow_icon('right') }}</span><span class="section-note">{{ '{:,}'.format(cov.processed) }} of {{ '{:,}'.format(cov.total) }} tracks checked</span></a>
-  <a class="metric" href="/enrich/conflicts"><span class="v">{{ '{:,}'.format(conflicts) }}</span><span class="l">Open conflicts {{ arrow_icon('right') }}</span><span class="section-note">Field disagreements to review</span></a>
+  <a class="metric" href="/enrich/queue"><span class="v">{{ '{:,}'.format(remaining) }}</span><span class="l">In queue</span></a>
+  <a class="metric" href="/enrich/processed"><span class="v">{{ '%g'|format(pct.checked) }}%</span><span class="l">Checked at least once</span></a>
+  <a class="metric" href="/enrich/conflicts"><span class="v">{{ '{:,}'.format(conflicts) }}</span><span class="l">Open conflicts</span></a>
 </div>
-<p class="section-note">Metadata coverage</p>
-<div class="cov-grid">
-  {% for key, label in [('processed','Processed'), ('genre','Genre'), ('year','Year'),
-                         ('bpm','BPM'), ('danceability','Danceability')] %}
+<div class="enrich-coverage-heading">
+  <p class="section-note">Library metadata coverage · {{ '{:,}'.format(library_cov.total) }} {{ 'recording' if library_cov.total == 1 else 'recordings' }}</p>
+  {% if run_coverage %}<div class="cov-legend" style="--current-run-color: {{ run_color }}"><span><i class="cov-legend-all"></i>All</span><span><i class="cov-legend-run"></i>Current re-enrichment · {{ '{:,}'.format(run_coverage.total) }} {{ 'track' if run_coverage.total == 1 else 'tracks' }}</span></div>{% endif %}
+</div>
+<div class="cov-grid"{% if run_coverage %} style="--current-run-color: {{ run_color }}"{% endif %}>
+  {% for key, label in [('genre','Genre'), ('year','Year'), ('bpm','BPM'), ('danceability','Danceability')] %}
   <div class="cov-row">
     <span class="cov-label">{{ label }}</span>
-    <div class="cov-bar"><i style="width:{{ pct[key] }}%"></i></div>
-    <span class="cov-pct">{{ '%g'|format(pct[key]) }}%</span>
-    <span class="cov-raw">{{ cov[key] }}/{{ cov.total }}</span>
+    <div class="cov-bars">
+      <div class="cov-bar"><i style="width:{{ pct[key] }}%"></i></div>
+      {% if run_coverage %}<div class="cov-bar cov-bar-run"><i style="width:{{ run_pct[key] }}%"></i></div>{% endif %}
+    </div>
+    <div class="cov-values"><span class="cov-pct">{{ '%g'|format(pct[key]) }}%</span>{% if run_coverage %}<span class="cov-pct cov-run-value">{{ '%g'|format(run_pct[key]) }}%</span>{% endif %}</div>
+    <div class="cov-values"><span class="cov-raw">{{ '{:,}'.format(library_cov[key]) }}/{{ '{:,}'.format(library_cov.total) }}</span>{% if run_coverage %}<span class="cov-raw cov-run-value">{{ '{:,}'.format(run_coverage[key]) }}/{{ '{:,}'.format(library_cov.total) }}</span>{% endif %}</div>
   </div>
   {% endfor %}
 </div>
 
 <div class="cov-trend">
-  <div class="enrich-chart-legend section-note"><span>First enrichment</span><span>Latest re-enrichment</span></div>
-  {% if spark.path %}
-  <svg viewBox="0 0 520 90" preserveAspectRatio="none" class="spark">
-    <path d="{{ spark.path }}" class="spark-area"/>
-    <path d="{{ refresh_spark.path }}" class="spark-area spark-refresh"/>
-    {# Invisible full-height bands, one per point, carry the shared [data-tip] tooltip (date + count). #}
-    {% for b in spark.bands %}
-    <rect x="{{ b.x }}" y="0" width="{{ b.w }}" height="90" fill="transparent" pointer-events="all"
-          {{ tip(b.label, [{"l": "First enrichment", "v": b.n}, {"l": "Latest re-enrichment", "v": b.refresh}]) }}/>
-    {% endfor %}
-  </svg>
+  <p id="enrich-runs" class="section-note enrich-chart-heading">Checks over time</p>
+  {% if history.n or runs %}
+  <div class="enrich-run-chart" role="region" aria-label="Enrichment run chart">
+    <svg viewBox="0 0 1160 {{ chart_height }}" role="img" aria-label="First checks and repeat checks over time">
+      <text class="enrich-axis-title" x="72" y="80">Tracks checked · logarithmic scale</text>
+      {% for tick in run_ticks %}
+      <line class="enrich-grid" x1="72" y1="{{ tick.y }}" x2="1136" y2="{{ tick.y }}" />
+      <text class="enrich-axis-number" x="62" y="{{ tick.y + 4 }}" text-anchor="end">{{ '{:,}'.format(tick.count) }}</text>
+      {% endfor %}
+      {% for series in chart_series %}
+      <g id="enrich-run-{{ 'first-checks' if series.first else series.id }}" class="enrich-series {{ 'enrich-first-series' if series.first else 'enrich-repeat-series' }}{{ ' is-active' if selected_series == loop.index0 else '' }}" style="--run-color: {{ series.color }}" tabindex="0" aria-label="{{ series.label }}: {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}{{ '' if series.first else ' checked again' }}">
+        <title>{{ series.label }}: {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}{% if not series.first %} · {{ series.started }}{% if series.finished != series.started %} to {{ series.finished }}{% endif %}{% endif %}</title>
+        <path class="enrich-run-hit" d="{{ series.path }}" />
+        <circle class="enrich-run-hit" cx="{{ series.x }}" cy="{{ series.y }}" r="16" />
+        <line class="enrich-run-guide" x1="{{ series.x }}" y1="100" x2="{{ series.x }}" y2="{{ chart_bottom }}" />
+        <path class="enrich-run-line {{ 'enrich-first-line' if series.first else '' }}" d="{{ series.path }}" />
+        <circle class="enrich-run-dot" cx="{{ series.x }}" cy="{{ series.y }}" r="6" />
+        <circle class="enrich-run-ring" cx="{{ series.x }}" cy="{{ series.y }}" r="11" />
+        <g class="enrich-run-readout" aria-hidden="true">
+          <circle cx="79" cy="18" r="6" />
+          <text x="96" y="24">{{ 'First checks' if series.first else 'Earlier checks' if series.id == 'retained-repeat-checks' else 'Latest run' if series.id == latest_run_id else 'Re-enrichment' }} · {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}</text>
+          <text class="enrich-run-dates" x="96" y="49">{{ series.started }}{% if series.finished != series.started %} to {{ series.finished }}{% endif %}</text>
+        </g>
+      </g>
+      {% endfor %}
+      {% for tick in time_ticks %}<text class="enrich-axis-time" x="{{ tick.x }}" y="{{ chart_bottom + 30 }}" text-anchor="{{ 'start' if loop.first else 'end' if loop.last else 'middle' }}">{{ tick.label }}{% if tick.time %}<tspan x="{{ tick.x }}" dy="20">{{ tick.time }}</tspan>{% endif %}</text>{% endfor %}
+      <text class="enrich-axis-title" x="604" y="{{ chart_bottom + 85 }}" text-anchor="middle">Dates · spacing expanded around runs</text>
+    </svg>
+  </div>
   {% else %}
-  <p class="section-note">Not enough processed yet to chart.</p>
+  <p class="section-note">No checks recorded yet.</p>
   {% endif %}
 </div>
 </section>

@@ -15,7 +15,7 @@ from tests.live_server import LiveServer
 from yt_playlist.core.activity import WorkBudgetExceeded, work_budget
 from yt_playlist.core.lock_diagnostics import database_operation
 from yt_playlist.web.app import create_app
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 
 
 @pytest.fixture
@@ -30,26 +30,31 @@ def recovery_app(file_backed_store, monkeypatch):
     state = SimpleNamespace(remaining=2, attempts=[], expired_reads=[], mutations=0, confirmed_mutations=0)
     original = store.collection.collection_artists
     timed_read = ContextVar('timed_read', default=None)
-    gate = store._analytics_readers
-    acquire, release = gate.acquire, gate.release
+    active_events = []
+    acquire, release = store._acquire_reader, store._release_reader
 
     def acquire_reader(*args, **kwargs):
-        acquired = acquire(*args, **kwargs)
+        reader = acquire(*args, **kwargs)
         events = timed_read.get()
-        if acquired and events is not None:
+        if events is not None:
             events.append('acquired')
-        return acquired
+            active_events.append(events)
+        return reader
 
     def release_reader(*args, **kwargs):
         release(*args, **kwargs)
         events = timed_read.get()
+        if events is None and active_events:
+            events = active_events.pop(0)
+        elif events in active_events:
+            active_events.remove(events)
         if events is not None:
             events.append('released')
 
-    monkeypatch.setattr(gate, 'acquire', acquire_reader)
-    monkeypatch.setattr(gate, 'release', release_reader)
+    monkeypatch.setattr(store, '_acquire_reader', acquire_reader)
+    monkeypatch.setattr(store, '_release_reader', release_reader)
 
-    def artists():
+    def artists(*, playable_only=True):
         state.attempts.append(time.monotonic())
         if state.remaining:
             state.remaining -= 1
@@ -63,7 +68,7 @@ def recovery_app(file_backed_store, monkeypatch):
                             'SELECT x+1 FROM n WHERE x<100000000) SELECT SUM(x) FROM n').fetchone()
             finally:
                 timed_read.reset(token)
-        return original()
+        return original(playable_only=playable_only)
 
     monkeypatch.setattr(store.collection, 'collection_artists', artists)
     # Recovery pages must keep the same heartbeat that prevents a packaged
@@ -124,7 +129,6 @@ def test_initial_document_recovers_from_repeated_sql_timeouts(page, recovery_app
     expect(page.locator('[data-audio-vibe-banner]')).to_have_count(1)
     expect(page.get_by_role('heading', name='Loading your library…')).to_be_visible()
     expect(page.locator('.topbar').get_by_role('link', name='Playlists', exact=True)).to_be_visible()
-    page.screenshot(path='/tmp/tuneconsole-882-read-pending.png')
     expect(page.locator('main h1')).to_have_text('Artists', timeout=15000)
     expect(page.locator('main').get_by_role('link', name='Artist', exact=True)).to_be_visible()
     assert page.evaluate('document===window.recoveryDocument && window.vibeRoot===document.querySelector("[data-audio-vibe-banner]")')
@@ -135,7 +139,7 @@ def test_initial_document_recovers_from_repeated_sql_timeouts(page, recovery_app
     page.evaluate('window.retainedVibeCard=document.querySelector("[data-vibe-card]")')
     # Enter and leave the model map through intercepted links after recovery.
     page.locator('.topbar').get_by_role('button', name='Tools', exact=True).click()
-    page.locator('.topbar').get_by_role('link', name='Model map', exact=True).click()
+    page.locator('.topbar').get_by_role('link', name='Audit', exact=True).click()
     expect(page.locator('.page-model-admin')).to_be_visible()
     expect(page.locator('[data-audio-vibe-banner]')).to_be_hidden()
     page.locator('.topbar').get_by_role('link', name='Playlists', exact=True).click()
@@ -162,7 +166,6 @@ def test_initial_document_recovers_from_repeated_sql_timeouts(page, recovery_app
                 connection.execute('SELECT 1')
         store.settings.set_setting('after_timeout', 'saved')
     assert store.settings.get_setting('after_timeout') == 'saved'
-    page.screenshot(path='/tmp/tuneconsole-882-read-recovered.png')
 
 
 

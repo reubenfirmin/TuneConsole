@@ -7,7 +7,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.playlist_recipes import PlaylistRecipes
-from yt_playlist.core.playlist_files import PlaylistFiles
+from yt_playlist.core.collection_files import RecoveryFiles
 from yt_playlist.repos.playlist_recipes import PlaylistRecipesRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -16,7 +16,7 @@ pytestmark = pytest.mark.usefixtures('no_database')
 @pytest.fixture
 def recipes():
     repo = create_autospec(PlaylistRecipesRepo, instance=True, spec_set=True)
-    files = create_autospec(PlaylistFiles, instance=True, spec_set=True)
+    files = create_autospec(RecoveryFiles, instance=True, spec_set=True)
     files.retained.side_effect = nullcontext
     repo.document_owner.return_value = {'scope': 'TV', 'id': 8}
     repo.reserve_file.side_effect = [41, 42]

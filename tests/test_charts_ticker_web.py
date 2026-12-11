@@ -1,6 +1,7 @@
 """Web-route test: the /charts page renders the four new ticker tabs (genre / year / album /
 playlist) with candle rows for a seeded library + history."""
 from fastapi.testclient import TestClient
+from types import SimpleNamespace
 from tests.enrichment_support import seed_enrichment
 import re
 import pytest
@@ -8,7 +9,17 @@ import pytest
 from yt_playlist.web.app import create_app
 from yt_playlist.rec.ticker import periods as _ticker_periods
 from yt_playlist.controllers.analytics_queries import AnalyticsQueries
+from tests import player_event_support as player_events
 from yt_playlist.web.analytics_views import ticker
+
+
+def _observe(store, at, video, playlist, brand=''):
+    from yt_playlist.composition.playback_feedback import drain
+    assert player_events.handle_player_event(SimpleNamespace(store=store), {
+        'kind': 'state', 'state': 'playing', 'videoId': video,
+        'playlist': playlist, 'brandId': brand, 'position': 12}, at)
+    while drain(store):
+        pass
 
 
 def _seed(store):
@@ -21,11 +32,12 @@ def _seed(store):
     store.playlists.set_playlist_tracks(p, [a, b])
 
     def key(tid):
-        return store.conn.execute("SELECT identity_key k FROM catalog_tracks WHERE id=?", (tid,)).fetchone()["k"]
+        return store.tracks.catalog_subject(tid)['identity_key']
 
     # Two snapshots ~30d apart so the ticker has a real history span to slice into periods.
     store.history.record_history_plays(iid, NOW - 30 * 86400, [key(a), key(b)], source_timezone="UTC")
     store.history.record_history_plays(iid, NOW, [key(a), key(a), key(b)], source_timezone="UTC")
+    _observe(store, NOW - 1, 'v1', 'P1')
     return iid
 
 
@@ -103,7 +115,7 @@ def test_charts_root_opens_top_songs(store):
 @pytest.mark.parametrize('other_account', [False, True])
 def test_same_title_playlists_keep_counts_history_artwork_and_navigation(store, other_account):
     first = store.accounts.upsert_account('main', None, True)
-    second = store.accounts.upsert_account('other', None, False) if other_account else first
+    second = store.accounts.upsert_account('other', 'other-brand', False) if other_account else first
     a = store.tracks.upsert_track('v1', 'Old song', 'Artist', '', 180)
     b = store.tracks.upsert_track('v2', 'Recent song', 'Artist', '', 180, thumbnail='/recent.png')
     extra = store.tracks.upsert_track('v3', 'Unplayed', 'Artist', '', 180)
@@ -118,6 +130,11 @@ def test_same_title_playlists_keep_counts_history_artwork_and_navigation(store, 
     store.history.record_history_plays(second, NOW - 86400, [kb], source_timezone='UTC')
     old_key, recent_key = f'@playlist:{old}', f'@playlist:{recent}'
     assert store.charts.corpus_distribution('playlist') == {old_key: 2, recent_key: 1}
+    # History of member songs, including playback outside the playlist, is not a playlist play.
+    _observe(store, NOW - 20 * 86400, 'v1', 'OLAKalbum')
+    assert store.charts.listen_distribution('playlist') == {}
+    _observe(store, NOW - 21 * 86400, 'v1', 'P1')
+    _observe(store, NOW - 86400, 'v2', 'P2', 'other-brand' if other_account else '')
     assert store.charts.listen_distribution('playlist') == {old_key: 1, recent_key: 1}
     assert store.charts.listen_distribution('playlist', since=NOW - 7 * 86400) == {recent_key: 1}
     assert store.charts.listen_distribution('playlist', until=NOW - 7 * 86400) == {old_key: 1}

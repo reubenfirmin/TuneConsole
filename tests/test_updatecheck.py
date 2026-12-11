@@ -1,6 +1,6 @@
 import sys
 import pytest
-from yt_playlist.core import updatecheck as uc
+from yt_playlist.composition import updatecheck as uc
 
 
 class FakeSettings:
@@ -230,8 +230,10 @@ def test_check_latest_fail_silent_keeps_cached_value(monkeypatch):
     assert store.enrichment_state.release_check() == (5000., None, '0.2.0')
 
 
-def test_maybe_check_update_swallows_errors(monkeypatch):
-    from yt_playlist.web import app as webapp
+def test_maybe_check_update_swallows_errors():
+    from yt_playlist.web.background_jobs import BackgroundJobs
+
+    warnings = []
 
     class Ctx:
         store = FakeStore()
@@ -239,15 +241,17 @@ def test_maybe_check_update_swallows_errors(monkeypatch):
         update_checks = staticmethod(lambda: type('Checks', (), {'tick': staticmethod(boom)})())
         class logger:
             @staticmethod
-            def warning(*a, **k): pass
+            def warning(*a, **k):
+                warnings.append(a)
 
     def boom(now):
         raise RuntimeError("kaboom")
-    webapp._maybe_check_update(Ctx)          # must not raise
+    BackgroundJobs(Ctx)._update()          # must not raise
+    assert warnings
 
 
-def test_maybe_check_update_invokes_check(monkeypatch):
-    from yt_playlist.web import app as webapp
+def test_maybe_check_update_invokes_check():
+    from yt_playlist.web.background_jobs import BackgroundJobs
     seen = {}
 
     class Ctx:
@@ -259,5 +263,5 @@ def test_maybe_check_update_invokes_check(monkeypatch):
             @staticmethod
             def warning(*a, **k): pass
 
-    webapp._maybe_check_update(Ctx)
+    BackgroundJobs(Ctx)._update()
     assert seen["now"] == 4242.0

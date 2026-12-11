@@ -6,7 +6,7 @@ from unittest.mock import Mock, create_autospec
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.controllers.access_configuration import AccessConfiguration, precedence
+from yt_playlist.providers.access_configuration import AccessConfiguration, precedence
 from yt_playlist.controllers.account_configuration import AccountConfiguration, LastIdentity
 from yt_playlist.controllers.artists import Artists
 from yt_playlist.controllers.settings import Settings
@@ -87,15 +87,11 @@ def test_failed_removal_keeps_authentication_and_last_account():
 
 
 def test_earned_vibes_skips_all_tv_mix_and_preparation_reads():
-    proposals = Mock(spec_set=['choice_usage'])
-    proposals.choice_usage.return_value = {'vibe_episodes': 1}
-    reader = SimpleNamespace(rec_proposals=proposals)
-    @contextmanager
-    def read_view():
-        yield reader
-    store = SimpleNamespace(read_view=read_view)
+    progress = Mock(spec_set=['read'])
+    progress.read.return_value = {'unlocked': ['vibes']}
+    store = SimpleNamespace(onboarding_progress=progress)
     assert access.check(store, 'vibes', now=10)
-    assert account_growth._vibe_access(reader, 10)
+    progress.read.assert_called_once_with()
 
 
 def test_detached_starter_completion_and_defaults():
@@ -104,9 +100,8 @@ def test_detached_starter_completion_and_defaults():
     assert not artist_start.requires_artists(owned=True, imported=True)
     assert onboarding.select_starter(preference='radio', bootstrap={
         'seeds': [], 'state': {}, 'seedMenu': None}) == {'kind': 'library', 'radio_fallback': True}
-    assert onboarding.completion(artists_required=True, remembered=True, mixes_ready=True,
-                                 albums_ready=True, imported=True) == (False, 'artists')
-    assert not onboarding.presented_offer('choice_window:mixes', {'opportunity_id': 'menu'}, {'options': []})
+    from yt_playlist.library.onboarding_upgrade_outputs import presented_offer
+    assert not presented_offer('choice_window:mixes', {'opportunity_id': 'menu'}, {'options': []})
     assert home_preferences.select_format(override='albums', usage={'scores': {'mixes': 10}}) == 'albums'
 
 
@@ -164,18 +159,14 @@ def test_artist_selection_owns_catalog_projection_persistence_refresh_and_state(
                                 {'browseId': 'UCrelated1', 'title': 'Related artist'}]},
     }
 
-    def after_write():
-        assert selected == [{'browse_id': 'UCartist1', 'name': 'Artist', 'thumbnail': ''}]
-        assert tracks == [{'identity_key': 'song|artist', 'video_id': 'video'}]
-
-    refresh = Mock(side_effect=after_write)
-    result = artist_start.ArtistCatalog(lambda: {1: client}, trigger_refresh=refresh).choose(
+    result = artist_start.ArtistCatalog(lambda: {1: client}).choose(
         store, 'UCartist1', True, 100)
     client.get_artist.assert_called_once_with('UCartist1')
     discovery.select_starter_artist.assert_called_once_with('Artist', 'UCartist1', '', True, 100)
     assert discovery.upsert_discovered_track.call_args.kwargs['duration_s'] == 180
     artist_similarity.similar_edges_by_artist.assert_called_once_with({'@artist:7'})
-    refresh.assert_called_once()
+    assert selected == [{'browse_id': 'UCartist1', 'name': 'Artist', 'thumbnail': ''}]
+    assert tracks == [{'identity_key': 'song|artist', 'video_id': 'video'}]
     assert result['songs'] == 1 and result['selected'] == selected
     assert result['ready'] is False and result['complete'] is True
     assert [(row['browse_id'], row['name'], row['because']) for row in result['related']] == [

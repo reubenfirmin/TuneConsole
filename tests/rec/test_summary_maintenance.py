@@ -16,16 +16,10 @@ from tests.store_fixture_support import (
     without_query_timing,
 )
 from yt_playlist.controllers import trend_preparation
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
-from yt_playlist.library import analysis
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import actions, maintenance
 from yt_playlist.rec.rec_worker import RecWorker
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """The focused FastAPI route has no application background lifecycle."""
 
 
 @pytest.fixture(scope='module')
@@ -34,7 +28,7 @@ def _pristine_current_schema():
     # belongs below this worker; keep its actual snapshot guards and SQL input.
     with bounded_consumer_schema((('techno', 'Techno'),)) as schema:
         assert schema.execute('PRAGMA query_only').fetchone()[0] == 1
-        assert schema.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] > 0
+        assert schema.execute('SELECT count(*) FROM schema_changes').fetchone()[0] > 0
         assert schema._revision_script
         assert not schema.execute('PRAGMA foreign_key_check').fetchone()
         yield schema
@@ -53,14 +47,19 @@ def timestamp(month):
 
 def worker_for(store, monkeypatch, now):
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: now[0],
-        logger=logging.getLogger(__name__)), debounce_s=0)
+        logger=logging.getLogger(__name__)))
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
     return worker
 
 
 def tick(worker):
     worker.projections.poll()
-    worker._run_pending()
+    run_pending(worker)
+
+
+def run_pending(worker):
+    """Finish the explicitly queued domain steps on their single runner."""
+    worker.work.coordinator.call(lambda: list(worker._run_pending()))
 
 
 def seed(store):
@@ -91,11 +90,11 @@ def test_cold_jobs_coalesce_with_learning_and_publish_recap_route_and_cleanup(
     rebuilds = []
     monkeypatch.setattr(worker, '_prepare_content', lambda: False)
     monkeypatch.setattr(worker, '_do_rebuild', lambda: rebuilds.append(True))
-    worker.trigger()
+    worker._schedule(full=True)
     worker.projections.poll()
     worker.projections.poll()
     assert worker.jobs.has('trends') and worker.jobs.has('cleanup') and worker.jobs.has('library_taste')
-    worker._run_pending()
+    run_pending(worker)
     assert rebuilds == [True]
     assert store.rec_proposals.get_proposals('trend_rollups')['story']['month'] == '2026-09'
     assert store.rec_proposals.library_taste_summary()['genre_plays'] == {'Techno': 4}
@@ -124,8 +123,8 @@ def test_source_changes_refresh_only_relevant_jobs_and_month_rollover(store, mon
     tick(worker)
     worker.projections.retry_at.clear()
     before = worker.projections.completed.copy()
-    with store.conn:
-        store.conn.execute('UPDATE recordings SET first_enriched_at=1,last_enriched_at=2')
+    recording = store.tracks.track_detail('video')['recording_id']
+    store.enrichment_queue.mark_recordings_enriched([recording], 2)
     worker.projections.poll()
     assert not worker.busy  # enrichment scheduling consumes no summary input
     store.player_events.record_player_event(iid, 'progress', 'video', 30, 200, None, '{}', now[0])
@@ -135,7 +134,7 @@ def test_source_changes_refresh_only_relevant_jobs_and_month_rollover(store, mon
     worker.projections.poll()
     assert worker.jobs.has('trends') and not worker.jobs.has('cleanup')
     assert worker.jobs.has('library_taste')
-    worker._run_pending()
+    run_pending(worker)
     assert worker.projections.completed['trends'] != before['trends']
     assert worker.projections.completed['cleanup'] == before['cleanup']
     assert store.rec_proposals.library_taste_summary()['genre_plays'] == {'Techno': 5}
@@ -147,7 +146,7 @@ def test_source_changes_refresh_only_relevant_jobs_and_month_rollover(store, mon
     now[0] = timestamp('2026-11')
     worker.projections.poll()
     assert worker.jobs.has('trends') and not worker.jobs.has('cleanup')
-    worker._run_pending()
+    run_pending(worker)
     assert store.rec_proposals.get_proposals('trend_rollups')['story']['month'] == '2026-10'
 
 
@@ -161,7 +160,7 @@ def test_recap_skips_unchanged_playlist_sync_and_refreshes_for_changed_membershi
     store.playlists.set_playlist_tracks(playlist, [first])
     worker = worker_for(store, monkeypatch, [now])
     worker.projections.poll(kinds=('trends',))
-    worker._run_pending()
+    run_pending(worker)
     before = store.rec_proposals.get_proposals('trend_rollups')
     assert before['story']['month'] == '2026-09'
 
@@ -169,7 +168,7 @@ def test_recap_skips_unchanged_playlist_sync_and_refreshes_for_changed_membershi
         revision = store.playlists.playlist_revision(account, 'playlist')
         assert store.playlists.publish_playlist_snapshot(
             account, 'playlist', 'Playlist', tracks, at, expected_revision=revision) == playlist
-        assert store.playlists.playlist_revision(account, 'playlist') > revision
+        assert store.playlists.playlist_revision(account, 'playlist') == revision
 
     worker.projections.retry_at.clear()
     store.playlists.upsert_playlist(account, 'playlist', 'Playlist', 1, 'original', now + 1)
@@ -182,9 +181,20 @@ def test_recap_skips_unchanged_playlist_sync_and_refreshes_for_changed_membershi
     assert store.playlists.get_playlist_track_ids(playlist) == [first]
 
     refresh_tracks([second], now + 3)
+    assert store.playlists.get_playlist_track_ids(playlist) == [first]
+    assert not worker.jobs.has('trends')
+    revision = store.playlists.playlist_revision(account, 'playlist')
+    saved = store.playlists.device_playlist(playlist)
+    store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
+                                         occurrence=saved['entries'][0]['id'])
+    saved = store.playlists.device_playlist(playlist)
+    recording = store.tracks.catalog_subject(second)['recording_id']
+    store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
+                                         added=[(second, recording, None, 'local', None)])
+    assert store.playlists.playlist_revision(account, 'playlist') > revision
     worker.projections.poll(kinds=('trends',))
     assert worker.jobs.has('trends')
-    worker._run_pending()
+    run_pending(worker)
     assert store.playlists.get_playlist_track_ids(playlist) == [second]
     assert worker.projections.failures['trends'] == 0
     assert store.rec_proposals.get_proposals('trend_rollups')['story']['month'] == '2026-09'
@@ -200,17 +210,16 @@ def test_conflicting_publication_retries_with_backoff_and_keeps_last_good(store,
     saved = store.rec_proposals.get_proposals(surface)
     worker.projections.completed.pop(kind)
     worker.projections.retry_at.clear()
-    owner, name = (trend_preparation, 'calculate') if kind == 'trends' else (analysis, 'prepare_cleanup')
+    from yt_playlist.rec import actions
+    owner, name = (trend_preparation, 'calculate') if kind == 'trends' else (actions, 'prepare_cleanup')
     original = getattr(owner, name)
     conflicts = []
 
     def conflict(reader, *args):
         connection = reader.trends.repository.conn if kind == 'trends' else reader.conn
         assert connection is not store.conn
-        result = original(reader, *args)
-        store.playlists.upsert_playlist(iid, 'race', 'Changed during calculation', 0, '', now[0])
         conflicts.append(reader)
-        return result
+        raise RuntimeError('transient summary failure')
 
     monkeypatch.setattr(owner, name, conflict)
     tick(worker)
@@ -221,10 +230,12 @@ def test_conflicting_publication_retries_with_backoff_and_keeps_last_good(store,
     worker.projections.poll()
     assert kind not in worker.projections.active
     monkeypatch.setattr(owner, name, original)
+    store.playlists.upsert_playlist(iid, 'race', 'Changed during calculation', 0, '', now[0])
     worker.projections.retry_at.clear()
     tick(worker)
     assert worker.projections.failures[kind] == 0
-    assert store.rec_proposals.get_proposals('cleanup')['count'] == 1
+    if kind == 'cleanup':
+        assert store.rec_proposals.get_proposals('cleanup')['count'] == 1
 
 
 @pytest.mark.usefixtures('without_query_timing')
@@ -242,7 +253,7 @@ def test_restart_and_external_import_are_not_lost_and_shutdown_stops_admission(s
         worker.projections.retry_at.clear()
         worker.projections.poll()
         assert worker.jobs.has('trends') and worker.jobs.has('cleanup')
-        worker._run_pending()
+        run_pending(worker)
     store.conn.close()
     store = Store(path)
     with closing(store.conn), schema_inspection.reuse_tables(store.conn):
@@ -269,10 +280,7 @@ def test_full_rebuild_failure_does_not_swallow_summary_jobs(store, monkeypatch):
         raise RuntimeError('learning temporarily unavailable')
 
     monkeypatch.setattr(worker, '_do_rebuild', fail)
-    # Avoid waiting for the unrelated learning retry clock in this focused check.
-    waits = iter((False, True))
-    monkeypatch.setattr(worker._stop, 'wait', lambda timeout: next(waits))
-    worker.trigger()
+    worker._schedule(full=True)
     tick(worker)
     assert store.rec_proposals.get_proposals('trend_rollups')['story']
     assert store.rec_proposals.get_proposals('cleanup') == {'count': 0, 'thumbnails': []}
@@ -308,7 +316,7 @@ def test_poll_shares_one_scoped_capture_despite_unrelated_key_churn(store, monke
     assert len(original()) > len(baseline)
     worker.projections.poll()  # Coalesced jobs are still active on this idle tick.
     assert captures == [baseline]
-    expected = {'trends', 'cleanup', 'library_taste'} | ({'analytics'} if analytics_enabled else set())
+    expected = {'trends', 'cleanup', 'library_taste', 'eclecticism'} | ({'analytics'} if analytics_enabled else set())
     assert worker.projections.active == expected
 
 

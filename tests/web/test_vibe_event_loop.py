@@ -10,8 +10,8 @@ from fastapi import Response
 from fastapi.testclient import TestClient
 
 from tests.home_fixture_support import returning_listener
-from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 from yt_playlist.library import listening_window
+from yt_playlist.composition import vibes_access_composition
 from yt_playlist.rec import account_growth, home_vibe, mix_tuning
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes.home_views import HomeViews
@@ -30,12 +30,12 @@ def test_earned_vibe_selection_reads_access_once_and_skips_on_air(file_backed_st
     ctx = app.state.ctx
     monkeypatch.setattr(HomeViews, 'cards_safe', render_preset)
     reads, sessions, expirations = [], [], []
-    choice_usage, active_session = RecommendationProposals.choice_usage, listening_window.active_session
+    earned, active_session = account_growth.retained_access, listening_window.active_session
     expire = mix_tuning.expire
 
-    def usage(repo):
-        reads.append(repo)
-        return choice_usage(repo)
+    def usage(source, area):
+        reads.append(area)
+        return earned(source, area)
 
     def session(source, now):
         sessions.append(source)
@@ -50,7 +50,7 @@ def test_earned_vibe_selection_reads_access_once_and_skips_on_air(file_backed_st
 
     with TestClient(app, base_url='http://127.0.0.1') as client:
         monkeypatch.setattr(ctx.radio, 'bootstrap', unexpected_bootstrap)
-        monkeypatch.setattr(RecommendationProposals, 'choice_usage', usage)
+        monkeypatch.setattr(account_growth, 'retained_access', usage)
         monkeypatch.setattr(listening_window, 'active_session', session)
         monkeypatch.setattr(mix_tuning, 'expire', expiration)
         response = client.post('/home/vibe', data={'vibe': 'relax'})
@@ -58,7 +58,7 @@ def test_earned_vibe_selection_reads_access_once_and_skips_on_air(file_backed_st
     assert response.status_code == 200
     assert response.headers['X-Mix-Tuning-Active'] == 'true'
     assert float(response.headers['X-Mix-Tuning-Remaining']) == mix_tuning.TTL_S - 100
-    assert len(reads) == 1
+    assert reads == ['vibes']
     assert expirations == [True]
     assert sessions and all(source is store for source in sessions)
     assert response.text == 'relax'
@@ -69,7 +69,7 @@ def test_earned_vibe_selection_reads_access_once_and_skips_on_air(file_backed_st
 def test_rejected_vibe_does_not_wait_for_an_unrelated_writer(file_backed_store, monkeypatch, allowed, status):
     store = file_backed_store
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
-    monkeypatch.setattr(account_growth, 'vibe_access', lambda *args, **kwargs: allowed)
+    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args, **kwargs: allowed)
     entered, release = threading.Event(), threading.Event()
 
     def hold():
@@ -102,7 +102,7 @@ def test_vibe_reader_waits_leave_the_event_loop_responsive(file_backed_store, mo
     store = file_backed_store
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
     # This fault probe isolates reader ownership, independently of music readiness.
-    monkeypatch.setattr(account_growth, 'vibe_access', lambda *args, **kwargs: True)
+    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args, **kwargs: True)
     entered, release = threading.Event(), threading.Event()
     original_view = store.read_view
 

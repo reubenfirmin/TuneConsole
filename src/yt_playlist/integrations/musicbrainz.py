@@ -5,6 +5,7 @@ vendor object to one Store. No database lock spans pacing or network I/O.
 """
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -14,10 +15,12 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from uuid import UUID
 
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
+from yt_playlist.util.recording_names import described
 
 API = 'https://musicbrainz.org/ws/2'
 USER_AGENT = 'yt-playlist/0.1 ( https://github.com/yt-playlist ; rf@4rc.io )'
@@ -26,6 +29,17 @@ CACHE_SIZE = 1024
 POSITIVE_TTL = 86400
 MISS_TTL = 3600
 _LOG = logging.getLogger(__name__)
+
+
+def lucene_escape(text):
+    """Keep supplied metadata literal in MusicBrainz's search syntax."""
+    return "".join("\\" + c if c in '+-&|!(){}[]^"~*?:\\/' else c for c in (text or ""))
+
+
+def _rate_limit_header(error, name):
+    """Keep vendor throttle diagnostics in logs without trusting arbitrary header text."""
+    value = error.headers.get(name) if isinstance(error, urllib.error.HTTPError) and error.headers else None
+    return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', value) else '-'
 
 
 def _text(value):
@@ -85,16 +99,34 @@ def _release(data):
 
 def _relation(data):
     return (isinstance(data, dict) and _text(data.get('type'))
+            and (data.get('artist') is None or _artist(data['artist']))
+            and _list(data, 'attributes', lambda value: isinstance(value, str))
             and (data.get('url') is None or isinstance(data['url'], dict)
-                 and _text(data['url'].get('resource'))))
+                 and _text(data['url'].get('resource')))
+            and (data.get('release') is None or isinstance(data['release'], dict)
+                 and _identity(data['release'].get('id')) and _text(data['release'].get('title'))))
 
 
 def _entity(data, kind, *, search=False):
+    if kind == 'url':
+        return (isinstance(data, dict) and _identity(data.get('id'))
+                and isinstance(data.get('resource'), str)
+                and _list(data, 'relations', _relation))
     if (not isinstance(data, dict) or not _identity(data.get('id'))
             or not isinstance(data.get('name' if kind == 'artist' else 'title'), str)):
         return False
     if kind == 'artist':
         return _artist(data) and all(_list(data, field, _tag) for field in ('genres', 'tags'))
+    if kind == 'work':
+        return (_list(data, 'aliases', _named) and _list(data, 'relations', _relation)
+                and _list(data, 'iswcs', lambda value: isinstance(value, str)))
+    if kind == 'release':
+        return (_list(data, 'artist-credit', _credit) and _text(data.get('date'))
+                and _list(data, 'relations', _relation)
+                and _list(data, 'media', _medium)
+                and _list(data, 'label-info', lambda item: isinstance(item, dict)
+                          and (item.get('label') is None or _named(item['label'])))
+                and all(_list(data, field, _tag) for field in ('genres', 'tags')))
     return (('artist-credit' in data and isinstance(data['artist-credit'], list) or not search)
             and _list(data, 'artist-credit', _credit)
             and _text(data.get('first-release-date'))
@@ -104,79 +136,163 @@ def _entity(data, kind, *, search=False):
             and _list(data, 'relations', _relation))
 
 
+def _medium(data):
+    if not isinstance(data, dict):
+        return False
+    if 'track-count' in data and (type(data['track-count']) is not int or data['track-count'] < 0):
+        return False
+    if isinstance(data.get('tracks'), list) and data.get('track-count') != len(data['tracks']):
+        return False
+    return _list(data, 'tracks', lambda row: isinstance(row, dict)
+                 and _text(row.get('title')) and _list(row, 'artist-credit', _credit)
+                 and (row.get('length') is None or type(row['length']) is int and row['length'] > 0)
+                 and (row.get('recording') is None or _entity(row['recording'], 'recording')))
+
+
 def _validate(path, data):
     if not isinstance(data, dict) or 'error' in data:
         raise ValueError('MusicBrainz response is not a successful object')
     kind, _, identity = path.partition('/')
-    if identity:
+    if identity or kind == 'url':
         # Merged MBIDs can resolve to the surviving entity's canonical ID.
         # Validate the envelope here; domain matching stays with the adapter.
         valid = _entity(data, kind)
     else:
-        field = {'recording': 'recordings', 'artist': 'artists', 'release-group': 'release-groups'}[kind]
+        field = {'recording': 'recordings', 'artist': 'artists', 'release': 'releases', 'release-group': 'release-groups',
+                 'work': 'works'}[kind]
         valid = isinstance(data.get(field), list) and all(
             _entity(row, kind, search=True) for row in data[field])
     if not valid:
         raise ValueError('MusicBrainz response has invalid ' + kind + ' metadata')
 
 
-class MusicBrainzIAO:
+class MusicBrainzIAO(BaseIAO):
     """Own availability, pacing, transport, response sharing and retry admission."""
 
+    provider_name = 'musicbrainz'
+    min_interval = 1.1
+    cache_size = CACHE_SIZE
     configured = True  # Public metadata access requires no credentials.
 
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic,
-                 open_fn=None, pacer=None):
-        self.now = now_fn
-        self.monotonic = monotonic_fn
-        self.open = open_fn  # Resolve the installed HTTP/egress wrapper at request time.
-        self.pacer = pacer or RateLimiter(1.1)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('musicbrainz_access_scope', default=None)
-        self._availability = Availability()
-        self._failures = 0
-        self._cache = OrderedDict()
-        self._waits = OrderedDict()
+    def recording_candidates(self, title, artist, *, album=None, duration_s=None):
+        """Search the complete supplied description without erasing versions.
 
-    @contextmanager
-    def context(self, state=None):
-        # A nested helper without a Store inherits its caller's explicit scope.
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
+        Release and duration narrow the result pool before the vendor's limit.
+        These are retrieval constraints; the shared matcher must still establish
+        recording identity from the returned facts.
+        """
+        query = f'recording:"{lucene_escape(title)}"'
+        if artist or album is not None or duration_s is not None:
+            query += f' AND artist:"{lucene_escape(artist)}"'
+        if album:
+            query += f' AND release:"{lucene_escape(album)}"'
+        if duration_s:
+            length = round(duration_s * 1000)
+            query += f' AND dur:[{max(0, length - 3000)} TO {length + 3000}]'
+        return self.get('recording', {'query': query, 'fmt': 'json', 'limit': '25'}).get('recordings') or []
 
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('musicbrainz') if state else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
+    def recording_details(self, reference):
+        return self.get('recording/' + str(UUID(reference)), {'fmt': 'json',
+            'inc': 'artist-credits+releases+genres+tags+work-rels+work-level-rels+artist-rels+recording-rels'})
+
+    def artist_details(self, reference):
+        return self.get('artist/' + str(UUID(reference)), {'fmt': 'json', 'inc': 'aliases+url-rels'})
+
+    def linked_releases(self, url):
+        """Use the external identifier directly, avoiding edition-name searches."""
+        data = self.get('url', {'resource': url, 'inc': 'release-rels', 'fmt': 'json'})
+        if data.get('resource') != url:
+            raise ValueError('MusicBrainz returned a different external URL')
+        return list(dict.fromkeys(relation['release']['id'] for relation in data.get('relations') or []
+            if not relation.get('ended') and relation.get('release', {}).get('id')))
+
+    def release_details(self, reference):
+        return self.get('release/' + str(UUID(reference)), {'fmt': 'json',
+            'inc': 'recordings+artist-credits+labels+url-rels+genres+tags'})
+
+    @staticmethod
+    def recording_facts(data):
+        """Project vendor recording fields for the shared matching functions.
+
+        The reference remains a provider lead. Only domain comparison can decide
+        whether these facts corroborate a particular Spotify or YouTube source.
+        """
+        credits = [credit for credit in data.get('artist-credit') or [] if isinstance(credit, dict)]
+        artists = [{'id': (credit.get('artist') or {}).get('id'),
+                    'name': credit.get('name') or (credit.get('artist') or {}).get('name'),
+                    'canonical_name': (credit.get('artist') or {}).get('name')}
+                   for credit in credits]
+        identifiers = [artist['id'] for artist in artists if artist['id']]
+        result = described({'title': data.get('title'),
+                            'disambiguation': data.get('disambiguation') or ''})
+        note = described({'title': '', 'disambiguation': data.get('disambiguation') or ''})
+        return {'id': data.get('id'), 'title': result['title'],
+                'version': result.get('version', ''), 'artists': artists,
+                # Keep both statements when a title and its disambiguation
+                # name versions. Projection must not silently prefer one and
+                # conceal a conflicting live/remix description from matching.
+                'versions': tuple(dict.fromkeys(value for value in (
+                    result.get('version'), note.get('version')) if value)),
+                'performer_ids': identifiers if len(identifiers) == len(artists) else [],
+                'duration_s': data['length'] / 1000 if type(data.get('length')) is int else None,
+                'releases': tuple({'id': release.get('id'), 'title': release.get('title')}
+                                  for release in data.get('releases') or []),
+                'genres': tuple(tag['name'] for field in ('genres', 'tags')
+                                for tag in data.get(field) or [] if tag.get('name'))}
+
+    @staticmethod
+    def artist_facts(data):
+        return {'id': data.get('id'), 'name': data.get('name'),
+                'aliases': tuple(alias['name'] for alias in data.get('aliases') or [] if alias.get('name'))}
+
+    @classmethod
+    def release_facts(cls, data):
+        """Project labels and only complete, measured, ordered release contents."""
+        tracks = []
+        media = data.get('media')
+        complete = isinstance(media, list) and bool(media)
+        if data.get('medium-count') is not None and data['medium-count'] != len(media or []):
+            complete = False
+        for medium in media or []:
+            rows = medium.get('tracks')
+            if not rows or medium.get('track-count') != len(rows):
+                complete = False
+            for row in rows or []:
+                recording = row.get('recording') or {}
+                facts = cls.recording_facts({**recording,
+                    'title': row.get('title') or recording.get('title'),
+                    'artist-credit': row.get('artist-credit') or recording.get('artist-credit') or
+                                     data.get('artist-credit'),
+                    'length': row.get('length') or recording.get('length')})
+                if not facts['title'] or not facts['artists'] or not facts['duration_s']:
+                    complete = False
+                tracks.append(facts)
+        return {'id': data.get('id'), 'title': data.get('title'),
+                'tracks': tracks if complete else None,
+                'labels': tuple(item['label']['name'] for item in data.get('label-info') or []
+                                if (item.get('label') or {}).get('name')),
+                'genres': tuple(tag['name'] for field in ('genres', 'tags')
+                                for tag in data.get(field) or [] if tag.get('name'))}
 
     def _deferred(self, availability, *, outage=True):
-        error = IntegrationUnavailable('musicbrainz', availability.error or
-                                       'MusicBrainz is backing off', availability.retry_at,
-                                       outage=outage)
-        net.record_probe_failure(error)
-        return error
+        return self._unavailable_error(
+            availability, outage=outage, deferred=True, fallback='MusicBrainz is backing off',
+            record=net.record_probe_failure)
 
     @staticmethod
     def _useful(path, data):
-        if path in ('recording', 'artist', 'release-group'):
+        if path in ('recording', 'artist', 'release', 'release-group', 'work'):
             field = {'recording': 'recordings', 'artist': 'artists',
-                     'release-group': 'release-groups'}[path]
+                     'release': 'releases', 'release-group': 'release-groups', 'work': 'works'}[path]
             return bool(data.get(field))
         if path.startswith('artist/'):
-            return any(tag.get('name') for field in ('genres', 'tags')
-                       for tag in data.get(field) or [])
+            return bool(data.get('aliases') or data.get('relations')) or any(
+                tag.get('name') for field in ('genres', 'tags') for tag in data.get(field) or [])
         return bool(data)
 
     def get(self, path, params, *, timeout=TIMEOUT_S):
         kind, separator, identity = path.partition('/')
-        if (kind not in ('recording', 'artist', 'release-group')
+        if (kind not in ('recording', 'artist', 'release', 'release-group', 'work', 'url')
                 or separator and not _identity(identity)):
             raise ValueError('Unsupported MusicBrainz endpoint')
         # The full request defines cache identity; matching happens on detached
@@ -191,8 +307,17 @@ class MusicBrainzIAO:
                 self._cache.move_to_end(key)
                 _LOG.debug('MusicBrainz access endpoint=%s outcome=cache', path.split('/')[0])
                 return deepcopy(cached[0])
+        with self._inflight.key(self.provider_name):
+            with self._lock:
+                check_cancellable_work()
+                cached = self._cache.get(key)
+                if cached and self.monotonic() < cached[1]:
+                    self._cache.move_to_end(key)
+                    _LOG.debug('MusicBrainz access endpoint=%s outcome=cache', path.split('/')[0])
+                    return deepcopy(cached[0])
+                key_wait = self._waits.get(key, Availability())
             availability = self.availability()
-            wait, outage = max(((availability, True), (self._waits.get(key, Availability()), False)),
+            wait, outage = max(((availability, True), (key_wait, False)),
                                key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._deferred(wait, outage=outage)
@@ -204,8 +329,12 @@ class MusicBrainzIAO:
             # A different caller/process can establish a persisted wait while
             # this request is pacing. Recheck before touching the vendor.
             availability = self.availability()
-            if not availability.ready(self.now()):
-                error = self._deferred(availability)
+            with self._lock:
+                key_wait = self._waits.get(key, Availability())
+            wait, outage = max(((availability, True), (key_wait, False)),
+                               key=lambda item: item[0].retry_at)
+            if not wait.ready(self.now()):
+                error = self._deferred(wait, outage=outage)
                 if cached and cached[2]:
                     return deepcopy(cached[0])
                 raise error
@@ -226,41 +355,36 @@ class MusicBrainzIAO:
                     raise
                 now = self.now()
                 outage = net.provider_outage(exc)
-                message = ('MusicBrainz HTTP ' + str(exc.code) if isinstance(exc, urllib.error.HTTPError)
-                           else 'MusicBrainz ' + type(exc).__name__)
+                message = self._http_message('MusicBrainz', exc)
                 if outage:
-                    self._failures += 1
-                    retry_at = max(now + min(3600, 30 * 2 ** min(self._failures - 1, 7)),
-                                   net.retry_after(exc, now))
-                    if state:
-                        saved = state.defer_integration('musicbrainz', now=now,
-                            retry_after=retry_at, error=message)
-                        retry_at = saved['retry_at']
-                    self._availability = Availability(retry_at, message)
+                    retry_at = self._handle_outage(net.retry_after(exc, now), message, now=now, state=state)
                 else:
                     retry_at = now + 30
-                    self._waits[key] = Availability(retry_at, message)
-                    self._waits.move_to_end(key)
-                    while len(self._waits) > CACHE_SIZE:
-                        self._waits.popitem(last=False)
-                error = IntegrationUnavailable('musicbrainz', message, retry_at, outage=outage)
-                net.record_probe_failure(error)
-                _LOG.info('MusicBrainz request endpoint=%s outcome=retry retry_at=%.3f elapsed=%.3f',
-                          path.split('/')[0], retry_at, self.monotonic() - started)
+                    self._record_wait(key, Availability(retry_at, message), limit=CACHE_SIZE)
+                error = self._unavailable_error(
+                    Availability(retry_at, message), outage=outage, record=net.record_probe_failure)
+                _LOG.info('MusicBrainz request endpoint=%s outcome=retry retry_at=%.3f '
+                          'rate_zone=%s rate_who=%s elapsed=%.3f',
+                          path.split('/')[0], retry_at,
+                          _rate_limit_header(exc, 'X-RateLimit-Zone'),
+                          _rate_limit_header(exc, 'X-RateLimit-Who'),
+                          self.monotonic() - started)
                 if cached and cached[2]:
                     return deepcopy(cached[0])
                 raise error from exc
-            self._failures = 0
-            self._availability = Availability()
-            self._waits.pop(key, None)
             if state:
                 state.clear_integration_cooldown('musicbrainz', availability.retry_at)
             useful = self._useful(path, data)
-            self._cache[key] = (deepcopy(data), self.monotonic() +
-                                (POSITIVE_TTL if useful else MISS_TTL), useful)
-            self._cache.move_to_end(key)
-            while len(self._cache) > CACHE_SIZE:
-                self._cache.popitem(last=False)
+            cached_value = deepcopy(data)
+            with self._lock:
+                self._failures = 0
+                self._availability = Availability()
+                self._waits.pop(key, None)
+                self._cache[key] = (cached_value, self.monotonic() +
+                                    (POSITIVE_TTL if useful else MISS_TTL), useful)
+                self._cache.move_to_end(key)
+                while len(self._cache) > CACHE_SIZE:
+                    self._cache.popitem(last=False)
             _LOG.debug('MusicBrainz request endpoint=%s outcome=success elapsed=%.3f',
                        path.split('/')[0], self.monotonic() - started)
             return data

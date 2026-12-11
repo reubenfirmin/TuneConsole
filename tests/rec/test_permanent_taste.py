@@ -1,8 +1,13 @@
+from dataclasses import replace
+
 import pytest
 
-from yt_playlist.core import playback_feedback
-from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE, PERMANENT_WORK
-from yt_playlist.rec import permanent_taste, transient
+from tests.group_support import publish_current, recordings
+from yt_playlist.composition import playback_feedback
+from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE, PERMANENT_WORK
+from yt_playlist.library import mix_listening
+from yt_playlist.composition import taste_reading_composition
+from yt_playlist.rec import group_learning, permanent_taste, rec_params, transient
 
 DAY = 86400
 
@@ -42,15 +47,23 @@ def test_restartable_baseline_uses_real_dates_and_independent_support(file_backe
     store.tracks.record_item_ratings(account, {'techno': 'LIKE'}, source='api', now=start + 8 * DAY + 3610)
 
     assert permanent_taste.prepare(store, now, page_size=2)
-    assert store.rec_proposals.get_proposals(PERMANENT_SURFACE) is None
+    current = store.rec_proposals.get_proposals(PERMANENT_SURFACE)
+    assert current['partial']
+    assert current['weights']['artist:Techno artist'] > 1.
     assert store.rec_model.baseline_weights(now)['artist:Legacy'] > 1.
-    # A new play can arrive during replay. Old legacy weights still serve until the new generation is complete.
+    # Current learning serves immediately alongside the previous fallback while
+    # historical catch-up retains its own checkpoint.
     store.history.record_play_event(account, techno, 'techno', start + 21 * DAY + 3600)
     result = _complete(store, now)
     assert result['facets']['artist:Techno artist']['days'] == 4
     assert result['facets']['artist:Rock artist']['days'] == 1
     assert 'artist:Rock artist' not in result['weights']
     assert result['weights']['artist:Techno artist'] > 1.
+    votes = result['evidence']['artist:Techno artist']
+    assert len(votes) == 4
+    assert {vote['key'] for vote in votes} == {techno}
+    assert sum(vote['amount'] for vote in votes) == result['facets']['artist:Techno artist']['support']
+    assert [vote['at'] for vote in votes if vote['source'] == 'Like'] == [start + 8 * DAY + 3610]
     expected = {**result['weights'], 'genre:blocked': 0.}
     assert store.rec_model.baseline_weights(now) == expected
     assert store.rec_model.baseline_weights(now + 300 * DAY) == expected
@@ -71,6 +84,187 @@ def test_recent_preserves_day_precision_and_removes_the_exact_play_shadow(store)
     assert plays[older].day == '1970-01-20'
     assert plays[older].age(now) == DAY
     assert plays[older].confidence < 1.
+
+
+@pytest.mark.parametrize('ending_already_recorded', [False, True])
+def test_generated_completions_add_weak_dated_support_after_publication(file_backed_store, ending_already_recorded):
+    store = file_backed_store
+    account = store.accounts.upsert_account('listener', None, True)
+    recording = _track(store, 'techno', 'Techno song', 'Techno artist', 'techno')
+    queue = 'PLMIX'
+    start = 20 * DAY + 3600.
+    store.playlists.upsert_playlist(account, queue, 'Generated mix', 1, 'mix', start)
+    store.playlists.mark_generated_playlist(queue)
+    store.tracks.record_item_ratings(account, {'techno': 'LIKE'}, source='api', now=start)
+    store.history.record_play_event(account, recording, 'techno', start + DAY, source_timezone='UTC')
+
+    def play(at):
+        store.history.record_play_event(account, recording, 'techno', at,
+                                        playlist_ytm_id=queue, source_timezone='UTC')
+
+    def finish(at):
+        store.player_events.record_player_event(account, 'ended', 'techno', 180, 180, queue, None, at + 180)
+
+    play(start + 2 * DAY)
+    store.player_events.record_player_event(account, 'track_exit', 'techno', 8, 180, queue, None,
+                                            start + 2 * DAY + 8)
+    play(start + 3 * DAY)  # A bare start supplies no support.
+    first, second = start + 4 * DAY, start + 5 * DAY
+    play(first)
+    finish(first)
+    play(second)
+    if ending_already_recorded:
+        finish(second)
+    cutoff = second + 90
+    axis = 'artist:Techno artist'
+    before = _complete(store, cutoff)
+    assert before['facets'][axis]['support'] == 1.375
+    assert axis not in before['weights']
+    if not ending_already_recorded:
+        finish(second)
+    after = _complete(store, second + 200)
+    assert after['facets'][axis]['days'] == 4
+    assert after['facets'][axis]['support'] == 1.5
+    assert after['weights'][axis] > 1.
+    completed = [vote for vote in after['evidence'][axis] if vote['source'] == 'Completed generated play']
+    assert {vote['at'] for vote in completed} == {first, second}
+    assert {vote['amount'] for vote in completed} == {.125}
+    assert all(vote['day'] == vote['vote_day'] for vote in completed)
+
+    assert store.history.import_listening_events(account, [(recording, 'techno', second)],
+                                                 source_timezone='UTC') == (0, 0)
+    store.history.record_history_plays(account, second + 200, [(recording, 'Today')], source_timezone='UTC')
+    assert _complete(store, second + 220)['evidence'][axis] == after['evidence'][axis]
+
+    # A verified deliberate choice during this playback replaces its weaker vote.
+    choice_day = completed[0]['day']
+    store.rec_proposals.put_proposals(CHOICE_SUPPORT_SURFACE, {
+        'version': 'one-confirmed-choice',
+        'tracks': {recording: {choice_day: (f'{account}:{second}', 1.)}},
+    }, second + 230)
+    learned = _complete(store, second + 230)
+    evidence = taste_reading_composition.read(store, 'facet_evidence', axis, learned['through'])['events']
+    assert [(vote['source'], vote['amount']) for vote in evidence if vote['vote_day'] == choice_day] == [
+        ('Track choice', 1.)]
+    assert learned['facets'][axis]['days'] == 4
+    assert learned['facets'][axis]['support'] == 2.375
+
+
+@pytest.mark.parametrize('late_completion', [False, True])
+def test_completed_generated_local_play_adds_permanent_taste_support(
+        file_backed_store, tmp_path, monkeypatch, late_completion):
+    from uuid import uuid4
+
+    from fastapi.testclient import TestClient
+
+    from tests.web.test_local_playback_prototype import wait_for_identification
+    from yt_playlist.library import local_music
+    from yt_playlist.web.app import create_app
+
+    store = file_backed_store
+    folder = tmp_path / 'music'
+    folder.mkdir()
+    (folder / 'Local song.mp3').write_bytes(b'local audio fixture')
+    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {
+        'title': 'Local song', 'artist': 'Local artist', 'album': 'Local album',
+        'original_tags': {'stream': {}, 'container': {'genre': 'Rock', 'date': '2002'}},
+        'duration': 180,
+    })
+    app = create_app(store, dict, background_work=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        assert client.post('/setup/local-music', data={'folder': str(folder)}).status_code == 200
+        wait_for_identification(app)
+    source, = store.tracks.repository.local_playback_sources()
+    key = source['identity_key']
+    facets = transient.facets_for(store, [key])
+    assert facets['artist:Local artist'] == [key]
+    assert facets['era:2000'] == [key]
+    genre_axes = [axis for axis in facets if axis.startswith('genre:')]
+    assert genre_axes
+    at = 20 * DAY + 3600.
+    capture, reference = str(uuid4()), str(uuid4())
+    assert store.history.repository.record_local_listen(source['local_id'], capture, reference,
+                                                        180., True, not late_completion, at, 'UTC')
+    if late_completion:
+        assert 'artist:Local artist' not in _complete(store, at + 100)['evidence']
+        assert store.history.repository.record_local_listen(source['local_id'], capture, reference,
+                                                            180., True, True, at + 180, 'UTC')
+    from yt_playlist.library.listening_evidence import eligible_plays
+    assert [row['identity_key'] for row in eligible_plays(store, at - 1, at + 200)] == [key]
+    learned = _complete(store, at + 200)
+    axis = 'artist:Local artist'
+    assert axis in learned['evidence']
+    assert [(vote['source'], vote['amount']) for vote in learned['evidence'][axis]] == [
+        ('Completed generated play', .125)]
+    assert learned['evidence'][axis][0]['at'] == at
+    for facet in ('era:2000', *genre_axes):
+        assert [(vote['source'], vote['amount']) for vote in learned['evidence'][facet]] == [
+            ('Completed generated play', .125)]
+    assert store.history.repository.record_local_listen(source['local_id'], capture, reference,
+                                                        180., True, True, at + 190, 'UTC')
+    assert _complete(store, at + 220)['evidence'][axis] == learned['evidence'][axis]
+
+
+def test_listening_learns_the_exact_group_across_taste_layers(file_backed_store, monkeypatch):
+    store = file_backed_store
+    monkeypatch.setattr('yt_playlist.library.listening_window.machine_timezone', lambda: 'UTC')
+    start = 20 * DAY + 3600
+    account = store.accounts.upsert_account('listener', None, True)
+    corpus, subjects = [], [[], []]
+    for index, character in enumerate((0., 1.)):
+        for number, template in enumerate(recordings([('techno', 12, character)])):
+            video = f'group-{index}-{number}'
+            key = _track(store, video, video, video, 'techno')
+            corpus.append(replace(template, key=key))
+            subjects[index].append((key, video))
+    from yt_playlist.repos import live_group_queries
+    head = publish_current(store, corpus, now=start)
+    members = live_group_queries.member_keys(store.conn)
+    by_version = {group['group_id']: group for group in head['groups']}
+    heard, generated = [by_version[members[tracks[0][0]]] for tracks in subjects]
+    assert heard['group_id'] != generated['group_id']
+    assert (heard['size'], heard['families']) == (generated['size'], generated['families'])
+    heard_axis = f"group:{heard['group_id']}"
+    generated_axis = f"group:{generated['group_id']}"
+
+    def visit(at):
+        for index, tracks in enumerate(subjects):
+            for order, (key, video) in enumerate(tracks[:4]):
+                assert store.history.record_play_event(account, key, video, at + 180 * order,
+                    context_choice=bool(index), source_timezone='UTC')
+
+    def assert_mix_prefers_heard(at):
+        mix_listening.prepare(store, at)
+        assert mix_listening.group_prior(store, head, at)[0] == {}
+        allocation = group_learning.mix_allocation(store, head, at)
+        assert allocation[heard['group_id']] > allocation[generated['group_id']]
+        assert group_learning.current_allocation(store, head, at) == pytest.approx(allocation)
+
+    visit(start)
+    store.tracks.record_item_ratings(account, {subjects[0][0][1]: 'LIKE'}, source='api', now=start + 600)
+    tomorrow = start + DAY
+    one_day = _complete(store, tomorrow, page_size=12)
+    assert one_day['facets'][heard_axis]['days'] == 1
+    assert heard_axis not in one_day['weights']
+    assert generated_axis not in one_day['facets']
+    assert_mix_prefers_heard(tomorrow)
+    assert mix_listening.recent_group_leans(store, tomorrow)[heard_axis] > 0.
+    assert generated_axis not in mix_listening.recent_group_leans(store, tomorrow)
+
+    for day in (7, 14):
+        visit(start + day * DAY)
+    quiet = start + (15 + rec_params.get_param(store, 'recent_horizon_days')) * DAY
+    learned = _complete(store, quiet, page_size=12)
+    assert learned['weights'][heard_axis] > 1.
+    assert learned['facets'][heard_axis]['days'] == 3
+    assert generated_axis not in learned['facets']
+    assert_mix_prefers_heard(quiet)
+    assert heard_axis not in mix_listening.recent_group_leans(store, quiet)
+
+    progress = taste_reading_composition.read(store, 'learning_progress', quiet)
+    group_rows = next(card['rows'] for card in progress['groups'] if card['title'] == 'Music groups')
+    assert any(row['facet'] == heard_axis and row['name'] == heard['name'] and row['weight'] > 1.
+               for row in group_rows)
 
 
 def test_forward_plays_leave_the_replay_cutoff_in_place(file_backed_store):
@@ -94,12 +288,14 @@ def test_forward_plays_leave_the_replay_cutoff_in_place(file_backed_store):
         assert permanent_taste.prepare(store, now, page_size=2)
         if page < 3:
             assert store.rec_proposals.get_proposals(PERMANENT_WORK)['until'] == cutoff
-            assert store.rec_proposals.get_proposals(PERMANENT_SURFACE) == previous
-            assert store.rec_model.baseline_weights(now) == previous['weights']
+            published = store.rec_proposals.get_proposals(PERMANENT_SURFACE)
+            assert published['current']['through'] == now
+            assert published['facets']['artist:Techno artist']['days'] == 6
+            assert store.rec_model.baseline_weights(now)['artist:Techno artist'] > previous['weights']['artist:Techno artist']
 
     first = store.rec_proposals.get_proposals(PERMANENT_SURFACE)
     assert first['through'] == cutoff
-    assert first['facets']['artist:Techno artist']['days'] == 5
+    assert first['facets']['artist:Techno artist']['days'] == 6
     current = _complete(store, now, page_size=2)
     assert current['through'] == now
     assert current['facets']['artist:Techno artist']['days'] == 6
@@ -144,6 +340,9 @@ def test_midnight_like_strengthens_the_playback_episode_across_replay_pages(
         assert facet['days'] == (3 if close_before_like else 2)
         assert facet['support'] == (1.5 if close_before_like else 1.25)
         assert (axis in result['weights']) == close_before_like
+        like = next(vote for vote in result['evidence'][axis] if vote['source'] == 'Like')
+        assert like['at'] == midnight + 360
+        assert (like['day'] == like['vote_day']) == close_before_like
 
 
 def test_replay_uses_audible_continuity_between_distant_plays(store):

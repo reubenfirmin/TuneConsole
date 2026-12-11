@@ -1,15 +1,12 @@
-"""Native playback observation/control. No session or playlist mutation policy."""
-import asyncio
-import json
-import time
+"""One-way extension commands, separate from playback presentation.
+
+Sending a command never requires a completion response or now-playing event.
+Do not use output reports to schedule preparation, mutate queues or retry
+commands. Only the shared YouTube/local transition may monitor player state.
+"""
 from dataclasses import dataclass
-from urllib.parse import urlencode
 
-from yt_playlist.core.bridge import BridgeError, PreparedNavigation
-
-
-class PlaybackUnavailable(Exception):
-    pass
+from yt_playlist.core.bridge import BridgeError
 
 
 @dataclass(frozen=True)
@@ -17,71 +14,44 @@ class PlaybackRequest:
     playlist: str
     video_ids: tuple[str, ...]
     refresh: bool = False
-    removed_current: tuple[str, int] | None = None
-
-
-@dataclass(frozen=True)
-class PlaybackObservation:
-    state: dict
-    seen_at: float
-
-    def player(self, playlist: str, *, allow_paused=False):
-        player = self.state.get("player") or {}
-        if ((player.get("paused") and not allow_paused) or player.get("playlist_ytm_id") != playlist
-                or time.monotonic() - self.seen_at > 8):
-            return None
-        return player
+    advance_from: tuple[tuple[int, ...], str] | None = None
+    seed_playback: tuple[str, str] | None = None
+    local_after: tuple[int, ...] = ()
+    video_id_groups: tuple[tuple[str, ...], ...] = ()
+    enforce_next: tuple[str, int, str] | None = None
 
 
 class RadioPlayback:
     def __init__(self, bridge):
         self.bridge = bridge
 
-    def current(self):
-        playing = self.bridge.now_playing or {}
-        seen = getattr(self.bridge, "now_playing_seen_at", None)
-        if (not self.bridge.connected or seen is None or time.monotonic() - seen > 8
-                or playing.get("paused") or not playing.get("video_id")):
-            return {}
-        return playing
-
-    def observe(self, request: PlaybackRequest) -> PlaybackObservation:
+    @staticmethod
+    def _payload(request: PlaybackRequest):
         payload = {"playlist": request.playlist, "videoIds": list(request.video_ids), "refresh": request.refresh}
-        if request.removed_current is not None:
-            video, index = request.removed_current
-            payload['removedCurrent'] = {'videoId': video, 'afterIndex': index}
-        try:
-            status, body = asyncio.run(self.bridge.request_control({"type": "radio-session", **payload}))
-            result = json.loads(body)
-            if status == 0 and result.get("error") == "blocked by allowlist":
-                status, body = asyncio.run(self.bridge.request_control({"type": "playlist-session-poc", **payload}))
-                result = json.loads(body)
-            if status != 200 or not result.get("ok"):
-                raise PlaybackUnavailable(result.get("error") or f"observer response {status}")
-        except (BridgeError, ValueError) as exc:
-            raise PlaybackUnavailable(str(exc)) from exc
-        return PlaybackObservation(result, time.monotonic())
+        if request.video_id_groups and any(len(group) > 1 for group in request.video_id_groups):
+            payload['videoIdGroups'] = [list(group) for group in request.video_id_groups]
+        if request.seed_playback is not None:
+            video, token = request.seed_playback
+            payload['seedPlayback'] = {'videoId': video, 'playbackId': token}
+        if request.advance_from is not None:
+            indices, brand = request.advance_from
+            payload['advanceFrom'] = {'indices': list(indices), 'brandId': brand}
+            if request.local_after:
+                payload['advanceFrom']['localAfter'] = list(request.local_after)
+        if request.enforce_next is not None:
+            next_video, next_index, ended_video = request.enforce_next
+            payload['enforceNext'] = {
+                'videoId': next_video,
+                'index': next_index,
+                'endedVideoId': ended_video,
+            }
+        return {"type": "radio-session", **payload}
 
-    def navigate(self, playlist: str, video: str, *, intent=None, launch_id=None,
-                 prepare=None, cancelled=None, failed_video=None):
-        frame = {"type": "navigate", "url":
-                 "https://music.youtube.com/watch?" + urlencode({"v": video, "list": playlist})}
-        if launch_id:
-            frame['radioLaunchId'] = launch_id
-        if failed_video is not None:
-            frame['radioRecovery'] = {'playlist': playlist, 'videoId': failed_video}
-        if prepare is not None:
-            frame = PreparedNavigation(frame, prepare, cancelled)
-        return self.bridge.send_control(frame, intent=intent)
-
-    def next(self, video: str, *, brand_id=None, rating_advance=False):
+    def dispatch(self, request: PlaybackRequest, *, intent=None):
+        """Enqueue the desired state; execution and retries belong to Chrome."""
         try:
-            frame = {"type": "next", "videoId": video}
-            if brand_id is not None:
-                frame['brandId'] = brand_id
-            if rating_advance:
-                frame['ratingAdvance'] = True
-            status, body = asyncio.run(self.bridge.request_control(frame, timeout=10))
-            return status, json.loads(body)
-        except (BridgeError, ValueError) as exc:
-            return 0, {"error": str(exc)}
+            return self.bridge.send_control(self._payload(request), intent=intent)
+        except BridgeError:
+            # The saved queue still commits. Maintenance retries reconciliation
+            # after connection returns; a missing reply cannot reject a choice.
+            return False

@@ -17,7 +17,9 @@ from pathlib import Path
 import sqlite3
 
 from experiments.audio_lab_tools.training import robust_vibes as robust, train_vibes as trainer
-from yt_playlist.core import audio_vibe_metadata
+from yt_playlist.repos import audio_vibe_metadata
+from yt_playlist.repos.research_audio import sampled_videos
+from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model, audio_vibe_prediction as heuristic
 
 
@@ -48,9 +50,9 @@ def collect(path, *, max_unlabeled=512):
     omitted = Counter()
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA query_only=ON')
-        conn.execute('BEGIN')
-        videos = {row[0] for row in conn.execute('SELECT DISTINCT video_id FROM sample_attributes')} - known
+        enable_query_only(conn)
+        begin_read(conn)
+        videos = sampled_videos(conn) - known
         # Deterministic bounded work; additional captures enter the next run.
         ordered = sorted(videos, key=lambda video: hashlib.sha256(video.encode()).digest())
         omitted['beyond_unlabeled_limit'] = max(0, len(ordered) - max_unlabeled)

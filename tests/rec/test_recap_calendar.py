@@ -4,7 +4,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from yt_playlist.rec import trend_rollups, trend_payload, trend_statistics as stats
+from yt_playlist.composition import trend_composition
+from yt_playlist.rec import trend_rollups, trend_statistics as stats
 from yt_playlist.rec.recap_metrics import month_bounds, profile
 
 
@@ -32,7 +33,7 @@ def test_recap_podium_personality_and_details_share_account_calendar(store, zone
     meta = store.trends.track_meta()
     months = stats.compute_months(day_counts, meta, store.trends.first_play_map("artist"),
                                   genre_axes={}, family_adjacency={})
-    review = trend_payload.month_review(months, store, payload["built_at"], day_counts, meta)
+    review = trend_composition.review(store, months, payload["built_at"], day_counts, meta)
     assert review["plays"] == 3 * len(zones)
     assert sum(a["plays"] for a in review["top_artists"]) == review["plays"]
     assert review["top_track"]["plays"] == 3

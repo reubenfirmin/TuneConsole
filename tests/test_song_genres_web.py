@@ -3,16 +3,14 @@ import time
 import json
 
 import pytest
-from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
-from yt_playlist.web.app import create_app
+from tests.metadata_provenance_support import provider_result
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    return TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0),
-                      base_url="http://127.0.0.1"), iid
+    return account_client(store)[:2]
 
 
 def _seed(store, iid):
@@ -20,8 +18,9 @@ def _seed(store, iid):
     tid = store.tracks.upsert_track("v1", "Hyperballad", "Bjork", "Post", 200)
     store.playlists.set_playlist_tracks(pid, [tid])
     store.enrichment.apply_provider_fields(tid, 'musicbrainz', {'genre': 'Electronic', 'year': '1995'})
-    store.enrichment_state.log_enrichment(tid, "run", "musicbrainz", "genre", "Electronic", now=1.0)
-    store.enrichment_state.log_enrichment(tid, "run", "discogs", "genre", "Art Pop", now=1.0)
+    store.tracks.set_track_genre(tid, 'Electronic')
+    provider_result(store, tid, 'musicbrainz', {'genre': 'Electronic'})
+    provider_result(store, tid, 'discogs', {'genre': 'Art Pop'})
     return pid, tid
 
 
@@ -31,22 +30,22 @@ def test_metadata_exposes_genre_sources_and_current_value(store):
     data = client.get('/songs/metadata', params={'video_id': 'v1'}).json()
     assert data['metadata']['title'] == 'Hyperballad'
     assert data['metadata']['genre'] == 'Electronic'
-    assert data['genre_options'] == [
-        {'value': 'Electronic', 'providers': ['musicbrainz']},
+    assert sorted(data['genre_options'], key=lambda row: row['value']) == [
         {'value': 'Art Pop', 'providers': ['discogs']},
+        {'value': 'Electronic', 'providers': ['musicbrainz']},
     ]
 
 
 def test_provider_agreement_is_one_genre_choice(store):
     client, iid = _client(store)
     _pid, tid = _seed(store, iid)
-    store.enrichment_state.log_enrichment(tid, "later", "lastfm", "genre", "Electronic", now=2.0)
+    provider_result(store, tid, 'lastfm', {'genre': 'Electronic'}, now=2, run_id='later')
     provenance = store.enrichment_reports.genre_provenance(tid)
     electronic = next(o for o in provenance["options"] if o["value"] == "Electronic")
-    assert electronic["providers"] == ["musicbrainz", "lastfm"]
+    assert set(electronic['providers']) == {'musicbrainz', 'lastfm'}
     data = client.get('/songs/metadata', params={'video_id': 'v1'}).json()
-    assert [option for option in data['genre_options'] if option['value'] == 'Electronic'] == [
-        {'value': 'Electronic', 'providers': ['musicbrainz', 'lastfm']}]
+    electronic = [option for option in data['genre_options'] if option['value'] == 'Electronic']
+    assert len(electronic) == 1 and set(electronic[0]['providers']) == {'musicbrainz', 'lastfm'}
 
 
 def test_single_track_lookup_publishes_metadata_suggestions(store, monkeypatch):
@@ -57,7 +56,7 @@ def test_single_track_lookup_publishes_metadata_suggestions(store, monkeypatch):
     assert client.get('/songs/metadata', params={'video_id': 'v1'}).json()['genre_options'] == []
 
     def lookup(_store, tracks, _config, _progress):
-        _store.enrichment_state.log_enrichment(tracks[0]["id"], "lookup", "discogs", "genre", "Ambient", now=2.0)
+        provider_result(_store, tracks[0]['id'], 'discogs', {'genre': 'Ambient'}, now=2, run_id='lookup')
 
     monkeypatch.setattr("yt_playlist.providers.waterfall.run_waterfall", lookup)
     response = client.post(f"/track/{tid}/genre-lookup")

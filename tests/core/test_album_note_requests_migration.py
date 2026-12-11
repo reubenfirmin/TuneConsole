@@ -7,7 +7,7 @@ import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.core.migrations import current
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 ALBUM = {'browse_id': 'release-one', 'artist': 'Artist', 'title': 'Release',
          'year': '2020', 'thumbnail': None}
@@ -60,7 +60,7 @@ def test_note_write_failure_does_not_acknowledge_request_or_erase_last_good(stor
 def test_note_cache_eviction_keeps_visible_demand_and_reader_snapshot(store):
     store.album_notes.publish(ALBUM['browse_id'], {'label': 'Original'}, 100)
     store.album_notes.request([ALBUM], 101, visible=True)
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         for number in range(128):
             store.album_notes.publish(f'other-{number}', {'label': str(number)}, 102)
         assert len(store.rec_proposals.get_proposals('album_notes')) == 128
@@ -125,11 +125,11 @@ def test_sql_owner_shape_revision_and_retired_bucket_are_enforced(store):
         ("UPDATE album_provider_ids SET note_work_revision='invalid'", ()),
         ('UPDATE album_provider_ids SET note_request_order=NULL', ()),
         ('UPDATE album_provider_ids SET note_requested_until=?', (float('inf'),)),
-        ("INSERT INTO rec_proposals VALUES ('album_note_requests','{}',1)", ()),
     ):
         with pytest.raises(sqlite3.IntegrityError):
             with store.conn:
                 store.conn.execute(sql, args)
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='rec_proposals'").fetchone()
     current.validate(store.conn)
 
 

@@ -18,9 +18,9 @@ def training(rows, album_facts, *, limit=32768, max_bytes=8 * 1024 * 1024):
         item = {'recording': row['recording_id'], 'measurement': row['measurement_id'],
             'artists': json.loads(row['artist_key'] or '[]'), 'genre': row['subgenre_key'],
             'album': selected.get(row['recording_id']),
-            'source': row['source'] + '/' + row['exact_version'],
+            'source': row['source'],
             'score': row['score'], 'support': row['support'],
-            'input_digest': row['input_digest'], 'version': row['exact_version']}
+            'input_digest': row['input_digest']}
         used += len(canonical(item))
         if used > max_bytes:
             raise WorkBudgetExceeded('Joint vibe original manifest exceeds bounded admission')

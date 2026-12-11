@@ -15,7 +15,7 @@ import sys
 import time
 
 from yt_playlist.core.numerics import limit_native_threads
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.rec import home_prepared, model_refresh, mode_surfaces, rec_params
 

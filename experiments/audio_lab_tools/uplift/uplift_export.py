@@ -1,4 +1,4 @@
-"""Export the user-selected #618 fixed consensus without fitting new models."""
+"""Export the selected PMEmo Uplift head from its frozen native training fit."""
 import argparse
 import json
 from pathlib import Path
@@ -9,12 +9,12 @@ import time
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.core import audio_embedding, sample_files
+from yt_playlist.core import audio_embedding
+from yt_playlist.repos import sample_files
 from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
 from yt_playlist.rec import audio_vibe_uplift as runtime
 from ..support.external_experiment import LAB, digest, save, stamp
 from ..focus.focus_experiment import arrays, check_receipt, head_predictions, inside, load
-from .uplift_consensus import predict
 from .uplift_experiment import validate
 
 ORIGINAL = LAB / 'local/uplift-618-20261030/round-1'
@@ -80,8 +80,9 @@ def export(directory, install=False):
                          ('bounded.py', Path(runtime.bounded.__file__))):
         shutil.copyfile(source, directory / name)
     save(directory / 'plan.json', {'created_at': stamp(), 'inputs': inputs, 'fit': False,
-         'decision': 'User selected the fixed #618 blend, accepting the generated-music regression (#630).',
-         'limits': 'Coefficient replay is not an independent accuracy evaluation. Frozen research retains its no-go result.'})
+         'decision': 'Select PMEmo valence after direct and audio-hidden catalog comparisons on retained listening judgments.',
+         'mapping': runtime.WEIGHTS,
+         'limits': 'Coefficient replay verifies export accuracy. Purpose comparisons reuse development judgments; historical cross-corpus proxy losses remain recorded.'})
     path = directory / 'uplift-vibes.json'
     path.write_text(json.dumps(header, separators=(',', ':'), allow_nan=False) + '\n')
     before = time.perf_counter()
@@ -92,15 +93,18 @@ def export(directory, install=False):
     def compare(values):
         nonlocal cases
         x = np.asarray(values)
-        expected = float(predict(original, x[None, :, :], np.array([len(x)]), independent=True)['fixed'][0])
+        native = {source: head_predictions(original['experts'][source]['heads'], x,
+                                           independent=True).mean(axis=0)
+                  for source in runtime.TARGETS}
+        expected = float(sum(native[source].mean() * weight for source, weight in runtime.WEIGHTS.items()))
         before = time.perf_counter()
         actual = runtime.score(model, values)
         timings.append(time.perf_counter() - before)
         errors.append(abs(actual['score'] - expected))
-        for source, expert in original['experts'].items():
-            native = head_predictions(expert['heads'], x, independent=True).mean(axis=0)
+        for source in runtime.TARGETS:
+            expert = original['experts'][source]
             errors.extend(abs(actual['native'][source][label] - value)
-                          for label, value in zip(expert['target_names'], native, strict=True))
+                          for label, value in zip(expert['target_names'], native[source], strict=True))
         cases += 1
 
     external = {}

@@ -56,12 +56,16 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import re
 import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from yt_playlist.core import paths
+
+ITUNES_SEARCH_URL = 'https://itunes.apple.com/search'
+WIKIDATA_QUERY_URL = 'https://query.wikidata.org/sparql'
 
 # Two distinct loggers, on purpose:
 #   • `_access`: the structured request log. Goes ONLY to the rotating network.log
@@ -97,10 +101,11 @@ ALLOWED_REQUESTS = frozenset({
     ("GET", "https://api.github.com/repos/reubenfirmin/TuneConsole/releases/latest"),
 })
 
-# Optional user-key album descriptions. This permits one HTTPS POST endpoint,
-# not domain-wide DeepSeek access. Headers and bodies never enter network logs.
+# Optional integrations with fixed HTTPS POST endpoints. Headers and bodies
+# never enter network logs.
 ALLOWED_POST_REQUESTS = frozenset({
     ('POST', 'https://api.deepseek.com/chat/completions'),
+    ('POST', 'https://api.acoustid.org/v2/lookup'),
 })
 
 
@@ -143,7 +148,7 @@ class EgressGuard:
     def _configure_logger(self) -> None:
         """Point the dedicated network logger at THIS guard's rotating file.
 
-        One file per day, 7 kept. The logger does not propagate, so these lines never
+        One file per day, 3 kept. The logger does not propagate, so these lines never
         bleed into the app's console logging. /network is the place to read them.
         Production constructs exactly one guard; we *reset* (rather than accumulate)
         handlers so a re-import (uvicorn --reload) or a second instance in tests can't
@@ -154,7 +159,12 @@ class EgressGuard:
             h.close()
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.handlers.TimedRotatingFileHandler(
-            self.log_path, when="midnight", backupCount=7, encoding="utf-8")
+            self.log_path, when="midnight", backupCount=3, encoding="utf-8")
+        for expired in handler.getFilesToDelete():
+            try:
+                os.remove(expired)
+            except OSError:
+                pass
         handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
         _access.addHandler(handler)
         _access.setLevel(logging.INFO)
@@ -199,10 +209,23 @@ class EgressGuard:
         """
         parts = urlsplit(url)
         host, path = parts.hostname or "", parts.path or "/"
+        # Media signatures and the requesting IP also occur in HLS path
+        # components. Keep the endpoint observable without retaining those.
+        if host == 'manifest.googlevideo.com' and path.startswith('/api/manifest/'):
+            path = '/'.join(path.split('/')[:4])
+        elif host.endswith('.googlevideo.com') and path.startswith('/videoplayback/'):
+            path = '/videoplayback'
         exact_request_allowed = ((body is None and (method.upper(), url) in ALLOWED_REQUESTS)
                                  or (method.upper(), url) in ALLOWED_POST_REQUESTS)
         preview_allowed = body is None and method.upper() == 'GET' and storyboard_url_allowed(url)
-        if not host_allowed(host) and not exact_request_allowed and not preview_allowed:
+        itunes_allowed = (body is None and method.upper() == 'GET' and len(url) <= 4096
+                          and bool(parts.query) and not parts.fragment
+                          and parts._replace(query='').geturl() == ITUNES_SEARCH_URL)
+        wikidata_allowed = (body is None and method.upper() == 'GET' and len(url) <= 4096
+                            and bool(parts.query) and not parts.fragment
+                            and parts._replace(query='').geturl() == WIKIDATA_QUERY_URL)
+        if not (host_allowed(host) or exact_request_allowed or preview_allowed
+                or itunes_allowed or wikidata_allowed):
             # Record the block, shout about it on the main log too, then refuse.
             self.record(verdict="BLOCK", method=method, host=host, path=path, via=via)
             logger.warning("egress BLOCKED: %s %s%s", method, host, path)

@@ -5,8 +5,8 @@ from tests.enrichment_support import complete_entries
 import pytest
 
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.core.store import Store
-from yt_playlist.core import provider_frontiers
+from yt_playlist.composition.store import Store
+from yt_playlist.repos import provider_frontiers
 from yt_playlist.controllers import enrichment_state
 
 ORIGINAL = {'deezer': {'fingerprint': 'original', 'status': 'available'}}
@@ -79,14 +79,14 @@ def test_catchup_revalidates_membership_completion_attempts_and_configuration(da
                 if change == 'removed':
                     database.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (row['id'],))
                 elif change == 'disabled':
-                    database.conn.execute("UPDATE enrichment_provider_config SET status='disabled'")
+                    database.conn.execute("UPDATE enrichment_provider_config SET status='disabled' WHERE provider='deezer'")
                 else:
-                    database.conn.execute("UPDATE enrichment_provider_config SET fingerprint='another'")
+                    database.conn.execute("UPDATE enrichment_provider_config SET fingerprint='another' WHERE provider='deezer'")
 
     monkeypatch.setattr(database, 'read_view', changed_reader)
     database.enrichment_state.reconcile_provider_configuration(ORIGINAL)
     assert mutations == [change]
-    assert jobs(database) == ({row['recording_id']} if change == 'retry' else set())
+    assert jobs(database) == ({row['recording_id']} if change in ('retry', 'requeued') else set())
     if change == 'retry':
         assert database.enrichment_state.enrichment_provider_state(row['recording_id'])['deezer']['status'] == 'retry'
     assert not database.conn.in_transaction
@@ -122,6 +122,9 @@ def test_partial_configuration_refresh_resumes_after_restart_without_requeueing_
 
 @pytest.mark.parametrize('retry', [False, True])
 def test_refresh_preserves_attempt_and_cooldown_committed_after_configuration_change(database, monkeypatch, retry):
+    # Runtime refresh frontiers use timestamps, so the new result must really
+    # follow the configuration change rather than predate it by decades.
+    monkeypatch.setattr(enrichment_state, 'clock', lambda now: 15 if now is None else now)
     row = completed(database, count=1, provider='deezer')[0]
     original = database.enrichment_state._advance_provider_refresh
     expected = None
@@ -138,7 +141,10 @@ def test_refresh_preserves_attempt_and_cooldown_committed_after_configuration_ch
 
     monkeypatch.setattr(database.enrichment_state, '_advance_provider_refresh', newer_attempt)
     database.enrichment_state.reconcile_provider_configuration(CHANGED)
-    assert database.enrichment_state.enrichment_provider_state(row['recording_id'])['deezer'] == expected
+    # A retry stays queued for the new configuration; its accepted answer and
+    # retry deadline survive unchanged.
+    assert database.enrichment_state.enrichment_provider_state(row['recording_id'])['deezer'] == {
+        **expected, 'queued': int(retry)}
     assert jobs(database) == ({row['recording_id']} if retry else set())
     assert bool(database.enrichment_state.enrichment_cooldowns()) == retry
 

@@ -2,7 +2,8 @@
 from copy import deepcopy
 import json
 
-from yt_playlist.rec import road_trip, road_trip_axes as axes
+from yt_playlist.rec import road_trip_axes as axes
+from tests import road_trip_support as road_trip
 from yt_playlist.rec.road_trip_neighborhoods import ArtistNeighborhoods
 from yt_playlist.rec.road_trip_state import draft_tracks
 from yt_playlist.util import genre_map

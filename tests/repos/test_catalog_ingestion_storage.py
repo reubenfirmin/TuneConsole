@@ -2,7 +2,7 @@
 import pytest
 
 from yt_playlist.core.migrations import regular
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def ingest(store):
@@ -27,7 +27,8 @@ def ingest(store):
     store.tracks.associate_youtube_item('candidate', recording, source='review',
         evidence={'verified': True}, now=50, same_recording=True)
     assert store.tracks.catalog_subject(first)['title'] == 'My title'
-    assert store.tracks.get_track_enrichment(first)[0] == 'Jazz'
+    # Discovery's genre remains a hint until a selection is made.
+    assert store.tracks.get_track_enrichment(first)[0] == ''
     assert store.tracks.identity_key_for_video('candidate') == store.tracks.identity_key_for_video('one')
     assert len(store.discovery.get_discovered_tracks()) == 1
     assert not store.conn.in_transaction
@@ -70,7 +71,7 @@ def test_installed_catalog_ingestion(tmp_path, _admitted_installed_schema, versi
         assert not store.conn.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='recording_association_work'").fetchone()
         ingest(store)
-        assert store.conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == version
+        assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
         with store.read_view() as reopened:
             assert reopened.tracks.catalog_subject(1)['title'] == 'My title'
             assert len(reopened.discovery.get_discovered_tracks()) == 1

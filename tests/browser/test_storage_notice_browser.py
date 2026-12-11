@@ -11,7 +11,7 @@ import uvicorn
 from tests.browser_fixtures import _free_port
 from tests.live_server import LiveServer
 from tests.conftest import FakeClient
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.web.app import create_app
 from yt_playlist.web import app as app_module
 
@@ -44,7 +44,7 @@ def notice_app(store):
 def test_history_cleanup_with_available_cards_keeps_library_quiet_and_writable(notice_app,store,page,width):
     url, _ = notice_app
     store._evidence_recovery_pending = True
-    store.rec_proposals.put_proposals('home_prepared',{'schema':1,'protos':[
+    store.rec_proposals.put_proposals('album_prepared',{'schema':1,'protos':[
         {'label':'Available mix','tracks':[{'videoId':'prepared-track'}]}]},1)
     page.set_viewport_size({'width':width,'height':900})
     page.goto(url+'/playlists')
@@ -55,20 +55,19 @@ def test_history_cleanup_with_available_cards_keeps_library_quiet_and_writable(n
     assert page.request.post(url+'/settings/lastfm-key',form={'key':'accepted-during-history'}).status==204
     assert store.settings.get_setting('lastfm_api_key')=='accepted-during-history'
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    page.screenshot(path=f'/tmp/tuneconsole-686-history-{width}.png',full_page=True)
     store._evidence_recovery_pending = False
     expect(banner).to_be_hidden()
 
 
 def test_cleanup_pending_after_recovery_does_not_keep_the_frontend_paused(notice_app, store, page):
     url, _ = notice_app
-    store._recommendation_retirement_pending = True
+    store.activity_paused = True
     store._evidence_recovery_pending = True
     page.goto(url + '/playlists')
     banner = page.locator('#storage-maintenance')
     expect(banner).to_have_text('Optimizing app storage; some recommendations are temporarily unavailable.')
     page.wait_for_function('document.documentElement.dataset.libraryWritesPaused === "true"')
-    store._recommendation_retirement_pending = False
+    store.activity_paused = False
     # The existing page must recover while cleanup still awaits another worker
     # turn. Clearing pending intent or restarting the frontend is unnecessary.
     expect(banner).to_be_hidden()
@@ -79,7 +78,6 @@ def test_cleanup_pending_after_recovery_does_not_keep_the_frontend_paused(notice
     identity = store.accounts.get_master_account().id
     capture = playback_feedback.capture(store, 'player', identity, {'kind': 'state', 'state': 'paused'}, 10)
     drain_captured_feedback(store, capture)
-    page.screenshot(path='/tmp/tuneconsole-866-retention-resumed.png', full_page=True)
 
 
 @pytest.mark.parametrize('width,text_size', [(1536, 16)])
@@ -102,14 +100,14 @@ def test_single_line_notice_with_sidebar_and_without_polling(
         nonlocal polls
         def deliver():
             with page.expect_response(lambda response: response.url.endswith('/storage-maintenance/status')) as response:
-                measured('poll_clock_delivery', page.clock.run_for, 2000)
+                measured('poll_clock_delivery', page.clock.fast_forward, 2000)
             return response.value.json()
         state = measured('status_poll', deliver)
         polls += 1
         record_property('notice_delivered_polls', polls)
         return state
 
-    store._recommendation_retirement_pending = True
+    store.activity_paused = True
     page.set_viewport_size({'width': width, 'height': 900})
     # Advance only the polling schedule. Every poll still reaches the real
     # server; production animation and status rendering remain enabled.
@@ -119,8 +117,8 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     with page.expect_response(lambda response: response.url.endswith('/storage-maintenance/status')) as initial:
         measured('navigation', page.goto, url + '/playlists')
     assert initial.value.json()['active']
-    served_css = page.request.get(url + '/static/storage-maintenance.css')
-    assert served_css.body() == (Path(app_module.__file__).parent / 'static/storage-maintenance.css').read_bytes()
+    served_css = page.request.get(url + '/static/app-styles.css')
+    assert served_css.body() == (Path(app_module.__file__).parent / 'static/app-styles.css').read_bytes()
     banner = page.locator('#storage-maintenance')
 
     def check_notice():
@@ -149,20 +147,18 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     expect(banner).to_have_attribute('role', 'status')
     check_notice()
     assert page.request.post(url + '/sync').status == 503
-    measured('screenshot', page.screenshot, path=f'/tmp/tuneconsole-650-active-{width}-{text_size}.png', full_page=True)
 
     if width == 1536:
-        store._recommendation_retirement_pending = False
+        store.activity_paused = False
         store._evidence_recovery_pending = True
         store._evidence_recovery_failed = True
         assert poll()['warning']
         expect(banner).to_be_hidden()
         expect(page.locator('#toasts [role="alert"]')).to_have_count(0)
-        measured('screenshot', page.screenshot, path=f'/tmp/tuneconsole-879-stalled-{width}.png', full_page=True)
         store._evidence_recovery_failed = False
 
     store._evidence_recovery_pending = False
-    store._recommendation_retirement_pending = False
+    store.activity_paused = False
     preparing = True
     monkeypatch.setattr(type(ctx.enrich_worker), 'busy', property(lambda _: preparing))
     assert not poll()['active']
@@ -182,7 +178,6 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     measured('reload', page.reload)
     expect(banner).to_have_text(preparation)
     check_notice()
-    measured('screenshot', page.screenshot, path=f'/tmp/tuneconsole-824-preparation-{width}-{text_size}.png', full_page=True)
     page.unroute('**/static/storage-maintenance.js*')
     measured('reload', page.reload)
     preparing = False

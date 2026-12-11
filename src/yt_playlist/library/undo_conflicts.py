@@ -1,4 +1,4 @@
-"""Conservative three-way inversion of playlist edits using exact playback IDs."""
+"""Conservative three-way inversion of playlist edits and their saved occurrences."""
 from collections import defaultdict
 
 
@@ -50,10 +50,22 @@ def keeper_target(entry, current):
     videos = current["videos"]
     if after is None:
         raise UndoConflict('playlist_snapshot')
-    # An item removed and re-added later is a different occurrence, even if its video matches.
     post = entry.get("post_state") or {}
+    # Music may change a source ID without replacing the saved playlist item.
+    # Reconcile only an absent ID tied to that exact surviving occurrence;
+    # another occurrence of the old video must retain its own identity.
+    present = set(videos)
+    current_sources = {handle: video for video, handle in
+                       zip(videos, current.get("handles", [])) if handle}
+    aliases = {video: current_sources[handle] for video, handle in
+               zip(post.get("videos", []), post.get("handles", []))
+               if video not in present and handle and handle in current_sources}
+    before = [aliases.get(video, video) for video in before]
+    after = [aliases.get(video, video) for video in after]
+    # An item removed and re-added later is a different occurrence, even if its video matches.
     affected = set(after) - set(before)
-    handles = dict(zip(post.get("videos", []), post.get("handles", [])))
+    handles = {aliases.get(video, video): handle for video, handle in
+               zip(post.get("videos", []), post.get("handles", []))}
     if any(vid in affected and handles.get(vid) and handle != handles[vid]
            for vid, handle in zip(videos, current.get("handles", []))):
         raise UndoConflict('track_replaced')

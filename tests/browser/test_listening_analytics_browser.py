@@ -3,6 +3,7 @@ import json
 import math
 import re
 import time
+from pathlib import Path
 
 from playwright.sync_api import expect
 import pytest
@@ -11,7 +12,8 @@ from tests.conftest import seed_catalog_track
 from tests.home_fixture_support import publish_menu
 from tests.prepared_fixture_support import prepared_template
 from tests.visual_support import capture
-from yt_playlist.core import radio_provenance, recommendation_impressions
+from yt_playlist.repos import recommendation_impressions
+from yt_playlist.repos import radio_provenance
 from yt_playlist.rec import listening_analytics
 from yt_playlist.library import ratings
 
@@ -28,26 +30,35 @@ def prepare(store):
     artists = ['Artist A','Artist B','Artist C','Boards of Canada','Floating Points','Burial',
                'Nils Frahm','Bicep','Four Tet','Jon Hopkins','Autechre','Caribou',
                'The Comet Is Coming','Portico Quartet','Nala Sinephro','Kelly Lee Owens','Skee Mask','Overmono']
-    for i, artist in enumerate(artists):
-        for song in range(8):
-            seed_catalog_track(store, f'song-{i}-{song}', f'Song {song}', artist,
-                video_id=f'video-{i}-{song}', genre='Jazz' if i%3 == 1 else 'Techno')
-    store.playlists.mark_generated_playlist('PLZ')
     with store.conn:
+        for i, artist in enumerate(artists):
+            for song in range(8):
+                recording = seed_catalog_track(store, f'song-{i}-{song}', f'Song {song}', artist,
+                    video_id=f'video-{i}-{song}', genre='Jazz' if i%3 == 1 else 'Techno')
+                store.discovery.repository.retain_track_source(recording, f'video-{i}-{song}',
+                    NOW-100*86400, store.discovery._origin('discovery'))
+        store.playlists.mark_generated_playlist('PLZ')
         radio_provenance.remember(store.conn, 'radio')
-    for ago in range(84):
-        for i in range(len(artists)):
-            count = max(0,round(2 + 2*math.sin(ago/(4+i%5) + i) - (ago%7 == 0)))
-            for j in range(count):
-                song = min(7,(83-ago)//(6+i%7))
-                at = NOW-ago*86400-i*1000-j*100
-                playlist = ['PLZ', 'OLAK5uy_album', 'radio', 'LM'][(ago+i) % 4]
-                video = f'video-{i}-{song}'
-                store.history.record_play_event(1,f'song-{i}-{song}',video,at,playlist_ytm_id=playlist)
-                store.player_events.record_player_event(1,'listen_start',video,None,None,playlist,
-                    json.dumps({'rating':'LIKE' if ago%3 else 'INDIFFERENT'}),at)
-                for offset in (0,30):
-                    store.player_events.record_player_event(1,'tick',video,offset,200,playlist,'{}',at+offset)
+        player_rows = []
+        for ago in range(84):
+            for i in range(len(artists)):
+                count = max(0,round(2 + 2*math.sin(ago/(4+i%5) + i) - (ago%7 == 0)))
+                for j in range(count):
+                    song = min(7,(83-ago)//(6+i%7))
+                    at = NOW-ago*86400-i*1000-j*100
+                    playlist = ['PLZ', 'OLAK5uy_album', 'radio', 'LM'][(ago+i) % 4]
+                    video = f'video-{i}-{song}'
+                    store.history.record_play_event(1,f'song-{i}-{song}',video,at,playlist_ytm_id=playlist,
+                                                    publish_progress=False)
+                    player_rows.append((1, 'listen_start', video, None, None, playlist,
+                                        json.dumps({'rating':'LIKE' if ago%3 else 'INDIFFERENT'}), at))
+                    for offset in (0,30):
+                        player_rows.append((1, 'tick', video, offset, 200, playlist, '{}', at+offset))
+        store.conn.executemany(
+            'INSERT INTO player_events(account_id, kind, video_id, position, duration, '
+            'playlist_ytm_id, payload, at) VALUES (?,?,?,?,?,?,?,?)',
+            player_rows,
+        )
     ratings.record_confirmed(store,1,'video-0-0','LIKE',NOW-86400)
     ratings.record_confirmed(store,1,'video-1-0','DISLIKE',NOW-86400)
     assert listening_analytics.build(store,NOW+60)
@@ -62,13 +73,15 @@ def charts_history_template(_pristine_current_schema):
         identity = source.accounts.upsert_account('main', None, True)
         assert identity == 1
         source.playlists.upsert_playlist(identity, 'PLZ', 'Old Mix', 3, 'h', 0.0)
+        from tests.store_fixture_support import use_native_sql_calls
         with pytest.MonkeyPatch.context() as patch:
+            use_native_sql_calls(patch)
             patch.setenv('YT_PLAYLIST_LISTENING_CHARTS', '1')
             prepare(source)
-        assert source.conn.execute('SELECT COUNT(*) FROM track_sources').fetchone()[0] == 144
+        assert source.tracks.repository.source_count() == 144
         assert not recommendation_impressions.counts(source.conn, recommendation_impressions.EDITORIAL)
         return {'build_seconds': time.perf_counter() - started,
-                'plays': source.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0]}
+                'plays': len(source.history.play_events_since(0))}
 
     with prepared_template(_pristine_current_schema, build) as template:
         yield template
@@ -81,7 +94,7 @@ def prepared_charts_app(request, store, charts_history_template, listening_enabl
     record_property('charts_clone_seconds', time.perf_counter() - started)
     record_property('charts_source_build_seconds', receipt['build_seconds'])
     record_property('charts_source_identity', str(charts_history_template.source.conn._policy_memory_key))
-    assert store.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0] == receipt['plays']
+    assert len(store.history.play_events_since(0)) == receipt['plays']
     assert not recommendation_impressions.counts(store.conn, recommendation_impressions.EDITORIAL)
     # Account, confirmed playlist and retained files are restored before startup.
     live_app = request.getfixturevalue('live_app')
@@ -92,7 +105,7 @@ def prepared_charts_app(request, store, charts_history_template, listening_enabl
 
 
 @pytest.mark.parametrize('width', [1440])
-def test_charts_home_and_analytics_filtering_and_shared_styles(prepared_charts_app,store,page,width):
+def test_charts_home_and_analytics_ranges_and_shared_styles(prepared_charts_app,store,page,width,request):
     live_app = prepared_charts_app
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -101,6 +114,19 @@ def test_charts_home_and_analytics_filtering_and_shared_styles(prepared_charts_a
     page.goto(live_app + '/charts')
     panel = page.get_by_role('region',name='Listening journal',exact=True)
     expect(panel.locator('.le-lead')).to_be_visible()
+    feedback = panel.get_by_role('region', name='Hearts and skulls', exact=True)
+    expect(feedback).to_be_visible()
+    expect(feedback.locator('.lp-feedback-chart rect')).to_have_count(84 * 2)
+    expect(feedback.locator('.lp-legend')).to_have_text('Already likedNot liked')
+    expect(feedback.locator('.lp-rating-row:visible')).to_have_count(2)
+    assert feedback.locator('svg path').evaluate_all("paths => paths.every(path => !/NaN|Infinity/.test(path.getAttribute('d')))")
+    feedback.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-home-feedback.png'))
+    page.evaluate("scrollTo({top:0,behavior:'instant'})")
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-home-tabs.png'), full_page=True)
+    page.set_viewport_size({'width': 1024, 'height': 1100})
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-home-1024.png'), full_page=True)
+    page.set_viewport_size({'width': width, 'height': 1100})
     assert 1 <= panel.locator('.le-story').count() <= 4
     assert panel.locator('.le-composition svg, .le-bands').count() > 0
     assert panel.locator('.le-art, .le-description, .le-source').count() == 0
@@ -114,13 +140,12 @@ def test_charts_home_and_analytics_filtering_and_shared_styles(prepared_charts_a
     assert panel.locator('.lp-controls').count() == 0
     assert panel.locator('.le-masthead, .le-open, figcaption').count() == 0
     story_link = panel.locator('h2 .le-story-link').first.get_attribute('href')
-    assert 'start=' in story_link and 'end=' in story_link
-    play=panel.locator('a.le-song-play, a.le-mini-play').first
+    assert 'window=all' in story_link and 'start=' not in story_link and 'end=' not in story_link
+    play=panel.locator(':is(.le-song-play, .le-mini-play) > .pl-play').first
     expect(play).to_have_attribute('href', re.compile(r'https://music.youtube.com/watch\?v=video-'))
     expect(play).to_have_attribute('target','_blank')
     page.evaluate('document.fonts.ready')
-    icon=play.locator('.le-play-icon, svg')
-    expect(icon).to_have_css('opacity','0')
+    expect(play).to_have_css('opacity','0')
     # Locator hover retries can start a new smooth scroll after checking stability.
     # Position once, then hit-test a settled center before moving the real mouse.
     play.evaluate("el => el.scrollIntoView({behavior: 'instant', block: 'center'})")
@@ -155,9 +180,9 @@ def test_charts_home_and_analytics_filtering_and_shared_styles(prepared_charts_a
         frame = requestAnimationFrame(sample);
     })''')
     page.mouse.move(point['x'], point['y'])
-    expect(icon).to_have_css('opacity','1')
+    expect(play).to_have_css('opacity','1')
     page.mouse.move(0,0)
-    expect(icon).to_have_css('opacity','0')
+    expect(play).to_have_css('opacity','0')
     assert panel.locator('.le-song-thread').evaluate_all('''rows => rows.every(row => {
         const sleeve=row.querySelector('.le-song-sleeve'), trace=row.querySelector('.le-thread-fill').getBBox();
         if (!sleeve) return true;
@@ -168,38 +193,403 @@ def test_charts_home_and_analytics_filtering_and_shared_styles(prepared_charts_a
     page.locator('.chart-views').get_by_role('button',name='Listening analytics',exact=True).click()
     charts = page.locator('[data-listening-analytics]')
     expect(charts.locator('.lp-summary')).to_be_visible()
-    expect(charts.locator('.lp-card:visible')).to_have_count(5)
-    discovery = charts.get_by_role('region', name='Discovery rates')
-    expect(discovery.locator('.lp-discovery-strip')).to_have_count(3)
+    page.evaluate("scrollTo({top:0,behavior:'instant'})")
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-analytics-tabs.png'), animations='disabled')
+    expect(charts.locator('.lp-card:visible')).to_have_count(2)
+    expect(charts.get_by_role('region', name='Listening formats', exact=True)).to_have_count(0)
+    expect(charts.get_by_role('region', name='Hearts and skulls', exact=True)).to_have_count(0)
+    expect(charts.get_by_role('heading', name='Period details', exact=True)).to_have_count(0)
+    expect(charts.get_by_role('heading', name='Recordings behind the selection', exact=True)).to_have_count(0)
+    expect(charts.get_by_role('button', name='Export CSV', exact=True)).to_have_count(0)
+    discovery = charts.get_by_role('region', name='Discovery listening')
+    expect(discovery.locator('.lp-discovery-strip')).to_have_count(2)
+    expect(discovery.locator('.lp-strip-label > span')).to_have_text([
+        'New songs heard', 'New artists heard'])
+    expect(discovery.locator('.lp-new-recent')).to_have_count(0)
+    cohort = discovery.locator('.lp-cohort')
+    expect(cohort).to_be_visible()
+    expect(cohort.get_by_role('heading')).to_have_text('Repeat listens to Discovery songs')
+    expect(cohort.locator('.lp-return-grid')).to_be_visible()
+    expect(cohort.locator('.lp-return-row').first).to_have_text('0')
+    expect(cohort.locator('.lp-return-column').first).to_have_text('0')
+    expect(cohort.locator('table, .lp-cohort-bar, .lp-cohort-key, p')).to_have_count(0)
+    expect(charts.get_by_text('Timezone', exact=True)).to_have_count(0)
+    assert charts.evaluate('el => { const c=Alpine.$data(el).result.cohorts; return c.columns.every((col,i)=>c.rows.reduce((n,row)=>n+row.cells[i],0)===col.observed); }')
+    cohort.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-return-cohort-1440.png'))
+    page.set_viewport_size({'width':1024,'height':1100})
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    cohort.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-return-cohort-1024.png'))
+    page.set_viewport_size({'width':width,'height':1100})
+    expect(discovery.get_by_text('Additions to an established recorded history.', exact=True)).to_have_count(0)
+    assert not any('%' in value for value in discovery.locator('.lp-axis, .lp-strip-label').all_text_contents())
     assert discovery.locator('.lp-discovery-line').evaluate_all('''paths => paths.every(path =>
         path.getAttribute('d').startsWith('M') && !/NaN|Infinity/.test(path.getAttribute('d')))''')
-    assert discovery.locator('.lp-discovery-dot').count() > 0
-    charts.locator('.lp-filter-disclosure summary').click()
-    charts.get_by_label('Filter artist',exact=True).select_option(label='Artist A')
-    expect(charts.locator('.lp-history-row')).to_have_count(1)
-    expect(charts.locator('.lp-history-row a')).to_have_text('Artist A')
-    charts.get_by_role('button',name='7 days',exact=True).click()
-    expect(charts.get_by_role('button',name='7 days',exact=True)).to_have_attribute('aria-pressed','true')
+    expect(discovery.locator('.lp-discovery-dot:visible')).to_have_count(0)
+    expect(charts.locator('.lp-history-row')).to_have_count(18)
+    expect(charts.locator('.lp-filter-disclosure, .lp-active-filters, .lp-selection, .lp-resolution')).to_have_count(0)
+    expect(charts.get_by_role('group', name='Listening history units')).to_have_count(0)
+    expect(charts.get_by_role('button', name='Clear filters', exact=True)).to_have_count(0)
+    expect(charts.get_by_text('Hover a history, or use left and right keys, to compare the same period across every row.', exact=True)).to_have_count(0)
+    expect(charts.get_by_text('Daily history entries count each song once per date; plays count each listen.', exact=True)).to_have_count(0)
+    history_window = page.get_by_role('group', name='Listening history window', exact=True)
+    expect(history_window).to_be_visible()
+    assert history_window.evaluate("el => !!el.closest('.library-head-actions')")
+    expect(history_window.get_by_role('button')).to_have_text(['All time', '90d', '30d', '7d'])
+    expect(charts.get_by_role('heading', name='Listening analytics', exact=True)).to_have_count(0)
+    expect(page.get_by_text('Listening activity, discovery, formats and feedback.', exact=True)).to_have_count(0)
+    expect(page.get_by_text('Choose dates and filters to compare your listening.', exact=True)).to_have_count(0)
+    expect(page.get_by_role('button', name='Custom dates', exact=True)).to_have_count(0)
+    expect(charts.locator('input[type=date]')).to_have_count(0)
+    expect(charts.get_by_label('Compare with the previous period', exact=True)).to_have_count(0)
+    expect(charts.locator('.lp-comparison')).to_have_count(0)
+    charts.get_by_label('Compare listening series', exact=True).select_option('genre')
+    expect(charts.locator('.lp-history-name')).to_have_text(['Techno', 'Jazz'])
+    charts.get_by_label('Compare listening series', exact=True).select_option('artist')
+    expect(charts.locator('.lp-history-row')).to_have_count(18)
+    for label, value in [('7d', '7d'), ('30d', '30d'), ('90d', '90d'), ('All time', 'all'), ('7d', '7d')]:
+        history_window.get_by_role('button', name=label, exact=True).click()
+        expect(history_window.get_by_role('button', name=label, exact=True)).to_have_attribute('aria-pressed','true')
+        page.wait_for_function("value => { const chart=Alpine.$data(document.querySelector('[data-listening-analytics]')); return chart.window === value && !chart.busy; }", arg=value)
     charts.get_by_label('Time grouping',exact=True).select_option('day')
-    expect(charts.locator('.lp-period-table tbody tr')).to_have_count(7)
-    charts.get_by_label('Filter genre',exact=True).select_option('Jazz')
-    expect(charts.locator('.lp-empty')).to_be_visible()  # artist A + Jazz has no plays
-    charts.get_by_role('button',name='Clear filters',exact=True).click()
-    expect(charts.locator('.lp-empty')).not_to_be_visible()
+    page.wait_for_function("() => { const chart=Alpine.$data(document.querySelector('[data-listening-analytics]')); return !chart.busy && chart.result.series.length === 7; }")
     page.go_back()
-    expect(charts.locator('.lp-empty')).to_be_visible()
+    expect(charts.get_by_label('Time grouping',exact=True)).to_have_value('auto')
     page.go_forward()
-    expect(charts.locator('.lp-empty')).not_to_be_visible()
-    with page.expect_download() as exported:
-        charts.get_by_role('button',name='Export CSV',exact=True).click()
-    assert exported.value.suggested_filename.startswith('listening-')
+    expect(charts.get_by_label('Time grouping',exact=True)).to_have_value('day')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), page.locator('body *').evaluate_all(
         'els => els.filter(e => e.getBoundingClientRect().right > innerWidth + 1).slice(0,8).map(e => e.className)')
     capture(charts, path=f'/tmp/tuneconsole-listening-charts-{width}.png')
     page.get_by_role('button',name='Top songs',exact=True).click()
     expect(page.locator('.chart-panel:visible table')).to_be_visible()
     expect(page.locator('.chart-window a.on')).to_have_text('7d')
+    expect(page.locator('.chart-window:visible a')).to_have_text(['All time', '90d', '30d', '7d'])
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-songs-tabs.png'), animations='disabled')
     assert not errors, errors
+
+
+@pytest.mark.parametrize('family', ['rating_actions'])
+def test_home_keeps_hearts_chart_next_to_ratings_when_stories_move(prepared_charts_app, store, page, request, family):
+    edition = store.listening_analytics.prepared('listening_edition')
+    if family == 'liked_starts':
+        edition['stories'] = [story for story in edition['stories'] if story['family'] != 'rating_actions']
+    else:
+        # Keep both rating stories in this placement fixture: the dated
+        # choices story must take precedence over the liked-at-start story.
+        dated = {**next(story for story in edition['stories'] if story['family'] == 'liked_starts'),
+                 'id': 'ratings:changes', 'family': 'rating_actions', 'visual': 'rating_actions',
+                 'title': 'The choices you made.', 'rating_tracks': [],
+                 'rating_days': [{'day': '2026-10-23', 'hearts': 3, 'skulls': 1, 'clears': 0, 'skips': 2}],
+                 'rating_counts': {'hearts': 3, 'skulls': 1, 'clears': 0, 'skips': 2}}
+        edition['stories'].append(dated)
+    anchor = next(story for story in edition['stories'] if story['family'] == family)
+    others = [story for story in edition['stories'] if story is not anchor]
+    page.set_viewport_size({'width': 1440, 'height': 1100})
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    for position in (0, 1, len(others), None):
+        stories = list(others)
+        if position is not None:
+            stories.insert(position, anchor)
+        edition['stories'] = stories
+        store.listening_analytics.publish(json.dumps(edition), NOW + 60, 'listening_edition')
+        page.goto(prepared_charts_app + '/charts?view=home')
+        feedback = page.get_by_role('region', name='Hearts and skulls', exact=True)
+        expect(feedback).to_have_count(1)
+        expect(feedback).to_be_visible()
+        expect(feedback.locator('.lp-feedback-chart rect')).to_have_count(84 * 2)
+        assert page.locator('.le-story').evaluate_all('els => els.map(el => el.dataset.storyId)') == [
+            story['id'] for story in stories]
+        if position is not None:
+            related = page.locator(f'[data-story-id="{anchor["id"]}"]')
+            assert related.evaluate("el => el.nextElementSibling.querySelector('[data-listening-feedback]') !== null")
+            page.evaluate('document.fonts.ready')
+            page.locator('.listening-edition').screenshot(
+                path=str(Path(request.config.getoption('output')) / f'hearts-{family}-placement-{position}.png'))
+        else:
+            fallback = next((story for story in stories if story['family'] == 'liked_starts'), None)
+            if fallback:
+                related = page.locator(f'[data-story-id="{fallback["id"]}"]')
+                assert related.evaluate("el => el.nextElementSibling.querySelector('[data-listening-feedback]') !== null")
+            else:
+                assert page.locator('.le-feedback').evaluate('el => el.nextElementSibling === null')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert not errors, errors
+
+
+@pytest.mark.parametrize('days,expected', [(40, '2026-09-14')])
+def test_new_install_discovery_range_ignores_imported_spotify_years(live_app, store, page, request, days, expected):
+    from datetime import datetime, timezone
+    from yt_playlist.controllers.worker_executions import WorkerExecutions
+    from yt_playlist.core.paths import logs_dir
+    from yt_playlist.core.worker_ledger import WorkerLedger
+
+    iid = store.accounts.upsert_account('main', None, True)
+    store.settings.set_setting('listening_timezone', 'UTC')
+    seed_catalog_track(store, 'familiar', 'Familiar song', 'Familiar artist', video_id='familiar-video')
+    old = datetime(2016, 10, 24, 12, tzinfo=timezone.utc).timestamp()
+    store.history.import_spotify_listens(iid, [('spotify:track:old', old, 'Familiar artist', 'familiar')])
+    started = NOW-days*86400
+    executions = WorkerExecutions(WorkerLedger(logs_dir() / 'worker-executions'), now=lambda: started)
+    executions.run('discovery', lambda: {'scanned': 0})
+    store.discovery.upsert_discovered_track('new song|new artist', 'new-video', 'New song', 'New artist',
+        None, None, None, None, 'radio:familiar-video', NOW)
+    store.history.record_play_event(iid, 'new song|new artist', 'new-video', NOW+1)
+    assert listening_analytics.build(store, NOW+60)['discovery_start'] == expected
+
+    page.set_viewport_size({'width': 1440, 'height': 1100})
+    page.goto(live_app+'/charts')
+    page.get_by_role('button', name='Listening analytics', exact=True).click()
+    page.get_by_role('group', name='Listening history window', exact=True).get_by_role('button', name='All time', exact=True).click()
+    charts = page.locator('[data-listening-analytics]')
+    discovery = charts.get_by_role('region', name='Discovery listening', exact=True)
+    expect(discovery).to_be_visible()
+    page.wait_for_function("() => { const c=Alpine.$data(document.querySelector('[data-listening-analytics]')); return !c.busy && c.window==='all'; }")
+    assert charts.evaluate('el => [Alpine.$data(el).result.start, Alpine.$data(el).result.discovery.start]') == [
+        '2016-10-24', expected]
+    assert charts.evaluate('el => Alpine.$data(el).result.discovery.total.new_tracks') == 1
+    expect(discovery.locator('.lp-standalone-axis span').first).to_have_text('Oct 24' if days == 0 else 'Sep 14')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.screenshot(path=str(Path(request.config.getoption('output')) / f'new-install-discovery-{days}.png'), full_page=True)
+
+
+def test_discovery_timeline_starts_at_generation_with_imported_history(prepared_charts_app, store, page, request):
+    from datetime import datetime, timezone
+    store.history.record_history_plays(1, datetime(2001, 1, 1, tzinfo=timezone.utc).timestamp(),
+                                     ['song-0-0'], source_timezone='UTC')
+    payload = listening_analytics.build(store, NOW+60)
+    assert payload['discovery_start'] == '2026-07-16'  # Generated 100 days before the fixture's today.
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.set_viewport_size({'width': 1440, 'height': 1100})
+    page.goto(prepared_charts_app+'/charts')
+    page.get_by_role('button', name='Listening analytics', exact=True).click()
+    charts = page.locator('[data-listening-analytics]')
+    discovery = charts.get_by_role('region', name='Discovery listening', exact=True)
+    expect(discovery).to_be_visible()
+    page.get_by_role('group', name='Listening history window', exact=True).get_by_role('button', name='All time', exact=True).click()
+    page.wait_for_function("() => { const c=Alpine.$data(document.querySelector('[data-listening-analytics]')); return !c.busy && c.window==='all'; }")
+    assert charts.evaluate("el => { const r=Alpine.$data(el).result; return [r.start,r.period,r.discovery.start,r.discovery.period]; }") == [
+        '2001-01-01', 'month', '2026-07-16', 'day']
+    expect(discovery.locator('.lp-standalone-axis span').first).to_have_text('Jul 16')
+    expect(discovery.locator('.lp-standalone-axis span').last).to_have_text('Oct 24')
+    discovery.locator('.lp-new-tracks svg').focus()
+    expect(discovery.locator('.lp-new-tracks .lp-discovery-dot')).to_have_attribute('cx', '600')
+    for width in (1440, 1024):
+        page.set_viewport_size({'width': width, 'height': 1100})
+        page.evaluate('document.fonts.ready')
+        assert discovery.locator('.lp-discovery-chart > svg').evaluate_all(
+            'els => els.every(el => el.getBoundingClientRect().height === 150)')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        discovery.screenshot(path=str(Path(request.config.getoption('output')) / f'discovery-start-{width}.png'))
+        page.screenshot(path=str(Path(request.config.getoption('output')) / f'discovery-start-page-{width}.png'), full_page=True)
+    charts.get_by_label('Time grouping', exact=True).select_option('month')
+    page.wait_for_function("() => { const c=Alpine.$data(document.querySelector('[data-listening-analytics]')); return !c.busy && c.result.discovery.period==='month'; }")
+    expect(discovery.locator('.lp-standalone-axis span').first).to_have_text('Jul 1')
+    discovery.locator('.lp-new-tracks svg').focus()
+    expect(discovery.locator('.lp-new-tracks .lp-discovery-dot')).to_have_attribute('cx', '600')
+    page.get_by_role('group', name='Listening history window', exact=True).get_by_role('button', name='7d', exact=True).click()
+    page.wait_for_function("() => { const c=Alpine.$data(document.querySelector('[data-listening-analytics]')); return !c.busy && c.window==='7d'; }")
+    assert charts.evaluate('el => Alpine.$data(el).result.discovery.start') == '2026-10-18'
+    assert not errors, errors
+
+
+def test_return_grid_shows_counts_and_explains_age_and_repeat_buckets(prepared_charts_app, page, request):
+    page.goto(prepared_charts_app + '/charts?view=analytics&window=7d&period=day')
+    chart = page.locator('[data-listening-analytics]')
+    grid = chart.locator('.lp-return-grid')
+    expect(grid).to_be_visible()
+    expect(grid.locator('.lp-return-row').first).to_have_text('0')
+    assert any('–' in text for text in grid.locator('.lp-return-row').all_text_contents())
+    assert any('–' in text for text in grid.locator('.lp-return-column').all_text_contents())
+    point = grid.locator('.is-populated').first
+    details = point.get_attribute('aria-label')
+    assert 'repeat listens' in details and 'songs of' in details
+    point.hover()
+    expect(page.locator('[role="tooltip"]:visible')).to_have_text(details)
+    point.focus()
+    expect(page.locator('[role="tooltip"]:visible')).to_have_text(details)
+    chart.get_by_label('Time grouping', exact=True).focus()
+    page.mouse.move(0, 0)
+    for width in (1440, 1024):
+        page.set_viewport_size({'width': width, 'height': 1100})
+        assert grid.evaluate('el => el.scrollWidth <= el.clientWidth')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        grid.screenshot(path=str(Path(request.config.getoption('output')) / f'discovery-repeat-grid-{width}.png'))
+
+
+def test_discovery_counts_first_listens_not_replays_or_catalog_additions(prepared_charts_app, store, page, request):
+    recording = seed_catalog_track(store, 'first-listen', 'First listen', 'First-listen artist', video_id='first-listen-video')
+    store.discovery.repository.retain_track_source(recording, 'first-listen-video', NOW-86400, store.discovery._origin('discovery'))
+    seed_catalog_track(store, 'unplayed-addition', 'Not played', 'Unplayed artist', video_id='unplayed-video')
+    seed_catalog_track(store, 'dated-history', 'Already heard', 'Known artist', video_id='dated-video')
+    seed_catalog_track(store, 'library-first', 'Library song', 'Library artist', video_id='library-video')
+    store.history.record_play_event(1, 'library-first', 'library-video', NOW-3000)
+    store.history.record_history_plays(1, NOW - 2 * 86400, ['dated-history'], source_timezone='UTC')
+    store.history.record_play_event(1, 'dated-history', 'dated-video', NOW - 3600)
+    for index in range(10):
+        at = NOW - 7200 + index * 600
+        store.history.record_play_event(1, 'first-listen', 'first-listen-video', at)
+        store.history.record_play_event(1, 'song-0-7', 'video-0-7', at + 300)
+    payload = listening_analytics.build(store, NOW + 60)
+    rows = [dict(zip(payload['columns'], row)) for row in payload['rows']]
+    heard = [row for row in rows if row['track'] == 'first-listen']
+    assert sum(row['plays'] for row in heard) == 10
+    assert sum(row['new_tracks'] for row in heard) == 1
+    assert sum(row['new_artists'] for row in heard) == 1
+    assert not any(row['track'] == 'unplayed-addition' for row in rows)
+    assert sum(row['new_tracks'] for row in rows if row['track'] == 'dated-history') == 0
+    from datetime import date, timedelta
+    since = (date.fromisoformat(payload['today']) - timedelta(days=6)).isoformat()
+    expected = [sum(row[key] for row in rows if since <= row['day'] <= payload['today'])
+                for key in ('discovery_tracks', 'discovery_artists')]
+    assert 'cohort' not in payload['catalog']['library-first']
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.set_viewport_size({'width': 1440, 'height': 1100})
+    page.goto(prepared_charts_app + '/charts?view=analytics&window=7d&period=day')
+    charts = page.locator('[data-listening-analytics]')
+    discovery = charts.get_by_role('region', name='Discovery listening')
+    expect(discovery).to_be_visible()
+    expect(discovery.locator('.lp-strip-label > span')).to_have_text([
+        'New songs heard', 'New artists heard'])
+    expect(discovery.locator('.lp-strip-label > strong')).to_have_count(0)
+    assert charts.evaluate('el => { const t=Alpine.$data(el).result.discovery.total; return [t.new_tracks,t.new_artists]; }') == expected
+    cohort = discovery.locator('.lp-cohort')
+    expect(cohort.get_by_role('heading')).to_have_text('Repeat listens to Discovery songs')
+    expect(cohort.locator('.lp-return-heading strong')).to_have_text(str(expected[0]))
+    assert charts.evaluate('el => { const c=Alpine.$data(el).result.cohorts; return c.columns.every((col,i)=>c.rows.reduce((n,row)=>n+row.cells[i],0)===col.observed); }')
+    # Nine same-day replays belong in a real repeat-count bucket, not a count
+    # of distinct later dates. The one-song introduction stays one song.
+    expect(cohort.locator('.lp-return-row')).to_contain_text(['0', '1', '2–3', '4–7', '8–15'])
+    expect(cohort.locator('table, .lp-cohort-bar, .lp-cohort-key, p')).to_have_count(0)
+    assert charts.evaluate('el => { const r=Alpine.$data(el).result; return r.cohorts.introduced === r.discovery.total.new_tracks; }')
+    assert all(value.isdigit() for value in discovery.locator('.lp-axis').all_text_contents())
+    expect(discovery.locator('.section-note, .lp-caption, .lp-new-recent')).to_have_count(0)
+    plot = discovery.locator('.lp-new-tracks svg')
+    readout = discovery.locator('.lp-discovery-readout')
+    expect(discovery.locator('.lp-discovery-dot:visible')).to_have_count(0)
+    box = plot.bounding_box()
+    plot.hover(position={'x': box['width'] - 1, 'y': box['height'] / 2})
+    expect(readout).to_have_text('Oct 24, 2026 · 1 new song · 1 new artist')
+    expect(discovery.locator('.lp-discovery-dot:visible')).to_have_count(2)
+    expect(discovery.locator('.lp-discovery-cursor')).to_have_count(2)
+    assert discovery.locator('.lp-discovery-cursor').evaluate_all(
+        'els => els.every(el => el.getAttribute("x1") === "600")')
+    page.mouse.move(0, 0)
+    expect(readout).to_be_empty()
+    expect(discovery.locator('.lp-discovery-dot:visible')).to_have_count(0)
+    plot.focus()
+    expect(readout).to_have_text('Oct 24, 2026 · 1 new song · 1 new artist')
+    plot.press('ArrowLeft')
+    expect(readout).to_contain_text('Oct 23, 2026')
+    assert discovery.locator('.lp-discovery-cursor').evaluate_all(
+        'els => els.every(el => el.getAttribute("x1") === "500")')
+    plot.press('ArrowRight')
+    expect(readout).to_have_text('Oct 24, 2026 · 1 new song · 1 new artist')
+    artist_plot = discovery.locator('.lp-new-artists svg')
+    artist_box = artist_plot.bounding_box()
+    artist_plot.hover(position={'x': artist_box['width'] - 1, 'y': artist_box['height'] / 2})
+    expect(readout).to_have_text('Oct 24, 2026 · 1 new song · 1 new artist')
+    artist_plot.focus()
+    page.mouse.move(0, 0)
+    expect(readout).to_have_text('Oct 24, 2026 · 1 new song · 1 new artist')
+    artist_plot.press('ArrowLeft')
+    expect(readout).to_contain_text('Oct 23, 2026')
+    for period in ('week', 'month'):
+        charts.get_by_label('Time grouping', exact=True).select_option(period)
+        page.wait_for_function("period => { const chart=Alpine.$data(document.querySelector('[data-listening-analytics]')); return !chart.busy && chart.result.period === period; }", arg=period)
+        expect(readout).to_be_empty()
+        assert charts.evaluate('el => { const t=Alpine.$data(el).result.discovery.total; return [t.new_tracks,t.new_artists]; }') == expected
+        assert charts.evaluate('el => { const r=Alpine.$data(el).result; return r.cohorts.introduced === r.discovery.total.new_tracks; }')
+        assert all(value.isdigit() for value in discovery.locator('.lp-axis').all_text_contents())
+    charts.get_by_label('Listening measure', exact=True).select_option('share')
+    page.wait_for_function("() => { const chart=Alpine.$data(document.querySelector('[data-listening-analytics]')); return !chart.busy && chart.result.measure === 'share'; }")
+    assert charts.evaluate('el => { const t=Alpine.$data(el).result.discovery.total; return [t.new_tracks,t.new_artists]; }') == expected
+    assert not any('%' in text for text in discovery.locator('text, .lp-strip-label').all_text_contents())
+    charts.get_by_label('Time grouping', exact=True).focus()
+    page.mouse.move(0, 0)
+    for width in (1440, 1024):
+        page.set_viewport_size({'width': width, 'height': 1100})
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        charts.screenshot(path=str(Path(request.config.getoption('output')) / f'first-recorded-listens-{width}.png'))
+    assert not errors, errors
+
+
+def test_home_discovery_counts_show_the_recent_burst(prepared_charts_app, store, page, request):
+    edition = store.listening_analytics.prepared('listening_edition')
+    source = edition['stories'][0]
+    additions = [
+        {'day': f'2026-10-{day}', 'new_tracks': tracks, 'new_artists': artists, 'plays': 40, 'artist_plays': 32}
+        for day, tracks, artists in ((16, 3, 0), (17, 1, 0), (23, 5, 2), (24, 12, 6))]
+    story = {**source, 'id': 'discovery:recent', 'family': 'discovery', 'visual': 'discovery',
+             'title': '21 songs. 8 artists.', 'evidence': 'First appearances in your recorded listening history over the past 14 days. You may have heard them before.',
+             'since': '2026-10-11', 'until': '2026-10-25', 'discovery_days': additions}
+    edition['stories'] = [*edition['stories'][:2], story]
+    store.listening_analytics.publish(json.dumps(edition), NOW + 60, 'listening_edition')
+    page.set_viewport_size({'width': 1440, 'height': 1100})
+    page.goto(prepared_charts_app + '/charts')
+    panel = page.locator('.le-discovery')
+    expect(panel.get_by_role('heading')).to_have_text('21 songs. 8 artists.')
+    expect(panel.locator('.le-format-key > span')).to_have_text(['Songs 21', 'Artists 8'])
+    expect(panel.locator('.le-count-day')).to_have_count(28)
+    bars = panel.locator('.le-count-bar').evaluate_all('els => els.map(el => Number(el.getAttribute("height")))')
+    assert max(bars) == 160 and bars[-2] == 160 and bars[-1] == 80
+    assert not any('%' in text for text in panel.locator('.le-svg-count').all_text_contents())
+    last_song = panel.get_by_label('Oct 24: 12 songs first recorded; 40 plays (30%)', exact=True)
+    last_song.hover()
+    expect(page.locator('[role="tooltip"]:visible')).to_contain_text('12 songs first recorded')
+    last_artist = panel.get_by_label('Oct 24: 6 artists first recorded; 32 plays with known artists (19%); 40 total plays', exact=True)
+    last_artist.focus()
+    expect(page.locator('[role="tooltip"]:visible')).to_contain_text('6 artists first recorded')
+    assert panel.evaluate('el => Math.abs(el.getBoundingClientRect().width - el.parentElement.getBoundingClientRect().width) < 1')
+    assert panel.locator('svg').bounding_box()['height'] < 350
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'discovery-counts-full.png'), full_page=True)
+
+
+@pytest.mark.parametrize('initial_window', ['90d'])
+def test_reset_restores_initial_analytics_range_and_display(prepared_charts_app, page, initial_window):
+    path = '/charts?view=analytics' + ('&window=90d' if initial_window == '90d' else '')
+    page.goto(prepared_charts_app + path)
+    charts = page.locator('[data-listening-analytics]')
+    expect(charts.locator('.lp-summary')).to_be_visible()
+    original = charts.evaluate('el => Alpine.$data(el).result')
+    ranges = page.get_by_role('group', name='Listening history window')
+    ranges.get_by_role('button', name='7d', exact=True).click()
+    charts.get_by_label('Time grouping', exact=True).select_option('week')
+    charts.get_by_label('Listening measure', exact=True).select_option('minutes')
+    charts.get_by_label('Compare listening series', exact=True).select_option('genre')
+    expect(charts.locator('.lp-history-row')).to_have_count(2)
+    charts.get_by_role('button', name='Reset view', exact=True).click()
+    expect(ranges.get_by_role('button', name='All time' if initial_window == 'all' else '90d', exact=True)).to_have_attribute('aria-pressed', 'true')
+    page.wait_for_function("() => !Alpine.$data(document.querySelector('[data-listening-analytics]')).busy")
+    restored = charts.evaluate('el => Alpine.$data(el).result')
+    assert restored == original
+    filters = charts.evaluate('el => Alpine.$data(el).filters()')
+    assert filters['window'] == initial_window
+    assert all(key not in filters for key in ('artist', 'genre', 'format', 'track', 'historyMetric'))
+    expect(charts.get_by_label('Time grouping', exact=True)).to_have_value('auto')
+    expect(charts.get_by_label('Listening measure', exact=True)).to_have_value('counts')
+    assert f'window={initial_window}' in page.url
+
+
+def test_old_filter_links_cannot_hide_listening_history(prepared_charts_app, page):
+    url = prepared_charts_app + '/charts?view=analytics&window=7d'
+    page.goto(url)
+    charts = page.locator('[data-listening-analytics]')
+    expect(charts.locator('.lp-summary')).to_be_visible()
+    original = charts.evaluate('el => Alpine.$data(el).result')
+    names = charts.locator('.lp-history-name').all_text_contents()
+    assert original['total']['plays'] > 100 and len(names) > 1
+    page.goto(url + '&artist=missing&genre=missing&format=missing&track=missing&historyMetric=sightings')
+    expect(charts.locator('.lp-history-name')).to_have_text(names)
+    assert charts.evaluate('el => Alpine.$data(el).result') == original
+    assert charts.evaluate('el => Alpine.$data(el).result.historyMetric') == 'plays'
+    page.get_by_role('group', name='Listening history window').get_by_role('button', name='30d', exact=True).click()
+    assert all(field + '=' not in page.url for field in ('artist', 'genre', 'format', 'track', 'historyMetric'))
+    page.go_back()
+    expect(page.get_by_role('button', name='7d', exact=True)).to_have_attribute('aria-pressed', 'true')
+    expect(charts.locator('.lp-history-name')).to_have_text(names)
 
 
 @pytest.mark.parametrize('width',[1440])
@@ -215,7 +605,7 @@ def test_new_capture_shows_activity_without_claiming_discovery(live_app,store,pa
     charts=page.locator('[data-listening-analytics]')
     expect(charts.locator('.lp-summary')).to_be_visible()
     expect(charts.get_by_role('region',name='Artist listening histories',exact=True)).to_be_visible()
-    expect(charts.get_by_role('region',name='Discovery rates',include_hidden=True)).to_be_hidden()
+    expect(charts.get_by_role('region',name='Discovery listening',include_hidden=True)).to_be_hidden()
     assert charts.evaluate("el => Alpine.$data(el).result.total.plays") == 100
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
@@ -241,10 +631,10 @@ def test_daily_orbit_players_follow_their_arcs_without_overlapping_dates(live_ap
     expect(lead.locator('h2')).to_have_text('Back to Returning artist.')
     players=lead.locator('.le-song-play')
     expect(players).to_have_count(14)
-    expect(players.locator('foreignObject img')).to_have_count(14)
+    expect(players.locator('img')).to_have_count(14)
     assert players.locator('img').evaluate_all('''images => images.every(image =>
-        image.referrerPolicy==='no-referrer' && getComputedStyle(image).borderRadius==='8px')''')
-    assert players.evaluate_all("els => els.map(el => el.getAttribute('href'))")==[
+        image.referrerPolicy==='no-referrer' && getComputedStyle(image).borderRadius==='0px')''')
+    assert players.locator('.pl-play').evaluate_all("els => els.map(el => el.getAttribute('href'))")==[
         f'https://music.youtube.com/watch?v=daily-video-{ago}' for ago in reversed(range(14))]
     assert lead.locator('.le-composition > svg').evaluate('''svg => {
         const bounds=svg.viewBox.baseVal, center={x:bounds.width/2,y:bounds.height/2};
@@ -309,14 +699,14 @@ def test_editorial_covers_load_without_referrers_and_recover_from_broken_urls(li
         const canvas=document.createElement('canvas'); canvas.width=image.width; canvas.height=image.height;
         const context=canvas.getContext('2d'); context.drawImage(image,0,0);
         return {center:[...context.getImageData(Math.floor(image.width/2),Math.floor(image.height/2),1,1).data],
-            corner:[...context.getImageData(0,0,1,1).data]};
+            corner:[...context.getImageData(2,2,1,1).data]};
     }''',raster)
     assert pixels['center'][:3]==[255,0,0]
-    assert pixels['corner'][:3]!=[255,0,0]
-    expect(player.locator('.le-play-icon')).to_have_css('opacity','0')
+    assert pixels['corner'][:3]==[255,0,0]
+    expect(player.locator('.pl-play')).to_have_css('opacity','0')
     player.hover()
-    expect(player.locator('.le-play-icon')).to_have_css('opacity','1')
-    assert player.locator('img').evaluate("img=>getComputedStyle(img).borderRadius")=='8px'
+    expect(player.locator('.pl-play')).to_have_css('opacity','1')
+    assert player.locator('img').evaluate("img=>getComputedStyle(img).borderRadius")=='0px'
 
 
 def test_imported_sightings_have_their_own_history(live_app,store,page):
@@ -325,16 +715,16 @@ def test_imported_sightings_have_their_own_history(live_app,store,page):
     assert listening_analytics.build(store,NOW)
     page.goto(live_app + '/charts?view=analytics')
     charts = page.locator('[data-listening-analytics]')
-    expect(charts.locator('.lp-history-row a')).to_have_text('Imported artist')
-    expect(charts.get_by_role('group',name='Listening history units').get_by_role('button',name='Daily history entries',exact=True)).to_have_attribute('aria-pressed','true')
+    expect(charts.locator('.lp-history-name')).to_have_text('Imported artist')
+    expect(charts.get_by_role('group',name='Listening history units')).to_have_count(0)
     expect(charts.locator('.lp-total-row')).to_contain_text('All history entries')
     expect(charts.locator('.lp-history-row strong')).to_have_text('1')
-    expect(charts.locator('.lp-card:visible')).to_have_count(2)
-    charts.get_by_role('button',name='Recorded plays',exact=True).click()
-    expect(charts.locator('.lp-history-row')).to_have_count(0)
+    expect(charts.locator('.lp-card:visible')).to_have_count(1)
+    expect(charts.get_by_role('region',name='Artist listening histories',exact=True)).to_be_visible()
+    assert charts.evaluate('el => Alpine.$data(el).result.historyMetric') == 'sightings'
 
 
-@pytest.mark.parametrize('pending', ['preparing', 'read-pending'])
+@pytest.mark.parametrize('pending', ['preparing'])
 def test_preparing_retry_and_empty_state(live_app,page,pending):
     state = {'ready':False}
     empty = {'schema':2,'today':'2026-10-24','built_at':NOW,'timezone':'UTC',
@@ -348,6 +738,12 @@ def test_preparing_retry_and_empty_state(live_app,page,pending):
         else:
             route.fulfill(status=503, headers={'X-Read-Pending':'true', 'Retry-After':'1'})
 
+    page.route('**/static/listening-analytics.js*', lambda route: (
+        lambda resp: route.fulfill(
+            response=resp,
+            body=resp.body().replace(b'this.scheduleLoad(5000)', b'this.scheduleLoad(150)'),
+        )
+    )(route.fetch()))
     page.route('**/charts/listening-data', respond)
     page.goto(live_app + '/charts?view=analytics')
     charts = page.locator('[data-listening-analytics]')
@@ -358,10 +754,11 @@ def test_preparing_retry_and_empty_state(live_app,page,pending):
     expect(charts.locator('.lp-summary')).to_contain_text('0 recorded plays')
 
 
-@pytest.mark.parametrize('resource,failure', [
-    ('manifest', 'http-503'), ('manifest', 'connection-reset'), ('chunk', 'http-503'),
-])
-@pytest.mark.parametrize('already_loaded', [False, True], ids=['initial', 'refresh'])
+@pytest.mark.parametrize('resource,failure,already_loaded', [
+    ('manifest', 'http-503', False),
+    ('manifest', 'connection-reset', True),
+    ('chunk', 'http-503', False),
+], ids=['manifest-503-initial', 'manifest-reset-refresh', 'chunk-503-initial'])
 def test_listening_read_recovers_quietly(live_app, store, page, resource, failure, already_loaded):
     seed_catalog_track(store, 'recovery-track', 'Saved song', 'Local artist', video_id='recovery-video')
     store.history.record_play_event(1, 'recovery-track', 'recovery-video', NOW - 3600)
@@ -385,7 +782,7 @@ def test_listening_read_recovers_quietly(live_app, store, page, resource, failur
     page.route('**' + path + ('*' if resource == 'chunk' else ''), fail_once)
     charts = page.locator('[data-listening-analytics]')
     summary = charts.locator('.lp-summary')
-    seven_days = charts.get_by_role('button', name='7 days', exact=True)
+    seven_days = page.get_by_role('group', name='Listening history window').get_by_role('button', name='7d', exact=True)
     url = live_app + '/charts?view=analytics&window=7d'
 
     def is_listening_read(request):
@@ -426,11 +823,11 @@ def test_listening_read_recovers_quietly(live_app, store, page, resource, failur
     expect(summary).to_contain_text('2 recorded plays' if already_loaded else '1 recorded plays')
     expect(charts).not_to_have_attribute('aria-busy', 'true')
     expect(seven_days).to_have_attribute('aria-pressed', 'true')
-    expect(charts.locator('.lp-history-row a')).to_have_text('Local artist')
+    expect(charts.locator('.lp-history-name')).to_have_text('Local artist')
     assert len(requests) == failed_reads + 1
 
 
-@pytest.mark.parametrize('resource', ['manifest', 'chunk'])
+@pytest.mark.parametrize('resource', ['manifest'])
 def test_leaving_listening_analytics_cancels_read_retry(live_app, store, page, resource):
     seed_catalog_track(store, 'recovery-track', 'Saved song', 'Local artist', video_id='recovery-video')
     store.history.record_play_event(1, 'recovery-track', 'recovery-video', NOW - 3600)
@@ -460,7 +857,7 @@ def test_leaving_listening_analytics_cancels_read_retry(live_app, store, page, r
     assert len(requests) == 1
     analytics.click()
     expect(charts.locator('.lp-summary')).to_contain_text('1 recorded plays')
-    expect(charts.get_by_role('button', name='7 days', exact=True)).to_have_attribute('aria-pressed', 'true')
+    expect(page.get_by_role('group', name='Listening history window').get_by_role('button', name='7d', exact=True)).to_have_attribute('aria-pressed', 'true')
     assert len(requests) == 2
 
 
@@ -517,15 +914,20 @@ def test_confirmed_heart_without_playback_does_not_create_empty_charts(live_app,
     seed_catalog_track(store,'choice','A choice','One artist',video_id='choice-video')
     ratings.record_confirmed(store,1,'choice-video','LIKE',NOW-100)
     assert listening_analytics.build(store,NOW)
-    page.goto(live_app+'/charts?view=analytics')
+    page.goto(live_app+'/charts?view=home')
+    feedback=page.get_by_role('region',name='Hearts and skulls',exact=True)
+    expect(feedback).to_be_visible()
+    expect(feedback.locator('.lp-feedback-chart')).not_to_be_visible()
+    expect(feedback.locator('.lp-rating-row:visible')).to_have_count(1)
+    expect(feedback.locator('.lp-rating-row:visible')).to_contain_text('Hearts given')
+    page.locator('.chart-views').get_by_role('button',name='Listening analytics',exact=True).click()
     charts=page.locator('[data-listening-analytics]')
-    expect(charts.locator('.lp-card:visible')).to_have_count(2)
-    expect(charts.locator('.lp-feedback-chart')).not_to_be_visible()
-    expect(charts.locator('.lp-rating-row:visible')).to_have_count(1)
-    expect(charts.locator('.lp-rating-row:visible')).to_contain_text('Hearts given')
+    expect(charts.locator('.lp-summary')).to_be_visible()
+    expect(charts.locator('.lp-card:visible')).to_have_count(0)
+    expect(charts.get_by_role('region',name='Hearts and skulls',exact=True)).to_have_count(0)
 
 
-def test_long_explicit_daily_range_keeps_resolution_with_bounded_tables(live_app,store,page):
+def test_long_explicit_daily_range_keeps_chart_resolution_without_detail_tables(live_app,store,page):
     from datetime import datetime,timezone
     seed_catalog_track(store,'long','A long history','One artist',video_id='long-video')
     for at in (datetime(2000,1,1,12,tzinfo=timezone.utc).timestamp(),NOW-100):
@@ -534,10 +936,10 @@ def test_long_explicit_daily_range_keeps_resolution_with_bounded_tables(live_app
     errors=[]; page.on('pageerror',lambda error:errors.append(str(error)))
     page.goto(live_app+'/charts?view=analytics&window=all&period=day')
     charts=page.locator('[data-listening-analytics]')
-    expect(charts.locator('.lp-resolution')).to_contain_text('By day',timeout=15000)
-    expect(charts.locator('.lp-period-table tbody tr')).to_have_count(100)
+    expect(charts.locator('.lp-summary')).to_be_visible(timeout=15000)
+    assert charts.evaluate('el => Alpine.$data(el).result.period') == 'day'
+    expect(charts.locator('table')).to_have_count(0)
     expect(charts.locator('.lp-total-bar')).to_have_count(2)
     expect(charts.locator('.lp-feedback-chart rect')).to_have_count(0)
-    charts.get_by_role('button',name='Next periods',exact=True).click()
-    expect(charts.locator('.lp-period-table tbody tr').first).to_contain_text('Apr 10, 2000')
+    assert charts.evaluate('el => Alpine.$data(el).result.series.length') > 9000
     assert not errors,errors

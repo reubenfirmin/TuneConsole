@@ -29,14 +29,19 @@ def test_repeated_fresh_account_seed_requests_have_no_measurement_or_saved_menu(
 
 
 def test_empty_directions_do_not_record_a_visible_choice(store, caplog):
-    listening = RadioListening(store, None, None, None, lambda: 10)
-    session = SimpleNamespace(directions=SimpleNamespace(menu_id='empty', public=lambda _: []), seen_menus=set())
+    import threading
+
+    listening = RadioListening(store, None, threading.RLock(), lambda: 10)
+    session = SimpleNamespace(
+        directions=SimpleNamespace(menu_id='empty', public=lambda _, *, transition: []),
+        transition=0, seen_menus=set(),
+    )
     listening.capture_menu(session)
     assert listening.seen(session, 'empty') == ({'ok': True}, ())
     assert not session.seen_menus
     assert not store.rec_ledger.evidence().records('opportunity')
     assert not store.rec_ledger.evidence().records('response')
-    assert not caplog.records
+    assert not [record for record in caplog.records if record.name != 'yt_playlist.database']
 
 
 @pytest.mark.parametrize('options', [[{'id': ''}], [{'id': 'same'}, {'id': 'same'}]])

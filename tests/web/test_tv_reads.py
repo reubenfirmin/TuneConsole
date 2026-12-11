@@ -5,22 +5,22 @@ import pytest
 
 from tests.conftest import FakeClient
 from tests.genre_catalog_support import bound_catalog
+from tests.playlist_support import replace_videos
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, native_sql_calls, without_query_timing,
 )
 from tests.test_tv_stream import install_catalog_inputs, video
-from yt_playlist.core.store import Store
-from yt_playlist.library.playlist_generated import create_generated_playlist
+from yt_playlist.composition.store import Store
+from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.rec import tv_artwork
 from yt_playlist.controllers.playlist_recipes import PlaylistRecipes
 from yt_playlist.util.matching import search_squash
 from yt_playlist.web.routes.home_tv import playlist_items
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)
@@ -64,17 +64,18 @@ def test_playlist_response_stays_consistent_during_replacement_and_refreshes_nex
                 replaced = True
                 # Reporting allows later committed membership/artwork. Optional
                 # recipe metadata must never be attributed to another video.
-                source.playlists.publish_confirmed_tracks(playlist.id, 'Next TV', videos[7:], 2)
+                replace_videos(source, playlist.id, videos[7:], 2, 'Next TV')
                 source.playlist_recipes.set_recipe(scope, {**recipe, 'videos': videos[7:]}, 2)
                 source.rec_proposals.put_proposals(tv_artwork.SURFACE, photos('after'), 2)
             return result
 
         monkeypatch.setattr(PlaylistRecipes, 'get_recipe', replace_after_recipe)
+        source._close_reader_pool(permanent=False)
         make_reader = source._make_reader
         readers = []
 
-        def open_reader():
-            reader = make_reader()
+        def open_reader(**kwargs):
+            reader = make_reader(**kwargs)
             assert not reader.conn.in_transaction
             readers.append(reader)
             return reader
@@ -108,9 +109,16 @@ def test_playlist_response_stays_consistent_during_replacement_and_refreshes_nex
         else:
             assert all('artist_art' not in item for item in after)
 
-        assert len(readers) == 2
-        for reader in readers:
-            with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-                reader.conn.execute('SELECT 1')
+        if file_backed:
+            assert len(readers) == 1
+            assert not readers[0].conn.in_transaction
+        else:
+            assert len(readers) == 2
+            for reader in readers:
+                with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+                    reader.conn.execute('SELECT 1')
     finally:
         source.conn.close()
+    for reader in readers:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            reader.conn.execute('SELECT 1')

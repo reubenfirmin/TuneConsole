@@ -1,0 +1,22 @@
+<div class="genre-preference" hx-target="closest .genre-preference" hx-swap="outerHTML">
+  {% if g.saved_exclusion %}
+    <span class="genre-saved-exclusion">Excluded by a saved preference</span>
+  {% else %}
+    <div class="genre-preference-range">
+      <input id="genre-preference-{{ g.family }}" type="range" min="0" max="2" step="1" name="choice"
+             value="{{ {'less': 0, 'usual': 1, 'more': 2}[g.choice] }}"
+             aria-label="How often to suggest {{ g.label }}"
+             aria-valuetext="{{ {'less': 'Less often', 'usual': 'As usual', 'more': 'More often'}[g.choice] }}"
+             style="--knob-position: {{ {'less': 0, 'usual': 50, 'more': 100}[g.choice] }}%"
+             hx-post="/taste/genre-preference" hx-trigger="change"
+             hx-vals='{{ {"family": g.family}|tojson }}'
+             hx-sync="closest .genre-preference:queue last"{% if g.excluded %} disabled{% endif %}>
+      <div class="genre-preference-labels" aria-hidden="true"><span>Less often</span><span>As usual</span><span>More often</span></div>
+    </div>
+    <button id="genre-exclude-{{ g.family }}" class="genre-exclude btn-ghost" type="button"
+            aria-label="{{ 'Allow' if g.excluded else 'Exclude' }} {{ g.label }} for this session"
+            hx-post="/taste/genre-preference"
+            hx-vals='{{ {"family": g.family, "choice": "1" if g.excluded else "exclude"}|tojson }}'
+            hx-sync="closest .genre-preference:queue last">{{ 'Allow' if g.excluded else 'Exclude' }}</button>
+  {% endif %}
+</div>

@@ -6,14 +6,16 @@ the old JSON payloads. Coverage moved here from the JSON-based tests in test_web
 route is converted.
 """
 import json
+import re
+from contextlib import ExitStack
+from html import unescape
 
 import pytest
-from fastapi.testclient import TestClient
 
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema, native_sql_calls, without_query_timing
 from tests.recommendation_support import seed_publication_subjects
+from tests.web_support import _client
 
 
 @pytest.fixture(scope='session')
@@ -24,16 +26,21 @@ def _pristine_current_schema():
 
 
 @pytest.fixture(autouse=True)
-def playlist_routes(monkeypatch):
+def playlist_routes(monkeypatch, store):
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import actions, app_update, audio_vibes, playlists, setup
 
     monkeypatch.setattr(webapp, 'build_all', lambda ctx: [
         module.build(ctx) for module in (actions, app_update, audio_vibes, playlists, setup)])
+    make_client = _client
+    with ExitStack() as clients:
+        def client(store, provider):
+            return clients.enter_context(make_client(store, provider))
+
+        monkeypatch.setattr(f'{__name__}._client', client)
+        yield
 
 
-def _client(store, provider):
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
 
 
 def _refreshes(r):
@@ -54,10 +61,52 @@ def test_rename_returns_head_fragment(store):
     assert "<!doctype html>" not in r.text.lower()        # a fragment, not the whole page
     assert "New Name" in r.text and 'id="pl-title"' in r.text
     assert store.playlists.get_playlist(a).title == "New Name"       # trimmed + persisted
-    assert fc.edited == [("PL1", {"title": "New Name"})]   # pushed to YouTube
+    assert fc.edited == []  # the local edit is reconciled with YouTube separately
 
 
-def test_rename_empty_returns_toast(store):
+def test_playlist_page_uses_current_local_edit_revision_after_two_changes(store):
+    iid, pid = _seed_one_track(store)
+    client = _client(store, lambda: {iid: FakeClient()})
+    for title in ('First', 'Second'):
+        saved = store.playlists.device_playlist(pid)
+        assert store.playlists.edit_device_playlist(pid, saved['content_hash'], 'settings', title=title)
+        saved = store.playlists.device_playlist(pid)
+        page = client.get(f'/playlist/{pid}')
+        assert f'name="revision" value="{saved["content_hash"]}"' in page.text
+    assert store.playlists.get_playlist(pid).title == 'Second'
+    response = client.post(f'/playlist/{pid}/edit', data={
+        'revision': saved['content_hash'], 'action': 'undo'}, follow_redirects=False)
+    assert response.status_code == 303
+    assert store.playlists.get_playlist(pid).title == 'First'
+
+
+def test_playlist_page_keeps_conflicts_out_of_listener_controls(store):
+    from tests.test_playlist_mirroring import MirrorClient, _playlist
+
+    account = store.accounts.upsert_account('main', None, True)
+    pid = _playlist(store, account, 'one', 'two')
+    provider = MirrorClient()
+    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'pending_update'
+    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'confirmed'
+    remote = store.playlists.get_playlist(pid).provider_playlist_id
+    saved = store.playlists.device_playlist(pid)
+    store.playlists.edit_device_playlist(pid, saved['content_hash'], 'remove',
+                                         occurrence=saved['entries'][1]['id'])
+    provider.playlists[remote]['tracks'].append(provider._track('three'))
+    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'conflict'
+
+    client = _client(store, lambda: {account: provider})
+    page = client.get(f'/playlist/{pid}')
+    assert page.status_code == 200
+    assert 'Changes to this playlist also happened' not in page.text
+    assert 'Keep this order' not in page.text and 'Use YouTube changes' not in page.text
+    assert 'Choose playlist changes' not in page.text
+    assert client.post(f'/playlist/{pid}/resolve-order', data={'choice': 'youtube'}).status_code == 404
+    assert [entry['video_id'] for entry in store.playlists.repository.mirror_state(pid)['entries']] == [
+        'one']
+
+
+def test_rename_empty_rejects_without_global_toast(store):
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Keep", 1, "h", 1.0)
     store.playlists.set_playlist_tracks(a, [store.tracks.upsert_track("v0", "S", "X", "Al", 200, 1)])
@@ -66,7 +115,8 @@ def test_rename_empty_returns_toast(store):
     r = c.post(f"/playlist/{a}/rename", data={"title": "   "})
     assert r.status_code == 422
     assert r.headers.get("hx-reswap") == "none"
-    assert 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.json() == {"validation": "playlist_name_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert store.playlists.get_playlist(a).title == "Keep"           # unchanged
 
 
@@ -87,16 +137,18 @@ def test_track_genre_returns_row_fragment(store):
     assert "<!doctype html>" not in r.text.lower()
     assert 'class="srow"' in r.text and 'data-vid="v0"' in r.text   # the <tr> swap unit
     assert "Jazz" in r.text                                          # rendered into the genre cell
-    assert 'watch?v=v0&amp;list=PL1' in r.text
+    assert f'tcPlayPlaylist({a}, 0)' in r.text
     assert {t["video_id"]: t["genre"] for t in store.charts.playlist_tracks_detail(a)} == {"v0": "Jazz"}
     assert r.headers['hx-trigger'] == 'playlist-metadata-changed'
 
 
-def test_track_genre_no_vid_returns_toast(store):
+def test_track_genre_no_vid_rejects_without_toast(store):
     iid, a = _seed_one_track(store)
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.post(f"/playlist/{a}/track-genre", data={"genre": "Jazz"})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "track_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
 
 
 def test_track_year_returns_row_fragment(store):
@@ -127,11 +179,13 @@ def test_track_artist_updates_then_resets(store):
     assert store.charts.playlist_tracks_detail(a)[0]["artist"] == "X"   # original from _seed_one_track
 
 
-def test_track_title_no_vid_returns_toast(store):
+def test_track_title_no_vid_rejects_without_toast(store):
     iid, a = _seed_one_track(store)
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.post(f"/playlist/{a}/track-title", data={"title": "x"})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "track_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
 
 
 def test_track_row_uses_song_menu_for_metadata(store):
@@ -139,7 +193,7 @@ def test_track_row_uses_song_menu_for_metadata(store):
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.get(f"/playlist/{a}")
     assert 'Edit Metadata' in r.text
-    assert 'watch?v=v0&amp;list=PL1' in r.text
+    assert f'tcPlayPlaylist({a}, 0)' in r.text
     for inline_control in ('startEditTitle(', 'startEditArtist(', 'startEditYear(', 'class="editpen"'):
         assert inline_control not in r.text
 
@@ -149,7 +203,7 @@ def test_enrich_track_events_carry_rendered_row(store, monkeypatch):
     import yt_playlist.providers.musicbrainz as mb
     from tests.conftest import only_provider
     monkeypatch.setattr(mb, "enrich_full",
-                        lambda title, artist, *, observations=None, matcher=None, credits=None: ("Rock", "1998", None, [], []) if title == "S0"
+                        lambda title, artist, *, observations=None, recording_id=None, credits=None: (["Rock"], "1998", None, [], []) if title == "S0"
                         else (None, None, None, [], []))
     iid, a = _seed_one_track(store)
     only_provider(store, "musicbrainz")
@@ -161,8 +215,9 @@ def test_enrich_track_events_carry_rendered_row(store, monkeypatch):
                  if l.startswith("data: ") and '"type": "track"' in l]
     assert track_evs and all("row_html" in e for e in track_evs)     # server-rendered cell HTML
     hit = next(e for e in track_evs if e["video_id"] == "v0")
-    assert 'class="srow"' in hit["row_html"] and "Rock" in hit["row_html"] and "1998" in hit["row_html"]
-    assert 'watch?v=v0&amp;list=PL1' in hit["row_html"]
+    assert 'class="srow"' in hit["row_html"] and "1998" in hit["row_html"]
+    assert hit['year'] == '1998' and hit['genre'] == ''
+    assert f'tcPlayPlaylist({a}, 0)' in hit["row_html"]
 
 
 # --- remove track / reorder ---
@@ -180,7 +235,7 @@ def test_remove_track_returns_empty_and_drops_row(store):
     c = _client(store, lambda: {iid: fc})
     r = c.post(f"/playlist/{a}/remove-track", data={"video_id": "v1"})
     assert r.status_code == 200 and r.text == ""          # empty body -> htmx swaps the row out
-    assert fc.removed == [("PL1", [{"videoId": "v1", "setVideoId": "sv1"}])]
+    assert fc.removed == []
     assert [t["video_id"] for t in store.charts.playlist_tracks_detail(a)] == ["v0", "v2"]
     assert store.playlists.get_playlist(a).track_count == 2
 
@@ -196,15 +251,22 @@ def test_remove_track_from_liked_music_unlikes(store):
     assert r.status_code == 200 and r.text == ""           # empty body -> htmx swaps the row out
     assert fc.rated == [("v0", "INDIFFERENT")]              # unliked on YouTube
     assert fc.removed == []                                 # not a playlist-item removal
+    ctx = c.app.state.ctx
+    assert ctx.work.wait(5)
+    while store.playback_feedback.pending():
+        ctx.work.start_worker(ctx._apply_observations, name='apply confirmed unlike').result(timeout=5)
+        assert ctx.work.wait(5)
     assert store.charts.playlist_tracks_detail(lm) == []           # dropped from local LM membership
     assert store.playlists.get_playlist(lm).track_count == 0
 
 
-def test_remove_track_no_vid_returns_toast(store):
+def test_remove_track_no_vid_rejects_without_toast(store):
     iid, a, fc = _seed_three(store)
     c = _client(store, lambda: {iid: fc})
     r = c.post(f"/playlist/{a}/remove-track", data={})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "track_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert store.playlists.get_playlist(a).track_count == 3         # nothing removed
 
 
@@ -214,11 +276,11 @@ def test_reorder_persists_and_returns_204(store):
     # move v2 before v0 (to the top): htmx swap="none" -> 204, order persisted server-side
     r = c.post(f"/playlist/{a}/reorder", data={"video_id": "v2", "before_video_id": "v0"})
     assert r.status_code == 204
-    assert fc.edited[-1] == ("PL1", {"moveItem": ("sv2", "sv0")})
+    assert fc.edited == []
     assert [t["video_id"] for t in store.charts.playlist_tracks_detail(a)] == ["v2", "v0", "v1"]
     # move v2 to the end (empty successor -> bare setVideoId)
     assert c.post(f"/playlist/{a}/reorder", data={"video_id": "v2", "before_video_id": ""}).status_code == 204
-    assert fc.edited[-1] == ("PL1", {"moveItem": "sv2"})
+    assert fc.edited == []
     assert [t["video_id"] for t in store.charts.playlist_tracks_detail(a)] == ["v0", "v1", "v2"]
 
 
@@ -240,6 +302,85 @@ def test_alternates_renders_results_fragment(store):
     assert "Song A (Live)" in r.text and "Song A (Remix)" in r.text           # alternates rendered
     assert 'name="track"' in r.text and '"videoId": "v1"' in r.text           # checkbox carries track JSON
     assert "4:10" in r.text                                                    # duration formatted server-side
+    assert '>Play</a>' not in r.text
+    assert 'aria-label="Play Song A (Live)"' in r.text
+
+
+def test_alternates_use_saved_source_times_without_waiting_for_video_details(store, monkeypatch):
+    iid, pid = _seed_one_track(store)
+    store.tracks.upsert_track('known', 'S0 (Live)', 'X', None, 257)
+    store.tracks.upsert_track('search-time', 'S0 (Remix)', 'X', None, 300)
+    fc = FakeClient(search_results=[
+        {'videoId': 'known', 'title': 'S0 (Live)'},
+        {'videoId': 'search-time', 'title': 'S0 (Remix)', 'duration_seconds': 190},
+        {'videoId': 'unknown', 'title': 'S0 (Live)'},
+    ])
+    def unexpected_lookup(video):
+        pytest.fail('The initial search must not wait for video details')
+    monkeypatch.setattr(fc, 'get_song', unexpected_lookup)
+    response = _client(store, lambda: {iid: fc}).get(f'/playlist/{pid}/alternates?video_id=v0')
+    assert response.status_code == 200
+    values = re.findall("name=\"track\"[^>]* value='([^']*)'", response.text)
+    assert [(row['videoId'], row['duration']) for row in
+            (json.loads(unescape(value)) for value in values)] == [
+                ('known', 257), ('search-time', 190), ('unknown', None)]
+
+
+def test_alternate_duration_reads_the_exact_video_and_playlist_account_without_saving(store, monkeypatch):
+    iid, pid = _seed_one_track(store)
+    store.tracks.upsert_track('other-version', 'S0 (Live)', 'X', None, 999)
+    fc = FakeClient(song_durations={'requested-version': 257})
+    calls = []
+    original = fc.get_song
+    monkeypatch.setattr(fc, 'get_song', lambda video: calls.append(video) or original(video))
+    other = store.accounts.upsert_account('Other', None, False)
+    client = _client(store, lambda: {iid: fc, other: FakeClient(song_durations={'requested-version': 999})})
+    response = client.get(f'/playlist/{pid}/alternates/duration?video_id=requested-version')
+    assert response.status_code == 200
+    assert response.json() == {'video_id': 'requested-version', 'duration': 257}
+    assert response.headers['cache-control'] == 'no-store'
+    assert calls == ['requested-version']
+    assert store.tracks.duration_for_video('requested-version') is None
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(pid)] == ['v0']
+    assert fc.added == []
+
+
+def test_alternate_duration_uses_the_saved_time_without_provider_work(store, monkeypatch):
+    iid, pid = _seed_one_track(store)
+    store.tracks.upsert_track('known', 'S0 (Live)', 'X', None, 257)
+    fc = FakeClient()
+    def unexpected_lookup(video):
+        pytest.fail('A saved source duration needs no provider lookup')
+    monkeypatch.setattr(fc, 'get_song', unexpected_lookup)
+    response = _client(store, lambda: {iid: fc}).get(f'/playlist/{pid}/alternates/duration?video_id=known')
+    assert response.status_code == 200
+    assert response.json() == {'video_id': 'known', 'duration': 257}
+
+
+@pytest.mark.parametrize('details', [None, {}, {'lengthSeconds': '257'},
+    {'videoId': 'different-video', 'lengthSeconds': '257'},
+    {'videoId': 'missing', 'lengthSeconds': 'not-a-time'},
+    {'videoId': 'missing', 'lengthSeconds': '-1'},
+    {'videoId': 'missing', 'lengthSeconds': '0'}])
+def test_alternate_duration_unavailable_or_mismatched_metadata_stays_quiet(store, monkeypatch, details):
+    iid, pid = _seed_one_track(store)
+    fc = FakeClient(song_durations={'available': 300})
+    original = fc.get_song
+    monkeypatch.setattr(fc, 'get_song', lambda video:
+        {'videoDetails': details} if video == 'missing' else original(video))
+    client = _client(store, lambda: {iid: fc})
+    missing = client.get(f'/playlist/{pid}/alternates/duration?video_id=missing')
+    assert missing.status_code == 200 and missing.json() == {'video_id': 'missing', 'duration': None}
+    available = client.get(f'/playlist/{pid}/alternates/duration?video_id=available')
+    assert available.status_code == 200 and available.json() == {'video_id': 'available', 'duration': 300}
+    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(pid)] == ['v0']
+
+
+def test_alternate_duration_disconnected_account_returns_only_validation(store):
+    _, pid = _seed_one_track(store)
+    response = _client(store, lambda: {}).get(f'/playlist/{pid}/alternates/duration?video_id=missing')
+    assert response.status_code == 422
+    assert response.json() == {'validation': 'playlist_account_disconnected'}
 
 
 def test_add_tracks_appends_and_refreshes(store):
@@ -254,7 +395,7 @@ def test_add_tracks_appends_and_refreshes(store):
     r = c.post(f"/playlist/{a}/add-tracks", data={"track": chosen})
     assert _refreshes(r)
     assert [t["video_id"] for t in store.charts.playlist_tracks_detail(a)] == ["v0", "v1", "v2"]
-    assert store.playlists.get_playlist(a).track_count == 3 and fc.added == [("PL1", ["v1", "v2"])]
+    assert store.playlists.get_playlist(a).track_count == 3 and fc.added == []
 
 
 def test_add_tracks_backfills_duration_for_known_trackless_time(store):
@@ -313,17 +454,11 @@ def test_add_tracks_inserts_below_anchor(store):
     assert _refreshes(r)
     # v9 lands directly below the anchor v0, not at the end
     assert [t["video_id"] for t in store.charts.playlist_tracks_detail(a)] == ["v0", "v9", "v1"]
-    assert fc.edited[-1] == ("PL1", {"moveItem": ("sv9", "sv1")})
+    assert fc.edited == []
 
 
-def test_add_tracks_inserts_below_anchor_despite_indexing_lag(
-        store, monkeypatch, native_sql_calls, without_query_timing):
-    from yt_playlist.library import playlist_positions
-
-    retry = playlist_positions.with_retry
-    monkeypatch.setattr(playlist_positions, 'with_retry',
-                        lambda fn, **kwargs: retry(fn, **kwargs, sleep=lambda delay: None))
-    # #40: retain the requested order during readback lag, but expose the pending remote move.
+def test_add_tracks_inserts_below_anchor_before_remote_indexing(store, monkeypatch):
+    # A local edit keeps its order even while YouTube has not indexed the new video.
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Mix", 2, "h", 1.0)
     seed_publication_subjects(store, [
@@ -331,21 +466,16 @@ def test_add_tracks_inserts_below_anchor_despite_indexing_lag(
         dict(key='song b|y', video_id='v1', title='Song B', artist='Y', album='Alb', duration_s=200),
         dict(key='song a (live)|x', video_id='v9', title='Song A (Live)', artist='X', duration_s=250),
     ], unowned={'song a (live)|x'})
-    entries = dict(store.conn.execute('SELECT video_id,id FROM track_sources'))
+    entries = store.tracks.track_ids_for_videos(['v0', 'v1', 'v9'])
     store.playlists.set_playlist_tracks(a, [entries['v0'], entries['v1']])
 
     def known_track(video_id, *args, **kwargs):
-        entry = store.conn.execute('SELECT id,recording_id FROM track_sources WHERE video_id=?',
-                                   (video_id,)).fetchone()
-        assert entry is not None, video_id
-        with store.conn:
-            store.conn.execute("UPDATE track_sources SET library_origin='fixture',library_added_at=NULL WHERE id=? AND library_origin IS NULL",
-                               (entry['recording_id'],))
-        return entry['id']
+        entry = entries[video_id]
+        store.tracks.add_library_membership(entry, now=None)
+        return entry
 
     monkeypatch.setattr(store.tracks, 'upsert_track', known_track)
-    # the fake client knows only the pre-existing tracks; the freshly-added v9 has no catalog entry,
-    # so add_playlist_items can't materialize it on the read-back, i.e. it stays invisible (lag).
+    # The fake provider has only the old tracks; local order must still be complete.
     fc = FakeClient(tracks={"PL1": [{"videoId": "v0", "setVideoId": "sv0"},
                                     {"videoId": "v1", "setVideoId": "sv1"}]})
     c = _client(store, lambda: {iid: fc})
@@ -353,27 +483,19 @@ def test_add_tracks_inserts_below_anchor_despite_indexing_lag(
     r = c.post(f"/playlist/{a}/add-tracks", data={"track": track, "after_video_id": "v0"})
     assert _refreshes(r)
     assert [t["video_id"] for t in store.charts.playlist_tracks_detail(a)] == ["v0", "v9", "v1"]
-    assert store.actions.get_actions()[0].status == "pending"
-    body = c.get(f"/playlist/{a}").text
-    assert "placement after the original song on YouTube is still pending" in body
-    assert "Retry placement" in body
-    assert "placement pending" in c.get("/actions").text
-
-    # Once YouTube exposes the added item, retry only the move, without adding another copy.
-    fc._tracks["PL1"].append({"videoId": "v9", "setVideoId": "sv9"})
-    assert _refreshes(c.post(f"/playlist/{a}/retry-placement"))
-    assert [t["videoId"] for t in fc._tracks["PL1"]] == ["v0", "v9", "v1"]
-    assert fc.added == [("PL1", ["v9"])]
-    assert store.actions.get_actions()[0].status == "executed"
+    assert [t["videoId"] for t in fc._tracks["PL1"]] == ["v0", "v1"]
+    assert fc.added == []
     assert "Retry placement" not in c.get(f"/playlist/{a}").text
 
 
-def test_add_tracks_empty_returns_toast(store):
+def test_add_tracks_empty_rejects_without_toast(store):
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Mix", 0, "h", 1.0)
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.post(f"/playlist/{a}/add-tracks", data={})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "playlist_tracks_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert store.playlists.get_playlist(a).track_count == 0
 
 
@@ -425,6 +547,28 @@ def test_add_tracks_without_anchor_does_not_record_alt_version_event(store):
     assert store.player_events.player_events_since(0, kind="alt_version") == []
 
 
+def test_add_tracks_with_anchor_records_only_newly_added_versions(store):
+    iid = store.accounts.upsert_account("main", None, True)
+    pid = store.playlists.upsert_playlist(iid, "PL1", "Mix", 2, "h", 1.0)
+    store.playlists.set_playlist_tracks(pid, [
+        store.tracks.upsert_track("v0", "Song A", "Artist X", "Alb", 200, 1),
+        store.tracks.upsert_track("v1", "Song A (Live)", "Artist X", "Alb", 250, 1),
+    ])
+    client = _client(store, lambda: {iid: FakeClient()})
+    chosen = [json.dumps({"videoId": "v1", "title": "Song A (Live)", "artist": "Artist X", "duration": 250}),
+              json.dumps({"videoId": "v2", "title": "Song A (Remix)", "artist": "DJ Z", "duration": 190})]
+
+    for _ in range(2):
+        assert _refreshes(client.post(f"/playlist/{pid}/add-tracks", data={
+            "track": chosen, "after_video_id": "v0"}))
+
+    events = store.player_events.player_events_since(0, kind="alt_version")
+    assert len(events) == 1
+    assert events[0]["account_id"] == iid and events[0]["playlist_ytm_id"] == "PL1"
+    assert events[0]["video_id"] == "v2" and events[0]["at"] == 1.0
+    assert json.loads(events[0]["payload"]) == {"old": "v0", "new": "v2"}
+
+
 # --- Last.fm API key ---
 
 def test_lastfm_key_saved_via_form(store, monkeypatch, tmp_path):
@@ -437,11 +581,27 @@ def test_lastfm_key_saved_via_form(store, monkeypatch, tmp_path):
     c = _client(store, lambda: {iid: FakeClient()})
 
     assert lf.api_key(store) is None
-    assert 'providerKey(false, "/settings/lastfm-key")' in c.get('/setup?tab=enrichment').text
+    assert 'providerKey(false, "/settings/lastfm-key", "key")' in c.get('/setup?tab=enrichment').text
     r = c.post("/settings/lastfm-key", data={"key": " abc123 "})
     assert r.status_code == 204
     assert store.settings.get_setting("lastfm_api_key") == "abc123" and lf.api_key(store) == "abc123"
-    assert 'providerKey(true, "/settings/lastfm-key")' in c.get('/setup?tab=enrichment').text
+    assert 'providerKey(true, "/settings/lastfm-key", "key")' in c.get('/setup?tab=enrichment').text
+
+
+def test_discogs_token_saved_in_setup_without_exposing_it(store, monkeypatch, tmp_path):
+    from yt_playlist.providers import discogs
+    monkeypatch.delenv('DISCOGS_TOKEN', raising=False)
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
+    client = _client(store, lambda: {})
+    html = client.get('/setup?tab=enrichment').text
+    assert 'providerKey(false, "/settings/discogs-token", "token")' in html
+    assert 'settings/developers' in html
+    assert client.post('/settings/discogs-token', data={'key': '   '}).status_code == 400
+    assert client.post('/settings/discogs-token', data={'key': ' personal-token '}).status_code == 204
+    assert discogs.token(store) == 'personal-token'
+    html = client.get('/setup?tab=enrichment').text
+    assert 'providerKey(true, "/settings/discogs-token", "token")' in html
+    assert 'personal-token' not in html
 
 
 def test_generated_playlist_shows_feedback_control_panel(store):
@@ -455,7 +615,7 @@ def test_generated_playlist_shows_feedback_control_panel(store):
     c = _client(store, lambda: {iid: FakeClient()})
     html = c.get(f"/playlist/{pid}").text
     assert 'id="fb-' in html                              # the feedback control panel
-    assert "More of this vibe" in html                   # simple mood (kept)
+    assert "More like this" in html and "Less like this" in html
     assert "a lot" not in html.lower().split("landing")[-1][:80]   # no intensity checkbox near the buttons
     assert "Detailed feedback" in html                   # advanced disclosure
     assert "By genre" in html and "By era" in html       # facet levers (no 'By track' in the panel)
@@ -511,7 +671,7 @@ def test_generated_feedback_fragment_tracks_metadata_changes(store):
     assert 'More techno' in fragment.text and 'More 1990s' in fragment.text
     assert 'These tracks need' not in fragment.text
     assert '<!doctype html>' not in fragment.text.lower()
-    assert 'More of this vibe' not in fragment.text  # keep the containing panel and its state
+    assert 'class="mood-label"' not in fragment.text  # keep the containing panel and its state
     assert c.get(f'/playlist/{pid}/cells').json()['feedback_version'] == current['feedback_version']
 
 

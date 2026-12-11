@@ -12,11 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Static-source and Store checks never start the web sync worker."""
-
-
 def _source_tree(path):
     return ast.parse(path.read_text(), filename=str(path))
 
@@ -61,7 +56,11 @@ def _import_nodes(tree):
 
 
 def _imports(tree, module=None):
-    for node in _import_nodes(tree):
+    return _import_names(_import_nodes(tree), module)
+
+
+def _import_names(nodes, module=None):
+    for node in nodes:
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -86,14 +85,14 @@ def _reference_fields(kind):
     return tuple(field for field in kind._fields if field not in scalar)
 
 
-def _flat_repository_references(tree, methods):
+def _flat_repository_references(tree, methods, *, imports=None):
     # Known fixture/context names remain useful, but constructor assignments and
     # aliases must also work for reader/writer/repaired and fixture dictionaries.
     stores = {"store", "db", "store2", "ctx.store", "self.store", "self.ctx.store"}
-    constructors = {"Store", "yt_playlist.core.store.Store"}
+    constructors = {"Store", "yt_playlist.composition.store.Store"}
     forwarded_methods = methods - {"get"}
-    for node in _import_nodes(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "yt_playlist.core.store":
+    for node in _import_nodes(tree) if imports is None else imports:
+        if isinstance(node, ast.ImportFrom) and node.module == "yt_playlist.composition.store":
             constructors.update(a.asname or a.name for a in node.names if a.name == "Store")
 
     def reference(node):
@@ -111,43 +110,46 @@ def _flat_repository_references(tree, methods):
                 or (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
                     and node.slice.value == "store"))
 
+    terminal = {ast.Name, ast.Constant, ast.alias, ast.MatchSingleton, ast.Import, ast.ImportFrom, type(None)}
+
     def scope_references(scope, inherited):
         assignments, attributes, patches, nested = [], [], [], []
         pending = list(ast.iter_child_nodes(scope))
         while pending:
             node = pending.pop()
             kind = type(node)
-            if kind in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+            if kind in terminal:
+                continue
+            if kind is ast.Attribute:
+                if node.attr in forwarded_methods:
+                    attributes.append(node)
+                pending.append(node.value)
+            elif kind in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
                 nested.append(node)
             else:
-                if kind in (ast.Assign, ast.AnnAssign):
+                if (kind in (ast.Assign, ast.AnnAssign)
+                        and isinstance(node.value, (ast.Name, ast.Attribute, ast.Call, ast.Subscript))):
                     assignments.append(node)
-                elif kind is ast.Attribute and node.attr in forwarded_methods:
-                    attributes.append(node)
                 elif (kind is ast.Call and isinstance(node.func, ast.Attribute)
-                      and node.func.attr == 'setattr'):
+                      and node.func.attr == 'setattr' and len(node.args) > 1
+                      and isinstance(node.args[1], ast.Constant) and node.args[1].value in methods):
                     patches.append(node)
-                # Names/constants cannot contain a constructor assignment,
-                # access or patch. Attribute contexts are also terminal; only
-                # its value can contain another relevant expression.
-                if kind is ast.Attribute:
-                    pending.append(node.value)
-                elif kind not in (ast.Name, ast.Constant, ast.alias, ast.MatchSingleton,
-                                  ast.Import, ast.ImportFrom, type(None)):
-                    for field in _reference_fields(kind):
-                        value = getattr(node, field)
-                        if type(value) is list:
-                            pending.extend(value)
-                        elif value is not None:
-                            pending.append(value)
+                for field in _reference_fields(kind):
+                    value = getattr(node, field)
+                    if type(value) is list:
+                        pending.extend(value)
+                    elif value is not None:
+                        pending.append(value)
+        if not attributes and not patches and not nested:
+            return nested, inherited
         # Resolve the alias graph once. Repeatedly rescanning all assignments
         # makes reversed chains quadratic, although every edge is immutable.
         aliases, edges = set(inherited), {}
         for node in assignments:
-            if node.value is None:
-                continue
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             targets = {reference(t) for t in targets if isinstance(t, (ast.Name, ast.Attribute))}
+            if not targets:
+                continue
             if is_store(node.value, aliases):
                 aliases.update(targets)
             source = reference(node.value)
@@ -163,14 +165,12 @@ def _flat_repository_references(tree, methods):
             if is_store(node.value, aliases):
                 yield node.lineno, ast.unparse(node)
         for node in patches:
-            if (len(node.args) > 1
-                    and isinstance(node.args[1], ast.Constant) and node.args[1].value in methods):
-                target = node.args[0]
-                if (isinstance(target, ast.Call) and isinstance(target.func, ast.Name)
-                        and target.func.id == "type" and len(target.args) == 1):
-                    target = target.args[0]
-                if is_store(target, aliases):
-                    yield node.lineno, "patch repository directly"
+            target = node.args[0]
+            if (isinstance(target, ast.Call) and isinstance(target.func, ast.Name)
+                    and target.func.id == "type" and len(target.args) == 1):
+                target = target.args[0]
+            if is_store(target, aliases):
+                yield node.lineno, "patch repository directly"
         return nested, aliases
 
     scopes = [(tree, stores)]
@@ -182,7 +182,7 @@ def _flat_repository_references(tree, methods):
 
 def test_repository_guard_finds_store_aliases_and_fixture_lookups():
     tree = ast.parse('''
-from yt_playlist.core.store import Store as CatalogStore
+from yt_playlist.composition.store import Store as CatalogStore
 reader = CatalogStore("data.db")
 writer = reader
 repaired = writer
@@ -288,7 +288,7 @@ def _repository_methods():
     # than an eagerly parsed index of every application implementation.
     repositories = [_source_tree(path) for path in (SOURCE / 'yt_playlist' / 'repos').rglob('*.py')]
     construction = [_source_tree(SOURCE / 'yt_playlist' / path) for path in
-                    ('core/store.py', 'core/sqlite_database.py', 'library/store_composition.py')]
+                    ('composition/store.py', 'core/sqlite_database.py', 'composition/store_composition.py')]
     methods = {node.name for tree in repositories
                for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name.endswith('Repo')
                for node in cls.body if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
@@ -307,24 +307,40 @@ def _repository_methods():
     return methods
 
 
-def test_callers_name_repository_owners_and_retired_modules_stay_retired():
+def _repository_guard_cases():
+    for base in (SOURCE / 'yt_playlist', ROOT / 'tests'):
+        packages = {}
+        for path in sorted(base.rglob('*.py')):
+            parts = path.relative_to(base).parts
+            package = base / parts[0] if len(parts) > 1 else base
+            packages.setdefault(package, []).append(path)
+        for package, paths in packages.items():
+            if package == ROOT / 'tests':
+                yield pytest.param([path for path in paths if path.name.startswith('test_')],
+                                   id='tests/top-level-cases')
+                yield pytest.param([path for path in paths if not path.name.startswith('test_')],
+                                   id='tests/top-level-support')
+            else:
+                yield pytest.param(paths, id=package.relative_to(ROOT).as_posix())
+
+
+@pytest.mark.parametrize('paths', tuple(_repository_guard_cases()))
+def test_callers_name_repository_owners_and_retired_modules_stay_retired(paths):
     methods = _repository_methods()
     retired = {"yt_playlist.repos.rec", "yt_playlist.rec.rec_dao", "yt_playlist.rec.recommend"}
     violations = []
-    paths = sorted([*(SOURCE / 'yt_playlist').rglob('*.py'), *(ROOT / 'tests').rglob('*.py')])
     collecting = gc.isenabled()
     try:
-        # Trees are acyclic and discarded after each file. Scanning every file
-        # in one owner avoids per-batch pytest work and repeated GC scans of
-        # these short-lived syntax nodes. Restore the caller's GC policy below.
+        # Trees are acyclic and discarded after each file.
         gc.disable()
         for path in paths:
-            tree = ast.parse(path.read_text(), filename=str(path))
-            for dependency in _imports(tree):
+            tree = _source_tree(path)
+            imports = _import_nodes(tree)
+            for dependency in _import_names(imports):
                 if dependency in retired:
                     violations.append(f"{path.relative_to(ROOT)} imports {dependency}")
             violations.extend(f"{path.relative_to(ROOT)}:{line}: {reference}"
-                              for line, reference in _flat_repository_references(tree, methods))
+                              for line, reference in _flat_repository_references(tree, methods, imports=imports))
     finally:
         if collecting:
             gc.enable()
@@ -334,7 +350,7 @@ def test_callers_name_repository_owners_and_retired_modules_stay_retired():
 def test_persistence_and_playlist_primitives_do_not_import_their_consumers():
     modules = _modules()
     playlist_primitives = {"yt_playlist.library.playlist_metadata", "yt_playlist.library.playlist_writes",
-                          "yt_playlist.library.playlist_mutation", "yt_playlist.library.sync"}
+                          "yt_playlist.library.playlist_mutation", "yt_playlist.controllers.library_synchronization"}
     for name in modules:
         if not (name.startswith('yt_playlist.repos.') or name in playlist_primitives
                 or name == 'yt_playlist.rec.ordering'):
@@ -350,7 +366,7 @@ def test_persistence_and_playlist_primitives_do_not_import_their_consumers():
 
 
 def _persistence_consumers(tree, module):
-    forbidden = ("yt_playlist.core.store", "yt_playlist.rec", "yt_playlist.web")
+    forbidden = ("yt_playlist.composition.store", "yt_playlist.rec", "yt_playlist.web")
     return {dependency for dependency in _imports(tree, module)
             if any(dependency == prefix or dependency.startswith(prefix + ".") for prefix in forbidden)}
 
@@ -362,13 +378,13 @@ def test_persistence_guard_catches_absolute_local_and_relative_policy_imports():
         'def recent(self):\n    from yt_playlist.rec import progressive_features',
         'from ..rec.progressive_features import recent',
         'from .. import rec',
-        'from ..core.store import Store',
+        'from ..composition.store import Store',
         'from ..web import app',
         'if enabled:\n    pass\nelse:\n    from yt_playlist.rec import surfaces',
         'try:\n    pass\nexcept Exception:\n    import yt_playlist.web\nfinally:\n    pass',
         'try:\n    pass\nexcept* Exception:\n    from .. import rec',
         'try:\n    pass\nexcept Exception:\n    pass\nelse:\n    from ..web import app',
-        'try:\n    pass\nfinally:\n    from ..core.store import Store',
+        'try:\n    pass\nfinally:\n    from ..composition.store import Store',
         'match value:\n    case 1:\n        from .. import rec',
         'async def lookup():\n    async with owner:\n        from ..web import app',
     ):
@@ -409,7 +425,7 @@ def test_embedding_calculations_stay_detached_from_storage_and_serving():
         imports = set(_imports(tree, name))
         assert not imports & forbidden, name
         assert not any(dependency.startswith(("yt_playlist.repos", "yt_playlist.web",
-                                              "yt_playlist.core.store")) for dependency in imports), name
+                                              "yt_playlist.composition.store")) for dependency in imports), name
         for node in ast.walk(tree):
             if isinstance(node, ast.arg):
                 assert node.arg not in {"store", "reader", "session"}, name
@@ -565,7 +581,9 @@ def test_public_repository_sql_methods_use_a_connection_guard():
     for name, tree in _modules().items():
         if not name.startswith("yt_playlist.repos."):
             continue
-        for cls in [node for node in tree.body if isinstance(node, ast.ClassDef)]:
+        for cls in [node for node in tree.body if isinstance(node, ast.ClassDef)
+                    and (cls_is_repo := (node.name.endswith('Repo') or any(
+                        isinstance(base, ast.Name) and base.id in {'Repo', '_Repo'} for base in node.bases)))]:
             for method in [node for node in cls.body if isinstance(node, ast.FunctionDef)]:
                 if method.name.startswith("_"):
                     continue
@@ -576,16 +594,16 @@ def test_public_repository_sql_methods_use_a_connection_guard():
 
 def test_recommendation_services_keep_http_and_acquisition_out_of_policy():
     modules = _modules()
-    for name in ("yt_playlist.rec.home_cards", "yt_playlist.rec.road_trip",
+    for name in ("yt_playlist.rec.home_cards", "yt_playlist.rec.road_trip_rules",
                  "yt_playlist.rec.road_trip_candidates", "yt_playlist.rec.road_trip_mix"):
         imports = set(_imports(modules[name]))
         assert not any(i.startswith(("yt_playlist.web", "fastapi", "starlette")) for i in imports), name
         if name.endswith("road_trip_mix"):
             assert not any(i.startswith(("yt_playlist.providers", "yt_playlist.repos",
                                          "yt_playlist.core", "yt_playlist.library")) for i in imports), name
-            assert not imports & {"yt_playlist.rec.road_trip", "yt_playlist.rec.road_trip_candidates"}
+            assert not imports & {"yt_playlist.rec.road_trip_rules", "yt_playlist.rec.road_trip_candidates"}
         if name.endswith("road_trip_candidates"):
-            assert not imports & {"yt_playlist.rec.road_trip", "yt_playlist.rec.road_trip_mix"}
+            assert not imports & {"yt_playlist.rec.road_trip_rules", "yt_playlist.rec.road_trip_mix"}
 
 
 def test_cluster_presentation_consumes_detached_facts_without_database_access():

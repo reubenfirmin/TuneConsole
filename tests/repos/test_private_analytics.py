@@ -14,21 +14,15 @@ from yt_playlist.util.matching import identity_key
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes import charts as chart_routes
 from yt_playlist.controllers.analytics_queries import AnalyticsQueries
-from yt_playlist.library import analytics_composition
+from yt_playlist.composition import analytics_composition
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """SQL reporting owners do not run an HTTP background lifecycle."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture
@@ -106,8 +100,8 @@ def test_slow_analytics_do_not_block_foreground_writes(library, monkeypatch, rep
     connections, timed_out = [], []
     original = store._make_reader
 
-    def make_reader():
-        reader = original()
+    def make_reader(**options):
+        reader = original(**options)
         connections.append(reader.conn)
 
         def trace(sql):
@@ -120,6 +114,7 @@ def test_slow_analytics_do_not_block_foreground_writes(library, monkeypatch, rep
         reader.conn.set_trace_callback(trace)
         return reader
 
+    store._close_reader_pool(permanent=False)
     monkeypatch.setattr(store, '_make_reader', make_reader)
     values = tuple(playlist if value == 'playlist' else value for value in args)
     kwargs = {'since': 0, 'artist': 'Artist'} if method == 'story_tracks' else {}
@@ -132,9 +127,15 @@ def test_slow_analytics_do_not_block_foreground_writes(library, monkeypatch, rep
             release.set()
         assert isinstance(pending.result(5), (dict, list, tuple, set))
     assert not timed_out
-    assert len(connections) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-        connections[0].execute('SELECT 1')
+    # Presentation may read once more after the query; pooled readers return idle
+    # and close when the reader pool drains.
+    assert 1 <= len(connections) <= 2
+    for connection in connections:
+        assert not connection.in_transaction
+    store._close_reader_pool(permanent=False)
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connection.execute('SELECT 1')
     assert store.settings.get_setting('foreground') == 'saved'
 
 
@@ -163,7 +164,8 @@ def test_album_context_memo_keeps_history_dependencies(library):
     with store.read_snapshot() as second:
         assert second.store.collection.taste_album_contexts()
         store.history.record_play_event(account, key, 'video', 2 * 86400)
-        assert not second.publish(lambda: pytest.fail('Memoized album context lost its evidence dependency'))
+        assert not second.publish(lambda: pytest.fail('Memoized album context lost its evidence dependency'),
+                                  validate_inputs=True)
 
 
 @pytest.mark.usefixtures('native_sql_calls')
@@ -171,13 +173,19 @@ def test_chart_sections_allow_commits_between_queries(library, monkeypatch, char
     store, account, _ = library
     original, changed = AnalyticsQueries.ticker, []
 
-    def ticker(reader, dimension, periods):
-        result = original(reader, dimension, periods)
+    def ticker(reader, dimension, periods, playlist_sessions):
+        result = original(reader, dimension, periods, playlist_sessions)
         if not changed:
             changed.append(True)
-            store.tracks.upsert_track('late', 'Later', 'Later artist', None, 180)
-            store.history.record_history_plays(account, 86400,
-                [identity_key('Later', 'Later artist')], source_timezone='UTC')
+
+            def commit():
+                store.tracks.upsert_track('late', 'Later', 'Later artist', None, 180)
+                store.history.record_history_plays(account, 86400,
+                    [identity_key('Later', 'Later artist')], source_timezone='UTC')
+
+            # The request thread holds the read role; another writer commits.
+            with ThreadPoolExecutor(1) as writer:
+                writer.submit(commit).result(5)
         return result
 
     monkeypatch.setattr(AnalyticsQueries, 'ticker', staticmethod(ticker))
@@ -202,7 +210,8 @@ def test_artist_report_reads_current_saved_flags_after_song_query(library, monke
         result = original(reader, *args, **kwargs)
         if not changed:
             changed.append(True)
-            store.collection.remove_saved_album('B')
+            with ThreadPoolExecutor(1) as writer:
+                writer.submit(store.collection.remove_saved_album, 'B').result(5)
         return result
 
     monkeypatch.setattr(ChartsRepo, 'artist_songs', songs)

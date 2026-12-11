@@ -15,12 +15,13 @@ import time
 import uuid
 
 from yt_playlist.core.activity import check_stopping, WorkBudgetExceeded
-from yt_playlist.core import content_work, embeddings
+from yt_playlist.repos import embeddings
+from yt_playlist.repos import content_work
 from yt_playlist.core.db_revisions import column_group_reads
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.controllers.recommendation_refresh import VERSION as REFRESH_VERSION
-from yt_playlist.rec import content_character, content_model, group_preparation, musical_preparation
-from yt_playlist.rec import vibe_preparation, vibe_joint_preparation
+from yt_playlist.rec import content_character, content_model, musical_preparation
+from yt_playlist.rec import vibe_preparation
 from yt_playlist.core.rec_model_policy import VectorChanges
 from yt_playlist.util import genre_catalog
 
@@ -151,6 +152,11 @@ def content_deltas(decoded, raw_model, pools, axes, character=None):
     return changes
 
 
+AGED_EVIDENCE_SECONDS = 6 * 3600
+ARTIST_REBUILD_COOLDOWN_SECONDS = 3600
+FULL_EVIDENCE_THRESHOLD = 50
+
+
 def basis_reason(previous, *, changed, has_model, has_evidence, coherent, genre_revision, now):
     if not has_model:
         return 'initial-evidence' if has_evidence else None
@@ -162,18 +168,22 @@ def basis_reason(previous, *, changed, has_model, has_evidence, coherent, genre_
         return None
     if changed >= _threshold(previous.get('rows', 0), minimum=1):
         return 'accumulated-evidence'
-    if now - previous.get('at', now) >= 900:
+    if now - previous.get('at', now) >= AGED_EVIDENCE_SECONDS:
         return 'aged-evidence'
     return None
 
 
 def full_due_values(previous, config, fitted, artist_fitted, changed, evidence_changed, now):
     saved = previous.get('config')
-    if saved is None or config[:4] != saved[:4] or not fitted or not artist_fitted:
+    if saved is None or config[:4] != saved[:4] or not fitted:
         return True
-    return bool(evidence_changed >= 4 or changed >= _threshold(previous['rows'])
+    if not artist_fitted:
+        last_at = previous.get('at')
+        if last_at is None or now is None or now - last_at >= ARTIST_REBUILD_COOLDOWN_SECONDS:
+            return True
+    return bool(evidence_changed >= FULL_EVIDENCE_THRESHOLD or changed >= _threshold(previous['rows'])
                 or (now is not None and (changed or evidence_changed)
-                    and now - (previous['at'] if previous.get('at') is not None else now) >= 900))
+                    and now - (previous['at'] if previous.get('at') is not None else now) >= AGED_EVIDENCE_SECONDS))
 
 
 def corpus_inputs(corpus, character=None):
@@ -246,7 +256,6 @@ class Preparation:
         self._capturing_pending = None
         self._capturing_expires_at = 0
         self._capturing_kind = None
-        self.groups = group_preparation.Preparation(store)
 
     def close(self):
         if self._capturing is not None:
@@ -305,7 +314,8 @@ class Preparation:
                 keys = snapshot.store.prepared_content.missing_unqueued(
                     self.budget.batch, after=self._repair_after)
                 snapshot.release_reader()
-                if not snapshot.publish(lambda: self.store.prepared_content.enqueue_missing(keys)):
+                if not snapshot.publish(lambda: self.store.prepared_content.enqueue_missing(keys),
+                                        validate_inputs=True):
                     self._repair_after = None
                     return False
             self._repair_needed = len(keys) == self.budget.batch
@@ -338,27 +348,15 @@ class Preparation:
                 or (now >= self.retry_fit_at and self._basis_reason(now) is not None))
 
     def capture(self, now):
-        from yt_playlist.library.preparation_composition import source_commands
+        from yt_playlist.composition.preparation_composition import source_commands
         return self.turns.capture(source_commands(self), now)
 
     def _start_capture(self, pending, now):
         self._capturing_pending = pending
         self._capturing_kind = 'recordings'
-        self._capturing_expires_at = (time.monotonic() + self.budget.capture_seconds
-            + len(vibe_joint_preparation.VIBES) * self.budget.fit_seconds)
+        self._capturing_expires_at = time.monotonic() + self.budget.capture_seconds
         self._capturing = self._capture(pending, now)
         return self._advance_capture()
-
-    def _joint_step(self, *, waiting=False):
-        self._capturing_kind = 'joint'
-        self._capturing_pending = None
-        # This bounds the lifetime of the pinned reader, not one worker turn.
-        self._capturing_expires_at = time.monotonic() + 180
-        self._capturing = vibe_joint_preparation.steps(self.store,
-            seconds=self.budget.fit_seconds, input_seconds=self.budget.capture_seconds,
-            memory_bytes=self.budget.memory_bytes, waiting=waiting)
-        published = self._advance_capture()
-        return published or self._capturing is not None
 
     def _advance_capture(self):
         try:
@@ -377,29 +375,27 @@ class Preparation:
             self.close()
             raise
         pending = self._capturing_pending
-        kind = self._capturing_kind
         self.close()
-        if kind == 'joint':
-            return published
         if published:
             self.batch = min(self.budget.batch, max(1, self.batch * 2))
             self._record('published', 'changed-entity-inputs', phase=INPUT_PHASE)
             return True
         self.batch = max(1, self.batch // 2)
         self.store.prepared_content.rotate(pending)
-        self._record('deferred', 'hot-input-batch', phase=INPUT_PHASE)
+        self._record('deferred', 'capture-not-published', phase=INPUT_PHASE)
         return False
 
     def _capture(self, pending, now):
         with self.store.read_snapshot() as snapshot:
             reader = snapshot.store
+            keys = [key for key, _revision in pending]
+            owners = reader.prepared_content.recording_owners(keys)
             rows, previous = reader.prepared_content.capture_with_previous(pending)
             source_inputs = reader.musical_profiles.recording_inputs([row[0] for row in rows])
             musical = musical_preparation.recordings(rows, inputs=source_inputs)
             musical, vibe_updates = yield from vibe_preparation.recording_steps(
                 reader, rows, musical, source_inputs=source_inputs)
             raw_model = reader.rec_model.recording_encoder()
-            # Reading state also guards a competing publisher when this batch changes no vectors.
             revision = reader.rec_model.recording_state().genre_revision
             decoded = [(key, json.loads(raw)) for key, _revision, raw, _digest, _different in rows]
             character = {key: content_character.evidence(json.loads(payload)) if payload else ({}, {})
@@ -412,18 +408,28 @@ class Preparation:
             changes = _delta(reader, decoded, raw_model if revision == genre_catalog.REVISION else None, character)
             stage_started = time.monotonic()
             vibe_plan = reader.vibe_predictions.prepare_publication(*vibe_updates, now)
+            installed = False
             def publish():
+                nonlocal installed
+                if self.store.prepared_content.recording_owners(keys) != owners:
+                    return
                 self.store.musical_profiles.publish_recordings(musical, now)
                 self.store.vibe_predictions.publish_prepared(vibe_plan)
-                if changes:
+                # A replacement encoder cannot consume vectors from the old basis.
+                # The accepted inputs below remain available for its next fit.
+                if (changes and self.store.rec_model.recording_encoder() == raw_model
+                        and self.store.rec_model.recording_state().genre_revision == revision):
                     self.store.rec_model.publish_training_generation(changes)
                     # A partial update invalidates the full-corpus fingerprint.
                     self.store.rec_model.publish_model_state(recording=RecordingModelUpdate(
                         generation=uuid.uuid4().hex, input_fingerprint=''))
                 self.store.prepared_content.publish_capture(accepted, now)
+                installed = True
             with closing(vibe_plan):
                 publish_started = time.monotonic()
-                published = snapshot.publish_ordered(publish)
+                # Publish completed calculations; newer evidence remains queued
+                # through revision-conditional acknowledgement for the next pass.
+                published = snapshot.publish_ordered(publish, validate_inputs=False) and installed
                 log.debug('Vibe recording publication recordings=%d published=%s stage_seconds=%.6f publication_seconds=%.6f',
                     len(rows), published, publish_started - stage_started, time.monotonic() - publish_started)
                 return published
@@ -475,7 +481,9 @@ class Preparation:
                     return False
                 generation = encode_basis(inputs, discoveries, axes, uuid.uuid4().hex)
                 del corpus, inputs, content, audio, keys, discoveries
-                reader.rec_model.content_generation(keys=[])  # competing model/basis publisher guard
+                prior_generation = reader.rec_model.recording_state().generation
+                prior_heads = (reader.embeddings.head('rec_content_vectors'),
+                               reader.embeddings.head('rec_discovered_content_vectors'))
                 recording = RecordingModelUpdate(encoder=generation['model'], generation=generation['generation'],
                     genre_revision=generation['revision'], input_fingerprint=generation['inputs'])
                 changes = reader.rec_model.prepare_training_changes({
@@ -489,10 +497,20 @@ class Preparation:
                 settings = {BASIS_STATE: json.dumps(state),
                             FIT_STATE: json.dumps({'state': 'ready', 'attempted_at': now,
                                 'estimated_bytes': estimated, 'memory_bytes': self.budget.memory_bytes})}
+                installed = False
+
                 def publish():
+                    nonlocal installed
+                    if (self.store.rec_model.recording_state().generation != prior_generation
+                            or self.store.rec_model.recording_encoder() != raw_model
+                            or (self.store.embeddings.head('rec_content_vectors'),
+                                self.store.embeddings.head('rec_discovered_content_vectors')) != prior_heads):
+                        return
                     self.store.rec_model.publish_training_generation(changes)
                     self.store.rec_model.publish_model_state(recording=recording, related_settings=settings)
-                if snapshot.publish_ordered(publish):
+                    installed = True
+
+                if snapshot.publish_ordered(publish) and installed:
                     self._record('published', reason)
                     return True
                 self._defer(now, 'prepared-corpus-changed')

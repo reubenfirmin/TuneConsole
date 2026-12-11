@@ -21,6 +21,12 @@ class Repo:
         return self.views
 
 
+def prepare_edition(payload, repo, now):
+    return listening_editions.select(
+        payload, now, previous=repo.prepared('listening_edition') or {},
+        views=repo.impressions(), pool=listening_insights.candidates(payload))
+
+
 def data():
     return {'today':'2026-10-24','timezone':'UTC','columns':COLUMNS,'rows':[],
             'catalog':{},'first_seen':{},'subjects':{}}
@@ -46,7 +52,7 @@ def mature():
 
 def test_empty_or_one_imported_day_does_not_earn_a_home_tab():
     payload=data()
-    assert listening_editions.prepare(payload,Repo(),NOW)['available'] is False
+    assert prepare_edition(payload,Repo(),NOW)['available'] is False
     add(payload,'sparse','New','2026-10-24',plays=0,sightings=1)
     assert listening_insights.candidates(payload) == []
 
@@ -60,7 +66,8 @@ def test_attachment_needs_independent_days_and_survives_more_plays_with_same_ide
     after=next(s for s in listening_insights.candidates(payload) if s['subject']=='artist:Ada' and s['family']=='attachment')
     assert before['id']==after['id']
     assert before['evidence'] != after['evidence']
-    assert 'artist=Ada' in after['url'] and 'start=' in after['url'] and 'end=' in after['url']
+    assert 'artist=' not in after['url'] and 'window=all' in after['url']
+    assert 'start=' not in after['url'] and 'end=' not in after['url']
 
 
 def test_first_week_of_available_history_is_left_censored():
@@ -78,7 +85,7 @@ def test_return_requires_a_gap_and_multiple_recent_and_earlier_days():
     assert len(returns)==1 and '108 days' in returns[0]['evidence']
 
 
-def test_artist_return_combines_recordings_and_drills_into_the_whole_artist():
+def test_artist_return_combines_recordings_and_opens_listening_history():
     payload=data()
     for day in ('2026-07-01','2026-07-03'):
         add(payload,'old','Ada',day)
@@ -89,7 +96,8 @@ def test_artist_return_combines_recordings_and_drills_into_the_whole_artist():
     assert story['timeline'][0]['name']=='Ada'
     assert story['timeline'][0]['counts']=={'2026-10-20':3,'2026-10-22':2,'2026-10-23':2}
     assert len(story['timeline'])==1
-    assert 'artist=Ada' in story['url'] and 'track=' not in story['url']
+    assert 'artist=' not in story['url'] and 'track=' not in story['url']
+    assert 'view=analytics' in story['url']
     assert story['stat'] == 109
     assert story['stat_label'] == 'days between plays'
 
@@ -133,7 +141,7 @@ def test_exploring_several_new_songs_beats_a_sparse_return_and_replaces_its_held
     for day in ('2026-07-01','2026-07-03','2026-10-18','2026-10-19','2026-10-20'):
         add(payload,'old-return','Sparse return',day,3)
     repo=Repo()
-    repo.edition=listening_editions.prepare(payload,repo,NOW)
+    repo.edition=prepare_edition(payload,repo,NOW)
     assert repo.edition['stories'][0]['family']=='return'
     repo.edition['version']=listening_editions.VERSION-1
     for row in payload['rows']:
@@ -143,12 +151,12 @@ def test_exploring_several_new_songs_beats_a_sparse_return_and_replaces_its_held
     add(payload,'known','Exploring','2026-10-23')
     for index in range(7):
         add(payload,'new-'+str(index),'Exploring','2026-10-'+str(20+index%4))
-    edition=listening_editions.prepare(payload,repo,NOW)
+    edition=prepare_edition(payload,repo,NOW)
     assert edition['stories'][0]['family']=='deeper'
     assert edition['stories'][0]['subject']=='artist:Exploring'
     assert '7 more' in edition['stories'][0]['evidence']
     assert {row['id'] for row in edition['stories'][0]['timeline']}=={'new-'+str(i) for i in range(7)}
-    assert edition['stories'][0]['url'].count('track=new-')==7
+    assert 'track=' not in edition['stories'][0]['url']
 
 
 def test_freshness_uses_actual_activity_not_the_end_of_the_drawing():
@@ -179,13 +187,13 @@ def test_artwork_is_selective_stable_and_can_move_between_stories():
 
 def test_same_day_reload_holds_edition_and_next_day_can_lead_with_unseen_subject():
     payload=mature(); repo=Repo()
-    first=listening_editions.prepare(payload,repo,NOW)
+    first=prepare_edition(payload,repo,NOW)
     assert len(first['stories'])==1  # another artist is still the same theme
     repo.edition=first
     hero=first['stories'][0]
     repo.views={hero['id']:NOW,'hero:'+hero['id']:NOW}
-    assert listening_editions.prepare(payload,repo,NOW+3600)==first
-    tomorrow=listening_editions.prepare(payload,repo,NOW+86400)
+    assert prepare_edition(payload,repo,NOW+3600)==first
+    tomorrow=prepare_edition(payload,repo,NOW+86400)
     assert tomorrow['stories'] == first['stories']
 
 
@@ -194,7 +202,7 @@ def test_selection_keeps_distinct_families_without_filling_with_another_artist()
     for row in payload['rows']:
         if row[0]>='2026-10-01':
             row[COLUMNS.index('seconds')]=1200
-    edition=listening_editions.prepare(payload,Repo(),NOW)
+    edition=prepare_edition(payload,Repo(),NOW)
     families=[s['family'] for s in edition['stories']]
     assert len(families)==2
     assert set(families[:2])=={'attachment','formats'}
@@ -204,32 +212,32 @@ def test_selection_keeps_distinct_families_without_filling_with_another_artist()
 
 def test_selector_upgrade_keeps_held_lead_without_repeating_the_family():
     payload=mature(); repo=Repo()
-    first=listening_editions.prepare(payload,repo,NOW)
+    first=prepare_edition(payload,repo,NOW)
     held=first['stories'][0]
     repo.edition={**first,'version':listening_editions.VERSION-1,'stories':[held]}
     repo.views={held['id']:NOW,'hero:'+held['id']:NOW}
-    refreshed=listening_editions.prepare(payload,repo,NOW+60)
+    refreshed=prepare_edition(payload,repo,NOW+60)
     assert refreshed['stories'][0]['id']==held['id']
     assert len(refreshed['stories'])==1
     repo.edition=refreshed
-    assert listening_editions.prepare(payload,repo,NOW+120)==refreshed
+    assert prepare_edition(payload,repo,NOW+120)==refreshed
 
 
 def test_no_distinct_eligible_story_retains_the_current_reading():
     payload=mature(); repo=Repo()
     payload['rows']=[r for r in payload['rows'] if r[COLUMNS.index('artist')] in ('Earlier','Ada')]
-    first=listening_editions.prepare(payload,repo,NOW); repo.edition=first
+    first=prepare_edition(payload,repo,NOW); repo.edition=first
     hero=first['stories'][0]; repo.views={'hero:'+hero['id']:NOW,hero['id']:NOW}
-    tomorrow=listening_editions.prepare(payload,repo,NOW+86400)
+    tomorrow=prepare_edition(payload,repo,NOW+86400)
     assert tomorrow['stories']==first['stories']
 
 
 def test_new_presentation_replaces_stored_copy_without_changing_story_identity():
     payload=mature(); repo=Repo()
-    first=listening_editions.prepare(payload,repo,NOW)
+    first=prepare_edition(payload,repo,NOW)
     repo.edition={**first,'version':listening_editions.VERSION-1,
                   'stories':[{**s,'title':'Old wording'} for s in first['stories']]}
-    refreshed=listening_editions.prepare(payload,repo,NOW+60)
+    refreshed=prepare_edition(payload,repo,NOW+60)
     assert refreshed['version']==listening_editions.VERSION
     assert refreshed['stories'][0]['id']==first['stories'][0]['id']
     assert refreshed['stories'][0]['title']!='Old wording'
@@ -248,7 +256,7 @@ def test_missing_artist_and_one_ordinary_rating_do_not_create_a_feature():
     payload=data(); add(payload,'a','','2026-10-23',plays=0,hearts=1)
     items=listening_insights.candidates(payload)
     assert items == []
-    assert not listening_editions.prepare(payload, Repo(), NOW)['available']
+    assert not prepare_edition(payload, Repo(), NOW)['available']
 
 
 def test_editorial_day_rolls_at_six_in_the_reporting_timezone():

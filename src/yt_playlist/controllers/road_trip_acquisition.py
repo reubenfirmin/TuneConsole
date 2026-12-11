@@ -1,6 +1,7 @@
 """Bounded passenger/provider acquisition; publish is owned by RoadTripDrafts."""
 from yt_playlist.rec import road_trip_rules as policy, road_trip_axes as axes
 from yt_playlist.rec.road_trip_candidates import InputRequest, rank_rows
+from yt_playlist.rec.road_trip_ranking import source_id
 
 
 class RoadTripAcquisition:
@@ -68,10 +69,10 @@ class RoadTripAcquisition:
         learned = state.setdefault('own_facts', {})
         for candidate in bare[:count]:
             facts = self.facts(candidate['title'], candidate['artist'])
-            got = {'genre': candidate['genre'] or facts.get('genre') or '',
+            got = {'genre': candidate['genre'] or '',
                    'year': candidate['year'] or facts.get('year')}
             if got['genre'] or got['year']:
-                learned[candidate['video_id']] = got
+                learned[source_id(candidate)] = got
         state['own_facts_done'] = state.get('own_facts_done', 0) + len(bare[:count])
         state['own_facts_left'] = max(0, len(bare) - count)
         return self.transitions.repick(state, now)

@@ -103,7 +103,8 @@ def test_supported_names_survive_small_updates_but_release_unsupported_traits():
     for node in result['nodes']:
         node['group_id'] = str(node['index'])
     first = group_names.name_groups(result, tracks)
-    previous = [dict(first[node['index']], group_id=node['group_id']) for node in result['nodes']]
+    previous = [dict(first[node['index']], group_id=node['group_id'], naming_policy='historical-stamp')
+                for node in result['nodes']]
     dimension = similarity.DIMENSIONS.index('instrumental')
 
     def updated(low, high):
@@ -116,6 +117,7 @@ def test_supported_names_survive_small_updates_but_release_unsupported_traits():
 
     second = group_names.name_groups(result, updated(.38, .62), previous=previous)
     assert [item['name'] for item in second.values()] == [item['name'] for item in first.values()]
+    assert all(item['naming_policy'] == group_names.POLICY for item in second.values())
     third = group_names.name_groups(result, updated(.5, .5), previous=previous)
     assert all(not item['name'].startswith(('Instrumental ', 'Vocal ')) for item in third.values())
 

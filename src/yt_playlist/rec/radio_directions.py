@@ -5,8 +5,11 @@ from copy import deepcopy
 from uuid import uuid4
 
 from yt_playlist.util import genre_map
+from yt_playlist.util.version_policy import VersionSelection, freshness_key
 from yt_playlist.core.work_diagnostics import work_span
+from yt_playlist.rec import radio_intensity, radio_rotation
 from yt_playlist.rec.radio_genres import GenrePolicy, genre
+from yt_playlist.rec.radio_identity import excluded as track_excluded
 from yt_playlist.rec.radio_restored import RestoredCandidates
 
 DEPTH = 6
@@ -14,19 +17,31 @@ DECAY_TRANSITIONS = 3
 INITIAL_DECAY_TRANSITIONS = (5, 4, 3)
 
 
-def decay_progress(branch, deadline, transition):
-    if deadline is None:
-        return {"decay_remaining": DECAY_TRANSITIONS, "decay_total": DECAY_TRANSITIONS}
-    return {"decay_remaining": max(0, deadline - transition),
-            "decay_total": max(DECAY_TRANSITIONS, deadline - branch.get("born", transition))}
+def decay_progress(deadline, transition):
+    """Compare remaining song changes on one scale, independent of content repairs."""
+    total = max(INITIAL_DECAY_TRANSITIONS)
+    return {"decay_remaining": total if deadline is None else max(0, deadline - transition),
+            "decay_total": total}
 
 
 class RadioDirections:
+    """Offer four cohesive continuations so the listener can steer playback.
+
+    Build from recent listening. Keep the active stream and one alternative
+    close to the current listening context. Guide the other two toward separate
+    destinations, one beyond the immediate neighbors and one farther away.
+    The visible songs should give the listener meaningfully different routes,
+    even when the destinations are outside the reachable neighborhood.
+    """
+
     def __init__(self, candidates, seed):
         self.candidates = candidates
         self.active = 0
         self.slots = [None] * 4
-        self.seed = seed
+        # Menu state owns its values. Candidate/history metadata is hydrated
+        # during planning; those reads must not mutate the live menu and make
+        # an otherwise current first plan appear superseded.
+        self.seed = deepcopy(seed)
         self.blocked = set()
         self.retired = set()
         self.continuation_excluded = set()
@@ -35,16 +50,42 @@ class RadioDirections:
         self.menu_id = uuid4().hex
         self.context = None
         self.decay = {}
-        self.transition = 0
         self.filling = False
+        # Transient work belongs to the stream it prepares. A replacement keeps
+        # the previous offer visible; a refill keeps its choice identity.
+        self.pending = {}
         self.energy_start = None
+        self.version_occupied = set()
+        self.offer_time = None
+        self.session_started_at = None
+        self.observed_plays = 0
+        self.recurring_offer = None
+
+    def _version_policy(self):
+        reader = getattr(self.candidates, 'read_store', None)
+        if reader is None:
+            reader = getattr(self.candidates, 'store', None)
+        catalog = getattr(reader, 'tracks', None)
+        query = getattr(self.candidates, 'version_policy', None) or getattr(catalog, 'version_policy', None)
+        return catalog, query() if callable(query) else None
 
     def snapshot(self):
         """Detach mutable menu state without copying the shared candidate model."""
         return deepcopy(self, {id(self.candidates): self.candidates})
 
     def _allowed(self, track):
-        return track["video_id"] not in self.blocked
+        share = getattr(self.candidates, 'tuning', {}).get('energy', .5)
+        return (not track_excluded(track, self.blocked)
+                and (track.get('_radio_relaxed_intensity') == round(share, 4)
+                     or radio_intensity.allows(track, share)))
+
+    @staticmethod
+    def _genre_allows(genres, track):
+        if genres.allows(track):
+            return True
+        if not genres.pinned:
+            return False
+        return track.get('_radio_relaxed_genre') == (genres.key(genres.current) or True)
 
     def _genres(self, history, *, current=None):
         theme = getattr(self.candidates, 'tuning', {}).get('theme', .5)
@@ -57,30 +98,46 @@ class RadioDirections:
             return max(0, len(history) - 1)
         return None
 
-    def continue_sequence(self, history, prefix, anchor, excluded, *, pool=None, depth=DEPTH, reserved=(),
-                          picker=None):
+    def continue_sequence(self, history, prefix, anchor, excluded, *, depth=DEPTH, reserved=(),
+                          picker=None, prepared=False, allow_relax=True):
         """Extend an unsent branch using the current candidate and feedback policy."""
         current = history[-1] if history else anchor
         genres = self._genres(history, current=current)
-        proposal = [t for t in prefix if genres.allows(t)]
+        catalog, versions = self._version_policy()
+        selected = {*self.version_occupied, *(t['key'] for t in history)}
+        selection = VersionSelection(versions, existing=selected)
+        proposal = [t for t in prefix if self._genre_allows(genres, t)
+                    and (t.get('_radio_replay') or selection.take(t['key']))]
         intensity_active = self.mix_position(history) is not None
         destination = proposal[-1] if proposal and intensity_active else anchor
         excluded = set(excluded) | self.blocked | self.retired
+        stream = (self.candidates.stream_picker(self.candidates.cluster_for(anchor), anchor=anchor)
+                  if prepared and len(proposal) < depth else None)
         while len(proposal) < depth:
             sequence = history + proposal
+            blocked = excluded
+            if selection.memberships:
+                blocked = excluded | catalog.version_exclusion_videos(
+                    selected | {t['key'] for t in proposal}, versions)
             position = self.mix_position(sequence)
             if picker is not None:
-                pick = picker(sequence, destination, self.feedback, excluded, current, position, reserved)
-            elif pool is None:
-                pick = self.candidates.next_track(sequence, target=destination,
-                    feedback=self.feedback, excluded=excluded, current=current,
-                    destination=[(t['key'], t['video_id']) for t in sequence],
-                    recipe={'surface': 'radio', 'tuning': dict(getattr(self.candidates, 'tuning', {}))}, policy='upload',
-                    mix_position=position, reserved=reserved)
+                pick = picker(sequence, destination, self.feedback, blocked, current, position, reserved)
             else:
-                pick = self.candidates.next_in_pool(pool, sequence, destination, self.feedback, excluded,
-                                                    include_fresh=True, mix_position=position)
+                pick = stream(sequence, destination, self.feedback, blocked) if stream else None
+                if pick is None:
+                    pick = self.candidates.next_track(sequence, target=destination,
+                        feedback=self.feedback, excluded=blocked, current=current,
+                        destination=[(t['key'], t['video_id']) for t in sequence],
+                        recipe={'surface': 'radio', 'tuning': dict(getattr(self.candidates, 'tuning', {}))}, policy='source',
+                        mix_position=position, reserved=reserved,
+                        hard_excluded=self.blocked | {t['key'] for t in proposal},
+                        allow_relax=allow_relax)
             if pick is None:
+                break
+            if pick.get('_radio_replay'):
+                if any(t['key'] == pick['key'] for t in proposal):
+                    break
+            elif not selection.take(pick['key']):
                 break
             proposal.append(pick)
             if intensity_active:
@@ -98,24 +155,254 @@ class RadioDirections:
         return (family or anchor.get("genre") or anchor.get("artist") or "Keep exploring",
                 " · ".join(artists[:2]))
 
+    def _alternate_roles(self, slots):
+        """Draw roles for this regeneration only, with equal odds per slot.
+
+        Draw without replacement when rebuilding several alternatives so a
+        full rebuild covers all three approaches. Retained alternatives keep
+        their songs. Roles stay out of saved state and the UI.
+        """
+        if not slots or not getattr(self.candidates, 'can_route_streams', False):
+            return {}
+        roles = self.candidates.rng.sample(('adjacent', 'nearby', 'distant'), len(slots))
+        return dict(zip(slots, roles, strict=True))
+
+    def _guided_tracks(self, role, history, prefix, anchor, excluded, depth, *, picker=None,
+                       recurring=None, record_recurring=False, guide_entries):
+        if role not in ('nearby', 'distant'):
+            return []
+        guide = self.candidates.stream_bridge(history, anchor,
+            set(excluded) | self.blocked | self.retired | {track['key'] for track in prefix},
+            distant=role == 'distant', picker=picker, recurring=recurring, record_recurring=record_recurring,
+            energy=self.mix_position(history) is not None, avoid_entries=guide_entries)
+        if guide is None:
+            return []
+        tracks = self.continue_sequence(history, prefix, anchor, excluded, depth=depth, picker=guide)
+        if len(tracks) != depth:
+            return []
+        if len(prefix) < depth:
+            guide_entries.add(self.candidates.cluster_for(tracks[len(prefix)]))
+        return tracks
+
     @work_span("radio: plan local directions")
     def update(self, history, scheduled, transition, *, force=False, depth=DEPTH):
-        """Advance the active plan; age alternatives on song changes, never on polling."""
+        """Extend the active stream and refresh inactive streams on staggered deadlines.
+
+        During normal playback, the active stream keeps its eligible preview
+        songs in order and adds one song at the end as playback advances. Only
+        the active stream feeds the playback queue, one song at a time.
+
+        Each inactive stream has its own expiry measured in song transitions.
+        Refresh the oldest expired alternative on a transition and keep the
+        other previews until they expire or become invalid. Feedback, content
+        repairs and explicit retuning leave those deadlines in place. Only
+        expiry starts another countdown; polling never restarts it.
+        """
         candidates = (self.candidates.planning_model() if isinstance(self.candidates, RestoredCandidates)
                       else self.candidates)
         prepared = getattr(candidates, 'prepared', None)
         with prepared.planning_read() if prepared is not None else nullcontext():
             return self._update(history, scheduled, transition, force=force, depth=depth)
 
-    def _update(self, history, scheduled, transition, *, force=False, depth=DEPTH):
-        context = (tuple(t["video_id"] for t in history[-8:]),
-                   tuple(t["video_id"] for t in scheduled), transition, self.active,
+    def _update(self, history, scheduled, transition, *, force=False, depth=DEPTH, only=None):
+        catalog, versions = self._version_policy()
+        context = (tuple(t["key"] for t in history[-8:]),
+                   tuple(t["key"] for t in scheduled), transition, self.active,
                    frozenset(self.blocked), frozenset(self.retired), genre(history[-1]) if history else "",
-                   frozenset(self.continuation_excluded))
-        if not force and context == self.context:
+                   frozenset(self.continuation_excluded), freshness_key(versions),
+                   frozenset(self.feedback.items()))
+        if only is None and not force and context == self.context:
             return False
-        self.transition = transition
-        if force or not self.decay:
+        fit = getattr(self.candidates, 'recurring_now', None)
+        captured, recurring = (fit('radio_switch', self.offer_time, history, self.session_started_at,
+                                   observed_plays=self.observed_plays)
+                               if self.offer_time is not None and callable(fit) else (None, None))
+        recurring_applied = None
+        scored_heads = {}
+        refresh_slot = self._expiry(transition)
+        changed = False
+        played = {t["key"] for t in history}
+        active = self.slots[self.active]
+        anchor = active["anchor"] if active else self.seed
+        genres = (GenrePolicy(self.candidates.tuning.get('theme', .5), history)
+                  if isinstance(self.candidates, RestoredCandidates) and not self.candidates.model_ready
+                  else self._genres(history))
+        if genres.pinned and history:
+            anchor = history[-1]
+        old = active["tracks"] if active else []
+        credits = getattr(self.candidates, '_artist_credits', None)
+        if credits is not None:
+            # Saved choices can predate current collaborator credits. Refresh the
+            # small visible window before deciding which suggestions survive.
+            visible = [track for branch in self.slots if branch for track in branch['tracks']]
+            credits([*history[-radio_rotation.ARTIST_GAP:], *scheduled, *visible], refresh=True)
+        position = self.mix_position(history)
+        if only is None and depth == 1 and hasattr(self.candidates, 'tuned_heads'):
+            excluded = played | self.blocked | self.retired | self.continuation_excluded
+            if versions and versions['confirmed_memberships']:
+                excluded |= catalog.version_exclusion_videos(
+                    self.version_occupied | {t['key'] for t in history + scheduled}, versions)
+            heads = self.candidates.tuned_heads(history, anchor, excluded, self.feedback, mix_position=position)
+            if heads is not None:
+                if scheduled:
+                    # A confirmed queue head can be the listener's explicit choice.
+                    # Filling a fresh tuning menu must keep that saved successor.
+                    head = scheduled[0]
+                    heads = [head, *(track for track in heads if track['key'] != head['key'])][:4]
+                for slot, track in zip([self.active, *(slot for slot in range(4) if slot != self.active)], heads):
+                    self.slots[slot] = self._proposal(track, [track])
+                    if slot == refresh_slot:
+                        self._renew_expired(slot, transition)
+                self.revision += 1
+                self.menu_id = uuid4().hex
+                self.context = context
+                self.recurring_offer = (self.menu_id, captured, None, scored_heads) if captured else None
+                self.filling = True
+                return True
+        prepared = position is None and getattr(self.candidates, 'prepared_streams', False)
+        proposal = old
+        if only is None or only == self.active:
+            proposal = self._active_tracks(history, scheduled, anchor, force=force, depth=depth,
+                                           prepared=prepared)
+            if active is None or [t["key"] for t in old] != [t["key"] for t in proposal] or force:
+                self.slots[self.active] = self._proposal(anchor, proposal)
+                changed = True
+        used = played | self.retired | {t["key"] for t in proposal}
+        anchors = [self.slots[self.active]['anchor'] if self.slots[self.active] else anchor]
+        heads = {proposal[0]['key']} if proposal else set()
+        if only is not None:
+            # A one-stream replacement keeps the other issued offers. Even a
+            # forced retune must reserve their heads; the old all-stream pass
+            # accumulated these as it visited each alternative in order.
+            heads.update(branch['tracks'][0]['key'] for slot, branch in enumerate(self.slots)
+                         if slot != only and branch and branch['tracks'])
+            used.update(heads)
+
+        current_played = {history[-1]['key']} if history else set()
+
+        def stale(slot, branch):
+            return (branch is None or not branch['tracks'] or force or slot == refresh_slot
+                    or genres.pinned and (not self._genre_allows(genres, branch['anchor'])
+                                          or any(not self._genre_allows(genres, t) for t in branch['tracks']))
+                    or any(track_excluded(t, self.blocked | current_played if t.get('_radio_replay')
+                                          else played | self.retired)
+                           or not self._allowed(t) for t in branch['tracks'])
+                    or changed and any(not t.get('_radio_replay') and track_excluded(t, used)
+                                       for t in branch['tracks']))
+
+        alternatives = [slot for slot in range(4) if slot != self.active and (only is None or slot == only)]
+        refill = [slot for slot in alternatives if stale(slot, self.slots[slot])]
+        roles = self._alternate_roles(refill) if depth == DEPTH else {}
+        pools, retained_anchors = {}, []
+        if prepared:
+            retained = [branch for slot, branch in enumerate(self.slots)
+                        if slot != self.active and slot not in refill and branch]
+            retained_anchors = [branch['anchor'] for branch in retained]
+            adjacent = [slot for slot in refill if roles.get(slot, 'adjacent') == 'adjacent']
+            if adjacent:
+                excluded = used | self.blocked | {t['key'] for branch in retained for t in branch['tracks']}
+                options = self.candidates.alternative_pools(history, anchors[0], retained_anchors, len(adjacent),
+                    excluded, depth, **({'recurring': recurring} if recurring else {}))
+                pools = dict(zip(adjacent, options))
+        fill_picker = (self.candidates.tuned_fill_picker(history, energy=position is not None)
+                       if any(role != 'adjacent' for role in roles.values())
+                       and getattr(self.candidates, '_tuning_read', False)
+                       else None)
+        guide_entries = set()
+        for slot in alternatives:
+            old = self.slots[slot]
+            if slot in refill:
+                reserved = {t["key"] for other, branch in enumerate(self.slots)
+                            if other not in (slot, self.active) and branch and not force for t in branch["tracks"]}
+                exclusions = used | reserved
+                pool = pools.get(slot)
+                tracks = self._guided_tracks(roles.get(slot), history, [], anchor, exclusions, depth,
+                    picker=fill_picker, recurring=recurring, record_recurring=bool(captured), guide_entries=guide_entries)
+                if fill_picker is not None and tracks:
+                    self.candidates.finish_tuned_fill(tracks)
+                target = tracks[0] if tracks else None
+                scores = None
+                if pool is not None:
+                    previous = list({t['key']: t for t in [*anchors, *retained_anchors]}.values())
+                    target = self.candidates.next_in_pool(pool, history, None, self.feedback,
+                        exclusions | self.blocked | {t['key'] for t in previous}, other_anchors=previous,
+                        mix_position=position, require_spacing=True,
+                        **({'recurring': recurring, 'record_recurring': True} if captured else {}))
+                if target is not None and '_recurring_baseline' in target:
+                    recurring_applied = recurring or recurring_applied
+                    scores = (target['key'], target['_recurring_baseline'], target['_recurring_projected'])
+                if target is None:
+                    target = self.candidates.direction_anchor(history, anchors, excluded=exclusions | self.blocked,
+                                                               feedback=self.feedback, mix_position=position,
+                                                               hard_excluded=self.blocked, allow_relax=False)
+                if target is None:
+                    # A small library can share songs across alternatives; each
+                    # individual continuation still contains no repeats.
+                    exclusions = played | self.retired | heads
+                    target = self.candidates.direction_anchor(history, anchors,
+                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position,
+                        hard_excluded=self.blocked, allow_relax=False)
+                if target is None:
+                    # Try sharing heads under strict tuning before relaxing tuning constraints.
+                    exclusions = played | self.retired
+                    target = self.candidates.direction_anchor(history, [],
+                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position,
+                        hard_excluded=self.blocked, allow_relax=True)
+                if target is None:
+                    tracks = []
+                    target = anchor
+                elif not tracks:
+                    tracks = self.continue_sequence(history, [target], target, exclusions,
+                                                    depth=depth, prepared=prepared, allow_relax=False)
+                    if len(tracks) < depth:
+                        # An exclusive anchor need not have six exclusive tracks.
+                        tracks = self.continue_sequence(history, tracks, target, (), depth=depth, prepared=prepared,
+                                                        allow_relax=True)
+                branch = self.slots[slot] = self._proposal(target, tracks)
+                if scores is not None:
+                    scored_heads[branch['id']] = scores
+                if slot == refresh_slot:
+                    self._renew_expired(slot, transition)
+                changed = True
+            else:
+                # New listening can change spacing before this stream expires.
+                # Keep its anchor, valid songs and original deadline.
+                tracks = old['tracks']
+                prefix = radio_rotation.spaced_prefix(tracks, history)
+                if len(prefix) < len(tracks) or only == slot:
+                    reserved = {t['key'] for other, branch in enumerate(self.slots)
+                                if other not in (slot, self.active) and branch for t in branch['tracks']}
+                    repaired = self.continue_sequence(history, prefix, old['anchor'], used | reserved,
+                                                      depth=depth, prepared=prepared, allow_relax=False)
+                    if not repaired:
+                        repaired = self.continue_sequence(history, prefix, old['anchor'],
+                                                          played | self.retired | heads,
+                                                          depth=depth, prepared=prepared, allow_relax=False)
+                    if repaired and len(repaired) < depth:
+                        repaired = self.continue_sequence(history, repaired, old['anchor'], (),
+                                                          depth=depth, prepared=prepared, allow_relax=True)
+                    elif not repaired:
+                        repaired = self.continue_sequence(history, prefix, old['anchor'], (),
+                                                          depth=depth, prepared=prepared, allow_relax=True)
+                    if len(radio_rotation.spaced_prefix(repaired, history)) > len(prefix):
+                        self.slots[slot] = self._proposal(old['anchor'], repaired)
+                        changed = True
+            branch = self.slots[slot]
+            anchors.append(branch["anchor"])
+            used.update(t["key"] for t in branch["tracks"])
+            if branch['tracks']:
+                heads.add(branch['tracks'][0]['key'])
+        if changed:
+            self.revision += 1
+            self.menu_id = uuid4().hex
+            self.recurring_offer = (self.menu_id, captured, recurring_applied, scored_heads) if captured else None
+        self.context = context
+        self.filling = depth < DEPTH
+        return changed
+
+    def _expiry(self, transition):
+        """Maintain the ordinary staggered rotation without doing any picking."""
+        if not self.decay:
             unused = [slot for slot in range(4) if slot != self.active]
             self.decay = {slot: transition + takes
                           for slot, takes in zip(unused, INITIAL_DECAY_TRANSITIONS)}
@@ -132,124 +419,90 @@ class RadioDirections:
             self.decay[slot] = deadline
             occupied.add(deadline)
         expired = [slot for slot, deadline in self.decay.items() if deadline <= transition]
-        refresh_slot = min(expired, key=lambda slot: self.decay[slot]) if expired else None
-        changed = False
-        played = {t["video_id"] for t in history}
+        return min(expired, key=lambda slot: self.decay[slot]) if expired else None
+
+    def _active_tracks(self, history, scheduled, anchor, *, force, depth, prepared):
         active = self.slots[self.active]
-        anchor = active["anchor"] if active else self.seed
-        genres = self._genres(history)
-        if genres.pinned and history:
-            anchor = history[-1]
-        old = active["tracks"] if active else []
+        old = active['tracks'] if active else []
+        played = {t['key'] for t in history}
         position = self.mix_position(history)
-        if depth == 1 and hasattr(self.candidates, 'tuned_heads'):
-            excluded = played | self.blocked | self.retired | self.continuation_excluded
-            heads = self.candidates.tuned_heads(history, anchor, excluded, self.feedback, mix_position=position)
-            if heads is not None:
-                for slot, track in zip([self.active, *(slot for slot in range(4) if slot != self.active)], heads):
-                    self.slots[slot] = self._proposal(track, [track], transition)
-                self.revision += 1
-                self.menu_id = uuid4().hex
-                self.context = context
-                self.filling = True
-                return True
-        scheduled_ids = {t["video_id"] for t in scheduled}
+        scheduled_ids = {t["key"] for t in scheduled}
+        # The scheduled prefix comes from the confirmed playback queue. Old
+        # preview songs are tentative and only carried into ordinary updates.
         prefix = list(scheduled)
         if not force:
             unavailable = played | scheduled_ids | self.retired | self.continuation_excluded
-            prefix += [t for t in old if t["video_id"] not in unavailable
-                       and self._allowed(t)]
-        reserved = {t["video_id"] for slot, branch in enumerate(self.slots)
-                    if slot != self.active and branch and not force for t in branch["tracks"]}
-        prepared = position is None and getattr(self.candidates, 'prepared_streams', False)
-        proposal = prefix[:depth]
-        excluded = self.continuation_excluded | reserved if position is None else self.continuation_excluded
-        if prepared:
-            self.candidates.refresh_exclusions()
-            group = self.candidates.cluster_for(anchor)
-            for nearby in self.candidates.continuation_groups(group):
-                if len(proposal) >= depth:
+            for track in old:
+                if track_excluded(track, unavailable) or not self._allowed(track):
+                    continue
+                # Reconsider saved suggestions against the heard and committed queue,
+                # even if the resume had to load catalog candidates without groups.
+                if radio_rotation.artist_gap(track, history + prefix) <= radio_rotation.ARTIST_GAP:
                     break
-                pool = self.candidates.stream_pool(nearby, history + proposal, excluded | self.blocked | self.retired)
-                proposal = self.continue_sequence(history, proposal, anchor, excluded, pool=pool, depth=depth)
-        proposal = self.continue_sequence(history, proposal, anchor, excluded, depth=depth,
-                                          reserved=reserved if position is not None else ())
+                prefix.append(track)
+        reserved = {t["key"] for slot, branch in enumerate(self.slots)
+                    if slot != self.active and branch and not force for t in branch["tracks"]}
+        excluded = self.continuation_excluded | reserved if position is None else self.continuation_excluded
+        proposal = self.continue_sequence(history, prefix[:depth], anchor, excluded, depth=depth, prepared=prepared,
+                                          reserved=reserved if position is not None else (),
+                                          allow_relax=not (position is None and reserved))
         if position is None and len(proposal) < depth:
-            proposal = self.continue_sequence(history, proposal, anchor, self.continuation_excluded, depth=depth)
-        if active is None or [t["video_id"] for t in old] != [t["video_id"] for t in proposal] or force:
-            self.slots[self.active] = self._proposal(anchor, proposal, transition)
-            changed = True
-        used = played | self.retired | {t["video_id"] for t in proposal}
-        anchors = [self.slots[self.active]['anchor']]
+            proposal = self.continue_sequence(history, proposal, anchor, self.continuation_excluded,
+                                              depth=depth, prepared=prepared, allow_relax=True)
+        return proposal
 
-        def stale(slot, branch):
-            return (branch is None or force or slot == refresh_slot
-                    or genres.pinned and (not genres.allows(branch['anchor'])
-                                          or any(not genres.allows(t) for t in branch['tracks']))
-                    or any(t['video_id'] in played | self.retired or not self._allowed(t) for t in branch['tracks'])
-                    or changed and any(t['video_id'] in used for t in branch['tracks']))
+    def work_slots(self, history, transition, *, force=False):
+        """Route an ordinary playback/tuning event to its independent stream work.
 
-        alternatives = [slot for slot in range(4) if slot != self.active]
-        pools, retained_anchors = {}, []
-        if prepared:
-            refill = [slot for slot in alternatives if stale(slot, self.slots[slot])]
-            retained = [self.slots[slot] for slot in alternatives if slot not in refill]
-            retained_anchors = [branch['anchor'] for branch in retained]
-            if refill:
-                excluded = used | self.blocked | {t['video_id'] for branch in retained for t in branch['tracks']}
-                pools = dict(zip(refill, self.candidates.alternative_pools(history, anchors[0], retained_anchors,
-                                                                           len(refill), excluded, depth)))
-        for slot in alternatives:
-            old = self.slots[slot]
-            if stale(slot, old):
-                reserved = {t["video_id"] for other, branch in enumerate(self.slots)
-                            if other not in (slot, self.active) and branch and not force for t in branch["tracks"]}
-                exclusions = used | reserved
-                pool = pools.get(slot)
-                target = None
-                if pool is not None:
-                    previous = list({t['video_id']: t for t in [*anchors, *retained_anchors]}.values())
-                    target = self.candidates.next_in_pool(pool, history, None, self.feedback,
-                        exclusions | self.blocked | {t['video_id'] for t in previous}, other_anchors=previous,
-                        mix_position=position)
-                if target is None:
-                    pool = None
-                    target = self.candidates.direction_anchor(history, anchors, excluded=exclusions | self.blocked,
-                                                               feedback=self.feedback, mix_position=position)
-                if target is None:
-                    # A small library can share songs across alternatives; each
-                    # individual continuation still contains no repeats.
-                    exclusions = played | self.retired | {t["video_id"] for t in anchors}
-                    target = self.candidates.direction_anchor(history, anchors,
-                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position)
-                if target is None:
-                    tracks = []
-                    target = anchor
-                else:
-                    tracks = self.continue_sequence(history, [target], target, exclusions, pool=pool, depth=depth)
-                    if pool is not None and len(tracks) < depth:
-                        tracks = self.continue_sequence(history, tracks, target, exclusions, depth=depth)
-                    if len(tracks) < depth:
-                        # An exclusive anchor need not have six exclusive tracks.
-                        tracks = self.continue_sequence(history, tracks, target, (), depth=depth)
-                self.slots[slot] = self._proposal(target, tracks, transition)
-                if old is not None and not force:
-                    occupied = {deadline for other, deadline in self.decay.items() if other != slot}
-                    self.decay[slot] = max(deadline for deadline in
-                        range(transition + 1, transition + DECAY_TRANSITIONS + 1) if deadline not in occupied)
-                changed = True
-            branch = self.slots[slot]
-            anchors.append(branch["anchor"])
-            used.update(t["video_id"] for t in branch["tracks"])
-        if changed:
-            self.revision += 1
-            self.menu_id = uuid4().hex
-        self.context = context
-        self.filling = depth < DEPTH
-        return changed
+        This is the same expiry and eligibility policy used by update(), not a
+        poller looking for short previews. Queue growth requests the active
+        continuation again through its normal event chain.
+        """
+        expired = self._expiry(transition)
+        played = {track['key'] for track in history} | self.retired
+        genres = (GenrePolicy(self.candidates.tuning.get('theme', .5), history)
+                  if isinstance(self.candidates, RestoredCandidates) and not self.candidates.model_ready
+                  else self._genres(history))
+        slots = [self.active]
+        current_played = {history[-1]['key']} if history else set()
+        for slot, branch in enumerate(self.slots):
+            if slot == self.active:
+                continue
+            if (force or branch is None or not branch['tracks'] or slot == expired or self.filling
+                    or any(track_excluded(track, self.blocked | current_played if track.get('_radio_replay')
+                                          else played)
+                           or not self._allowed(track) for track in branch['tracks'])
+                    or genres.pinned and (not self._genre_allows(genres, branch['anchor'])
+                        or any(not self._genre_allows(genres, track) for track in branch['tracks']))
+                    or radio_rotation.spaced_prefix(branch['tracks'], history) != branch['tracks']):
+                slots.append(slot)
+        return slots
+
+    @work_span('radio: plan one stream')
+    def update_slot(self, slot, history, scheduled, transition, *, force=False):
+        """Use the ordinary planner, calculating only the named stream.
+
+        Active continuations preserve their visible choice ID. Stale alternatives
+        become new offers; repairs retain useful songs through the ordinary
+        continuation picker, independently of the active refill.
+        """
+        prepared = getattr(self.candidates, 'prepared', None)
+        previous = self.slots[slot]
+        with prepared.planning_read() if prepared is not None else nullcontext():
+            self._update(history, scheduled, transition,
+                         force=force, only=slot)
+        if slot == self.active and previous is not None:
+            self.slots[slot]['id'] = previous['id']
+
+    def _renew_expired(self, slot, transition):
+        # Repairs and retuning keep their place in the rotation. Only an
+        # expired stream starts another countdown, on an unoccupied beat.
+        occupied = {deadline for other, deadline in self.decay.items() if other != slot}
+        self.decay[slot] = max(deadline for deadline in
+            range(transition + 1, transition + DECAY_TRANSITIONS + 1) if deadline not in occupied)
 
     def fill(self, history, *, selected):
-        """Extend the published heads in place, preserving their selection identities."""
+        """Extend the first songs just published by Apply, keeping their choice IDs."""
         prepared = getattr(self.candidates, 'prepared', None)
         with prepared.planning_read() if prepared is not None else nullcontext():
             intensity_active = self.mix_position(history) is not None
@@ -257,42 +510,56 @@ class RadioDirections:
             if getattr(self.candidates, '_tuning_read', False):
                 self.candidates.tuning_inputs(history[-8:], self.candidates.eligibility_at)
                 picker = self.candidates.tuned_fill_picker(history, energy=intensity_active)
-            used = {track['video_id'] for branch in self.slots if branch for track in branch['tracks']}
-            played = {track['video_id'] for track in history} | self.retired
+            used = {track['key'] for branch in self.slots if branch for track in branch['tracks']}
+            played = {track['key'] for track in history} | self.retired
+            refill = [slot for slot, branch in enumerate(self.slots) if slot != self.active and branch
+                      and sum(not track_excluded(track, played | self.blocked) for track in branch['tracks']) < DEPTH]
+            roles = self._alternate_roles(refill)
+            guide_entries = set()
             for slot in (selected, *(slot for slot in range(4) if slot != selected)):
                 branch = self.slots[slot]
                 if branch is None:
                     continue
                 prefix = branch['tracks']
-                prefix = [track for track in prefix if track['video_id'] not in played | self.blocked]
-                excluded = used - {track['video_id'] for track in prefix}
+                prefix = [track for track in prefix if not track_excluded(track, played | self.blocked)]
+                excluded = used - {track['key'] for track in prefix}
                 reserved = ()
                 if slot == self.active:
                     if intensity_active:
                         reserved, excluded = excluded, set()
                     excluded.update(self.continuation_excluded)
-                    prefix = [track for track in prefix if track['video_id'] not in self.continuation_excluded]
-                tracks = self.continue_sequence(history, prefix[:DEPTH], branch['anchor'], excluded,
-                                                reserved=reserved, picker=picker)
-                if picker is not None and slot != self.active and len(tracks) < DEPTH:
-                    # A small pool can share songs across directions, as in
-                    # ordinary menu planning. Each direction still avoids repeats.
-                    tracks = self.continue_sequence(history, tracks, branch['anchor'], (), picker=picker)
+                    prefix = [track for track in prefix if not track_excluded(track, self.continuation_excluded)]
+                tracks = self._guided_tracks(roles.get(slot), history, prefix, branch['anchor'], excluded, DEPTH,
+                                            picker=picker, guide_entries=guide_entries)
+                if not tracks:
+                    tracks = self.continue_sequence(history, prefix[:DEPTH], branch['anchor'], excluded,
+                                                    reserved=reserved, picker=picker,
+                                                    allow_relax=slot == self.active or not excluded)
+                if len(tracks) < DEPTH:
+                    if picker is not None and slot != self.active:
+                        tracks = self.continue_sequence(history, tracks, branch['anchor'], (), picker=picker,
+                                                        allow_relax=True)
+                    if len(tracks) < DEPTH:
+                        # A small or strictly-tuned pool shares songs across directions
+                        # before falling back to relaxed constraints.
+                        tracks = self.continue_sequence(history, tracks, branch['anchor'],
+                                                        self.continuation_excluded if slot == self.active else (),
+                                                        reserved=reserved, allow_relax=True)
                 branch['tracks'] = tracks
-                used.update(track['video_id'] for track in tracks)
+                used.update(track['key'] for track in tracks)
             if picker is not None:
                 self.candidates.finish_tuned_fill(track for branch in self.slots if branch for track in branch['tracks'])
         self.filling = False
         self.revision += 1
 
-    def _proposal(self, anchor, tracks, transition):
+    def _proposal(self, anchor, tracks):
         if tracks and self.mix_position(()) is not None:
             anchor = tracks[-1]
         label, artists = self._label(tracks, anchor)
         cluster = self.candidates.cluster_for(anchor)
         label = self.candidates.modes.get(cluster, {}).get("label") or label
         return {"id": uuid4().hex, "anchor": anchor, "tracks": tracks,
-                "label": label, "artists": artists, "born": transition, "cluster_id": cluster}
+                "label": label, "artists": artists, "cluster_id": cluster}
 
     def find(self, proposal_id):
         return next(((slot, branch) for slot, branch in enumerate(self.slots)
@@ -308,11 +575,16 @@ class RadioDirections:
             self.active = slot
         return branch
 
-    def public(self, scheduled):
-        saved = {t["video_id"] for t in scheduled}
+    def public(self, scheduled, *, transition):
+        """Display expiry against the session's playback count, even during planning."""
+        saved = {t["key"] for t in scheduled if not t.get('_radio_replay')}
+        branches = [(slot, branch or {'id': f'pending-{slot}', 'label': '', 'artists': '', 'tracks': []})
+                    for slot, branch in enumerate(self.slots) if branch or slot in self.pending]
         return [{"id": branch["id"], "slot": slot, "active": slot == self.active,
                  "cluster_id": branch.get("cluster_id"),
-                 **decay_progress(branch, self.decay.get(slot), self.transition),
+                 **decay_progress(self.decay.get(slot), transition),
                  "label": branch["label"], "artists": branch["artists"], "filling": self.filling,
-                 "tracks": [{**t, "saved": t["video_id"] in saved} for t in branch["tracks"]]}
-                for slot, branch in enumerate(self.slots) if branch]
+                 "preparing": self.pending.get(slot) == 'replacement',
+                 "more_pending": self.pending.get(slot) == 'refill',
+                 "tracks": [{**t, "saved": t["key"] in saved} for t in branch["tracks"]]}
+                for slot, branch in branches]

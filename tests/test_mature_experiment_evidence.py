@@ -7,17 +7,12 @@ import pytest
 from tests.prepared_fixture_support import capture_template, cleanup_memory_files, roots
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from tests.test_experiment_ledger import _seed_mature_live_arms
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import experiments, scorecard
 
 
 BASE = 100 * 86400
 NOW = BASE + 100000
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """SQL/file owners do not construct an HTTP lifespan."""
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -168,7 +163,7 @@ def test_restored_then_completed_copy_matches_independent_full_production(comple
     assert all(arm['clusters'] == arm['impressions'] == 100 and arm['powered']
                for arm in actual['live'].values())
     assert memory_consumer.player_events.player_events_since(0) == independent_producer.player_events.player_events_since(0)
-    sql = ('SELECT request_id,surface,lane,mode_id,identity_key,rank,score,model_version,provenance,served_at '
+    sql = ('SELECT request_id,surface,lane,mode_id,identity_key,rank,score,provenance,served_at '
            'FROM rec_served_impressions ORDER BY request_id')
     assert list(map(tuple, memory_consumer.conn.execute(sql))) == list(map(tuple, independent_producer.conn.execute(sql)))
     for store in (memory_consumer, independent_producer):

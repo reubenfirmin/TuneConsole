@@ -1,7 +1,7 @@
-"""Compatibility entry points for listening capture and prepared analytics."""
+"""Journal capture and prepared listening analytics entry points."""
 import json
 
-from yt_playlist.library.listening_analytics_composition import preparation, calculate_from_reader
+from yt_playlist.composition.listening_analytics_composition import preparation, calculate_from_reader
 from yt_playlist.rec.listening_calculations import SCHEMA, FORMATS, FIELDS, number, document, partition
 
 
@@ -14,9 +14,7 @@ def capture_start(store, identity, video, playlist, status, at, *, album=False, 
     if inline:
         store.player_events.record_player_event(*args)
     else:
-        capture = getattr(store, 'choice_capture', None)
-        if capture is not None:
-            capture.enqueue('listening analytics', store.player_events.record_player_event, *args)
+        store.choice_capture.record('listen_start', {'args': list(args)}, at)
 
 
 def calculate(reader, now):

@@ -4,7 +4,7 @@ import re
 from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.web.app import create_app
 
 
@@ -27,7 +27,7 @@ def test_preparation_uses_existing_notice_without_pausing_normal_use(store, monk
         assert status['banner_message'] in html
         # Last-good display output keeps working while analytics, refresh or
         # worker retries continue. Their activity alone is not a user notice.
-        store.rec_proposals.put_proposals('home_prepared',
+        store.rec_proposals.put_proposals('album_prepared',
             {'schema': 1, 'protos': [{'label': 'Prepared mix', 'tracks': [{'videoId': 'prepared-track'}]}]}, 1)
         with monkeypatch.context() as prepared_only:
             def unexpected_decode(*args, **kwargs):
@@ -36,10 +36,10 @@ def test_preparation_uses_existing_notice_without_pausing_normal_use(store, monk
             assert client.get('/storage-maintenance/status').json()['banner_message'] == ''
         prepared_html = client.get('/playlists').text
         assert re.search(r'<div id="storage-maintenance"[^>]* hidden>', prepared_html)
-        store._recommendation_retirement_pending = True
+        store.activity_paused = True
         assert client.get('/storage-maintenance/status').json()['banner_message'] == (
             'Optimizing app storage; some recommendations are temporarily unavailable.')
-        store._recommendation_retirement_pending = False
+        store.activity_paused = False
         ctx.rec_worker.jobs.cancel()
         monkeypatch.undo()
         assert client.get('/storage-maintenance/status').json()['banner_message'] == ''
@@ -55,7 +55,7 @@ def test_preparation_uses_existing_notice_without_pausing_normal_use(store, monk
 def test_notice_matches_status_without_javascript(store, state, expected, active, warning):
     app = create_app(store, lambda: {}, background_work=False)
     if state == 'retirement':
-        store._recommendation_retirement_pending = True
+        store.activity_paused = True
     elif state in ('evidence', 'retrying'):
         store._evidence_recovery_pending = True
         store._evidence_recovery_failed = state == 'retrying'
@@ -85,7 +85,7 @@ def test_notice_matches_status_without_javascript(store, state, expected, active
 def test_evidence_cleanup_stays_quiet_with_usable_recommendations(store):
     app = create_app(store,lambda:{},background_work=False)
     store._evidence_recovery_pending = True
-    store.rec_proposals.put_proposals('home_prepared',{'schema':1,'protos':[
+    store.rec_proposals.put_proposals('album_prepared',{'schema':1,'protos':[
         {'label':'Available mix','tracks':[{'videoId':'prepared-track'}]}]},1)
     with TestClient(app,base_url='http://127.0.0.1') as client:
         status = client.get('/storage-maintenance/status').json()

@@ -3,14 +3,15 @@ row whose shelf title it could not parse ("This week", "Earlier", or any localiz
 the sync day. Those rows are shaped exactly like real ones.
 
 Only a separately verified, complete, account-scoped Takeout interval can adjudicate known
-YouTube observations. Event timestamps and ordinary uploads never establish that authority.
+YouTube observations. Event timestamps and ordinary videos never establish that authority.
 """
 import json
 
 import pytest
 
 from tests.historical_captures import retained_capture
-from yt_playlist.core import repair, listening
+from yt_playlist.repos import repair
+from yt_playlist.repos import listening_writes as listening
 
 DAY = 86400
 

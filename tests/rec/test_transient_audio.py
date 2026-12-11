@@ -60,11 +60,11 @@ def test_tilt_degrades_gracefully_when_recent_track_has_no_content_vector(transi
     s = transient_store
     s.rec_model.get_rec_content_vectors.return_value = [
         ('hi|a', np.array([1., 0.], dtype=np.float32).tobytes())]
-    s.history.play_events_since.return_value = [{'identity_key': 'unknown|x', 'played_at': 1000.}]
+    s.history.listening_window_plays.return_value = [{'identity_key': 'unknown|x', 'played_at': 1000.}]
     assert transient.audio_centroid_tilt(s, now=1000.0) is None   # no contribution, no error
 
 
 def test_tilt_is_none_when_content_model_unbuilt(transient_store):
     s = transient_store
-    s.history.play_events_since.return_value = [{'identity_key': 'hi|a', 'played_at': 1000.}]
+    s.history.listening_window_plays.return_value = [{'identity_key': 'hi|a', 'played_at': 1000.}]
     assert transient.audio_centroid_tilt(s, now=1000.0) is None   # no content vectors at all

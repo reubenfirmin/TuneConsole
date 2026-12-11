@@ -1,5 +1,4 @@
 <div id="home-feed" class="home-feed">
-  {# Complete mixes are prepared by the worker and rendered with the initial page. #}
   <section class="home-mixes" aria-labelledby="home-mixes-title">
     <h2 class="section" id="home-mixes-title">Made for your library</h2>
     <p class="section-note">Ready-to-shape playlists drawn from what you save, play, and revisit.</p>
@@ -9,7 +8,6 @@
         {% include "_partials/taste_fingerprint.html" %}
       {% endif %}
     </div>
-    <p class="section-note mix-preparation-note" role="status">Your next mixes will appear as your library is prepared.</p>
   </section>
   {# Main and the dashboard panels retain entrance transforms. Keep fixed feedback at body level;
      Alpine removes the teleport when this feed is replaced or the page is left. #}
@@ -27,6 +25,6 @@
   <div id="steer-toast" class="steer-toast" x-data="{show:false}" x-show="show" x-cloak x-transition
        @mixes-reranked.window="show=true; setTimeout(()=>show=false, 3500)"
        x-init="$nextTick(() => { if (sessionStorage.getItem('steered')) { sessionStorage.removeItem('steered'); show=true; setTimeout(()=>show=false, 3500); } })">
-    Mixes updated. <a href="/taste">Adjust recommendation settings {{ arrow_icon('right') }}</a>
+    Mixes updated. <a href="/taste">Adjust recommendation settings</a>
   </div>
 </div>

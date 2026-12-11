@@ -26,6 +26,36 @@ def test_allowlist_membership():
     assert not host_allowed("youtube.com.evil.com")
     assert not host_allowed("")
     assert not host_allowed('api.deepseek.com')  # Only the exact optional POST is permitted.
+    assert not host_allowed('api.acoustid.org')
+
+
+def test_acoustid_allows_only_fingerprint_lookup(logged_transports):
+    guard = logged_transports
+    url = 'https://api.acoustid.org/v2/lookup'
+    request_body = b'client=SECRET&fingerprint=SECRET'
+    assert guard.gate(url, method='POST', via='test', body=request_body) == ('api.acoustid.org', '/v2/lookup')
+    for method, target in [('GET', url), ('POST', url + '?client=SECRET'),
+                           ('POST', 'https://api.acoustid.org/v2/submit')]:
+        with pytest.raises(BlockedHost):
+            guard.gate(target, method=method, via='test', body=request_body)
+    assert 'SECRET' not in '\n'.join(guard.recent())
+
+
+def test_itunes_allows_only_the_bodyless_search_endpoint(logged_transports):
+    guard = logged_transports
+    url = 'https://itunes.apple.com/search?term=private-search'
+    assert guard.gate(url, method='GET', via='test') == ('itunes.apple.com', '/search')
+    for method, target, body in [
+        ('POST', url, None), ('GET', url, b'data'), ('GET', url + '#fragment', None),
+        ('GET', url.replace('https:', 'http:'), None),
+        ('GET', url.replace('/search', '/lookup'), None),
+        ('GET', url.replace('itunes.apple.com', 'other.apple.com'), None),
+        ('GET', url.replace('itunes.apple.com', 'alice@itunes.apple.com'), None),
+        ('GET', url.replace('itunes.apple.com', 'itunes.apple.com:8443'), None),
+    ]:
+        with pytest.raises(BlockedHost):
+            guard.gate(target, method=method, via='test', body=body)
+    assert 'private-search' not in '\n'.join(guard.recent())
 
 
 @pytest.mark.parametrize('stack', ['requests', 'urllib'])
@@ -115,6 +145,17 @@ def test_gate_strips_query_and_returns_path(tmp_path):
                         method="GET", via="urllib")
     assert host == "ws.audioscrobbler.com" and path == "/2.0/"
     assert "SECRET" not in "\n".join(g.recent())     # api_key from the query never hits the log
+
+
+def test_youtube_media_downloads_are_blocked_and_signed_paths_stay_private(tmp_path):
+    g = EgressGuard(log_path=tmp_path / 'net.log')
+    media = 'https://rr1---sn-example.googlevideo.com/videoplayback?id=SECRET'
+    manifest = 'https://manifest.googlevideo.com/api/manifest/hls_variant/ip/SECRET/source/youtube/file/index.m3u8'
+    for url in (media, manifest):
+        for method, body in (('GET', None), ('POST', None), ('GET', b'payload')):
+            with pytest.raises(BlockedHost):
+                g.gate(url, method=method, body=body, via='urllib')
+    assert 'SECRET' not in '\n'.join(g.recent())
 
 
 def test_gate_blocks_unknown_host_and_logs_it(tmp_path):
@@ -281,7 +322,7 @@ def test_urllib_update_request_cannot_add_data_at_open(guarded_transports, as_re
 
 
 def test_update_checker_still_fetches_latest_release_through_guard(guarded_transports, monkeypatch):
-    from yt_playlist.core import updatecheck
+    from yt_playlist.composition import updatecheck
     from yt_playlist.integrations.github import GitHubReleasesIAO
 
     g, _ = guarded_transports

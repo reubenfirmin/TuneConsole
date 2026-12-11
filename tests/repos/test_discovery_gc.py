@@ -2,8 +2,10 @@
 playlists) kept, and the acquisition prune respecting the same hold."""
 from tests.recommendation_support import publish_bundles
 
+import pytest
 
-def test_gc_expires_aged_unshown_tracks_and_keeps_recent_and_held(store):
+
+def test_gc_expires_aged_presented_tracks_and_keeps_unshown_recent_and_held(store):
     s = store
     day = 86400.0
     for k in ("old|x", "new|y", "held|z", "unshown|w"):
@@ -15,8 +17,37 @@ def test_gc_expires_aged_unshown_tracks_and_keeps_recent_and_held(store):
                               "radio:seed", now - 5 * day)
     out = s.discovery.gc_discovery_pool(now, gc_days=30, held_track_keys={"held|z"})
     keys = {r["identity_key"] for r in s.discovery.get_discovered_tracks()}
-    assert keys == {"new|y", "held|z", "recent|r"}
-    assert out["tracks"] == 2
+    assert keys == {"new|y", "held|z", "recent|r", "unshown|w"}
+    assert out["tracks"] == 1
+
+
+@pytest.mark.parametrize('kind', ['track', 'album', 'artist'])
+def test_expiry_waits_for_initial_presentation_and_later_views_do_not_extend_it(store, kind):
+    day = 86400
+    if kind == 'track':
+        identifier = store.discovery.upsert_discovered_track(
+            'song|artist', 'video', 'Song', 'Artist', None, None, None, None, 'radio:seed', 0)
+        view = store.discovery.discovery_track_view
+    elif kind == 'album':
+        identifier = 'release'
+        store.discovery.upsert_discovered_album(identifier, 'Artist', 'Album', None, None, 0)
+        view = store.discovery.discovery_album_view
+    else:
+        identifier = 'Artist'
+        store.discovery.upsert_discovered_artist(identifier, .5, None, None, None, 0)
+        view = store.discovery.discovery_artist_view
+
+    # Even a long-unseen candidate waits for its first actual presentation.
+    assert store.discovery.gc_discovery_pool(100 * day, 30, set())[kind + 's'] == 0
+    assert view(100 * day, 30)[0]['gc_at'] is None
+    store.discovery.mark_offered(kind, [identifier], 100 * day)
+    assert view(100 * day, 30)[0]['gc_at'] == 130 * day
+
+    store.discovery.mark_offered(kind, [identifier], 129 * day)
+    assert view(129 * day, 30)[0]['gc_at'] == 130 * day
+    assert store.discovery.gc_discovery_pool(130 * day - 1, 30, set())[kind + 's'] == 0
+    assert store.discovery.gc_discovery_pool(130 * day, 30, set())[kind + 's'] == 1
+    assert view(130 * day, 30) == []
 
 
 def test_gc_albums_and_artists_by_clock(store):
@@ -45,6 +76,7 @@ def test_gc_removes_stale_tracks_from_cached_fresh_and_mode_recommendations(stor
     s = store
     for key, found in (("old", 0), ("held", 0), ("recent", 99 * 86400)):
         s.discovery.upsert_discovered_track(key, "v:" + key, key, "Artist", None, None, "House", "2020", "album", found)
+        s.discovery.mark_offered('track', [key], found)
     items = [{"key": key, "title": key,'artist':'Artist'} for key in ("old", "held", "recent")]
     publish_bundles(s,{'all':{'fresh':items},'123':{'fresh':items}},1,fresh=items)
     s.enrichment_state.record_enrichment_attempt("old", "musicbrainz", {}, now=1)

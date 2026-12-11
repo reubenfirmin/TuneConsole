@@ -1,8 +1,7 @@
 """Build the compact readiness index without importing its serving readers."""
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.rec import home_vibe, musical_character, vibe_recording_rules as vibe_preparation
+from yt_playlist.rec import home_vibe, musical_character
 from yt_playlist.rec.vibe_pool_contract import POOL_LIMIT
-from yt_playlist.rec.vibe_score_policy import score_patterns
 from yt_playlist.rec.vibe_support import supported
 
 VERSION = 2
@@ -48,7 +47,7 @@ def project(bundle, *, include_genres=True, genre_request=None):
               for preset, lanes in prepared.get('genres', {}).items()} if include_genres else {}
     meta = (bundle or {}).get('_meta') or {}
     return {'version': VERSION, 'policy': prepared.get('version'),
-            'profile_policy': musical_character.VERSION, 'inputs_policy': vibe_preparation.serving_prefix(),
+            'profile_policy': musical_character.VERSION,
             'genre_reserves': include_genres,
             'genre_request': [sorted(part) for part in genre_request] if genre_request is not None else None,
             'tracks': tracks,
@@ -57,11 +56,10 @@ def project(bundle, *, include_genres=True, genre_request=None):
 
 
 def compact(value):
-    patterns = score_patterns()
     for item in value['tracks']:
         check_cancellable_work()
         item['order'] = {preset: home_vibe.order_key(item, preset) for preset in home_vibe.PRESETS}
-        item['supported'] = [preset for preset in home_vibe.PRESETS if supported(item, preset, patterns=patterns)]
+        item['supported'] = [preset for preset in home_vibe.PRESETS if supported(item, preset)]
         item.pop('musical', None)
         item.pop('score', None)
     return value

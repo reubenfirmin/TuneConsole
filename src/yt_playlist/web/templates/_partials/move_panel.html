@@ -3,7 +3,7 @@
 {% if error %}{% call banner('err') %}{{ error }}{% endcall %}{% endif %}
 {% if identities|length < 2 %}
   <div class="card"><p class="muted flush">You need at least two identities.
-    Add another in <a href="/setup">Setup</a>.</p></div>
+    Add another in <a href="/setup?tab=identities">Setup</a>.</p></div>
 {% else %}
   <div class="card section-block workflow-control">
     <div class="cluster">

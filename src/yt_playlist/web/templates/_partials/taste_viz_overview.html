@@ -1,25 +1,17 @@
 {% set refreshing_groups = mode_refreshing and (not viz.recent.has_styles or not viz.recent.styles_current) %}
-{% if grouping %}
-<section class="card taste-summary" aria-labelledby="taste-groups-summary-title">
-  <h2 id="taste-groups-summary-title">Your music groups</h2>
-  <p>{{ grouping.counts.known }} tracks grouped{% if grouping.counts.unknown %}; {{ grouping.counts.unknown }} still awaiting enough musical detail{% endif %}. Groups can split or rejoin as your library develops.</p>
-  <a class="taste-detail-link" href="#groups" @click.prevent="select('groups')">Explore music groups {{ arrow_icon('right') }}</a>
-</section>
-{% endif %}
 <div class="taste-overview-cards"{% if refreshing_groups %}
      hx-get="/taste/panels/overview" hx-trigger="every 3s"
      hx-target="closest .taste-panel-content" hx-swap="innerHTML settle:0ms"{% endif %}>
   <section class="card card--data taste-summary">
     <header class="taste-summary-head">
-      <div><h2>Your long-term taste</h2></div>
-      {% if viz.genres %}<span class="taste-summary-reading">{{ viz.breadth_word|capitalize }} <small>genre variety</small></span>{% endif %}
+      <div><h2>Your Library by genre</h2></div>
     </header>
-    <p class="section-note">The genres at the heart of your library. Each tagged track counts once, plus its recorded plays, so favorites carry more weight.</p>
+    <p class="section-note">Each song counts once, plus once for each day you listened to it. Songs without a genre are left out.</p>
     {% if viz.genres %}
     <div class="taste-genre-bars" aria-label="Listening-weighted genre shares">
       {% for g in viz.genres[:5] %}
       <div class="taste-genre-bar" style="--petal-c:{{ ROSE_PALETTE[loop.index0 % ROSE_PALETTE|length] }}">
-        <span>{{ g.name }}</span><span class="taste-share-track"><i style="width:{{ '%.2f'|format(g.share*100) }}%"></i></span><strong>{{ '%.1f'|format(g.share*100) }}%</strong>
+        <span>{{ g.name|family_label }}</span><span class="taste-share-track"><i style="width:{{ '%.2f'|format(g.share*100) }}%"></i></span><strong>{{ '%.1f'|format(g.share*100) }}%</strong>
       </div>
       {% endfor %}
       {% set other = 1 - (viz.genres[:5]|sum(attribute='share')) %}
@@ -27,54 +19,68 @@
       <div class="taste-genre-bar taste-other"><span>Other genres</span><span class="taste-share-track"><i style="width:{{ '%.2f'|format(other*100) }}%"></i></span><strong>{{ '%.1f'|format(other*100) }}%</strong></div>
       {% endif %}
     </div>
-    {% else %}<p class="taste-quiet">Your genre portrait appears once tagged tracks have listening history.</p>{% endif %}
-    <a class="taste-detail-link" href="#profile" @click="select('profile')">Explore taste profile {{ arrow_icon('right') }}</a>
+    {% else %}<p class="taste-quiet">No genre information for your Library songs yet.</p>{% endif %}
+    <a class="taste-detail-link" href="#profile" @click="select('profile')">See genres in your liked songs</a>
   </section>
 
   <section class="card card--data taste-summary taste-recent-summary">
-    <header class="taste-summary-head"><h2>What’s changed recently?</h2><span class="taste-recent-period">Last 7 days</span></header>
-    {% set ratings = viz.recent.ratings %}
-    <div class="taste-recent-grid">
-      <div class="taste-recent-preferences">
-        <h3>Saved preference changes</h3>
+    <header class="taste-summary-head"><h2>What’s changed in the last 7 days?</h2></header>
+    <div class="taste-recent-preferences">
         {% if viz.recent.changes %}
-        <ul class="taste-preference-steps" aria-label="Latest saved preference changes in the last 7 days">
+        <ul class="taste-preference-steps" aria-label="Recent changes to your preferences">
           {% for change in viz.recent.changes %}
-          <li>
-            <span class="taste-preference-axis">{{ {'artist': 'Artist', 'era': 'Era', 'genre': 'Genre'}.get(change.axis, 'Preference') }}</span>
-            <span class="taste-preference-name"><strong>{{ change.name }}</strong><time
-              :datetime="new Date({{ change.updated_at | tojson }} * 1000).toISOString()"
-              x-text="new Date({{ change.updated_at | tojson }} * 1000).toLocaleDateString(undefined, {month: 'short', day: 'numeric'})">Within the last 7 days</time></span>
-            <span class="taste-preference-direction {{ change.direction }}">{% if change.direction == 'boost' %}Increased{% elif change.direction == 'reduction' %}Reduced{% else %}Updated{% endif %}</span>
+          <li class="{{ change.direction }}">
+            <div class="taste-preference-identity">
+              <div class="taste-preference-meta">
+                <span>{{ {'artist': 'Artist', 'era': 'Era', 'genre': 'Genre', 'group': 'Music group'}.get(change.axis, 'Preference') }}</span>
+                <time
+                :datetime="new Date({{ change.updated_at | tojson }} * 1000).toISOString()"
+                x-text="new Date({{ change.updated_at | tojson }} * 1000).toLocaleDateString(undefined, {month: 'short', day: 'numeric'})"></time>
+              </div>
+              <strong class="taste-preference-name{% if change.axis == 'genre' %} taste-preference-genre{% endif %}">{{ change.name }}</strong>
+            </div>
+            <div class="taste-preference-transition{% if change.previous_weight is none %} taste-preference-transition--saved{% endif %}" role="group" aria-label="Preference weight for {{ change.name }}">
+              {% if change.previous_weight is not none %}
+              <div class="taste-preference-value taste-preference-before">
+                <span>Before</span><strong>{{ change.previous_weight_label }}</strong>
+              </div>
+              {% set rising = change.direction == 'boost' %}
+              {% set falling = change.direction == 'reduction' %}
+              <svg class="taste-preference-path" viewBox="0 0 80 36" aria-hidden="true" focusable="false">
+                <path d="M6 {{ 29 if rising else 7 if falling else 18 }} C28 {{ 29 if rising else 7 if falling else 18 }}, 52 {{ 7 if rising else 29 if falling else 18 }}, 74 {{ 7 if rising else 29 if falling else 18 }}" />
+                <circle class="taste-preference-path-start" cx="6" cy="{{ 29 if rising else 7 if falling else 18 }}" r="5" />
+                <circle class="taste-preference-path-end" cx="74" cy="{{ 7 if rising else 29 if falling else 18 }}" r="5" />
+              </svg>
+              {% endif %}
+              <div class="taste-preference-value taste-preference-after">
+                <span>{{ 'After' if change.previous_weight is not none else 'Saved' }}</span>
+                <strong>{{ change.new_weight_label }}</strong>
+              </div>
+            </div>
+            <div class="taste-preference-direction {{ change.direction }}">
+              {% if change.change_percent is not none %}
+                {% if change.change_percent %}
+                <strong>{{ '<0.1' if change.change_percent|abs < 0.05 else '%.1f'|format(change.change_percent|abs) }}%</strong>
+                <span>{{ 'more' if change.change_percent > 0 else 'less' }} weight</span>
+                {% else %}<span>Same weight</span>{% endif %}
+              {% else %}<span>Preference updated</span>{% endif %}
+            </div>
           </li>
           {% endfor %}
         </ul>
+        <p class="taste-preference-key">Latest updates to long-term preferences.</p>
         {% else %}
-        <p class="taste-recent-quiet">No saved preference changes this week. Your established preferences still guide recommendations.</p>
+        <p class="taste-recent-quiet">No changes to your preferences this week.</p>
         {% endif %}
-        <a class="taste-detail-link" href="#learning" @click="select('learning')">See learning activity {{ arrow_icon('right') }}</a>
-      </div>
-      <div class="taste-recent-feedback">
-        <h3>Feedback added to your model</h3>
-        {% if ratings.likes or ratings.synced_likes or ratings.dislikes %}
-        <dl class="taste-feedback-stats" aria-label="Rating inputs added in the last 7 days">
-          {% if ratings.likes %}<div><dt>Like{{ '' if ratings.likes == 1 else 's' }} recorded<small>From your ratings</small></dt><dd>{{ ratings.likes }}</dd></div>{% endif %}
-          {% if ratings.synced_likes %}<div><dt>Existing like{{ '' if ratings.synced_likes == 1 else 's' }}<small>Found by sync</small></dt><dd>{{ ratings.synced_likes }}</dd></div>{% endif %}
-          {% if ratings.dislikes %}<div><dt>Dislike{{ '' if ratings.dislikes == 1 else 's' }} added</dt><dd>{{ ratings.dislikes }}</dd></div>{% endif %}
-        </dl>
-        <details class="taste-feedback-note">
-          <summary>How these counts work</summary>
-          <p>Ratings on radio songs count too. These are retained inputs first recorded in the last 7 days, not a count of every rating action. Existing likes were discovered by sync; their original rating dates aren’t known. Likes can build lasting preferences; a dislike steers away from that song, not its whole genre.</p>
-        </details>
-        {% else %}
-        <p class="taste-recent-quiet">No new rating inputs in the last 7 days.</p>
-        {% endif %}
-      </div>
+        <a class="taste-detail-link" href="#learning" @click="select('learning')">See learning activity</a>
     </div>
     <div class="taste-recent-listening">
-    <div class="taste-recent-listening-head"><h3>Listening balance <span>Today</span></h3><a href="#profile" @click="select('profile')">Compare music groups</a></div>
+    {% set heard = viz.recent.coverage.tracks %}
+    <div class="taste-recent-listening-head"><h3>Today’s listening</h3></div>
+    {% if heard %}
+    <p class="taste-recent-quiet"><strong>{{ heard }}</strong> {{ 'track' if heard == 1 else 'different tracks' }} played today.</p>
+    {% endif %}
     {% if viz.recent.shifts %}
-    <p class="taste-recent-quiet">Compared with your library’s usual balance. Fresher plays count more. The comparison uses listening eligible for taste learning.</p>
     <div class="taste-shifts" role="table" aria-label="Today’s listening compared with library music groups">
       <div class="taste-shift-head" role="row"><span role="columnheader">Music group</span><span aria-hidden="true"></span><span role="columnheader">Library</span><span role="columnheader">Today</span></div>
       {% for r in viz.recent.shifts %}
@@ -84,28 +90,25 @@
           <i class="taste-shift-line" style="left:{{ [r.library, r.recent]|min * 100 }}%;width:{{ r.delta|abs * 100 }}%"></i>
           <i class="taste-shift-library" style="left:{{ r.library * 100 }}%"></i><i class="taste-shift-recent" style="left:{{ r.recent * 100 }}%"></i>
         </span>
-        <span class="taste-shift-value" role="cell"><small>Library </small>{{ '%.0f'|format(r.library*100) }}%</span>
-        <span class="taste-shift-value" role="cell"><small>Today </small>{{ '%.0f'|format(r.recent*100) }}%</span>
+        <span class="taste-shift-value" role="cell"><small>Library </small>{{ r.library_label }}</span>
+        <span class="taste-shift-value" role="cell"><small>Today </small>{{ r.recent_label }}</span>
       </div>
       {% endfor %}
     </div>
-    <p class="taste-shift-key"><i class="taste-shift-library" aria-hidden="true"></i> Share of grouped library <i class="taste-shift-recent" aria-hidden="true"></i> Share of today’s listening</p>
+    <p class="taste-shift-key"><i class="taste-shift-library" aria-hidden="true"></i> Share of grouped library <i class="taste-shift-recent" aria-hidden="true"></i> Share of today’s matched tracks</p>
+    {% if heard > viz.recent.n %}<p class="taste-recent-quiet">Based on {{ viz.recent.n }} {{ 'track' if viz.recent.n == 1 else 'tracks' }} matched to your music groups.</p>{% endif %}
     {% elif refreshing_groups %}
     <p class="taste-recent-quiet" role="status">Updating your music groups automatically. This comparison will appear when they’re ready.</p>
     {% elif viz.recent.has_styles and not viz.recent.styles_current %}
     <p class="taste-recent-quiet">The listening comparison will return when your music groups are up to date.</p>
     {% elif not viz.recent.has_styles %}
     <p class="taste-recent-quiet">This comparison appears once your library has been grouped by genre, era, and sound.</p>
+    {% elif heard %}
+    <p class="taste-recent-quiet">None of today’s tracks could be matched to your music groups.</p>
+    {% elif viz.recent.coverage.latest_day %}
+    <p class="taste-recent-quiet">Listening recorded through <time datetime="{{ viz.recent.coverage.latest_day }}">{{ viz.recent.coverage.latest_day }}</time>. Those plays have dates without precise times.</p>
     {% else %}
-      {% if viz.recent.coverage.tracks and not viz.recent.coverage.eligible_tracks %}
-    <p class="taste-recent-quiet">Today’s plays appear in listening history. This comparison uses plays eligible for taste learning.</p>
-      {% elif viz.recent.coverage.eligible_tracks %}
-    <p class="taste-recent-quiet">Today’s listening needs more comparable music to show a balance.</p>
-      {% elif viz.recent.coverage.latest_day %}
-    <p class="taste-recent-quiet">Listening recorded through <time datetime="{{ viz.recent.coverage.latest_day }}">{{ viz.recent.coverage.latest_day }}</time>; precise times aren’t available for this comparison.</p>
-      {% else %}
     <p class="taste-recent-quiet">No listening recorded today.</p>
-      {% endif %}
     {% endif %}
     </div>
   </section>
@@ -114,53 +117,89 @@
     <header class="taste-summary-head">
       <div><h2>Your mix preferences</h2></div>
     </header>
-    <p class="section-note">When you play the mix, your choice trains the model to bring back more music from that group. Groups combine genre, era, and sound.</p>
-    <dl class="taste-choice-stats" aria-label="Mix choices for current music groups">
-      <div><dt>Mixes offered</dt><dd>{{ '{:,}'.format(generation.choices.offered) }}</dd></div>
-      <div><dt>Mix selections</dt><dd>{{ '{:,}'.format(generation.choices.picked) }}</dd></div>
-      <div><dt>Music groups chosen</dt><dd>{{ generation.choices.rows|selectattr('picked')|list|length }}</dd></div>
-    </dl>
-    {% set contrast = generation.choices.contrast %}
-    {% if contrast %}
-    <div class="taste-choice-contrast">
-      <div class="taste-choice-side taste-choice-favored">
-        <h3>Your choices favor</h3>
-        <ul class="taste-choice-themes">
-          {% for r in contrast.favored %}
-          <li style="--petal-c:{{ ROSE_PALETTE[r.color_idx % ROSE_PALETTE|length] }}">
-            <strong>{{ r.profile.title }}</strong><small class="taste-choice-composition">{% for g in r.profile.genres[:2] %}{{ g.name }} {{ '%.0f'|format(g.share*100) }}%{{ ' · ' if not loop.last }}{% endfor %}</small><span>{{ r.picked }} selection{{ '' if r.picked == 1 else 's' }} · {{ r.offered }} offer{{ '' if r.offered == 1 else 's' }}</span>
+    <p class="section-note">Recorded choices show which mixes and streams caught your interest. They do not rate every song in them.</p>
+    {% set patterns = generation.choices.patterns %}
+    {% if patterns %}
+    <div class="taste-choice-grid">
+      <div class="taste-choice-panel taste-choice-mixes">
+        <h3>Mix Tapes picked</h3>
+        <p class="taste-choice-caption">Share of {{ '{:,}'.format(patterns.mixes.total) }} recorded {{ 'pick' if patterns.mixes.total == 1 else 'picks' }}</p>
+        <ol class="taste-choice-heatmap" aria-label="Mix Tape selections by type">
+          {% for lane in patterns.mixes.lanes %}
+          <li style="--choice-heat:{{ 4 + lane.percent * 0.5 }}%">
+            <span>{{ lane.name }}</span>
+            <div><strong>{{ lane.percent }}%</strong><small>{{ lane.count }} {{ 'pick' if lane.count == 1 else 'picks' }}</small></div>
           </li>
           {% endfor %}
-        </ul>
+        </ol>
       </div>
-      <div class="taste-choice-side taste-choice-less">
-        <h3>Over</h3>
-        <ul class="taste-choice-themes">
-          {% for r in contrast.less_supported %}
-          <li style="--petal-c:{{ ROSE_PALETTE[r.color_idx % ROSE_PALETTE|length] }}">
-            <strong>{{ r.profile.title }}</strong><small class="taste-choice-composition">{% for g in r.profile.genres[:2] %}{{ g.name }} {{ '%.0f'|format(g.share*100) }}%{{ ' · ' if not loop.last }}{% endfor %}</small><span>{{ r.picked }} selection{{ '' if r.picked == 1 else 's' }} · {{ r.offered }} offer{{ '' if r.offered == 1 else 's' }}</span>
+      <div class="taste-choice-panel">
+        <h3>Genres chosen in Mix Tapes</h3>
+        {% if patterns.mixes.genres %}
+        <p class="taste-choice-caption">A pick can contain several genres</p>
+        <ol class="taste-choice-bars" aria-label="Most selected Mix Tape genres">
+          {% for genre in patterns.mixes.genres %}
+          <li style="--petal-c:{{ ROSE_PALETTE[(loop.index0 + 2) % ROSE_PALETTE|length] }}">
+            <span>{{ genre.name|family_label }}</span><span class="taste-share-track"><i style="width:{{ 100 * genre.count / patterns.mixes.genres[0].count }}%"></i></span>
+            <strong>{{ genre.count }}</strong>
           </li>
           {% endfor %}
-        </ul>
+        </ol>
+        {% else %}<p class="taste-quiet">No genre tags on selected Mix Tapes yet.</p>{% endif %}
+      </div>
+      <div class="taste-choice-panel taste-choice-radio">
+        <h3>On Air stream changes</h3>
+        {% set radio = patterns.radio %}
+        {% if radio.percent is not none %}
+        <div class="taste-choice-radio-figure">
+          <div class="taste-choice-radio-share">
+            <div class="taste-choice-dial" style="--share:{{ radio.percent }}%" role="img" aria-label="{{ radio.percent }} percent of On Air selections changed streams"><strong>{{ radio.percent }}%</strong></div>
+            <p class="taste-choice-caption">of On Air selections changed streams</p>
+          </div>
+          <dl class="taste-choice-radio-totals">
+            <div><dt>Track{{ '' if radio.tracks == 1 else 's' }} played</dt><dd>{{ '{:,}'.format(radio.tracks) }}</dd></div>
+            <div><dt>Stream change{{ '' if radio.changes == 1 else 's' }}</dt><dd>{{ '{:,}'.format(radio.changes) }}</dd></div>
+          </dl>
+        </div>
+        {% else %}<p class="taste-quiet">No recorded On Air selections yet.</p>{% endif %}
+      </div>
+      <div class="taste-choice-panel taste-choice-genres">
+        {% set repeated = patterns.radio.transitions and patterns.radio.transitions[0].count > 1 %}
+        {% set sources = patterns.radio.sources|selectattr('count', 'gt', 1)|list %}
+        {% set destinations = patterns.radio.destinations|selectattr('count', 'gt', 1)|list %}
+        <h3>Stream changes by genre</h3>
+        {% if sources or destinations %}
+        <div class="taste-choice-flow">
+          {% for label, rows in [('Changed from', sources), ('Changed to', destinations)] if rows %}
+          <div><h4>{{ label }}</h4>
+            <ol class="taste-choice-directions" aria-label="Genres {{ label|lower }}">
+              {% for genre in rows[:3] %}
+              <li><span>{{ genre.name|family_label }}</span><strong>{{ genre.count }}</strong>
+                <span class="taste-share-track"><i style="width:{{ 100 * genre.count / rows[0].count }}%"></i></span></li>
+              {% endfor %}
+            </ol>
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if patterns.radio.transitions %}
+        <h4>{{ 'Repeated changes' if repeated else 'Recent changes' }}</h4>
+        <ol class="taste-choice-transitions {{ 'taste-choice-examples' if not repeated }}"
+            aria-label="{{ 'Repeated On Air genre transitions' if repeated else 'Recent On Air genre transitions' }}">
+          {% set transitions = patterns.radio.transitions|selectattr('count', 'gt', 1)|list if repeated else patterns.radio.recent %}
+          {% for transition in (transitions[:3] if sources or destinations else transitions) %}
+          <li><span><strong>{{ transition.source|family_label }}</strong><small>to</small><strong>{{ transition.destination|family_label }}</strong></span>
+            {% if repeated %}
+            <span class="taste-share-track"><i style="width:{{ 100 * transition.count / patterns.radio.transitions[0].count }}%"></i></span>
+            <b>{{ transition.count }}</b>
+            {% endif %}
+          </li>
+          {% endfor %}
+        </ol>
+        {% else %}<p class="taste-quiet">No recorded changes between known genres yet.</p>{% endif %}
       </div>
     </div>
-    <p class="taste-choice-effect">Your choices nudge future menus toward <strong>{{ contrast.favored[0].profile.title }}</strong> over <strong>{{ contrast.less_supported[0].profile.title }}</strong>. Your library, recent listening, and variety also shape the mixes.</p>
-    {% elif generation.choices.strongest %}
-    <div class="taste-choice-pending">
-      <h3>You’ve been choosing</h3>
-      <ul class="taste-choice-themes">
-        {% for r in generation.choices.strongest %}
-        <li style="--petal-c:{{ ROSE_PALETTE[r.color_idx % ROSE_PALETTE|length] }}">
-          <strong>{{ r.profile.title }}</strong><small class="taste-choice-composition">{% for g in r.profile.genres[:2] %}{{ g.name }} {{ '%.0f'|format(g.share*100) }}%{{ ' · ' if not loop.last }}{% endfor %}</small><span>{{ r.picked }} selection{{ '' if r.picked == 1 else 's' }} · {{ r.offered }} offer{{ '' if r.offered == 1 else 's' }}</span>
-        </li>
-        {% endfor %}
-      </ul>
-      <p class="taste-choice-effect">Still learning which groups to bring back more often. There isn’t a clear preference to compare yet.</p>
-    </div>
-    {% else %}
-    <p class="taste-quiet">No mix selections to learn from yet. Play a mix on Home to start shaping which music groups come back.</p>
-    {% endif %}
-    <a class="taste-detail-link" href="#generated" @click="select('generated')">See all choices &amp; how they’re used {{ arrow_icon('right') }}</a>
+    {% else %}<p class="taste-quiet">Choose a Mix Tape or On Air stream to see your choices here.</p>{% endif %}
+    <a class="taste-detail-link" href="#generated" @click="select('generated')">See all choices &amp; how they’re used</a>
   </section>
 </div>
-<a class="taste-status-line" href="#health" @click="select('health')"><span class="taste-status-dot{% if vectors %} ready{% endif %}" aria-hidden="true"></span>{% if vectors %}Model ready · {{ vectors }} modeled tracks{% else %}Model not built yet{% endif %} · {{ '%.0f'|format(coverage*100) }}% genre coverage {{ arrow_icon('right') }}</a>

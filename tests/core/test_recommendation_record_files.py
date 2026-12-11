@@ -6,25 +6,20 @@ import pytest
 
 from tests.store_fixture_support import file_consumer_store, native_sql_calls, without_query_timing
 from yt_playlist.core import fao, recommendation_content
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 RECEIPTS = ('SELECT json_extract(owner_id,\'$[0]\') id,file_status,content_digest '
             "FROM collection_file_writes WHERE kind='recommendation-output'")
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These persistence checks do not construct the HTTP application."""
-
-
 def save(store, workflow, marker, now):
-    surface = 'home_prepared' if workflow == 'home' else 'listening_edition'
+    surface = 'album_prepared' if workflow == 'home' else 'listening_edition'
     store.rec_proposals.put_proposals(surface, {'title': marker}, now)
 
 
 def read(store, workflow):
-    surface = 'home_prepared' if workflow == 'home' else 'listening_edition'
+    surface = 'album_prepared' if workflow == 'home' else 'listening_edition'
     return store.rec_proposals.get_proposals(surface)
 
 
@@ -50,10 +45,12 @@ def test_interrupted_display_retains_the_prior_head_and_pending_identity_across_
     with closing(sqlite3.connect(store._db_path)) as observer:
         observer.row_factory = sqlite3.Row
         rows = [dict(row) for row in observer.execute(RECEIPTS + ' ORDER BY id')]
-    assert [row['file_status'] for row in rows] == ['ready', 'pending']
-    pending = recommendation_content.record_path(owner.files.root, rows[-1]['id'])
-    assert pending.exists() is (failure == 'status')
-    if pending.exists():
+    if failure == 'file':
+        assert [row['file_status'] for row in rows] == ['ready']
+    else:
+        assert [row['file_status'] for row in rows] == ['ready', 'pending']
+        pending = recommendation_content.record_path(owner.files.root, rows[-1]['id'])
+        assert pending.exists()
         assert fao.read(pending).bytes
 
     restarted = Store(store._db_path)
@@ -74,8 +71,8 @@ def test_interrupted_display_retains_the_prior_head_and_pending_identity_across_
 def test_reused_home_preparation_cannot_replace_a_later_head_with_an_empty_publication(file_consumer_store):
     store = file_consumer_store
     raw = '{"title":"first"}'
-    store.rec_proposals.put_encoded('home_prepared', raw, 10)
-    with store.rec_proposals.prepare_home(raw, 11) as prepared:
+    store.rec_proposals.put_encoded('album_prepared', raw, 10)
+    with store.rec_proposals.prepare_home(raw, 11, surface='album_prepared') as prepared:
         assert not prepared.file_ids
         save(store, 'home', 'winner', 12)
         with pytest.raises(ValueError, match='pending SQL identities'):

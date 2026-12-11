@@ -4,7 +4,7 @@
  * https://developer.chrome.com/docs/web-platform/navigation-api
  */
 (() => {
-  let scripts = null, stylesheets = null, renderedUrl = location.href, pageBodyClasses = null;
+  let scripts = null, renderedUrl = location.href, pageBodyClasses = null;
   let activePage = null, recovery = null;
   const writes = new Set();
   document.addEventListener('htmx:beforeSend', event => {
@@ -35,44 +35,30 @@
   window.addEventListener('pagehide', cancelRecovery);
 
   function assetMaps() {
-    scripts ||= new Map([...document.scripts].filter(script => script.src)
-      .flatMap(script => [assetKey(script.src), ...bundledScripts(script)])
-      .map(key => [key, Promise.resolve()]));
-    stylesheets ||= new Map([...document.querySelectorAll('head link[rel="stylesheet"]')]
-      .map(style => [assetKey(style.href), Promise.resolve()]));
-  }
-
-  function loadStyle(source) {
-    const key = assetKey(source.href);
-    if (stylesheets.has(key)) return stylesheets.get(key);
-    const loaded = new Promise((resolve, reject) => {
-      const link = document.importNode(source, true);
-      const fail = () => { clearTimeout(timeout); link.remove(); reject(new Error('Stylesheet unavailable')); };
-      const timeout = setTimeout(fail, 10000);
-      link.onload = () => { clearTimeout(timeout); resolve(); }; link.onerror = fail;
-      document.head.append(link);
-    });
-    stylesheets.set(key, loaded);
-    loaded.catch(() => stylesheets.delete(key));
-    return loaded;
+    if (scripts) return;
+    scripts = new Map();
+    for (const script of [...document.scripts].filter(script => script.src)) {
+      const version = new URL(script.src).search;
+      for (const source of [script.src, ...bundledScripts(script).map(path => path + version)]) {
+        scripts.set(assetKey(source), {src: new URL(source, location.href).href, loaded: Promise.resolve()});
+      }
+    }
   }
 
   async function loadAssets(page, signal) {
     assetMaps();
-    const styles = [...page.querySelectorAll('head link[rel="stylesheet"]')];
-    await Promise.all(styles.map(loadStyle));
+    await loadStyles(page, signal);
     await loadScripts(page, signal, false);
     signal.throwIfAborted();
-    // Keep page-specific rules from leaking into the next page. TV's own style
-    // is pinned because its component remains mounted outside <main>.
-    const active = new Set(styles.map(style => assetKey(style.href)));
-    for (const style of document.querySelectorAll('head link[rel="stylesheet"]'))
-      style.disabled = !style.hasAttribute('data-persistent') && !active.has(assetKey(style.href));
   }
 
   function loadScript(source) {
-    const key = assetKey(source.src);
-    if (scripts.has(key)) return scripts.get(key);
+    const url = new URL(source.getAttribute('src'), location.href).href;
+    const key = assetKey(url);
+    const current = scripts.get(key);
+    // The document owns the player and framework for its lifetime. Home's
+    // page scripts can change with the incoming HTML without replacing either.
+    if (current && (!source.hasAttribute('data-page-script') || current.src === url)) return current.loaded;
     const loaded = new Promise((resolve, reject) => {
       const script = document.createElement('script');
       for (const attribute of source.attributes) script.setAttribute(attribute.name, attribute.value);
@@ -82,52 +68,77 @@
       script.onload = () => { clearTimeout(timeout); resolve(); }; script.onerror = fail;
       document.head.append(script);
     });
-    scripts.set(key, loaded);
-    loaded.catch(() => scripts.delete(key));
+    const record = {src: url, loaded};
+    scripts.set(key, record);
+    loaded.catch(() => { if (scripts.get(key) === record) scripts.delete(key); });
     return loaded;
   }
 
+  async function loadStyles(page, signal) {
+    for (const source of page.querySelectorAll('head link[rel="stylesheet"][href]')) {
+      const url = new URL(source.getAttribute('href'), location.href).href;
+      const current = [...document.querySelectorAll('link[rel="stylesheet"][href]')]
+        .find(link => assetKey(link.href) === assetKey(url));
+      if (current?.href === url) continue;
+      signal.throwIfAborted();
+      await new Promise((resolve, reject) => {
+        const link = document.importNode(source, true);
+        const fail = () => {
+          clearTimeout(timeout);
+          signal.removeEventListener('abort', fail);
+          link.remove();
+          reject(new Error('Page stylesheet unavailable'));
+        };
+        const timeout = setTimeout(fail, 10000);
+        signal.addEventListener('abort', fail, {once: true});
+        link.onerror = fail;
+        link.onload = () => {
+          clearTimeout(timeout);
+          signal.removeEventListener('abort', fail);
+          current?.remove();
+          resolve();
+        };
+        document.head.append(link);
+      });
+    }
+  }
+
   async function loadScripts(page, signal, modules) {
+    // Dynamic scripts with async=false download in parallel and execute strictly in DOM insertion order.
+    const pending = [];
     for (const source of page.querySelectorAll('head script[src]')) {
       if ((source.type === 'module') !== modules) continue;
       signal.throwIfAborted();
       if (!source.dataset.includes) {
-        await loadScript(source);
-      } else if (!scripts.has(assetKey(source.src))) {
-        // After navigation, install only the scripts the existing document lacks.
+        pending.push(loadScript(source));
+      } else {
+        // Install missing shared scripts once; refresh only the bundle's
+        // explicitly replaceable page code when its version changes.
         const version = new URL(source.src, location.href).search;
+        const refreshable = (source.dataset.pageScripts || '').split(' ');
         for (const path of bundledScripts(source)) {
           signal.throwIfAborted();
           const script = document.createElement('script');
           script.src = path + version;
-          await loadScript(script);
+          if (refreshable.includes(path.slice('/static/'.length, -'.js'.length)))
+            script.setAttribute('data-page-script', '');
+          pending.push(loadScript(script));
         }
       }
     }
+    if (pending.length) await Promise.all(pending);
   }
 
-  window.loadHomeAssets = async (styles, sources, version, active) => {
+  window.loadHomeScripts = async (sources, version, active) => {
     assetMaps();
-    const url = (file, extension) => '/static/' + file + extension + '?v=' + encodeURIComponent(version);
-    const links = styles.map(file => {
-      const link = document.createElement('link');
-      link.rel = 'stylesheet';
-      link.href = url(file, '.css');
-      if (file === 'tv') link.dataset.persistent = '';
-      return link;
-    });
-    await Promise.all(links.map(loadStyle));
     if (!active()) return;
-    const keys = new Set(links.map(link => assetKey(link.href)));
-    for (const link of document.querySelectorAll('head link[rel="stylesheet"]')) {
-      if (keys.has(assetKey(link.href))) link.disabled = false;
-    }
-    for (const file of sources) {
-      if (!active()) return;
+    const pending = sources.map(file => {
       const script = document.createElement('script');
-      script.src = url(file, '.js');
-      await loadScript(script);
-    }
+      script.src = '/static/' + file + '.js?v=' + encodeURIComponent(version);
+      script.setAttribute('data-page-script', '');
+      return loadScript(script);
+    });
+    if (pending.length) await Promise.all(pending);
   };
 
   window.refreshHomePage = () => {
@@ -143,10 +154,20 @@
   };
 
   function updateNavigation(page) {
+    const nav = document.querySelector('.topbar nav');
+    const incomingNav = page.querySelector('.topbar nav');
+    if (nav && incomingNav) nav.dataset.guestActive = incomingNav.dataset.guestActive;
+    const incomingLinks = [...page.querySelectorAll('.topbar nav a[href]')];
     for (const link of document.querySelectorAll('.topbar nav a[href]')) {
-      const next = [...page.querySelectorAll('.topbar nav a[href]')]
-        .find(candidate => candidate.getAttribute('href') === link.getAttribute('href'));
+      // Guest music and its Tools entry share a URL, but not their visibility.
+      const next = incomingLinks.find(candidate =>
+        candidate.getAttribute('href') === link.getAttribute('href')
+        && candidate.classList.contains('guest-nav-link') === link.classList.contains('guest-nav-link'));
       link.classList.toggle('active', !!next?.classList.contains('active'));
+      if (next) link.hidden = next.hidden;
+      const current = next?.getAttribute('aria-current');
+      if (current) link.setAttribute('aria-current', current);
+      else link.removeAttribute('aria-current');
     }
     document.querySelector('.tools-btn')?.classList.toggle('active',
       !!page.querySelector('.tools-btn.active'));
@@ -159,6 +180,15 @@
     document.documentElement.className = page.documentElement.className;
     document.title = page.title;
     window.syncTopbarH?.();
+  }
+
+  function hasPersistentMedia() {
+    const state = window.playbackController?.state?.();
+    const localAudio = state?.entry?.source === 'local' && state.paused === false;
+    const audio = document.querySelector('audio');
+    const elementPlaying = !!audio && !audio.paused && !audio.ended;
+    const tvActive = !!window.tvPlaybackControls?.active?.();
+    return localAudio || elementPlaying || tvActive;
   }
 
   async function showPage(event) {
@@ -184,6 +214,26 @@
       if (!response.headers.get('Content-Type')?.includes('text/html'))
         throw Object.assign(new Error('Unexpected page response'), {httpStatus: response.status});
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const currentAssets = document.querySelector('meta[name="app-asset-version"]')?.content;
+      const nextAssets = page.querySelector('meta[name="app-asset-version"]')?.content;
+      const currentShell = document.querySelector('meta[name="app-shell-version"]')?.content;
+      const nextShell = page.querySelector('meta[name="app-shell-version"]')?.content;
+      const destination = new URL(response.redirected ? response.url : event.destination.url, location.href);
+      const shellChanged = !!currentShell && !!nextShell && currentShell !== nextShell;
+      const assetsChanged = !!currentAssets && !!nextAssets && currentAssets !== nextAssets;
+      const brandReload = !!(event.info?.brand || event.sourceElement?.closest?.('a.brand'));
+      if (!event.formData && !hasPersistentMedia() && (shellChanged || (brandReload && assetsChanged))) {
+        // Reload the document when persistent shell scripts changed (or on an
+        // explicit logo click after any asset update) so normal navigation
+        // picks up the new JS runtime without requiring a hard refresh.
+        const target = destination.href;
+        setTimeout(() => {
+          if (target === location.href) location.reload();
+          else if (event.info?.refresh) location.replace(target);
+          else location.assign(target);
+        }, 0);
+        return;
+      }
       await loadAssets(page, event.signal);
       let next = page.querySelector('#app-page');
       if (!next) {
@@ -196,7 +246,6 @@
       // A quiet refresh can have started before a new save. Let that action
       // settle on its original controls before reconciling the page again.
       if (event.info?.recovery && writes.size) { recoverPage(event.destination.url); return; }
-      const destination = new URL(response.redirected ? response.url : event.destination.url, location.href);
       const current = new URL(previous);
       const state = event.info?.refresh && !event.formData
         && destination.pathname === current.pathname && destination.search === current.search ? {} : null;
@@ -211,11 +260,43 @@
       // Dispose page scopes while their full subtree is still intact. HTMX
       // clears descendants before Alpine's removal observer can walk them;
       // teleported panels and page timers would otherwise survive the swap.
+      // Server-rendered index rows marked x-ignore hold no scopes or listeners
+      // of their own. Drop them first so neither teardown visits every cell.
+      main.querySelectorAll('[x-ignore]').forEach(rows => rows.replaceChildren());
       Alpine.destroyTree(main);
-      await new Promise(resolve => htmx.swap(main, next.outerHTML,
-        {swapStyle: 'outerHTML', settleDelay: 0},
-        {afterSettleCallback: () => Alpine.nextTick(resolve)}));
+      const assetMeta = document.querySelector('meta[name="app-asset-version"]');
+      if (nextAssets && assetMeta) assetMeta.content = nextAssets;
+      // Move static x-ignore rows aside before htmx.swap so HTMX does not
+      // serialize, re-parse, or walk tens of thousands of static table cells.
+      const staticContainers = root => [...(root?.querySelectorAll('[x-ignore]') || [])]
+        .filter(container => !container.parentElement?.closest('[x-ignore]'));
+      const deferred = staticContainers(next).map(container => {
+        const fragment = document.createDocumentFragment();
+        fragment.append(...container.childNodes);
+        return fragment;
+      });
+      const replacement = document.importNode(next, true);
+      main.replaceWith(replacement);
+      staticContainers(replacement).forEach((container, index) => {
+        if (deferred[index]) container.append(deferred[index]);
+      });
+      for (const oldScript of replacement.querySelectorAll('script')) {
+        if (oldScript.type && oldScript.type !== 'text/javascript' && oldScript.type !== 'module') continue;
+        const fresh = document.createElement('script');
+        for (const attr of oldScript.attributes) fresh.setAttribute(attr.name, attr.value);
+        fresh.textContent = oldScript.textContent;
+        oldScript.replaceWith(fresh);
+      }
+      htmx.process(replacement);
+      htmx.trigger(replacement, 'htmx:afterSwap', {target: replacement});
+      htmx.trigger(replacement, 'htmx:afterSettle', {target: replacement});
+      await Alpine.nextTick();
       swapped = true;
+      // A newly opened page starts at the top as soon as its content appears.
+      // CSS smooth scrolling must not animate it up from the previous page.
+      // Leave history restoration, fragment targets and quiet refreshes alone.
+      if (['push', 'replace'].includes(event.navigationType) && !event.info?.refresh && !destination.hash)
+        window.scrollTo({top: 0, left: 0, behavior: 'instant'});
       // A document opened in the library has not mounted Home's persistent
       // TV player yet. Install it on first entry; later visits retain its
       // iframe and browsing context outside the replaceable page subtree.
@@ -230,8 +311,6 @@
       // Modules can bind directly to their page DOM, like a deferred module on
       // a normal document load. Classic Alpine factories load before the swap.
       await loadScripts(page, event.signal, true);
-      const toasts = page.querySelector('#toasts');
-      if (toasts?.innerHTML.trim()) htmx.swap('#toasts', toasts.innerHTML, {swapStyle: 'beforeend', settleDelay: 0});
       cancelRecovery();
     } catch (error) {
       if (event.signal.aborted) return;
@@ -274,6 +353,22 @@
     if (!event.detail.reconcile || activePage || recovery) return;
     recoverPage(renderedUrl);
   });
+  document.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey
+        || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const brand = event.target.closest?.('.topbar a.brand[href="/"]');
+    if (!brand || location.pathname !== '/') return;
+    // Home tabs keep #panel hashes in the URL; without intercepting here,
+    // clicking the logo on /#radio is treated as a same-document hash removal
+    // and never fetches / to detect updated assets.
+    event.preventDefault();
+    if (window.navigation) {
+      navigation.navigate('/', {history: 'replace', info: {refresh: true, brand: true}});
+    } else {
+      location.assign('/');
+    }
+  });
+
   if (!window.navigation) return;
   navigation.addEventListener('navigate', event => {
     if (!document.getElementById('app-page') || !event.canIntercept || event.hashChange

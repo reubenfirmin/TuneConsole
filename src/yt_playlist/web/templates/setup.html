@@ -1,10 +1,33 @@
 {% extends "base.html" %}{% from "_macros.html" import banner %}{% block title %}Setup · TuneConsole{% endblock %}
-{% block page_class %}page-setup{% endblock %}
-{% block page_styles %}<link rel="stylesheet" href="/static/setup.css?v={{ asset_v }}">{% endblock %}
+{% macro import_file_form(post_url, target_id, accept, pending_text, data_history_file='', on_error='') %}
+      <form hx-post="{{ post_url }}" hx-target="#{{ target_id }}" hx-swap="innerHTML"
+            hx-encoding="multipart/form-data" hx-disabled-elt="find button" x-data="{ fname: '' }"
+            {% if data_history_file %}data-history-file="{{ data_history_file }}"{% endif %}
+            {% if on_error %}hx-on::response-error="{{ on_error }}"{% endif %}>
+        <div class="takeout-file">
+          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
+                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
+            Choose file
+            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
+                   accept="{{ accept }}" required
+                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
+          </label>
+          <span class="setup-selected-file" x-show="fname" x-cloak>
+            <span class="mono" x-text="fname"></span>
+            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
+                    @click="$refs.file.value = ''; fname = ''">×</button>
+          </span>
+        </div>
+        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
+          {{ caller() }}
+        </div>
+        <p class="setup-file-pending section-note" role="status">{{ pending_text }}</p>
+      </form>
+{% endmacro %}
+{% block page_class %}page-tools-setup{% endblock %}
 {% block body %}
 <div class="page-head">
-  <h1>Set up TuneConsole</h1>
-  <p>Connect YouTube Music, choose where Home starts, and import your playlists and listening history.</p>
+  <h1>Setup</h1>
 </div>
 
 {% if error %}{% call banner('err') %}<strong>{{ error }}</strong>{% endcall %}{% endif %}
@@ -18,17 +41,30 @@
   </div>
 
   <div class="tabs" role="tablist">
-    <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'browser' }"
-            @click="tab = 'browser'" :aria-selected="tab === 'browser'">Pairing</button>
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'home' }"
             @click="tab = 'home'" :aria-selected="tab === 'home'">Home</button>
+    <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'browser' }"
+            @click="tab = 'browser'" :aria-selected="tab === 'browser'">Pairing</button>
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'enrichment' }"
             @click="tab = 'enrichment'" :aria-selected="tab === 'enrichment'">Enrichment</button>
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'import' }"
+            id="setup-import-tab" aria-controls="setup-import-panel"
             @click="tab = 'import'" :aria-selected="tab === 'import'">Import</button>
+    {% if local_folders is defined %}
+    <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'local-music' }"
+            id="setup-local-music-tab" aria-controls="setup-local-music-panel"
+            @click="tab = 'local-music'" :aria-selected="tab === 'local-music'">Local music</button>
+    {% endif %}
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'identities' }"
             @click="tab = 'identities'" :aria-selected="tab === 'identities'">Identities</button>
   </div>
+
+  {% if local_folders is defined %}
+  <div class="tab-panel" role="tabpanel" id="setup-local-music-panel" aria-labelledby="setup-local-music-tab"
+       x-show="tab === 'local-music'" x-cloak>
+    {% include "_partials/local_music_setup.html" %}
+  </div>
+  {% endif %}
 
   <div class="tab-panel" role="tabpanel" x-show="tab === 'home'" x-cloak>
     <section class="card" aria-labelledby="setup-home-title">
@@ -51,7 +87,7 @@
                 </svg>
               </span>
               {% else %}
-              <img src="/static/onboarding-{{ value }}.png" alt="" width="1536" height="1024">
+              <img src="/static/onboarding-{{ value }}.webp" alt="" width="1536" height="1024">
               {% endif %}
               <span class="setup-home-choice-label">{{ label }}</span>
             </span>
@@ -70,10 +106,7 @@
       <span class="connection-dot">&#9679;</span>
       <div>
         <strong x-text="connected ? 'Extension connected' : 'Extension not connected'"></strong>
-        <div class="section-note connection-copy"
-             x-text="connected
-               ? 'Music requests are authenticated live by your signed-in browser session. Your session cookies stay in the browser.'
-               : 'Open a signed-in music.youtube.com tab. Until the extension connects, the app cannot reach YouTube Music at all.'"></div>
+        <p x-show="!connected" class="section-note connection-copy">Open a signed-in music.youtube.com tab.</p>
       </div>
     </div>
     <div class="card" x-show="!connected" x-cloak>
@@ -101,13 +134,9 @@
           <a href="/privacy">privacy policy</a>). To revoke access, remove the extension or sign out of
           YouTube Music in the browser.</p>
       </details>
-      <p class="section-note">Install the TuneConsole extension and it connects automatically, there is
-        nothing to paste. Keep a <code class="mono">music.youtube.com</code> tab open while signed in.
-        The extension is recognized by its identity, so no other program can use this connection.</p>
-
       <div class="btn-row btn-row-spaced">
         <a class="btn btn-primary" href="https://chromewebstore.google.com/detail/opmmbolbdgdkphfocffpjpgmelkkjkcn"
-           target="_blank" rel="noopener">Get the extension {{ arrow_icon('external') }}</a>
+           target="_blank" rel="noopener">Get the extension</a>
       </div>
     </div>
   </div>
@@ -120,18 +149,40 @@
     </div>
   </div>
 
-  {# ── Tab 3: Local listening-history imports ─────────────────────────────────────────── #}
-  <div class="tab-panel" role="tabpanel" x-show="tab === 'import'" x-cloak>
-    <div class="card">
-      <h2 class="section section-flush">Import Spotify playlists and albums</h2>
+  <div class="tab-panel" role="tabpanel" id="setup-import-panel" aria-labelledby="setup-import-tab"
+       x-show="tab === 'import'" x-cloak>
+    <section class="card" aria-labelledby="setup-import-summary-title">
+      <h2 class="section section-flush" id="setup-import-summary-title">Previous imports</h2>
+      <div id="setup-import-summary" hx-get="/setup/import-summary"
+           hx-trigger="history-import-updated from:body" hx-swap="innerHTML" hx-sync="this:replace">
+        {% include '_partials/setup_import_summary.html' %}
+      </div>
+      {% for source, label in [('spotify', 'Spotify listening history'), ('takeout', 'YouTube listening history')] %}
+      <div id="setup-history-{{ source }}" class="setup-history-status" aria-label="{{ label }} progress"
+           hx-get="/import/history/status?source={{ source }}"
+           hx-trigger="every 1s [setupHistoryImportInProgress('{{ source }}')]"
+           hx-on::before-swap="this.dataset.wasActive = !!this.querySelector('[data-history-import-active]')"
+           hx-on::after-swap="if (this.dataset.wasActive === 'true' && !this.querySelector('[data-history-import-active]')) htmx.trigger(document.body, 'history-import-updated')">
+        {% with status=history_import_statuses[source] %}{% include '_partials/setup_history_progress.html' %}{% endwith %}
+      </div>
+      {% endfor %}
+      <label class="setup-import-label" for="setup-import-source">Import from</label>
+      <select id="setup-import-source" x-model="importSource">
+        <option value="">Choose a source</option>
+        <option value="spotify-library">Spotify playlists and albums</option>
+        <option value="spotify">Spotify listening history</option>
+        <option value="takeout">YouTube listening history (Google Takeout)</option>
+      </select>
+    </section>
+    <section class="card" aria-labelledby="setup-spotify-library-title" x-show="importSource === 'spotify-library'" x-cloak>
+      <h2 class="section section-flush" id="setup-spotify-library-title">Import Spotify playlists and albums</h2>
       <div id="spotify-library-import-block">
       {% if spotify_library_job and spotify_library_job.status in ('queued', 'running') %}
         {% with job=spotify_library_job %}{% include "_partials/spotify_library_status.html" %}{% endwith %}
+      {% elif spotify_library_selection %}
+        {% with parsed=spotify_library_selection.parsed, identities=spotify_library_selection.identities, selection_token=spotify_library_selection.selection_token %}{% include "_partials/spotify_library_select.html" %}{% endwith %}
       {% else %}
-      <p class="section-note">Upload Spotify’s <strong>Account Data</strong> zip to recreate your
-        playlists and save your albums in YouTube Music. TuneConsole matches songs and albums locally
-        through the YouTube Music identity you choose. Select playlists, preview song matches, then
-        confirm the transfer. Interrupted playlists resume when you retry the same export.</p>
+      <p class="section-note">Choose playlists and albums from your Spotify <strong>Account Data</strong> zip to import into YouTube Music. The results show what was added and what was already there.</p>
       <details class="advanced advanced-spaced">
         <summary>How to export</summary>
         <ul class="section-note takeout-steps">
@@ -139,96 +190,53 @@
             rel="noopener"><strong>Account Privacy</strong></a> page.</li>
           <li>Under <strong>Download your data</strong>, select <strong>Account data</strong> and
             submit the request. Spotify may ask you to confirm it by email.</li>
-          <li><strong>Be prepared to wait several days.</strong> Spotify does not create the download
-            immediately; it emails you when the Account Data zip is finally ready.</li>
-          <li>Download that zip and upload it here as-is. It should contain files such as
+          <li>Spotify emails the download link when the export is ready. This can take several days.</li>
+          <li>Download that zip and open it here as-is. It should contain files such as
             <code class="mono">Playlist1.json</code> and <code class="mono">YourLibrary.json</code>.
             Extended Streaming History and Technical Log Information are different packages.</li>
         </ul>
       </details>
-      <form hx-post="/import/spotify-library/v6" hx-target="#spotify-library-import-result"
-            hx-swap="innerHTML" hx-encoding="multipart/form-data" hx-disabled-elt="find button"
-            hx-on::response-error="document.getElementById('spotify-library-import-result').textContent = 'TuneConsole was updated while it was running. Restart TuneConsole, then try the import again.'">
-        <div class="takeout-file" x-data="{ fname: '' }">
-          <label class="btn-ghost btn-sm takeout-file-label">
-            Choose file
-            <input class="visually-hidden-file" type="file" name="file"
-                   accept=".zip,application/zip" required
-                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
-          </label>
-          <span class="section-note mono flush-margin" x-text="fname || 'no file selected'"></span>
-        </div>
-        <div class="btn-row btn-row-spaced">
-          <button type="submit" class="btn-primary btn-sm">Choose playlists and destination</button>
-        </div>
-      </form>
+      {% call import_file_form('/import/spotify-library', 'spotify-library-import-result', '.zip,application/zip',
+            'Opening the export. Stay here to choose what to import.',
+            on_error="document.getElementById('spotify-library-import-result').textContent = 'Could not read the export. Choose the file to try again.'") %}
+        <button type="submit" class="btn-primary btn-sm">Choose playlists and destination</button>
+      {% endcall %}
       <div id="spotify-library-import-result" class="section-note"></div>
-      {% if spotify_library_job %}
+      {% if spotify_library_job and spotify_library_job.status != 'done' %}
         {% with job=spotify_library_job %}{% include "_partials/spotify_library_status.html" %}{% endwith %}
       {% endif %}
       {% endif %}
       </div>
-    </div>
-    <div class="card">
-      <h2 class="section section-flush">Import Spotify listening history</h2>
+    </section>
+    <section class="card" aria-labelledby="setup-spotify-history-title" x-show="importSource === 'spotify'" x-cloak>
+      <h2 class="section section-flush" id="setup-spotify-history-title">Import Spotify listening history</h2>
       <div id="spotify-import-block">
-      {% if spotify_history is not defined %}
-      <p class="section-note">Restart TuneConsole to use the updated Spotify history import.</p>
-      {% else %}
-      <p class="section-note">Upload your Spotify Extended Streaming History to fold past Spotify
-        listening into TuneConsole’s taste model. Everything is processed locally on this machine:
-        the file never leaves it. History is added to your main TuneConsole identity.
-        Matching library tracks contribute listening days, recent taste,
-        and listening patterns used by recommendations. Frequently heard artists outside your
-        library can appear in Discovery. New imports exclude private sessions and listens under
-        30 seconds; skip flags do not create dislikes. Like other listening history, eligible
-        plays can gradually update saved taste preferences.</p>
-      {% include "_partials/spotify_history_controls.html" %}
+      <p class="section-note">Open your <strong>Extended Streaming History</strong> export to add past plays to your main identity. TuneConsole processes the file locally and skips private sessions and listens under 30 seconds.</p>
+      {% include "_partials/spotify_history_notice.html" %}
       <details class="advanced advanced-spaced">
         <summary>How to export</summary>
         <ul class="section-note takeout-steps">
           <li>Open Spotify’s <a href="https://www.spotify.com/account/privacy/" target="_blank"
             rel="noopener"><strong>Account Privacy</strong></a> page.</li>
-          <li>Under <strong>Download your data</strong>, select both
-            <strong>Account data</strong> and <strong>Extended streaming history</strong>, then request
-            the data. Spotify may ask you to confirm the request by email, and the download emails
-            can take several days to arrive.</li>
-          <li>When Spotify emails that each package is ready, download and keep both zip files.
-            Account data contains your playlists, saved songs, albums, and artists; Extended
-            streaming history contains your past plays.</li>
-          <li>Upload the <strong>Extended streaming history</strong> zip here as-is. Use the separate
-            form above for the Account Data zip.</li>
+          <li>Under <strong>Download your data</strong>, request <strong>Extended streaming history</strong>. Spotify may ask you to confirm by email.</li>
+          <li>When the download link arrives, open the <strong>Extended streaming history</strong> zip here as-is.</li>
         </ul>
       </details>
-      <form hx-post="/import/spotify/v2" hx-target="#spotify-import-result" hx-swap="innerHTML"
-            hx-encoding="multipart/form-data" hx-disabled-elt="find button">
-        <div class="takeout-file" x-data="{ fname: '' }">
-          <label class="btn-ghost btn-sm takeout-file-label">
-            Choose file
-            <input class="visually-hidden-file" type="file" name="file"
-                   accept=".json,.zip,application/json,application/zip" required
-                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
-          </label>
-          <span class="section-note mono flush-margin" x-text="fname || 'no file selected'"></span>
-        </div>
-        <div class="btn-row btn-row-spaced">
-          <button type="submit" class="btn-primary btn-sm">Import Spotify history</button>
-        </div>
-      </form>
+      {% call import_file_form('/import/spotify', 'spotify-import-result', '.json,.zip,application/json,application/zip',
+            'Opening the file. Stay here until processing starts.', data_history_file='spotify') %}
+        <button type="submit" class="btn-primary btn-sm">Import Spotify history</button>
+      {% endcall %}
       <div id="spotify-import-result"></div>
-      <div hx-get="/import/history/status?source=spotify" hx-trigger="every 1s" aria-live="polite"></div>
-      {% endif %}
       </div>
-    </div>
-    <div class="card setup-destination" id="setup-takeout" tabindex="-1" role="region" aria-labelledby="setup-takeout-title">
+    </section>
+    <section class="card setup-destination" id="setup-takeout" tabindex="-1" aria-labelledby="setup-takeout-title"
+             x-show="importSource === 'takeout'" x-cloak>
       <h2 class="section section-flush" id="setup-takeout-title">Import YouTube history (Google Takeout)</h2>
       {# On a successful import the route retargets the htmx swap at this whole block, replacing
          the instructions + form with the result card. Errors keep the narrower default target
          (#takeout-import-result) so the form survives for a retry. #}
       <div id="takeout-import-block">
-      <p class="section-note">The live sync only sees new plays going forward. Upload your Google
-        Takeout <code class="mono">watch-history.json</code> to backfill your full listening
-        history. Everything is processed locally on this machine: the file never leaves it.</p>
+      <p class="section-note">Open your Google Takeout zip or <code class="mono">watch-history.json</code> to add older YouTube Music plays. TuneConsole processes the file locally.</p>
       <details class="advanced advanced-spaced">
         <summary>How to export</summary>
         <ul class="section-note takeout-steps">
@@ -242,31 +250,17 @@
           <li>Click <strong>Multiple formats</strong>, scroll down to <strong>History</strong>, click
             the menu at the right where it says <strong>HTML</strong>, and choose
             <strong>JSON</strong></li>
-          <li>Export, then upload the downloaded <code class="mono">takeout-*.zip</code> here as is
+          <li>Export, then open the downloaded <code class="mono">takeout-*.zip</code> here as is
             (or the <code class="mono">watch-history.json</code> from inside it)</li>
         </ul>
       </details>
-      <form hx-post="/import/takeout" hx-target="#takeout-import-result" hx-swap="innerHTML"
-            hx-encoding="multipart/form-data" hx-disabled-elt="find button">
-        <div class="takeout-file" x-data="{ fname: '' }">
-          <label class="btn-ghost btn-sm takeout-file-label">
-            Choose file
-            <!-- visually hidden rather than display:none, so the browser can still anchor the
-                 required-field validation bubble to the input -->
-            <input class="visually-hidden-file" type="file" name="file" accept=".json,.zip,application/json,application/zip" required
-                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
-          </label>
-          <span class="section-note mono flush-margin"
-                x-text="fname || 'no file selected'"></span>
-        </div>
-        <div class="btn-row btn-row-spaced">
-          <button type="submit" class="btn-primary btn-sm">Import history</button>
-        </div>
-      </form>
+      {% call import_file_form('/import/takeout', 'takeout-import-result', '.json,.zip,application/json,application/zip',
+            'Opening the file. Stay here until processing starts.', data_history_file='takeout') %}
+        <button type="submit" class="btn-primary btn-sm">Import history</button>
+      {% endcall %}
       <div id="takeout-import-result"></div>
-      <div hx-get="/import/history/status?source=takeout" hx-trigger="every 1s" aria-live="polite"></div>
       </div>
-    </div>
+    </section>
   </div>
 
   {# ── Tab 4: Identities ────────────────────────────────────────────────────────────── #}
@@ -278,9 +272,7 @@
         <h2 class="section section-flush">Your identities</h2>
         <p class="notice err" role="alert" x-show="identitySaveError" x-text="identitySaveError" x-cloak></p>
         <p class="notice err" role="alert" x-show="identityRemoveError" x-text="identityRemoveError" x-cloak></p>
-        <p class="section-note">Add one row for each YouTube identity. Choose a <strong>main identity</strong>
-          to receive playlists merged from multiple identities. Leave <strong>Brand account ID</strong>
-          blank for your personal account. Changes save and check automatically.</p>
+        <p class="section-note">Your main identity receives merged playlists. Leave <strong>Brand account ID</strong> blank for a personal account.</p>
 
         <section id="identity-id-guide" class="identity-add-help" x-ref="identityGuide" popover="manual"
                  aria-labelledby="identity-id-guide-title" @toggle="identityGuideOpen = $event.newState === 'open'"
@@ -293,7 +285,7 @@
           </header>
           <ol>
             <li>Click <a class="btn btn-ghost btn-sm" href="https://myaccount.google.com/brandaccounts"
-              target="_blank" rel="noopener">Open Google Brand Accounts {{ arrow_icon('external') }}</a>.
+              target="_blank" rel="noopener">Open Google Brand Accounts</a>.
               Use the Google account signed in to YouTube Music.</li>
             <li>Under <strong>Your Brand Accounts</strong>, click the identity’s name. If it is missing,
               use your profile picture at the top right to switch Google accounts.</li>
@@ -374,265 +366,4 @@
 
   </form>
 </div>
-
-<script>
-function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage, hasError = false) {
-  // Tabs are pure client state. ?tab=home|enrichment|import|identities deep-links a tab
-  // (the home nudge cards use it); anything else lands on Pairing. The pairing indicator polls
-  // GET /bridge/status every couple seconds so it flips to connected the moment the extension
-  // pairs, no reload needed. Alpine calls init() automatically since it's a method on the
-  // x-data object.
-  const wanted = new URLSearchParams(location.search).get('tab');
-  return {
-    rows: rows,
-    masterIdx: masterIdx,
-    configured: configured,
-    savedIdentities: savedIdentities,
-    tab: hasError ? 'identities' : (['home', 'identities', 'enrichment', 'import'].includes(wanted) ? wanted : 'browser'),
-    connected: false,
-    saving: false, saveQueued: false, saveTask: null, identitySaveError: '',
-    removingIdentity: false, identityRemoveError: '', identityMessage: initialMessage || '',
-    identityChecks: {}, checkingIds: [], identityChecksLoaded: false, openIdentityHelp: null,
-    identityGuideOpen: false,
-    pendingCheckIds: [],
-    get helpIdentity() {
-      return this.rows.find(row => row.id === this.openIdentityHelp && !this.rowChanged(row)) || null;
-    },
-    get identityDirty() {
-      const populated = this.rows.filter(row => row.id || row.label.trim() || row.brand.trim());
-      return populated.length !== this.savedIdentities.length || populated.some(row => {
-        const saved = this.savedIdentities.find(saved => saved.id === row.id);
-        return !saved || row.id !== saved.id || row.label.trim() !== saved.label || row.brand.trim() !== saved.brand
-          || (this.rows[this.masterIdx] === row) !== saved.is_master;
-      });
-    },
-    init() {
-      const poll = () => fetch('/bridge/status').then(r => r.json())
-        .then(d => {
-          const reconnected = !this.connected && !!d.connected;
-          this.connected = !!d.connected;
-          if (reconnected) this.refreshIdentityChecks();
-        })
-        .catch(() => {});
-      poll();
-      this._statusTimer = setInterval(poll, 2000);
-      this.$watch('tab', tab => {
-        if (tab !== 'identities') this.$refs.identityGuide.hidePopover();
-        if (tab === 'identities') {
-          if (this.identityChecksLoaded) this.refreshIdentityChecks();
-          else this.checkIdentities();
-        }
-      });
-      if (this.tab === 'identities') this.$nextTick(() => this.checkIdentities());
-      if (!hasError) this.revealDestination();
-    },
-    destroy() { clearInterval(this._statusTimer); },
-    revealDestination() {
-      const tab = {'#setup-takeout': 'import', '#setup-lastfm': 'enrichment'}[location.hash];
-      if (!tab) return;
-      this.tab = tab;
-      this.$nextTick(() => {
-        const destination = document.getElementById(location.hash.slice(1));
-        destination?.focus({preventScroll: true});
-        destination?.scrollIntoView({behavior: 'smooth', block: 'start'});
-      });
-    },
-    toggleIdentityGuide() {
-      if (this.$refs.identityGuide.matches(':popover-open')) this.$refs.identityGuide.hidePopover();
-      else this.showIdentityGuide();
-    },
-    showIdentityGuide() {
-      this.$refs.identityGuide.showPopover({ source: this.$refs.identityGuideButton });
-      this.positionIdentityGuide();
-    },
-    positionIdentityGuide() {
-      const guide = this.$refs.identityGuide;
-      if (!guide.matches(':popover-open')) return;
-      guide.style.cssText = '';
-      if (innerWidth <= 600) return;
-      const card = this.$refs.identityCard.getBoundingClientRect();
-      const gap = 16, width = guide.offsetWidth;
-      const fitsBeside = card.right + gap + width <= innerWidth - gap;
-      const left = fitsBeside ? card.right + gap : Math.min(card.right - width, innerWidth - width - gap);
-      const spaceAbove = card.top - gap * 2, spaceBelow = innerHeight - card.bottom - gap * 2;
-      const below = spaceBelow >= spaceAbove;
-      // Keep the panel outside the editable card, even in short windows.
-      const top = fitsBeside ? Math.max(gap, Math.min(card.top, innerHeight - guide.offsetHeight - gap))
-        : below ? card.bottom + gap : gap;
-      const height = fitsBeside ? innerHeight - top - gap : Math.max(120, below ? spaceBelow : spaceAbove);
-      guide.style.left = Math.max(gap, left) + 'px';
-      guide.style.top = top + 'px';
-      guide.style.bottom = 'auto';
-      guide.style.maxHeight = height + 'px';
-    },
-    saveIdentityOnBlur(row, event) {
-      // Finish a new row's account fields before saving its immutable account identity.
-      if (!row.id && event.target.name === 'label' && event.relatedTarget?.name === 'brand_account_id'
-          && event.currentTarget.contains(event.relatedTarget)) return;
-      this.saveIdentities();
-    },
-    saveIdentities() {
-      if (this.removingIdentity) return Promise.resolve();
-      this.saveQueued = true;
-      if (this.saving) return this.saveTask;
-      this.saveTask = this.persistIdentities();
-      return this.saveTask;
-    },
-    async persistIdentities() {
-      this.saving = true;
-      const changedIds = new Set();
-      try {
-        while (this.saveQueued) {
-          this.saveQueued = false;
-          if (!this.identityDirty) continue;
-          try {
-            const submitted = this.rows.map(row => ({ row, label: row.label.trim(), brand: row.brand.trim() }));
-            const body = new URLSearchParams({ master: String(this.masterIdx) });
-            for (const item of submitted) {
-              body.append('identity_id', item.row.id || '');
-              body.append('label', item.label);
-              body.append('brand_account_id', item.brand);
-            }
-            const response = await fetch('/setup?tab=identities', { method: 'POST', body, keepalive: true,
-              headers: { Accept: 'application/json' } });
-            const result = await response.json().catch(() => ({}));
-            if (!response.ok) throw new Error(result.error || 'Could not save these changes. Edit the field to try again.');
-            for (const item of submitted) {
-              const saved = result.identities.find(saved => saved.label === item.label);
-              if (!saved) continue; // an empty draft is kept locally until it has a label
-              const previous = this.savedIdentities.find(previous => previous.id === saved.id);
-              if (!previous || previous.brand !== saved.brand) changedIds.add(saved.id);
-              item.row.id = saved.id;
-            }
-            this.savedIdentities = result.identities;
-            this.configured = true;
-            this.identitySaveError = '';
-            this.identityMessage = '';
-            this.$dispatch('auth-checked', { labels: result.auth_labels });
-            this.updateMoveLink();
-          } catch (error) {
-            this.identitySaveError = error.message || 'Could not save these changes. Edit the field to try again.';
-          }
-        }
-      } finally {
-        this.saving = false;
-        for (const id of changedIds) this.checkIdentities(id);
-      }
-    },
-    updateMoveLink() {
-      const menu = document.querySelector('.tools-pop');
-      let move = menu?.querySelector('a[href="/move"]');
-      if (this.savedIdentities.length < 2) move?.remove();
-      else if (menu && !move) {
-        move = document.createElement('a');
-        move.href = '/move';
-        move.textContent = 'Move';
-        menu.querySelector('a[href="/cleanup"]')?.after(move);
-      }
-    },
-    dropRow(i) {
-      this.rows.splice(i, 1);
-      if (this.masterIdx === i) this.masterIdx = 0;
-      else if (this.masterIdx > i) this.masterIdx--;
-    },
-    async removeIdentity(i) {
-      if (this.removingIdentity) return;
-      this.removingIdentity = true;
-      this.identityRemoveError = '';
-      try {
-        // A field's change event may start a save just before this click. Finish it first.
-        if (this.saving) await this.saveTask;
-        const row = this.rows[i];
-        if (!row.id) { this.dropRow(i); return; }
-        const response = await fetch(`/setup/identities/${row.id}/remove`, { method: 'POST' });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.detail || 'Could not remove this identity. Try again.');
-        this.savedIdentities = this.savedIdentities.filter(saved => saved.id !== row.id)
-          .map(saved => ({ ...saved, is_master: saved.id === result.main_identity_id }));
-        this.dropRow(i);
-        delete this.identityChecks[row.id];
-        this.openIdentityHelp = null;
-        this.identityMessage = result.message;
-        this.identitySaveError = '';
-        this.$dispatch('auth-checked', { labels: result.auth_labels });
-        this.updateMoveLink();
-        const url = new URL(location.href);
-        url.searchParams.set('tab', 'identities');
-        url.searchParams.set('flash', result.message);
-        history.replaceState(null, '', url);
-      } catch (error) {
-        this.identityRemoveError = error.message || 'Could not remove this identity. Try again.';
-      } finally {
-        this.removingIdentity = false;
-        this.flushIdentityChecks();
-      }
-    },
-    rowChanged(row) {
-      const saved = this.savedIdentities.find(saved => saved.id === row.id);
-      return !saved || row.label.trim() !== saved.label || row.brand.trim() !== saved.brand;
-    },
-    authState(row) {
-      if (this.rowChanged(row)) return 'unknown';
-      if (this.checkingIds.includes(row.id)) return 'checking';
-      return this.identityChecks[row.id]?.state || 'unknown';
-    },
-    authLabel(row) {
-      const name = row.label || 'Identity';
-      if (this.rowChanged(row)) return `${name}: authentication updates after editing`;
-      if (this.checkingIds.includes(row.id)) return `${name}: checking authentication`;
-      const check = this.identityChecks[row.id];
-      if (check?.state === 'valid') return `${name}: authenticated`;
-      return `${name}: ${check?.heading || 'Not checked'}. Show connection help.`;
-    },
-    showIdentityStatus(row) {
-      const check = this.identityChecks[row.id];
-      if (check?.state === 'valid') return;
-      this.openIdentityHelp = this.openIdentityHelp === row.id ? null : row.id;
-    },
-    refreshIdentityChecks() {
-      if (this.tab !== 'identities' || document.hidden || this.saving || this.removingIdentity) return;
-      for (const row of this.rows) {
-        const check = this.identityChecks[row.id];
-        if (check && check.state !== 'valid' && !this.rowChanged(row) && !this.checkingIds.includes(row.id)) {
-          this.checkIdentities(row.id);
-        }
-      }
-    },
-    checkIdentities(identityId = null) {
-      const ids = this.savedIdentities.filter(saved => identityId === null || saved.id === identityId).map(saved => saved.id);
-      this.pendingCheckIds = [...new Set([...this.pendingCheckIds, ...ids])];
-      return this.flushIdentityChecks();
-    },
-    async flushIdentityChecks() {
-      if (this.checkingIds.length || this.removingIdentity) return;
-      const ids = this.pendingCheckIds.filter(id => this.savedIdentities.some(saved => saved.id === id));
-      this.pendingCheckIds = [];
-      if (!ids.length) return;
-      const identityId = ids.length === 1 ? ids[0] : null;
-      const definitions = this.savedIdentities.map(saved => ({ ...saved }));
-      this.checkingIds = ids;
-      try {
-        const response = await fetch('/setup/identities/check' + (identityId === null ? '' : `?identity_id=${identityId}`));
-        if (!response.ok) throw new Error('check failed');
-        const result = await response.json();
-        for (const check of result.checks) {
-          const before = definitions.find(saved => saved.id === check.identity_id);
-          if (before && this.savedIdentities.some(saved => saved.id === check.identity_id && saved.brand === before.brand)) {
-            this.identityChecks[check.identity_id] = check;
-          }
-        }
-        if (this.identityChecks[this.openIdentityHelp]?.state === 'valid') this.openIdentityHelp = null;
-        this.$dispatch('auth-checked', { labels: result.auth_labels });
-        this.identityChecksLoaded = true;
-      } catch (_) {
-        for (const id of ids) this.identityChecks[id] = { state: 'unverified', heading: 'Could not check authentication',
-          message: 'The connection check was interrupted. TuneConsole checks automatically when you return to this page.' };
-      } finally {
-        this.checkingIds = [];
-        if (this.pendingCheckIds.length) this.flushIdentityChecks();
-      }
-    },
-  };
-}
-</script>
 {% endblock %}

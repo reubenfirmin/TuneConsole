@@ -6,16 +6,17 @@ import threading
 import pytest
 
 from yt_playlist.core import activity, db_reads
+from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.file_collection import collector
-from yt_playlist.core.metadata_runtime_files import directory as metadata_runtime_directory
-from yt_playlist.core.store import Store
+from yt_playlist.repos.metadata_runtime_files import directory as metadata_runtime_directory
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.base import Repo, snapshot_read
 
 
 @pytest.fixture(params=['file', 'memory'])
 def database(request):
-    store = request.getfixturevalue('file_backed_store' if request.param == 'file' else 'store')
+    store = request.getfixturevalue('file_backed_store' if request.param == 'file' else 'memory_store')
     store.settings.set_setting('input', 'old')
     return store
 
@@ -31,36 +32,46 @@ class Analytics(Repo):
 
 
 def test_analytics_does_not_capture_publication_revisions_and_reuses_reader(database, monkeypatch):
+    database._close_reader_pool(permanent=False)
     def capture(*args, **kwargs):
         pytest.fail('Read-only analytics copied publication revisions')
     monkeypatch.setattr(database._snapshot_revisions, 'capture', capture)
     original, connections = database._make_reader, []
-    def make_reader():
-        reader = original()
+    def make_reader(**options):
+        reader = original(**options)
         connections.append(reader.conn)
         return reader
     monkeypatch.setattr(database, '_make_reader', make_reader)
     assert Analytics(database).value() == 'old'
-    assert len(connections) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-        connections[0].execute('SELECT 1')
+    assert Analytics(database).value() == 'old'
+    if database._db_path is not None:
+        assert len(connections) == 1
+        assert not connections[0].in_transaction
+        database.conn.close()
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connections[0].execute('SELECT 1')
+    else:
+        assert len(connections) == 2
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connections[0].execute('SELECT 1')
 
 
 def test_in_memory_private_reader_preserves_published_group_membership(store):
-    from tests.group_support import recordings
-    from tests.test_group_preparation import seed
-    from yt_playlist.rec import group_preparation
+    from tests.group_support import recordings, publish_current
+    from tests.recommendation_support import seed_publication_subjects
+    from yt_playlist.repos import live_group_queries
 
     tracks = recordings([('House', 3, .1)])
-    seed(store, tracks)
-    assert group_preparation.Preparation(store).step(1000)
-    expected = store.taste_groups.head(members=True)
-    assert {key for group in expected['groups'] if group['leaf']
-            for key in group['members']} == {track.key for track in tracks}
+    seed_publication_subjects(store, [dict(key=track.key, video_id=f'video-{index}',
+        title=f'Song {index}', artist=f'Artist {index}', genre='House')
+        for index, track in enumerate(tracks)])
+    assert publish_current(store, tracks)
+    expected = live_group_queries.member_keys(store.conn)
+    assert set(expected) == {track.key for track in tracks}
 
     with store.read_view() as reader:
-        assert reader.taste_groups.head(members=True) == expected
-        assert reader.taste_groups.definitions(expected['generation'], members=True) == expected['groups']
+        assert live_group_queries.member_keys(reader.conn) == expected
+        assert reader.taste_groups.head() == store.taste_groups.head()
 
 
 def test_file_reader_pins_committed_state_without_copying_database(file_backed_store, tmp_path, monkeypatch):
@@ -84,7 +95,7 @@ def test_file_reader_pins_committed_state_without_copying_database(file_backed_s
         assert added <= {tmp_path / ('store.db.' + domain) for domain in (
             'policies', 'groups', 'recommendations', 'evidence', 'served', 'collections',
             'metadata', 'metadata-runtime', 'archives', 'vibe-provenance', 'vibe-models', 'profiles',
-            'embeddings', 'policy-history')}
+            'embeddings', 'policy-history', 'onboarding')}
         # Empty owner stores still establish their reader-lifetime lock before
         # pinning SQL. They must not create a database or output snapshot.
         for directory in added:
@@ -111,76 +122,35 @@ def test_releasing_reader_allows_wal_checkpoint_to_finish(file_backed_store):
         store.conn.close()
 
 
-def test_setup_failure_closes_connection_and_releases_capacity(database, monkeypatch):
+def test_setup_failure_closes_connection(database, monkeypatch):
     connections = []
     def configure(reader):
         connections.append(reader.conn)
         raise ValueError('reader setup failed')
-    database._analytics_readers = threading.BoundedSemaphore(1)
     monkeypatch.setattr(Store, '_configure_connection', configure)
     with pytest.raises(ValueError, match='setup failed'), database.read_view():
         pytest.fail('Reader setup unexpectedly succeeded')
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         connections[0].execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
 
 
 @pytest.mark.parametrize('failure', [ValueError, activity.WorkClosing])
-def test_error_closes_reader_and_releases_capacity(database, failure):
-    database._analytics_readers = threading.BoundedSemaphore(1)
+def test_error_closes_reader_and_closes_reader(database, failure):
     with pytest.raises(failure), database.read_view() as reader:
         raise failure('stop')
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         reader.conn.execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
 
 
-def test_reader_limit_waits_without_holding_serving_lock(database):
-    database._analytics_readers = threading.BoundedSemaphore(1)
-    waiting, entered = threading.Event(), threading.Event()
-    def queued():
-        waiting.set()
-        with database.read_view() as reader:
-            entered.set()
-            return reader.settings.get_setting('input')
-    with ThreadPoolExecutor(2) as pool:
-        with database.read_view():
-            pending = pool.submit(queued)
-            assert waiting.wait(2)
-            assert not entered.wait(0.05)
-            assert pool.submit(database.settings.get_setting, 'input').result(2) == 'old'
-        assert pending.result(2) == 'old'
-    assert entered.is_set()
-
-
-def test_query_timeout_closes_connection_and_releases_capacity(database, monkeypatch):
+def test_query_timeout_closes_connection_and_closes_reader(database, monkeypatch):
     clock = [activity.time.monotonic()]
     monkeypatch.setattr(activity.time, 'monotonic', lambda: clock[0])
-    database._analytics_readers = threading.BoundedSemaphore(1)
     with pytest.raises(activity.WorkBudgetExceeded), database.read_view() as reader:
         clock[0] += db_reads.READ_SECONDS + 1
         reader.conn.execute('WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL '
             'SELECT x+1 FROM n WHERE x<100000000) SELECT SUM(x) FROM n').fetchone()
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         reader.conn.execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
-
-
-def test_waiting_for_capacity_is_also_bounded(database, monkeypatch):
-    monkeypatch.setattr(db_reads, 'READ_SECONDS', 0.05)
-    database._analytics_readers = threading.BoundedSemaphore(1)
-    assert database._analytics_readers.acquire(blocking=False)
-    try:
-        with pytest.raises(activity.WorkBudgetExceeded), database.read_view():
-            pytest.fail('Reader admitted without capacity')
-    finally:
-        database._analytics_readers.release()
-    monkeypatch.setattr(db_reads, 'READ_SECONDS', 10)
-    with database.read_view() as reader:
-        assert reader.settings.get_setting('input') == 'old'
 
 
 def test_waiting_for_metadata_file_lease_is_bounded_and_recovers(file_backed_store):
@@ -206,9 +176,8 @@ def test_worker_snapshot_outlives_request_deadline_but_cancellation_releases_it(
     clock = [activity.time.monotonic()]
     cancelled = [False]
     monkeypatch.setattr(activity.time, 'monotonic', lambda: clock[0])
-    database._analytics_readers = threading.BoundedSemaphore(1)
     with (pytest.raises(activity.WorkClosing), activity.cancellable_work(lambda: cancelled[0]),
-          database.priority.background(activity.check_stopping)):
+          background_reads()):
         with database.read_view() as reader:
             clock[0] += db_reads.READ_SECONDS + 1
             assert reader.settings.get_setting('input') == 'old'
@@ -216,8 +185,6 @@ def test_worker_snapshot_outlives_request_deadline_but_cancellation_releases_it(
             reader.settings.get_setting('input')
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         reader.conn.execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
 
 
 def test_nested_budget_does_not_extend_callers_deadline(monkeypatch):
@@ -230,15 +197,16 @@ def test_nested_budget_does_not_extend_callers_deadline(monkeypatch):
 
 
 def test_read_inside_owned_write_transaction_keeps_uncommitted_visibility(database, monkeypatch):
-    def make_reader():
+    def make_reader(**options):
         pytest.fail('Transaction read opened another connection')
-    monkeypatch.setattr(database, '_make_reader', make_reader)
-    with database._lock:
-        database.conn.execute("UPDATE settings SET value='uncommitted' WHERE key='input'")
-        try:
-            assert Analytics(database).value() == 'uncommitted'
-        finally:
-            database.conn.rollback()
+    with monkeypatch.context() as patch:
+        patch.setattr(database, '_make_reader', make_reader)
+        with database._lock:
+            database.conn.execute("UPDATE settings SET value='uncommitted' WHERE key='input'")
+            try:
+                assert Analytics(database).value() == 'uncommitted'
+            finally:
+                database.conn.rollback()
     assert database.settings.get_setting('input') == 'old'
 
 
@@ -246,10 +214,11 @@ def test_read_inside_owned_write_transaction_keeps_uncommitted_visibility(databa
 def test_slow_analytics_allows_foreground_write(file_backed_store, monkeypatch, operation):
     store = file_backed_store
     store.tracks.upsert_track('v', 'Song', 'Artist', 'Release', 100, album_browse_id='B')
+    store._close_reader_pool(permanent=False)
     started, release = threading.Event(), threading.Event()
     original = store._make_reader
-    def make_reader():
-        reader = original()
+    def make_reader(**options):
+        reader = original(**options)
         def trace(sql):
             if 'WITH membership AS MATERIALIZED' in sql or 'WITH observations AS' in sql:
                 started.set()
@@ -273,5 +242,84 @@ def test_slow_analytics_allows_foreground_write(file_backed_store, monkeypatch, 
                 release.set()
             assert pending.result(5) is not None
         assert store.settings.get_setting('foreground') == 'saved'
+    finally:
+        store.conn.close()
+
+
+def test_pooled_reader_sees_updated_prepared_mix_listening(file_backed_store):
+    store = file_backed_store
+    try:
+        with store.read_view() as first:
+            first_conn = first.conn
+            assert first._prepared_mix_listening is None
+        marker = object()
+        store._prepared_mix_listening = marker
+        with store.read_view() as reused:
+            assert reused.conn is first_conn
+            assert reused._prepared_mix_listening is marker
+    finally:
+        store.conn.close()
+
+
+def test_top_level_pinned_read_view_tracks_pinned_epoch(file_backed_store):
+    store = file_backed_store
+    try:
+        with store.read_view(pinned=True) as reader:
+            assert reader.conn.in_transaction
+            pinned = reader.conn._pinned_epoch
+            assert pinned is not None
+            assert store.db_epoch(reader.conn) == pinned
+            store.settings.set_setting('after_pin', '1')
+            # Once a newer write commits, the pinned reader's epoch no longer matches current.
+            assert store.db_epoch(reader.conn) is None
+        assert reader.conn._pinned_epoch is None
+    finally:
+        store.conn.close()
+
+
+def test_memory_reader_db_epoch_invalidates_after_concurrent_write(memory_store):
+    """#2428: a :memory: reader copy must not return the writer's newer epoch or poison shared caches."""
+    store = memory_store
+    with store.read_view() as reader:
+        initial = store.db_epoch(reader.conn)
+        assert initial is not None
+        assert initial == store.db_epoch()
+        store.settings.set_setting('after_memory_copy', '1')
+        assert store.db_epoch(reader.conn) is None
+        # Querying a db_epoch-cached repository method on the stale reader must not store stale data
+        # under the writer's newer epoch.
+        store._local_display_metadata = None
+        reader.tracks.local_display_metadata()
+        assert getattr(store, '_local_display_metadata', None) is None
+
+
+def test_pin_reader_does_not_stamp_stale_wal_snapshot_when_write_races_pin(file_backed_store, monkeypatch):
+    """#2423: if a local commit lands between establish_committed_view and _sync_data_version,
+    _pin_reader must leave _pinned_epoch=None so db_epoch never stamps stale v1 rows with the v2 epoch."""
+    from yt_playlist.core import sqlite_database
+
+    store = file_backed_store
+    try:
+        store.settings.set_setting('race_key', 'v1')
+        real_establish = sqlite_database.establish_committed_view
+        raced = []
+
+        def establish_with_concurrent_commit(conn, *, pinned):
+            real_establish(conn, pinned=pinned)
+            if pinned and not raced:
+                raced.append(True)
+                store.settings.set_setting('race_key', 'v2')
+
+        monkeypatch.setattr(sqlite_database, 'establish_committed_view', establish_with_concurrent_commit)
+        with store.read_view(pinned=True) as reader:
+            assert raced == [True]
+            assert reader.settings.get_setting('race_key') == 'v1'
+            assert reader.conn._pinned_epoch is None
+            assert store.db_epoch(reader.conn) is None
+        # Subsequent uncontended pinned read sees v2 and stamps the live epoch cleanly.
+        with store.read_view(pinned=True) as reader:
+            assert reader.settings.get_setting('race_key') == 'v2'
+            assert reader.conn._pinned_epoch is not None
+            assert store.db_epoch(reader.conn) == reader.conn._pinned_epoch
     finally:
         store.conn.close()

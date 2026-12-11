@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.library import mode_composition, pool_composition
+from yt_playlist.composition import mode_composition, pool_composition
 from yt_playlist.web import jobs
 
 
@@ -24,7 +24,8 @@ def test_fresh_job_defers_to_worker_without_repeating_discovery(
             raise result
         return result
     monkeypatch.setattr(mode_composition, 'scheduled', prepare)
-    monkeypatch.setattr(jobs, 'activity_for', lambda ctx: SimpleNamespace(start_thread=lambda run: run()))
+    monkeypatch.setattr(jobs, 'activity_for', lambda ctx: SimpleNamespace(
+        start_worker=lambda run, **kwargs: run()))
     heads = []
     def head(surface):
         heads.append(surface)
@@ -41,13 +42,12 @@ def test_fresh_job_defers_to_worker_without_repeating_discovery(
     assert heads == ['fresh']
     assert job.result == {'generation': 'previous-publication', 'requested_at': 1}
     assert bool(job.error) == failed
-    assert refreshed == ([] if failed else [{'force': True}])
-    assert queued == ([True] if waiting else [])
+    assert refreshed == [] and queued == []
     if waiting:
         assert job.outcome == 'waiting'
         assert jobs.start_fresh_pool(ctx, parameters) is job
         assert len(discovered) == 1 and len(calls) == 1
-        assert queued == [True] and refreshed == [{'force': True}]
+        assert queued == [] and refreshed == []
     if failed:
         assert job.validation_code == 'fresh_preferences_changed'
         assert job.error == 'Your mix settings changed. Try finding fresh songs again.'

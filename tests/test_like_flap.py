@@ -8,7 +8,9 @@ import json
 
 import pytest
 
-from yt_playlist.library import live_plays, player_events, sync
+from yt_playlist.library import live_plays
+from tests import player_event_support as player_events
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
 from yt_playlist.rec import permanent_taste, transient
@@ -82,9 +84,8 @@ def test_dislike_still_beats_like_within_a_run(store):
 
 
 def _item_rating(store, iid):
-    return tuple(store.conn.execute(
-        "SELECT status,observed_at FROM item_ratings WHERE account_id=? AND video_id='v1'",
-        (iid,)).fetchone())
+    rating = store.tracks.item_rating(iid, 'v1')
+    return rating['status'], rating['observed_at']
 
 
 @pytest.mark.parametrize("status", ["LIKE", "DISLIKE"])
@@ -209,37 +210,49 @@ def _play_msg(**over):
 
 
 def test_pevent_indifferent_never_clears_a_like(store):
+    from yt_playlist.composition import playback_feedback
+
     store.accounts.upsert_account("main", None, True)
     live_plays.handle_play_event(_ctx(store), _play_msg(likeStatus='LIKE'), 900.0)
     # the player readout shows INDIFFERENT before YTM hydrates the real rating
     live_plays.handle_play_event(_ctx(store), _play_msg(likeStatus="INDIFFERENT"), 1000.0)
+    playback_feedback.drain(store)
     assert KEY in store.rec_model.recent_liked_keys()
 
 
-def test_pevent_like_records_action_provenance(store):
+def test_pevent_like_records_sync_provenance(store):
+    from yt_playlist.composition import playback_feedback
+
     store.accounts.upsert_account("main", None, True)
     live_plays.handle_play_event(_ctx(store), _play_msg(likeStatus="LIKE"), 1000.0)
-    assert store.rec_model.like_provenance(KEY) == "action"
-    assert store.rec_model.recent_liked_with_ts() == [(KEY, 1000.0)]     # feeds the transient model
+    playback_feedback.drain(store)
+    assert store.rec_model.like_provenance(KEY) == "sync"
+    assert store.rec_model.recent_liked_with_ts() == []
 
 
 def test_rate_removelike_pevent_does_not_clear_a_like(store):
+    from yt_playlist.composition import playback_feedback
+
     store.accounts.upsert_account("main", None, True)
     store.tracks.upsert_track("v1", "Song", "Band", "", None)
     live_plays.handle_play_event(_ctx(store), _play_msg(likeStatus='LIKE'), 900.0)
     body = json.dumps({"target": {"videoId": "v1"}})
     msg = {"kind": "rate", "url": ".../youtubei/v1/like/removelike", "body": body, "brandId": "", "brandKnown": True}
     assert player_events.handle_player_event(_ctx(store), msg, 1000.0) is True   # persisted raw
+    playback_feedback.drain(store)
     assert KEY in store.rec_model.recent_liked_keys()                    # but the like is untouched
 
 
 def test_rate_like_pevent_acts_with_action_provenance(store):
+    from yt_playlist.composition import playback_feedback
+
     store.accounts.upsert_account("main", None, True)
     store.tracks.upsert_track("v1", "Song", "Band", "", None)
     body = json.dumps({"target": {"videoId": "v1"}})
     msg = {"kind": "rate", "url": ".../youtubei/v1/like/like", "body": body, "brandId": "", "brandKnown": True}
     msg.update(phase="settled", success=True, httpStatus=200)
     player_events.handle_player_event(_ctx(store), msg, 1000.0)
+    playback_feedback.drain(store)
     assert store.rec_model.like_provenance(KEY) == "action"
 
 

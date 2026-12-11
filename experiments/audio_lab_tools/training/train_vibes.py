@@ -25,7 +25,10 @@ from threadpoolctl import threadpool_limits
 from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as heuristic
-from yt_playlist.core import audio_annotations, audio_embedding, audio_vibe_metadata, sample_files
+from yt_playlist.core import audio_embedding
+from yt_playlist.repos import audio_vibe_metadata, sample_files
+from yt_playlist.repos import audio_annotations
+from ..replay import repo_sources
 
 MIN_SUPPORT = 3
 WIDE_DIVERGENCE_GAP = .5
@@ -44,8 +47,7 @@ def track_samples(conn, videos, skipped, *, require_embeddings=False):
     videos = sorted(videos)
     for start in range(0, len(videos), 400):
         batch = videos[start:start + 400]
-        for row in conn.execute('SELECT * FROM sample_attributes WHERE video_id IN ('
-                                + ','.join('?' for _ in batch) + ') ORDER BY captured_at DESC,id DESC', batch):
+        for row in repo_sources.audio.samples_for_videos(conn, batch):
             video, point = row['video_id'], row['point']
             if point in samples.get(video, {}):
                 continue
@@ -86,23 +88,14 @@ def examples_from_db(path, *, require_embeddings=False):
     skipped = Counter()
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA query_only=ON')
-        conn.execute('BEGIN')
-        normalized = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_annotations'").fetchone())
+        repo_sources.replay.start_snapshot(conn)
+        normalized = repo_sources.audio.has_annotations(conn)
         if normalized:
             labels, earlier = audio_annotations.training_rows(conn, TAXONOMY_VERSION)
         else:
             # Existing frozen development snapshots keep their original format.
             # Live captures use the single annotation archive.
-            labels = list(conn.execute('SELECT labels.*,COALESCE(runs.video_id,'
-                '(SELECT video_id FROM sample_attributes WHERE run_id=labels.run_id '
-                'ORDER BY captured_at DESC,id DESC LIMIT 1)) video_id '
-                'FROM audio_session_labels labels LEFT JOIN audio_vibe_runs runs USING(run_id) '
-                'WHERE labels.taxonomy_version=? ORDER BY labels.updated_at,labels.run_id', (TAXONOMY_VERSION,)))
-            earlier = conn.execute('SELECT COUNT(*) FROM audio_vibe_feedback').fetchone()[0]
-            earlier += conn.execute('SELECT COUNT(*) FROM audio_vibe_labels').fetchone()[0]
-            earlier += conn.execute('SELECT COUNT(*) FROM audio_session_labels WHERE taxonomy_version!=?',
-                                    (TAXONOMY_VERSION,)).fetchone()[0]
+            labels, earlier = repo_sources.audio.legacy_annotation_rows(conn, TAXONOMY_VERSION)
         if earlier:
             skipped['earlier_label_vocabulary'] = earlier
         latest = {}

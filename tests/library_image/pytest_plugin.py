@@ -21,11 +21,16 @@ def pytest_collection_modifyitems(config, items):
         others = [item for item in items if item.nodeid != selected]
         items[:] = [item for item in items if item.nodeid == selected]
         config.hook.pytest_deselected(items=others)
-        if len(items) != 1:
-            raise pytest.UsageError('Image workspace must select exactly one collected test')
+
+
+def pytest_collection_finish(session):
+    # Keyword, marker and other collection hooks have now finished filtering.
+    config = session.config
+    if config.getoption('--library-node-id') and len(session.items) != 1:
+        raise pytest.UsageError('Image workspace must select exactly one collected test')
     destination = config.getoption('--library-collection-report')
     if destination:
-        Path(destination).write_text(json.dumps([item.nodeid for item in items]) + '\n')
+        Path(destination).write_text(json.dumps([item.nodeid for item in session.items]) + '\n')
 
 
 @pytest.fixture

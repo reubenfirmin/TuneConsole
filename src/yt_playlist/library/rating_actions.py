@@ -1,0 +1,181 @@
+"""Save frontend ratings on the writer; process their durable follow-ups separately."""
+import logging
+from math import inf, nextafter
+
+from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.core.playback_inbox import inbox
+from yt_playlist.core.worker_coordinator import finalizer, require_compute_phase
+from yt_playlist.library import rating_projection
+
+logger = logging.getLogger(__name__)
+STATUSES = {'LIKE', 'DISLIKE', 'INDIFFERENT'}
+
+
+def save(store, recording, status, now, *, video=None, playback=None,
+         advance=False, listening_choice=''):
+    if status not in STATUSES:
+        raise ActionInputError('rating_invalid')
+    track = store.tracks.recording_detail(recording) if recording is not None else None
+    if recording is not None and track is None:
+        return {'ok': False}
+    try:
+        account = store.accounts.get_master_account().id
+    except ValueError:
+        account = None
+    if recording is None and account is None:
+        return {'ok': False}
+    if track:
+        recording = track['recording_id']
+        videos = list(store.tracks.recording_rating_statuses(recording, account)) if account is not None else []
+        if not videos and not track['rating_local_id'] and track['rating_video_id']:
+            videos = [track['rating_video_id']]
+    else:
+        videos = [video] if isinstance(video, str) and video.strip() else []
+        if not videos:
+            raise ActionInputError('song_required')
+    data = dict(recording_id=recording, status=status, videos=videos, playback=playback,
+                advance=advance, listening_choice=listening_choice)
+    retained_at = store.tracks.repository.recording_rating_time(recording) if recording is not None else 0
+    now = max(now, nextafter(retained_at, inf) if retained_at else 0)
+    queue = inbox(store)
+    row = queue.capture_record('recording_rating', account, {'data': data}, now)
+    result = project(store, row)
+    if result['ok']:
+        queue.file.mark_frontend_applied(row)
+    return result
+
+
+@finalizer
+def project(store, row):
+    """Publish the captured action in one short local transaction."""
+    with store.tracks.repository.rating_transaction():
+        return _project(store, row)
+
+
+def _project(store, row):
+    data, account, now = row['body']['data'], row['account_id'], row['observed_at']
+    recording = store.tracks.resolve_recording(data['recording_id']) if data['recording_id'] is not None else None
+    if data['recording_id'] is not None and recording is None:
+        return {'ok': False}
+    videos = [video for video in data['videos'] if recording is None
+              or store.tracks.recording_for_source(video) == recording]
+    remote_changed = any((store.tracks.item_rating(account, video) or {}).get('status') != data['status']
+                         for video in videos) if account is not None else False
+    previous_device = store.tracks.repository.recording_device_rating(recording) if recording is not None else None
+    if account is not None and any(item.id == account for item in store.accounts.get_accounts()):
+        context = data.get('playback')
+        rating_projection.record_observations(store, account,
+            dict.fromkeys(videos, data['status']), source='action', now=now,
+            capture_id=row['capture_id'],
+            playlist=context.get('playlist') if context and context['account_id'] == account else None)
+    if recording is not None:
+        key = store.tracks.repository.rate_recording(recording, data['status'], now)
+        if key:
+            rating_projection.reconcile_recordings(store, {key})
+        if (not remote_changed and (previous_device or {}).get('status', 'INDIFFERENT') != data['status']
+                and data['status'] in {'LIKE', 'DISLIKE'}):
+            from yt_playlist.library.command_hooks import emit
+            emit(store, data['status'].lower(), recording_id=recording, at=now)
+    if recording is not None:
+        status = store.tracks.repository.recording_rating_status(recording)
+    elif account is not None and videos:
+        status = (store.tracks.item_rating(account, videos[0]) or {}).get('status', 'INDIFFERENT')
+    else:
+        status = data['status']
+    return {'ok': True, 'recording_id': recording, 'status': status}
+
+
+def attribute(store, row):
+    """Credit the original click on a worker, outside local rating publication."""
+    data, account, now = row['body']['data'], row['account_id'], row['observed_at']
+    recording = store.tracks.resolve_recording(data['recording_id']) if data['recording_id'] is not None else None
+    if data['recording_id'] is not None and recording is None:
+        return
+    videos = [video for video in data['videos'] if recording is None
+              or store.tracks.recording_for_source(video) == recording]
+    context = data.get('playback')
+    # A later click that cleared or changed this skull never sent its Skip.
+    if (data['status'] == 'DISLIKE' and data.get('advance') and context
+            and context['account_id'] == account and recording is not None
+            and store.tracks.repository.recording_rating_status(recording) == 'DISLIKE'):
+        _record_rating_advance(store, row, recording, context)
+    if data['status'] == 'LIKE':
+        if context and context['account_id'] == account and context.get('video_id') in videos:
+            from yt_playlist.composition.choice_composition import playback
+            playback(store, synchronous=True).save_rating(account, context['playlist'], context['video_id'],
+                row['capture_id'], context['at'], now)
+        if data.get('listening_choice') and recording is not None:
+            from yt_playlist.rec.search_choices import liked
+            liked(store, data['listening_choice'], recording, now)
+
+
+@finalizer
+def _record_rating_advance(store, row, recording, context):
+    """Retain the clicked intent, never a native completion acknowledgement.
+
+    YouTube's thumb can advance without an explicit Next click. The ordinary
+    exit still belongs in listening history, but must not teach a second skip.
+    Bind this exemption to the original account/song/clock and deduplicate it
+    through the rating capture so delivery retries cannot invent more intent.
+    """
+    video = context.get('video_id')
+    if not video or store.tracks.recording_for_source(video) != recording:
+        return
+    store.player_events.record_player_event(context['account_id'], 'next', video,
+        context.get('position'), context.get('duration'), context.get('playlist'),
+        '{"rating_advance":true}', context['at'], capture_id='rating-advance:' + row['capture_id'])
+
+
+def deliver(store, clients, *, mirror=None, limit=8):
+    """Provider calls own no writer. An unavailable early item cannot block later ones."""
+    require_compute_phase()
+    queue, completed = inbox(store), 0
+    rows = list(queue.file.rows(kind='recording_rating'))
+    latest = {(row['account_id'], video): row['capture_id']
+              for row in rows for video in row['body']['data']['videos']}
+    cursor = getattr(queue, '_rating_delivery_cursor', 0)
+    rows.sort(key=lambda row: (row['sequence'] <= cursor, row['sequence']))
+    for row in rows[:limit]:
+        queue._rating_delivery_cursor = row['sequence']
+        if store.activity_paused:
+            break
+        if not row.get('frontend_applied'):
+            continue
+        data, account = row['body']['data'], row['account_id']
+        recording = store.tracks.resolve_recording(data['recording_id']) if data['recording_id'] is not None else None
+        videos = [video for video in data['videos']
+                  if latest[account, video] == row['capture_id']
+                  and (data['recording_id'] is None or recording is not None
+                       and store.tracks.recording_for_source(video) == recording)
+                  and (store.tracks.item_rating(account, video) or {}).get('status') == data['status']]
+        if account is None or not any(item.id == account for item in store.accounts.get_accounts()):
+            videos = []
+        client = clients.get(account)
+        try:
+            if not row.get('projected'):
+                attribute(store, row)
+                queue.file.mark_projected(row)
+            if videos and client is None:
+                continue
+            for video in videos:
+                result = client.rate_song(video, data['status'])
+                if isinstance(result, dict) and result.get('status', 'STATUS_SUCCEEDED') != 'STATUS_SUCCEEDED':
+                    raise RuntimeError('Provider rejected rating')
+                # A later click may have arrived during the provider call.
+                newer = any(candidate['sequence'] > row['sequence'] and candidate['account_id'] == account
+                            and video in candidate['body']['data']['videos']
+                            for candidate in queue.file.rows(kind='recording_rating'))
+                if mirror is not None and not newer:
+                    context = data.get('playback')
+                    same_playback = (isinstance(context, dict) and context.get('account_id') == account
+                                     and context.get('video_id') == video)
+                    playlist = context.get('playlist') if same_playback else None
+                    queue_index = context.get('queue_index') if same_playback else None
+                    mirror(video, data['status'], account, data.get('advance', False),
+                           playlist=playlist, queue_index=queue_index)
+        except Exception:
+            logger.warning('Rating delivery retained: capture=%s', row['capture_id'], exc_info=True)
+            continue
+        queue.acknowledge(row['capture_id'])
+        completed += 1
+    return completed
