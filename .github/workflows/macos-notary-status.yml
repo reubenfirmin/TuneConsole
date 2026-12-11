@@ -1,0 +1,64 @@
+name: macOS notarization status
+on:
+  workflow_dispatch:
+    inputs:
+      submission_id:
+        description: Optional Apple notarization submission UUID to inspect with info and log
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+jobs:
+  status:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Check Apple notarization history and log
+        env:
+          MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_APP_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+        run: |
+          set -euo pipefail
+          : "${MACOS_TEAM_ID:?Set MACOS_TEAM_ID}"
+          : "${MACOS_NOTARY_APPLE_ID:?Set MACOS_NOTARY_APPLE_ID}"
+          : "${MACOS_NOTARY_APP_PASSWORD:?Set MACOS_NOTARY_APP_PASSWORD}"
+
+          work_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tuneconsole-notary-status.XXXXXX")
+          keychain="$work_dir/notary.keychain-db"
+          cleanup() {
+            security delete-keychain "$keychain" || true
+            rm -rf "$work_dir"
+          }
+          trap cleanup EXIT
+
+          keychain_password=$(openssl rand -hex 32)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          xcrun notarytool store-credentials TuneConsole --keychain "$keychain" \
+            --apple-id "$MACOS_NOTARY_APPLE_ID" --team-id "$MACOS_TEAM_ID" --password "$MACOS_NOTARY_APP_PASSWORD"
+          unset MACOS_NOTARY_APPLE_ID MACOS_NOTARY_APP_PASSWORD
+
+          echo "=== Submission history ==="
+          xcrun notarytool history --keychain-profile TuneConsole --keychain "$keychain"
+
+          if [[ -n "$SUBMISSION_ID" ]]; then
+            if [[ ! "$SUBMISSION_ID" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]]; then
+              echo "Invalid submission_id UUID: $SUBMISSION_ID" >&2
+              exit 1
+            fi
+            echo "=== Submission info: $SUBMISSION_ID ==="
+            xcrun notarytool info "$SUBMISSION_ID" --keychain-profile TuneConsole --keychain "$keychain"
+            echo "=== Submission log: $SUBMISSION_ID ==="
+            xcrun notarytool log "$SUBMISSION_ID" --keychain-profile TuneConsole --keychain "$keychain" || true
+          else
+            invalid_id=$(xcrun notarytool history --keychain-profile TuneConsole --keychain "$keychain" --output-format json \
+              | jq -r '(.history // []) | map(select(.status == "Invalid")) | .[0].id // empty')
+            if [[ -n "$invalid_id" ]]; then
+              echo "=== Latest Invalid submission log: $invalid_id ==="
+              xcrun notarytool log "$invalid_id" --keychain-profile TuneConsole --keychain "$keychain" || true
+            fi
+          fi
