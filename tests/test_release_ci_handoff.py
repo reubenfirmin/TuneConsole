@@ -73,39 +73,33 @@ def test_next_patch_ignores_prereleases_and_uses_numeric_version_order():
     assert policy.next_patch(["v1.2.2", "v1.2.10", "v2.0.0rc1", "old-tag"]) == "v1.2.11"
 
 
-@pytest.mark.parametrize("changed", [None, "tree", "head", "owner", "unnotarized"])
-def test_tag_discovers_the_maintainer_pr_candidate_only_for_the_same_merge_tree(tmp_path, changed):
-    revision, preview, head, tree = (letter * 40 for letter in "abcd")
+@pytest.mark.parametrize("changed", [None, "branch", "pr_workflow", "unnotarized"])
+def test_tag_discovers_only_main_prepare_release_candidates(tmp_path, changed):
+    revision = "a" * 40
 
     class Release:
         repository = "owner/repo"
 
         def api(self, path):
-            if "/commits/" in path and "/pulls?" in path:
-                return [{"merged_at": "time", "merge_commit_sha": revision,
-                         "user": {"login": "another" if changed == "owner" else "owner"},
-                         "head": {"sha": head, "repo": {"full_name": self.repository}},
-                         "base": {"ref": "main", "repo": {"full_name": self.repository}}}]
-            if "/workflows/ci.yml/runs?" in path:
-                assert f"head_sha={head}" in path
-                return {"workflow_runs": [{"id": 123}]}
             if "/workflows/prepare-release.yml/runs?" in path:
-                return {"workflow_runs": []}
+                assert "branch=main" in path and "event=workflow_dispatch" in path
+                assert f"head_sha={revision}" in path
+                return {"workflow_runs": [{"id": 123}]}
             if "/artifacts?" in path:
                 return {"artifacts": [{"name": name, "id": n + 1, "expired": False, "size_in_bytes": 1}
                                       for n, name in enumerate(candidates.EXPECTED)]}
-            if path.endswith(f"/git/commits/{preview}"):
-                return {"tree": {"sha": "e" * 40 if changed == "tree" else tree},
-                        "parents": [{"sha": "f" * 40 if changed == "head" else head}]}
-            if path.endswith(f"/git/commits/{revision}"):
-                return {"tree": {"sha": tree}}
             assert path == "repos/owner/repo/actions/runs/123"
-            return {"path": candidates.PR_WORKFLOW, "head_sha": head, "event": "pull_request",
-                    "head_repository": {"full_name": self.repository}, "status": "completed"}
+            return {
+                "path": ".github/workflows/ci.yml" if changed == "pr_workflow" else candidates.BUILD_WORKFLOW,
+                "head_sha": revision,
+                "event": "pull_request" if changed == "pr_workflow" else "workflow_dispatch",
+                "head_branch": "worker_refactor" if changed == "branch" else "main",
+                "status": "completed",
+            }
 
         def run(self, *args):
             directory = Path(args[args.index("--dir") + 1])
-            data = dict(metadata(), revision=preview, tree=tree)
+            data = dict(metadata(), revision=revision)
             if changed == "unnotarized":
                 for name in provenance.NOTARIZATION_RECEIPTS:
                     data["sha256"].pop(name)
@@ -117,7 +111,7 @@ def test_tag_discovers_the_maintainer_pr_candidate_only_for_the_same_merge_tree(
             candidates.discover(Release(), revision, "v1.2.3", status_file=status)
     else:
         assert candidates.discover(Release(), revision, "v1.2.3", status_file=status) == ("123", "1,2,3,4,5,6,7,8,9")
-        assert json.loads(status.read_text())["build_revision"] == preview
+        assert json.loads(status.read_text())["build_revision"] == revision
 
 
 @pytest.mark.parametrize("alias_first", [False, True])

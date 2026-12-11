@@ -98,7 +98,7 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           packaging/macos/build-release.sh
       - name: Smoke-test frozen app and DMG
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
         timeout-minutes: 2
         run: packaging/macos/smoke.sh
       - name: Stage architecture-specific downloads

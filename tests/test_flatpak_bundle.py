@@ -25,7 +25,7 @@ def test_workflow_candidate_command_installs_an_unsigned_bundle(tmp_path):
     )
     smoke = next(step for step in definition["jobs"]["build"]["steps"]
                  if step.get("name") == "Check packaged startup and bridge")
-    assert smoke["if"] == "github.event_name == 'pull_request'"
+    assert smoke["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     install = next(shlex.split(line.strip()) for line in smoke["run"].splitlines()
                    if line.strip().startswith("flatpak install "))
     isolated = {**os.environ, "XDG_DATA_HOME": str(tmp_path / "data"),

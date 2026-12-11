@@ -100,15 +100,16 @@ architectures must have compatible locked wheels.
 
 ## Release publishing
 
-Tests run only on pull requests. A maintainer-owned PR targeting `main` builds
-the next patch version, runs the packaged checks on those builds, and retains
-the final wheel, DMGs, staged container digests and signed Flatpak repository.
-The PR's merge tree must match the tagged commit exactly. Updates merged after
-the candidate ran can change that tree.
+PR checks (`ci.yml`) run only the source unit and browser test suites — they do
+not build packages. Packaging and release candidates run in separate manual
+workflows:
 
-For another version or a main commit without matching PR assets, dispatch
-`prepare-release.yml` on `main` with `tag=vX.Y.Z` and wait for the candidate.
-This workflow builds from its main commit and runs independently of PR checks.
+- Dispatch `prepare-release.yml` on any branch with `tag=vX.Y.Z` to build and
+  smoke-test the full candidate set (wheel, containers, signed/notarized macOS
+  DMGs, signed Flatpak repository) without running PR test shards.
+- Dispatch `prepare-release.yml` on `main` with `tag=vX.Y.Z` to retain the
+  promotable release candidates (no unit/browser/smoke tests run on `main`).
+  Wait for it to complete before tagging.
 
 Tag the selected main commit:
 

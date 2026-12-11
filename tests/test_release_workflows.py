@@ -84,13 +84,13 @@ def test_publication_retry_checks_the_original_builds_and_reuses_their_artifacts
     assert jobs["promote"]["concurrency"]["group"] == "release-production"
 
 
-def test_containers_smoke_only_on_prs_and_never_rebuild_for_publication():
+def test_containers_smoke_only_on_non_main_dispatch_and_never_rebuild_for_publication():
     steps = workflow("container")["jobs"]["build"]["steps"]
     builds = [i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/build-push-action")]
     smoke = next(i for i, s in enumerate(steps) if "packaging/container/smoke.py" in s.get("run", ""))
     stage = next(i for i, s in enumerate(steps) if "docker push" in s.get("run", ""))
     assert len(builds) == 1 and builds[0] < smoke < stage
-    assert steps[smoke]["if"] == "github.event_name == 'pull_request'"
+    assert steps[smoke]["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     assert "packaging/container/receipt.py" in steps[stage]["run"]
     assert "RepoDigests" not in steps[stage]["run"]
     assert steps[builds[0]]["with"].get("push") != "true"
@@ -105,45 +105,27 @@ def test_all_platform_builds_use_the_coordinator_normalized_version():
     assert jobs["macos"]["with"]["tag"] == "${{ inputs.tag }}"
 
 
-def test_pr_packaging_chooses_one_build_path_and_prepares_release_assets_in_ci():
+def test_pr_ci_runs_source_tests_only_and_prepare_release_builds_candidates():
     jobs = workflow("ci")["jobs"]
+    assert set(jobs) == {"plan", "unit", "browser", "coverage", "checks", "metrics"}
     assert jobs["checks"]["needs"] == ["plan", "unit", "browser", "coverage"]
     assert jobs["checks"]["if"] == "always()"
-    for name in ("containers", "macos", "wheel", "flatpak", "release-candidate"):
-        assert "checks" in jobs[name]["needs"]
-    trust = jobs["release-version"]["if"]
-    assert "head.repo.full_name == github.repository" in trust
-    assert "user.login == github.repository_owner" in trust
-    assert "base.ref == 'main'" in trust
-    assert "needs.release-version.result == 'success'" in jobs["release-candidate"]["if"]
-    for name in ("containers", "macos", "wheel"):
-        assert "needs.release-version.result == 'skipped'" in jobs[name]["if"]
-        assert "secrets" not in jobs[name]
-    assert jobs["flatpak"]["needs"] == ["checks", "wheel"]
-    assert jobs["release-candidate"]["uses"] == "./.github/workflows/prepared-candidates.yml"
-    assert jobs["release-candidate"]["with"]["revision"] == "${{ github.sha }}"
+    assert all("uses" not in job for job in jobs.values())
     prepare = workflow("prepare-release")
     assert set(prepare["on"]) == {"workflow_dispatch"}
-    assert prepare["jobs"]["version"]["if"] == "github.ref == 'refs/heads/main'"
+    assert "if" not in prepare["jobs"]["version"]
     prepared = prepare["jobs"]["prepared"]
     assert prepared["needs"] == "version"
     assert prepared["uses"] == "./.github/workflows/prepared-candidates.yml"
     assert prepared["with"]["revision"] == "${{ needs.version.outputs.revision }}"
     for name in ("containers", "macos", "flatpak"):
         assert workflow("prepared-candidates")["jobs"][name]["with"]["revision"] == "${{ inputs.revision }}"
-    # PRs use their merge revision; release builders receive the pinned tag revision.
+    # Manual dispatches use their branch revision; release builders receive the pinned commit revision.
     for name in ("container", "macos", "flatpak"):
         for job in workflow(name)["jobs"].values():
             for step in job.get("steps", []):
                 if step.get("uses", "").startswith("actions/checkout@"):
                     assert step["with"]["ref"] == "${{ inputs.revision || github.sha }}"
-
-
-def test_publisher_rehearsal_waits_for_pr_checks():
-    jobs = workflow("ci")["jobs"]
-    condition = jobs["publisher-contract"]["if"]
-    assert "!cancelled()" in condition
-    assert "needs.checks.result == 'success'" in condition
 
 
 @pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped"])
@@ -185,12 +167,11 @@ def test_platform_ci_exercises_release_build_and_packaged_smoke_on_both_architec
             assert "flatpak-builder" in commands and "--install-deps-from=flathub" in commands
             assert "flatpak install --user" in commands and 'python3 smoke.py "$VERSION"' in commands
         smoke = next(step for step in job["steps"] if "smoke." in step.get("run", ""))
-        assert smoke["if"] == "github.event_name == 'pull_request'"
+        assert smoke["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     smoke = next(step for step in workflow("container")["jobs"]["build"]["steps"]
                  if "packaging/container/smoke.py" in step.get("run", ""))
-    assert smoke["if"] == "github.event_name == 'pull_request'"
+    assert smoke["if"] == "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'"
     assert workflow("ci")["permissions"] == {"contents": "read"}
-    assert "secrets" not in workflow("ci")["jobs"]["flatpak"]
     assert "permissions" not in workflow("container")["jobs"]["build"]
     assert workflow("prepared-candidates")["jobs"]["provenance"]["runs-on"] == "ubuntu-24.04"
     assert workflow("release")["jobs"]["promote"]["runs-on"] == "ubuntu-24.04"
@@ -216,11 +197,12 @@ def test_only_untagged_macos_build_starts_without_an_apple_identity(tmp_path, ta
     assert completed.stdout == "prepared environment loaded\n"
 
 
-def test_apple_credentials_reach_both_signed_candidate_entry_points_only():
+def test_apple_credentials_reach_signed_candidate_workflows_only():
     secrets = {"MACOS_CERTIFICATE_P12", "MACOS_CERTIFICATE_PASSWORD",
                "MACOS_NOTARY_APPLE_ID", "MACOS_NOTARY_APP_PASSWORD"}
-    for name, job in (("ci", "release-candidate"), ("prepare-release", "prepared"),
-                      ("prepared-candidates", "macos")):
+    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert all(key not in ci_text for key in secrets)
+    for name, job in (("prepare-release", "prepared"), ("prepared-candidates", "macos")):
         forwarded = workflow(name)["jobs"][job]["secrets"]
         assert all(forwarded[key] == "${{ secrets." + key + " }}" for key in secrets)
     for name in ("prepared-candidates", "macos"):
@@ -266,17 +248,8 @@ def test_notarization_receipts_survive_artifact_upload():
     assert all("macos-notarization-*.json" in step["with"]["path"] for step in uploads)
 
 
-def test_publisher_rehearsal_is_trusted_isolated_and_cleans_up_after_failure():
-    job = workflow("ci")["jobs"]["publisher-contract"]
-    assert job["needs"] == "checks"
-    assert job["permissions"] == {"contents": "write", "packages": "write"}
-    assert "github.event_name == 'pull_request'" in job["if"]
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in job["if"]
-    assert "github.event_name == 'push'" not in job["if"]
-    assert any(step.get("run") == "python3 packaging/release_services.py registry"
-               for step in job["steps"])
-    assert job["steps"][-1]["if"] == "always()"
-    assert "--cleanup-only" in job["steps"][-1]["run"]
+def test_release_preflight_and_promotion_keep_rehearsals_out_of_release_and_pr_ci():
+    assert "publisher-contract" not in workflow("ci")["jobs"]
     preflight = workflow("release")["jobs"]["preflight"]
     assert preflight["permissions"] == {"contents": "write", "packages": "write"}
     assert all("rehearse_publisher.py" not in step.get("run", "")
@@ -418,7 +391,7 @@ def test_tests_and_measurements_can_only_run_on_prs():
     definition = workflow("ci")
     assert set(definition["on"]) == {"pull_request"}
     jobs = definition["jobs"]
-    for name in ("unit", "browser", "coverage", "metrics", "publisher-contract"):
+    for name in ("unit", "browser", "coverage", "metrics"):
         assert "github.event_name == 'pull_request'" in jobs[name]["if"]
     assert jobs["metrics"]["needs"] == ["plan", "coverage", "checks"]
     assert "always()" in jobs["metrics"]["if"]
