@@ -34,6 +34,8 @@ def test_genre_preference_sliders_render_as_compact_list(live_app, store, page, 
     expect(controls).not_to_contain_text('other:')
     for width in (1440, 1024):
         page.set_viewport_size({'width': width, 'height': 900})
+        # Reset vertical scroll after earlier tab clicks without altering .taste-tabs scrollLeft.
+        page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         expect(page.get_by_role('tab', name='Settings', exact=True)).to_be_in_viewport()
         page.screenshot(path=str(Path(request.config.getoption('output')) /
@@ -117,25 +119,34 @@ def test_taste_controls_survive_topic_switches_and_reload(live_app, store, page,
     subtabs.get_by_role("tab", name="Genres", exact=True).click()
 
     genre = page.get_by_role("slider", name="How often to suggest Techno", exact=True)
+    genre_pref = genre.locator("xpath=ancestor::div[contains(@class, 'genre-preference')][1]")
+    settling = re.compile(r"\bhtmx-(?:added|settling)\b")
     expect(genre).to_be_visible()
+    expect(genre_pref).not_to_have_class(settling)
     expect(genre).to_have_value("1")
     with page.expect_response(lambda r: r.url.endswith("/taste/genre-preference") and r.status == 200):
         genre.evaluate("el => { el.value = '2'; el.dispatchEvent(new Event('change', {bubbles: true})); }")
-    # /taste/genre-preference swaps .genre-preference via outerHTML; wait for
-    # server-rendered aria-valuetext so the next action targets the new DOM node.
+    # /taste/genre-preference swaps .genre-preference via outerHTML with HTMX's
+    # default 20ms settle delay; HTMX attaches hx-post listeners to the swapped
+    # controls during settle (removing htmx-added / htmx-settling). Wait for both
+    # the swapped DOM and HTMX settle before dispatching the next change or click.
     expect(genre).to_have_attribute("aria-valuetext", "More often")
+    expect(genre_pref).not_to_have_class(settling)
     expect(genre).to_have_value("2")
     assert store.rec_model.get_weights(now=1.0)["genre:techno"] == 3.0
     with page.expect_response(lambda r: r.url.endswith("/taste/genre-preference") and r.status == 200):
         genre.evaluate("el => { el.value = '0'; el.dispatchEvent(new Event('change', {bubbles: true})); }")
     expect(genre).to_have_attribute("aria-valuetext", "Less often")
+    expect(genre_pref).not_to_have_class(settling)
     expect(genre).to_have_value("0")
     assert store.rec_model.get_weights(now=1.0)["genre:techno"] == pytest.approx(1.92)
     page.get_by_role("button", name="Exclude Techno for this session", exact=True).click()
     expect(genre).to_be_disabled()
+    expect(genre_pref).not_to_have_class(settling)
     assert store.rec_model.get_weights(now=1.0)["genre:techno"] == 0.0
     page.get_by_role("button", name="Allow Techno for this session", exact=True).click()
     expect(genre).to_be_enabled()
+    expect(genre_pref).not_to_have_class(settling)
     expect(genre).to_have_value("1")
     assert "genre:techno" not in store.rec_model.get_session_weights(now=1.0)
     assert store.rec_model.get_weights(now=1.0)["genre:techno"] == 2.4
