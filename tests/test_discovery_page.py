@@ -90,7 +90,7 @@ def test_visible_tile_endpoint_counts_once_and_validates_kind(store):
     with c:
         assert c.post("/discovery/impressions", json=payload).status_code == 204
         assert c.post("/discovery/impressions", json=payload).status_code == 204
-        wait_for_projection(store.playback_feedback.pending, 0)
+        wait_for_projection(store.playback_feedback.pending, 0, store)
         assert store.discovery.get_discovered_albums()[0]["offered_count"] == 1
         payload["kind"] = "anything"
         assert c.post("/discovery/impressions", json=payload).status_code == 422

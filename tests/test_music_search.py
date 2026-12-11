@@ -281,13 +281,13 @@ def test_search_play_uses_the_shared_recording_player_and_only_counts_confirmed_
                 source_id, 'youtube', 'release', 'MPREfavorite', 'year') == '2001'
         wait_for_projection(lambda: choice_evidence.compile_report(store, 1001)['intent']['rows']['search'],
                             dict(days=1, sessions=1, songs_played=int(outcome == 'playing'),
-                                 finished=0, skipped=0, liked=0))
+                                 finished=0, skipped=0, liked=0), store)
         if outcome == 'playing':
             response = client.post(f'/track/recording/{recording}/rating', data={
                 'status': 'LIKE', 'advance': 'false', 'listening_choice': entry['listeningChoice']})
             assert response.json()['ok'] is True
             wait_for_projection(lambda: choice_evidence.compile_report(store, 1002)['intent']['rows']['search'],
-                                dict(days=1, sessions=1, songs_played=1, finished=0, skipped=0, liked=1))
+                                dict(days=1, sessions=1, songs_played=1, finished=0, skipped=0, liked=1), store)
     assert not fake.writes
 
 
