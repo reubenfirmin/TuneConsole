@@ -170,13 +170,14 @@ def test_switching_streams_discards_old_queued_tail_even_when_target_overlaps(qu
     h = queue_radio
     s = playing(h)
     # Parallel active/alternative planning can produce opposite ordering with distinct
-    # heads: active queued [seed, target, skipped] while slot 1 offers [skipped, target, ...].
+    # heads: active queued [seed, target, skipped] while another slot offers [skipped, target, ...].
     target, skipped = s.tracks[1], s.tracks[2]
-    branch = s.directions.slots[1]
+    slot = (s.directions.active + 1) % 4
+    branch = s.directions.slots[slot]
     tail = [track for track in branch['tracks'] if track['key'] not in {skipped['key'], target['key']}]
     branch['tracks'] = [skipped, target, *tail[:4]]
 
-    result = select(h, 1, 1)
+    result = select(h, slot, 1)
     assert result['ok'], result
     entry, = result['entries']
     assert entry['recordingKey'] == target['key']
@@ -187,7 +188,7 @@ def test_switching_streams_discards_old_queued_tail_even_when_target_overlaps(qu
 
     _rotate(h, 1)
     prepared(h, 1)
-    future = s.directions.slots[1]['tracks']
+    future = s.directions.slots[slot]['tracks']
     assert len(future) == 6
     assert skipped['key'] not in {track['key'] for track in future}
     assert skipped['key'] not in {row['identity_key'] for row in _saved(h)['entries'][2:]}

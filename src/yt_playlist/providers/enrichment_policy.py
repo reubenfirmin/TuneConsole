@@ -4,7 +4,7 @@ import json
 
 from yt_playlist.util import genre_catalog
 
-SETTING_KEY = 'enrichment_order'
+SETTING_PREFIX = 'enrichment:'
 GENRE_POLICY_VERSION = 6  # Recheck ranked recording tags and waterfall agreement.
 _GENRE_PROVIDERS = frozenset(('musicbrainz', 'acousticbrainz', 'lastfm', 'discogs', 'deezer', 'itunes', 'wikidata'))
 
@@ -25,6 +25,8 @@ PROVIDERS = [
      "blurb": "Broad genre labels from matching songs in the US iTunes storefront."},
 ]
 _BY_NAME = {p['name']: p for p in PROVIDERS}
+SETTING_KEYS = tuple(f'{SETTING_PREFIX}{name}:{field}'
+                     for name in _BY_NAME for field in ('position', 'enabled'))
 
 
 def configuration_fingerprints(config, facts, vocabulary, *, policy_version=GENRE_POLICY_VERSION):
@@ -70,25 +72,23 @@ def repair_order(names):
     return names
 
 
-def normalize_config(raw):
-    try:
-        saved = json.loads(raw or '[]')
-    except (ValueError, TypeError):
-        saved = []
-    enabled, order = {}, []
-    for item in saved if isinstance(saved, list) else []:
-        name = item.get('name') if isinstance(item, dict) else None
-        if name in _BY_NAME and name not in enabled:
-            order.append(name)
-            enabled[name] = bool(item.get('enabled', True))
+def normalize_config(values):
+    """Read scalar user preferences; append new providers in registry order."""
+    positions = {}
     for name in _BY_NAME:
-        if name not in enabled:
-            order.append(name)
-            enabled[name] = True
-    return [{**_BY_NAME[name], 'enabled': enabled[name]} for name in repair_order(order)]
+        try:
+            position = int(values.get(f'{SETTING_PREFIX}{name}:position'))
+        except (ValueError, TypeError):
+            continue
+        if position >= 0:
+            positions[name] = position
+    order = sorted(_BY_NAME, key=lambda name: (name not in positions, positions.get(name, 0)))
+    return [{**_BY_NAME[name],
+             'enabled': values.get(f'{SETTING_PREFIX}{name}:enabled') != '0'}
+            for name in repair_order(order)]
 
 
-def serialize_config(items):
+def setting_values(items):
     cleaned, seen = [], set()
     for item in items:
         name = item.get('name')
@@ -103,4 +103,12 @@ def serialize_config(items):
         req = _BY_NAME[name]['requires']
         if req is not None and req in names and names.index(req) > i:
             raise ValueError(f'{name!r} must come after {req!r}')
-    return json.dumps(cleaned)
+    for name in _BY_NAME:
+        if name not in seen:
+            cleaned.append({'name': name, 'enabled': True})
+    enabled = {item['name']: item['enabled'] for item in cleaned}
+    order = repair_order([item['name'] for item in cleaned])
+    return {key: value for position, name in enumerate(order) for key, value in (
+        (f'{SETTING_PREFIX}{name}:position', str(position)),
+        (f'{SETTING_PREFIX}{name}:enabled', str(int(enabled[name]))),
+    )}

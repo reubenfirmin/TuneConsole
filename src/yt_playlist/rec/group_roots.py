@@ -12,14 +12,14 @@ from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.group_admission import source, admission, writer
 from yt_playlist.rec import recommendation_roots
 from yt_playlist.controllers.pending_roots import PendingRoots
-from yt_playlist.core import group_documents
+from yt_playlist.core import file_paths
 from yt_playlist.core.pending_lifetimes import PendingLifetimes
 
 BATCH_ROWS = 128
 
 
 def pending_roots(store):
-    return PendingRoots(PendingLifetimes(group_documents.root_for_database(store._db_path, store._evidence_key) / '.pending'),
+    return PendingRoots(PendingLifetimes(file_paths.root_for_database(store._db_path, store._evidence_key, 'recommendations') / '.pending'),
         admission=lambda **kw: admission(store, **kw), writer=lambda: writer(store),
         retain=lambda identity, captured, at: retain(store, 'pending', identity, captured, at),
         release=lambda identity: release(store, 'pending', identity),
@@ -62,7 +62,7 @@ def pending_head(store, surfaces, at):
     if (not isinstance(surfaces, (list, tuple)) or not 1 <= len(surfaces) <= 128
             or any(not isinstance(surface, str) or not surface or len(surface.encode()) > 1024 for surface in surfaces)):
         raise ValueError('Invalid recommendation reader surfaces')
-    if getattr(store, '_read_only', False):
+    if getattr(store, '_is_private_reader', getattr(store, '_read_only', False)):
         # The private reader already pins SQLite and the output-file lifetime.
         # Its head can precede the writer's current head; selecting through the
         # writer here would introduce a generation absent from this snapshot.

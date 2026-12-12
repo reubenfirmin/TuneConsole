@@ -153,7 +153,7 @@ def test_crossed_out_recording_stays_out_after_source_loss_and_draft_reload(
 
     # A new app context reads the persisted draft; the old selected row is gone.
     client, _ = _app(store, monkeypatch=monkeypatch)
-    repaired = transitions(store).normalize({**crossed, 'mix_version': 1}, 1000)
+    repaired = transitions(store).normalize(crossed, 1000)
     assert [row['video_id'] for row in repaired['picked']] == ['lmnopqrstuv']
     assert repaired['banned'] == [original]
     for _ in range(2):

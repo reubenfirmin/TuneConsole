@@ -573,7 +573,7 @@ class RadioCandidates:
                                   now if now is not None else self.eligibility_at)
         # Prepared planning holds a pinned view; otherwise acquire one reader
         # for both exclusions so feedback updates cannot split the two facts.
-        if self.read_store is not self.store:
+        if getattr(getattr(self, 'prepared', None), 'current_reader', None) is not None:
             self.blocked, self.muted = self.prepared.planning_fact('radio-exclusions',
                 lambda: self.inputs.exclusions(self.read_store, self.eligibility_at))
         else:
@@ -855,6 +855,7 @@ class RadioCandidates:
         self._artist_credits([*allowed, *history[-radio_rotation.ARTIST_GAP:]])
         if not spaced:
             allowed = radio_rotation.spaced(allowed, history) or allowed
+        allowed = radio_rotation.prefer_other_artists(allowed, history)
         allowed = radio_rotation.source(allowed, history, self.tuning['comfort'])
         preference = radio_intensity.rested(preference, allowed, max(self.prepared_at, self.now_sampled_at))
         allowed = radio_intensity.narrow(allowed, preference)
@@ -1337,13 +1338,14 @@ class RadioCandidates:
             index = min(len(path) - 1, 1 + step * len(path) // distance)
             group = path[index]
             blocked = blocked | {target['key']}
+            waypoints = (*path[index:], *reversed(path[1:index]))
             if picker is not None:
                 return picker(sequence, target, feedback, blocked, current, position, reserved,
-                              preferred_group=group, recurring=recurring if step == 1 else None,
+                              preferred_group=group, waypoints=waypoints, recurring=recurring if step == 1 else None,
                               record_recurring=record_recurring and step == 1)
             # A thin waypoint may run out of spaced artists before the preview
             # is full. Keep the route and try the closest preceding waypoint.
-            for group in (*path[index:], *reversed(path[1:index])):
+            for group in waypoints:
                 if group not in pools:
                     pools[group] = self.stream_pool(group, sequence, blocked, genres=genres)
                 if position is not None:
@@ -1490,6 +1492,7 @@ class RadioCandidates:
             tier = radio_intensity.narrow(pool, preference)
             tier = [track for track in tier if track['key'] not in catalog] or tier
             tier = radio_rotation.spaced(tier, history) or tier
+            tier = radio_rotation.spaced(tier, heads) or tier
             distinct = [track for track in tier if self.cluster_for(track) not in groups]
             active = [track for track in distinct if self.cluster_for(track) == context] if not heads else []
             pick = self.next_in_pool(active or distinct or tier, history, anchor if not heads else None,
@@ -1613,7 +1616,7 @@ class RadioCandidates:
         self._rotation_facts(history[-radio_rotation.WINDOW:])
 
         def pick(sequence, target, feedback, excluded, current, position, reserved, *, other_anchors=(),
-                 preferred_group=None, recurring=None, record_recurring=False):
+                 preferred_group=None, waypoints=(), recurring=None, record_recurring=False):
             check_cancellable_work()
             genre_history = [*sequence, *other_anchors] if other_anchors else sequence
             genres = GenrePolicy(self.tuning['theme'], genre_history, current=current, axes=self.axes)
@@ -1631,6 +1634,16 @@ class RadioCandidates:
                                                {row['_radio_rotation'] for row in eligible})
             if reserved:
                 eligible = [row for row in eligible if not track_excluded(row, reserved)] or eligible
+            if other_anchors:
+                eligible = radio_rotation.spaced(eligible, other_anchors) or eligible
+            if waypoints:
+                # A shortlist spanning four groups can let the same high-ranked
+                # artist override both routes. Follow the waypoint within the
+                # eligible tier before widening to its neighborhood.
+                available = {row['mode_key'] for row in eligible}
+                waypoint = next((group for group in waypoints if group in available), None)
+                if waypoint is not None:
+                    eligible = [row for row in eligible if row['mode_key'] == waypoint]
             self._artist_credits([*eligible, *sequence[-radio_rotation.ARTIST_GAP:]])
             context = self.cluster_for(target or current) if target or current else self._context(sequence)
             if preferred_group is not None:
@@ -1691,6 +1704,7 @@ class RadioCandidates:
         available = [row for lane in (bands, catalog) for rows in lane.values() for row in eligible(rows)
                      if preference is None or radio_intensity.allows(row, preference.share)]
         available = radio_rotation.spaced(available, history) or available
+        available = radio_rotation.prefer_other_artists(available, history)
         wanted = radio_rotation.next_kind(history, comfort, {row['_radio_rotation'] for row in available})
         if wanted is not None:
             available = [row for row in available if row['_radio_rotation'] == wanted]

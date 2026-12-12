@@ -1,20 +1,20 @@
 """Resolve recording matches, rating transitions and catalog operations."""
 import re
 import json
-from contextlib import contextmanager
 from dataclasses import dataclass
 from uuid import uuid4
 
-from yt_playlist.core import track_policy
+from yt_playlist.core import artist_credits, track_policy
 from yt_playlist.core import recording_matching
 from yt_playlist.controllers.recording_matching import RecordingMatcher
 from yt_playlist.core.catalog_identity import unresolved_ref
 from yt_playlist.core.metadata_contract import clock
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.native_metadata_policy import result_hash
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.util.music_catalog import release_year
 from yt_playlist.util.matching import identity_key, normalize, search_squash
-from yt_playlist.core.local_source_policy import metadata_conflicts, verified_identification
+from yt_playlist.core.local_source_policy import local_changes, metadata_conflicts, verified_identification
 from yt_playlist.library import local_catalog_matching, local_filename_formats
 
 
@@ -22,6 +22,34 @@ from yt_playlist.library import local_catalog_matching, local_filename_formats
 class _SourceScan:
     cursor: int = 0
     next_at: float = 0
+
+
+def _unchanged_import(item, row):
+    """Only reuse a complete source observation. Ratings and list membership are separate."""
+    if not row or item.get('library', True) or item.get('preferred_key'):
+        return False
+    if (row['pending'] or not row['admitted'] or not row['linked']
+            or identity_key(item['title'], item['artist']) not in row['aliases']):
+        return False
+    for field in ('title', 'artist', 'album', 'duration_s', 'available', 'video_type',
+                  'album_browse_id', 'artist_browse_id', 'thumbnail'):
+        if item.get(field) is not None and item[field] != row[field]:
+            return False
+    people = [p for p in item.get('credits') or () if isinstance(p, dict) and p.get('name')]
+    if not people:
+        if not item['artist'] or (row['performers'] and (not item.get('artist_browse_id') or row['performers'] != 1)):
+            return True
+        people = [{'name': item['artist'], 'id': item.get('artist_browse_id')}]
+    credit = artist_credits.normalize_credit(item['artist'], people, 'youtube')
+    return (row['display_credit'] == credit.display_credit and row['members_json'] is not None
+            and [m[1:] for m in json.loads(row['members_json'])] == [m[1:] for m in credit.document()[2]])
+
+
+def _release_observation(video, year, album, path):
+    scope, entity = ('release', album) if album else ('item', video)
+    evidence = {'album_browse_id': album} if album else {'video_id': video}
+    return MetadataObservation('year', release_year(year), scope, entity, 'reported', source_path=path,
+                               match_evidence=evidence)
 
 
 class Tracks:
@@ -38,57 +66,54 @@ class Tracks:
         # Worker scan positions last for this runtime only. Completed source
         # repairs and exact-release year facts persist independently.
         self._catalog_source_scans = {}
-        self._write_batch = None
 
-    @contextmanager
-    def batch_writes(self):
-        """Commit a chunk of catalog upserts together, deferring post-commit hooks."""
-        if self._write_batch is not None:
-            yield
-            return
-        deferred = {'years': [], 'first_sounds': None, 'associate_videos': []}
-        self._write_batch = deferred
-        try:
-            yield
-        finally:
-            self._write_batch = None
-        for entry, video_id, year, album_browse_id, year_source, now in deferred['years']:
-            self.retain_youtube_year(entry, video_id, year, album_browse_id=album_browse_id,
-                                     source_path=year_source, now=now)
-        if deferred['first_sounds'] is not None and self.first_sounds is not None:
-            self.first_sounds(deferred['first_sounds'])
-        if deferred['associate_videos']:
-            has_local = self.repository.has_local_sources()
-            seen = set()
-            for video_id, now in deferred['associate_videos']:
-                if video_id not in seen:
-                    seen.add(video_id)
-                    self.associate_local_metadata(now, video=video_id, has_local=has_local)
-
-    @finalizer
     def upsert_tracks_batch(self, items):
-        """Commit a prepared batch of track upserts inside one writer finalizer."""
-        with self.batch_writes():
-            return [
-                self.upsert_track(
-                    item['video_id'], item['title'], item['artist'],
-                    **{k: v for k, v in item.items() if k not in ('video_id', 'title', 'artist')},
-                )
-                for item in items
-            ]
+        """Each changed track gets its own writer turn. Match committed sources together."""
+        items = list(items)
+        videos = {item['video_id'] for item in items if item.get('video_id') and not item.get('library', True)}
+        existing = self.repository.youtube_imports(videos) if videos else {}
+        entries, changed = [], {}
+        first_sounds = None
+        try:
+            for item in items:
+                video = item.get('video_id')
+                now = clock(item.get('created_at'))
+                prior = existing.get(video)
+                if _unchanged_import(item, prior):
+                    entry = prior['id']
+                else:
+                    source = {k: value for k, value in item.items() if k not in ('year', 'year_source')}
+                    source['created_at'] = now
+                    entry = self._publish_track(**source)
+                    if video:
+                        # A later occurrence must not compare against the pre-write value.
+                        existing.pop(video, None)
+                        changed[video] = now
+                    if item.get('library', True):
+                        first_sounds = now
+                entries.append(entry)
+                if video and release_year(item.get('year')) is not None:
+                    album, path = item.get('album_browse_id'), item.get('year_source', 'year')
+                    observation = _release_observation(video, item['year'], album, path)
+                    key = observation.scope, observation.entity_id
+                    digest = result_hash([observation.payload()])
+                    if not prior or prior['years'].get(key) != digest:
+                        self.retain_youtube_year(entry, video, item['year'], album_browse_id=album,
+                                                 source_path=path, now=now)
+                        if prior:
+                            prior['years'][key] = digest
+        finally:
+            if first_sounds is not None and self.first_sounds is not None:
+                finalize(self.first_sounds, first_sounds)
+            if changed:
+                self.associate_local_metadata(max(changed.values()), video=tuple(changed))
+        return entries
 
-    @finalizer
     def observe_tracks_batch(self, items):
-        """Commit a prepared batch of track observations and return their identity keys."""
-        with self.batch_writes():
-            entries = [
-                self.observe_track_entry(
-                    item['video_id'], item['title'], item['artist'],
-                    **{k: v for k, v in item.items() if k not in ('video_id', 'title', 'artist')},
-                )
-                for item in items
-            ]
-            return [self.repository.entry_key(entry) for entry in entries]
+        prepared = [dict(item, library=False) for item in items]
+        for item in prepared:
+            item['created_at'] = item.pop('now', None)
+        return [self.repository.entry_key(entry) for entry in self.upsert_tracks_batch(prepared)]
 
     def remember_playback_source(self, requested, accepted, *, evidence, now):
         original, actual = requested['video_id'], accepted['video_id']
@@ -344,7 +369,7 @@ class Tracks:
         return [{**row, 'reviewed_reference': reviewed.get(row['video_id'])} for row in candidates]
 
     def publish_local_music(self, snapshot, now, *, finish_scan=False, previous=None):
-        self._publish_local_sources(snapshot, now, finish_scan=finish_scan, previous=previous)
+        self.publish_local_sources(snapshot, now, finish_scan=finish_scan, previous=previous)
         if self.library_changed is not None:
             self.library_changed(now)
         # Folder availability and retry scheduling do not change recording
@@ -353,22 +378,27 @@ class Tracks:
             return snapshot
         return self.associate_local_metadata(now) or snapshot
 
+    def publish_local_sources(self, snapshot, now, *, finish_scan=False, previous=None):
+        changes = local_changes(snapshot, previous)
+        self._save_local_changes(snapshot, now, changes, finish_scan, previous)
+
     @finalizer
-    def _publish_local_sources(self, snapshot, now, *, finish_scan=False, previous=None):
+    def _save_local_changes(self, snapshot, now, changes, finish_scan, previous):
         with self.repository.catalog_transaction():
-            credits = self.repository.publish_local_music(snapshot, now, finish_scan=finish_scan, previous=previous)
+            credits = self.repository.publish_local_music(snapshot, now, changes=changes,
+                                                         finish_scan=finish_scan, previous=previous)
             for entry, artist, members, source in credits:
                 self.artists.observe(entry, artist, members, source=source, now=now)
-            metadata = self.repository.local_identification_metadata(snapshot, previous)
+            metadata = self.repository.local_identification_metadata(changes.metadata)
         # As with catalog imports, evidence files reserve their own transaction
         # after the playable source exists, before installing metadata selections.
         for entry, fields in metadata:
             self.metadata_choices.select_fields(entry, fields, 'musicbrainz', now=now)
 
-    def associate_local_metadata(self, now, *, video=None, has_local=None):
+    def associate_local_metadata(self, now, *, video=None):
         # Ordinary YouTube imports need no comparison reader when there are no
         # present files to associate. Keep the full comparison off the writer.
-        if has_local is False or (has_local is None and not self.repository.has_local_sources()):
+        if not self.repository.has_local_sources():
             return None
         rows = self.repository.local_youtube_metadata_sources(video)
         local_sources = {}
@@ -411,13 +441,11 @@ class Tracks:
                 continue
             if row['recording_id'] == local['recording_id']:
                 continue
-            self.associate_youtube_item(video_id, local['recording_id'], source='recording_metadata',
-                evidence={'local_id': local['local_id'],
+            self._link_verified_file(row, local, now, evidence={'local_id': local['local_id'],
                           'local': {field: named[field] for field in (
                               'title', 'version', 'artist', 'album', 'duration', 'performer_ids') if field in named},
                           'youtube': {field: row[field] for field in (
-                              'title', 'artist', 'album', 'duration', 'performer_ids', 'credits') if field in row}},
-                now=now, same_recording=True)
+                              'title', 'artist', 'album', 'duration', 'performer_ids', 'credits') if field in row}})
         if not unresolved:
             return None
         # A MusicBrainz tie concerns the external identifier, not this file's
@@ -444,9 +472,15 @@ class Tracks:
             }}
         if files != snapshot.get('files', {}):
             updated = {**snapshot, 'files': files}
-            self._publish_local_sources(updated, now, previous=snapshot)
+            self.publish_local_sources(updated, now, previous=snapshot)
             return updated
         return None
+
+    @finalizer
+    def _link_verified_file(self, row, local, now, *, evidence):
+        if self.repository.match_still_current(row, local):
+            self.associate_youtube_item(row['video_id'], local['recording_id'], source='recording_metadata',
+                                        evidence=evidence, now=now, same_recording=True)
 
     def restore_local_albums(self, snapshot, now):
         self.repository.restore_local_albums(snapshot, now)
@@ -491,22 +525,23 @@ class Tracks:
                      created_at=None, *, library=True, source_ref=None, preferred_key=None, credits=None,
                      year=None, year_source='year'):
         now = clock(created_at)
-        entry, has_local = self._publish_track(video_id, title, artist, album=album, duration_s=duration_s,
+        entry = self._publish_track(video_id, title, artist, album=album, duration_s=duration_s,
             available=available, video_type=video_type, artist_browse_id=artist_browse_id,
             album_browse_id=album_browse_id, thumbnail=thumbnail, created_at=now, library=library,
-            source_ref=source_ref, preferred_key=preferred_key, credits=credits, year=year, year_source=year_source)
+            source_ref=source_ref, preferred_key=preferred_key, credits=credits)
+        if video_id and release_year(year) is not None:
+            self.retain_youtube_year(entry, video_id, year, album_browse_id=album_browse_id,
+                                     source_path=year_source, now=now)
+        if library and self.first_sounds is not None:
+            finalize(self.first_sounds, now)
         if video_id:
-            if self._write_batch is not None:
-                self._write_batch['associate_videos'].append((video_id, now))
-            else:
-                self.associate_local_metadata(now, video=video_id, has_local=has_local)
+            self.associate_local_metadata(now, video=video_id)
         return entry
 
     @finalizer
     def _publish_track(self, video_id, title, artist, album=None, duration_s=None, available=None,
                      video_type=None, artist_browse_id=None, album_browse_id=None, thumbnail=None,
-                     created_at=None, *, library=True, source_ref=None, preferred_key=None, credits=None,
-                     year=None, year_source='year'):
+                     created_at=None, *, library=True, source_ref=None, preferred_key=None, credits=None):
         if available is not None and (type(available) not in (bool, int) or available not in (0, 1)):
             raise ValueError('Availability must be a boolean or integer 0/1')
         video_id = video_id if video_id and video_id.strip() else None
@@ -542,19 +577,7 @@ class Tracks:
         if album_browse_id or album:
             self.albums.link(entry, album_browse_id, title=album, artist=artist)
         self.keys.resolve_listening(recording)
-        has_local = bool(video_id and self._write_batch is None and self.repository.has_local_sources())
-        if video_id and release_year(year) is not None:
-            if self._write_batch is not None:
-                self._write_batch['years'].append((entry, video_id, year, album_browse_id, year_source, now))
-            else:
-                self.retain_youtube_year(entry, video_id, year, album_browse_id=album_browse_id,
-                                         source_path=year_source, now=now)
-        if library and self.first_sounds is not None:
-            if self._write_batch is not None:
-                self._write_batch['first_sounds'] = now
-            else:
-                self.first_sounds(now)
-        return entry, has_local
+        return entry
 
     @finalizer
     def retain_youtube_year(self, entry, video, year, *, album_browse_id=None, source_path='year', now):
@@ -564,11 +587,8 @@ class Tracks:
         differ. Capturing a provider response must not silently decide between
         those meanings or overwrite a listener's correction.
         """
-        scope, entity = ('release', album_browse_id) if album_browse_id else ('item', video)
-        evidence = {'album_browse_id': album_browse_id} if album_browse_id else {'video_id': video}
-        self.record_metadata(entry, 'youtube', [MetadataObservation(
-            'year', release_year(year), scope, entity, 'reported', source_path=source_path,
-            match_evidence=evidence)], run_id=uuid4().hex, now=now)
+        self.record_metadata(entry, 'youtube', [_release_observation(video, year, album_browse_id, source_path)],
+                             run_id=uuid4().hex, now=now)
 
     def identity_key_for_video(self, video_id):
         return self.repository.identity_key_for_video(video_id)

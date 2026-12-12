@@ -3,6 +3,7 @@ import json
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.browser.test_tv_browser import store, tv_ui
 from tests.browser.tv_support import MODEL, publish_pool
@@ -155,12 +156,13 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
              'paused': other_tab != 'playing', 'snapshot_age': 0, 'position': 12, 'duration': 180,
              'source': None}
     status = {'connected': True, 'now_playing': None if other_tab == 'absent' else audio}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
 
     def takeover(route):
         audio['paused'] = True
         if status['now_playing']:
             status['now_playing']['paused'] = True
+        push()
         route.fulfill(json={'ok': True})
 
     page.route('**/home/tv/takeover', takeover)
@@ -188,7 +190,7 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
     expect(page.get_by_role('heading', name='More of what you love', exact=True)).to_be_visible()
     # A later native Play in a different Music tab supersedes retained TV.
     status['now_playing'] = {**audio, 'paused': False}
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(card.locator('.hs-now-title')).to_have_text('Other song')
     expect(card.locator('.hs-source')).to_have_count(0)
     expect(card.get_by_role('button', name='Pause', exact=True)).to_be_visible()
@@ -219,6 +221,7 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
                                  'artist': 'Mix artist', 'paused': False, 'playlist_ytm_id': 'PLMIX',
                                  'source': {'kind': 'playlist', 'url': f'/playlist/{pid}',
                                             'title': 'More of what you love', 'external': False}}
+        push()
         route.fulfill(json={'ok': True})
 
     page.route('**/play', play_mix)

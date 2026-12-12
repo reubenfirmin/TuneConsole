@@ -191,6 +191,8 @@ class SettingsRepo(Repo):
                 return
         if key in content_preparation_state.KEYS:
             with self.conn:
+                if not self.conn.in_transaction:
+                    self.conn.execute('BEGIN IMMEDIATE')
                 content_preparation_state.put(self.conn,{key:value})
             return
         if key in sync_state.STAMPS:

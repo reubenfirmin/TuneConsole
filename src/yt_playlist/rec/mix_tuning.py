@@ -6,7 +6,7 @@ import json
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.rec_model_policy import SESSION_IDLE_S, session_identity, steering_remaining
-from yt_playlist.repos.recommendation_requests import HOME_GENRE, HOME_VIBE
+from yt_playlist.repos.recommendation_requests import GENRE_RESET, HOME_GENRE, HOME_VIBE
 from yt_playlist.rec import rec_params
 
 TTL_S = SESSION_IDLE_S
@@ -15,8 +15,10 @@ VIBE_UPDATED_AT_SETTING = 'home_mix_vibe_updated_at'
 
 PUBLICATION_INPUTS = frozenset({
     ('taste_axes', 'group:mix_controls'),
+    ('collection_file_writes', 'key:owner:' + HOME_GENRE),
+    ('collection_file_writes', 'key:owner:' + GENRE_RESET),
     *(('settings', 'key:' + key) for key in (
-        HOME_GENRE, HOME_VIBE,
+        HOME_VIBE,
         UPDATED_AT_SETTING, UPDATED_AT_SETTING + '_session',
         VIBE_UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING + '_session',
         'home_mix_vibe',
@@ -42,7 +44,7 @@ def lean_for_target(current_weight, target):
 def genre_active(store, request):
     return (request.get('epoch') == card_epoch(store)
             or (bool(store.settings.get_setting('home_mix_vibe'))
-                and (request.get('held_by_vibe') or request.get('suspended_by_vibe', False))))
+                and request.get('held_by_vibe', False)))
 
 
 def genre_request(store, now):
@@ -51,26 +53,22 @@ def genre_request(store, now):
     if expired['ordinary']:
         return {}
     request = store.rec_proposals.get_proposals('home_genre_request') or {}
-    if expired['vibe'] and (request.get('held_by_vibe') or request.get('suspended_by_vibe')):
+    if expired['vibe'] and request.get('held_by_vibe'):
         # The expired Vibe releases its still-live genre selection. Expose the
         # same state that coordinator cleanup will persist, without a GET write.
-        request = {**request, 'epoch': card_epoch(store), 'held_by_vibe': False,
-                   'suspended_by_vibe': False}
+        request = {**request, 'epoch': card_epoch(store), 'held_by_vibe': False}
     return request
 
 
 def _hold_genres(store, now):
     request = store.rec_proposals.get_proposals('home_genre_request') or {}
     if request and genre_active(store, request) and not request.get('held_by_vibe'):
-        request.pop('suspended_by_vibe', None)
         store.rec_proposals.put_proposals('home_genre_request', {**request, 'held_by_vibe': True}, now)
 
 
 def _resume_genres(store, now):
     request = store.rec_proposals.get_proposals('home_genre_request') or {}
-    held = request.pop('held_by_vibe', False)
-    legacy = request.pop('suspended_by_vibe', False)
-    if held or legacy:
+    if request.pop('held_by_vibe', False):
         store.rec_proposals.put_proposals('home_genre_request', {**request, 'epoch': card_epoch(store)}, now)
 
 

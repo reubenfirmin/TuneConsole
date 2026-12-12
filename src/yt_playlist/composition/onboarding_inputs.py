@@ -1,22 +1,45 @@
-"""Former output-based gates, read once by the onboarding upgrade.
+"""Bind installed onboarding capture to the live read-only feature services."""
+import logging
 
-These are menu-capacity policies, not model-quality estimates. Preparation and
-ranking remain with the feature owners; reading a gate never schedules work.
-"""
+from yt_playlist.composition import into_recently
 from yt_playlist.controllers.growth_readiness import GrowthReadiness
+from yt_playlist.core.migrations.onboarding_upgrade_readiness import MIN_ALBUMS, POOL_TRACKS, MIN_MIXES
+from yt_playlist.library.onboarding_evidence import arrival
+from yt_playlist.providers import enrichment, lastfm
+from yt_playlist.providers.deepseek import settings as description_settings
+from yt_playlist.rec.account_growth import journey
+from yt_playlist.rec.artist_start import MIN_ARTISTS, first_set
+from yt_playlist.rec.choice_evidence import opportunity
+from yt_playlist.rec.group_viz import prepared
+from yt_playlist.rec.home_preferences import PANELS
+from yt_playlist.rec.home_prepared import collections
+from yt_playlist.rec.home_vibe import natural
+from yt_playlist.rec.onboarding_outputs import starter_album
+from yt_playlist.rec.radio_startup import eligible_seeds
+from yt_playlist.rec.tv import draw_number
 
 from yt_playlist.rec import (album_choices, album_tuning, choice_evidence, fresh_pool, group_viz, home_cards,
-                             mix_tuning)
+                             home_prepared, mix_tuning, taste_analysis, tv)
 
-# Enough ranked discoveries to fill one ordinary four-card row. Selection still
-# uses Fresh's existing diversity/exclusion rules, including for pool-only users.
-POOL_TRACKS = 4 * home_cards.PROTO_SIZE
-MIN_ALBUMS = 2
-MIN_DISCOVER_TRACKS = 10
-MIN_DISCOVER_ALBUMS = 3
-MIN_RADIO_SEEDS = 4
-MIN_REVISIT_TRACKS = home_cards.PROTO_SIZE
-MIN_STORY_GROUPS = 3
+
+def tv_ready(reader, now):
+    return len(tv.queue(reader, now)) >= tv.QUEUE_SIZE
+
+
+def lastfm_configuration(reader):
+    return enrichment.provider_configuration(reader, {'lastfm': lastfm})['lastfm']
+
+
+def story_groups(reader, now):
+    return into_recently.story_groups(into_recently.load(reader, now)[0])
+
+
+def mixes_ready(store, now):
+    with natural():
+        service = home_cards.HomeCards.live(store, home_prepared._NoJobs(), logging.getLogger(__name__),
+                                           taste_analysis.library_summary(store))
+        request = home_cards.CardsRequest(now, use_genre_request=False, record=False)
+        return len(service.cards(request).protos) >= MIN_MIXES
 
 
 def foundation(store, now):
@@ -47,16 +70,6 @@ def albums(store, now):
             tuning['values'], home_cards._epoch(store, 'album_choices'), tuning['genres'])
         return selected
     return GrowthReadiness(modes=None, contexts=None, configuration=None, reserve=None, album_menu=menu).albums(MIN_ALBUMS)
-
-
-def discover(collections):
-    return (len(collections.get('discovery_tracks', ())) >= MIN_DISCOVER_TRACKS
-            or len(collections.get('discovery_albums', ())) >= MIN_DISCOVER_ALBUMS)
-
-
-def revisit(collections):
-    return (len(collections.get('rediscover', ())) >= 2 or len(collections.get('rediscover_albums', ())) >= 3
-            or len(collections.get('rediscover_tracks', ())) >= MIN_REVISIT_TRACKS)
 
 
 def vibes(store, now):

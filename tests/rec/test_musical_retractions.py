@@ -69,7 +69,7 @@ def test_delivery_contraction_and_replacement_rebuild_from_current_links(store, 
     entry = store.tracks.upsert_track('video', 'Song', 'Artist', '', 200)
     deliver(store, entry, initial, 'initial')
     settled(store)
-    before, counters = source_rows(store), store.prepared_content.counters()
+    before, serial = source_rows(store), store.prepared_content.serial()
     assert set(versions(store)) == {row['digest'] for row in before.values()}
     deliver(store, entry, corrected, 'corrected')
     assert [row[0] for row in store.prepared_content.pending(32)] == ['song|artist']
@@ -91,5 +91,5 @@ def test_delivery_contraction_and_replacement_rebuild_from_current_links(store, 
     assert current[corrected[0]]['field_sources'] == {
         'tags': ['initial' if len(initial) == 2 else 'corrected', 10 if len(initial) == 2 else 11]}
     assert all(current[entity] == row for entity, row in expected.items())
-    assert store.prepared_content.counters() == counters
+    assert store.prepared_content.serial() == serial
     assert store.enrichment_state.metadata_observations('song|artist') == observations

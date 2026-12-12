@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from anyio import CancelScope
 from contextlib import nullcontext
-from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketState
 from starlette.concurrency import run_in_threadpool
@@ -72,6 +72,14 @@ def _record_connection(ctx):
     return Ctx.bridge_connection(ctx).record()
 
 
+def playback_snapshot(ctx, *, monotonic):
+    if getattr(ctx, 'store', None) is None:
+        return Ctx.playback_commands(ctx, monotonic=monotonic).status()
+    with sql_only_request_read(), ctx.store.read_view() as reader:
+        commands = Ctx.playback_commands(ctx, monotonic=monotonic, reader=reader)
+        return commands.status(reader=reader)
+
+
 def build(ctx, *, observations=None) -> APIRouter:
     router = APIRouter()
     bridge = ctx.bridge
@@ -82,15 +90,8 @@ def build(ctx, *, observations=None) -> APIRouter:
     lifecycle_lock = asyncio.Lock()
 
     @router.get("/bridge/status")
-    def bridge_status(response: Response):
-        live = getattr(ctx, 'live_events', None)
-        if live is not None:
-            response.headers['X-Live-Version'] = str(live.version('playback'))
-        if getattr(ctx, 'store', None) is None:
-            return Ctx.playback_commands(ctx, monotonic=time.monotonic).status()
-        with sql_only_request_read(), ctx.store.read_view() as reader:
-            commands = Ctx.playback_commands(ctx, monotonic=time.monotonic, reader=reader)
-            return commands.status(reader=reader)
+    def bridge_status():
+        return playback_snapshot(ctx, monotonic=time.monotonic)
 
     @router.post("/play")
     async def play(request: Request):
@@ -144,36 +145,6 @@ def build(ctx, *, observations=None) -> APIRouter:
         first_sounds = getattr(ctx, 'first_sounds', None)
         return {'ok': first_sounds is not None and first_sounds.played(data.playlist_id, data.occurrence_id)}
 
-    @router.get("/bridge/track-end")
-    def track_end():
-        if hasattr(bridge, 'player_snapshot'):
-            playing, seen, retained, retained_at = bridge.player_snapshot()
-        else:
-            playing, seen = bridge.now_playing, bridge.now_playing_seen_at
-            retained, retained_at = bridge.resumable_player, bridge.resumable_player_seen_at
-        if playing and (seen is None or time.monotonic() - seen > 8):
-            playing = None
-        if not playing:
-            if (bridge.connected and retained and retained.get('paused') and retained.get('ended') is True
-                    and retained.get('playback_id') and retained_at is not None
-                    and time.monotonic() - retained_at < 300):
-                playing, seen = retained, retained_at
-        fields = ("video_id", "playback_id", "paused", "position", "muted", "tab_muted", "output_ready", "ended",
-                  "playlist_ytm_id", "playback_failure")
-        sample = {field: playing.get(field) for field in fields} if playing else None
-        if sample is not None:
-            with sql_only_request_read():
-                commands = Ctx.playback_commands(ctx)
-                native_entry = commands.native_playlist_entry(playing)
-                if native_entry is not None:
-                    sample['queue_entry'] = native_entry
-                album_entry = commands.native_album_entry(playing)
-                if album_entry is not None:
-                    sample['album_entry'] = album_entry
-        return {"connected": bridge.connected, "last_end": bridge.last_track_end,
-                "uncertain_end": bridge.last_uncertain_end, "seen_at": seen,
-                "playing": sample}
-
     @router.post("/now-playing/rate")
     async def now_playing_rate(request: Request):
         try:
@@ -224,10 +195,11 @@ def build(ctx, *, observations=None) -> APIRouter:
     async def now_playing_next(request: Request):
         video_id = None
         try:
-            video_id = (await request.json()).get("videoId")
+            body = await request.json()
+            video_id = body.get("videoId")
             if not isinstance(video_id, str) or not video_id:
                 return {"ok": False, "error": "displayed video ID is required"}
-            result = await Ctx.playback_commands(ctx).skip(video_id)
+            result = await Ctx.playback_commands(ctx).skip(video_id, rating_advance=body.get('ratingAdvance') is True)
             if not result.get("ok"):
                 logger.warning("skip dispatch failed: video=%s reason=%s", video_id, result.get("error"))
             return result

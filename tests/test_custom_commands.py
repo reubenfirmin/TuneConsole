@@ -21,7 +21,7 @@ from tests.test_song_actions import seed_song_actions
 @pytest.fixture
 def commands(store, music_api, tmp_path):
     work = activity_for(SimpleNamespace(store=store))
-    worker = CustomCommands(store.settings, CommandLog(tmp_path / 'executions.jsonl'),
+    worker = CustomCommands(CommandsRepo(store), CommandLog(tmp_path / 'executions.jsonl'),
                             music_api.metadata, CommandsRepo(store).resolve,
                             already_liked=CommandsRepo(store).already_liked,
                             work=work, lock=store._lock)
@@ -55,12 +55,13 @@ def finished(commands, count):
     pytest.fail(f'Expected {count} executions; got {records}')
 
 
-def test_settings_only_and_restart(commands, store):
+def test_file_definitions_and_restart(commands, store):
     before = {r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     key = commands.save(definition())
     assert key.startswith(PREFIX)
-    assert json.loads(store.settings.get_setting(key))['argv'][0] == sys.executable
-    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+    assert CommandsRepo(store).definitions()[0]['argv'][0] == sys.executable
+    assert store.settings.get_setting(key) is None
+    replacement = CustomCommands(CommandsRepo(store), commands.history, commands.metadata, commands.resolve,
                                  work=commands.work)
     assert replacement.list() == commands.list()
     commands.delete(key)
@@ -68,22 +69,47 @@ def test_settings_only_and_restart(commands, store):
     assert before == {r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
+def test_interrupted_command_edit_or_delete_keeps_saved_and_running_configuration(commands, store):
+    import sqlite3
+
+    key = commands.save(definition('like'))
+    before = commands.list()
+    store.conn.execute("CREATE TEMP TRIGGER interrupt_command_replace BEFORE DELETE ON collection_file_writes "
+                       "WHEN OLD.kind='commands' BEGIN SELECT RAISE(ABORT,'Interrupted command replacement'); END")
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match='Interrupted command replacement'):
+            commands.save({**definition('skip'), 'name': 'Replacement'}, key)
+        assert commands.list() == before
+        assert CommandsRepo(store).definitions() == before
+        with pytest.raises(sqlite3.IntegrityError, match='Interrupted command replacement'):
+            commands.delete(key)
+        assert commands.list() == before
+        assert CommandsRepo(store).definitions() == before
+    finally:
+        store.conn.execute('DROP TRIGGER interrupt_command_replace')
+
+
 @pytest.mark.parametrize('kind', ['manual', 'like', 'command_exit'])
 def test_saved_single_event_commands_are_upgraded_in_place(commands, store, kind):
+    from yt_playlist.core.migrations import state_document_storage
     key = PREFIX + 'previous-command'
     saved = definition(kind, **({'command_id': PREFIX + 'upstream', 'exit_code': 7}
                                if kind == 'command_exit' else {}))
     triggers = saved.pop('triggers')
     saved['trigger'] = triggers[0] if triggers else {'kind': 'manual'}
     store.settings.set_setting(key, json.dumps(saved))
-    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+    with store.conn.atomic():
+        state_document_storage.install(store.conn, None)
+    replacement = CustomCommands(CommandsRepo(store), commands.history, commands.metadata, commands.resolve,
                                  work=commands.work)
     expected = [] if kind == 'manual' else [saved['trigger']]
-    actual = json.loads(store.settings.get_setting(key))
+    actual = CommandsRepo(store).definitions()[0]
+    assert store.settings.get_setting(key) is None
     assert 'trigger' not in actual
     assert [{k: v for k, v in trigger.items() if v is not None} for trigger in actual['triggers']] == expected
-    assert replacement.list()[0]['triggers'] == actual['triggers']
-    restarted = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+    assert [{k: v for k, v in trigger.items() if v is not None}
+            for trigger in replacement.list()[0]['triggers']] == expected
+    restarted = CustomCommands(CommandsRepo(store), commands.history, commands.metadata, commands.resolve,
                                work=commands.work)
     assert restarted.list() == replacement.list()
 
@@ -104,7 +130,7 @@ def test_one_command_runs_on_each_selected_event_and_can_still_run_manually(comm
     assert [record['event']['kind'] for record in records] == ['manual', 'enriched', 'skip', 'like']
     assert {record['command_id'] for record in records} == {key}
     assert all(record['exit_code'] == 0 for record in records)
-    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+    replacement = CustomCommands(CommandsRepo(store), commands.history, commands.metadata, commands.resolve,
                                  work=commands.work)
     assert replacement.list() == commands.list()
 

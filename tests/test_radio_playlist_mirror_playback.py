@@ -173,10 +173,9 @@ def test_saved_playlist_native_occurrence_is_shared_by_status_and_end_observatio
         playing = dict(video_id='saved-repeat', playback_id='a' * 32,
             output_ready=True, paused=False, brand_known=True, brand_id='',
             playlist_ytm_id='PL_MIRROR_1', queue_item={'index': 1})
-        for path, field in [('/bridge/status', 'now_playing'), ('/bridge/track-end', 'playing')]:
-            bridge.now_playing = playing
-            bridge.now_playing_seen_at = time.monotonic()
-            entry = client.get(path).json()[field]['queue_entry']
+        bridge.observe_player(playing)
+        with client.websocket_connect('ws://localhost/live/ws') as ws:
+            entry = ws.receive_json()['state']['now_playing']['queue_entry']
             assert entry == {'playlistId': playlist, 'occurrenceId': saved['entries'][1]['id'],
                              'source': 'youtube', 'videoId': 'saved-repeat',
                              'actualRecordingId': store.tracks.recording_for_source('saved-repeat')}
@@ -184,8 +183,8 @@ def test_saved_playlist_native_occurrence_is_shared_by_status_and_end_observatio
                             {'playlist_ytm_id': 'other-playlist'}, {'queue_item': {'index': 2}},
                             {'queue_item': {}}, {'paused': True}, {'ended': True},
                             {'output_ready': False}, {'muted': True}, {'tab_muted': True}):
-                bridge.now_playing = {**playing, **invalid}
-                assert client.get(path).json()[field].get('queue_entry') is None, invalid
+                bridge.observe_player({**playing, **invalid})
+                assert ws.receive_json()['state']['now_playing'].get('queue_entry') is None, invalid
         assert store.playlists.device_playlist(playlist) == saved
 
 

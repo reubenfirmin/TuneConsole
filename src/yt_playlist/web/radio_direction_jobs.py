@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.core.worker_coordinator import Again, BACKGROUND, finalize
+from yt_playlist.rec.radio_directions import draw_roles
 
 logger = logging.getLogger(__name__)
 REFILL = 'radio_preview_refill'
@@ -23,6 +24,7 @@ class _Lane:
     queued: dict = field(default_factory=dict)
     requested: dict = field(default_factory=dict)
     retries: dict = field(default_factory=dict)
+    draws: dict = field(default_factory=dict)
     running: int | None = None
     running_force: bool = False
     deferred: bool = False
@@ -84,7 +86,11 @@ class RadioDirectionJobs:
             if not self._current(s) or s.directions is None:
                 return
             requested = self.listening.direction_requests(s, force=force) if slots is None else slots
-            for slot in requested:
+            # The replacement reader visits these slots sequentially. Share
+            # only this request's roles and first guided groups, never ranking
+            # state. Coalescing and transient retries keep the original draw.
+            alternatives = []
+            for slot in dict.fromkeys(requested):
                 kind = REFILL if slot == s.directions.active else REPLACEMENT
                 name = self._name(s, kind)
                 lane = self._lanes.get(name)
@@ -96,10 +102,17 @@ class RadioDirectionJobs:
                 elif lane.deferred and not defer_replacements:
                     lane.deferred = False
                     schedule.append((name, kind))
+                if kind == REPLACEMENT and (slot not in lane.draws or force):
+                    alternatives.append(slot)
                 lane.queued[slot] = force or lane.queued.get(slot, False)
                 lane.requested.setdefault(slot, time.monotonic())
                 s.directions.pending[slot] = ('refill' if kind == REFILL and s.directions.slots[slot]
                                               else 'replacement')
+            if alternatives:
+                entries = set()
+                replacements = self._lanes[self._name(s, REPLACEMENT)]
+                for slot, role in draw_roles(alternatives).items():
+                    replacements.draws[slot] = (role, entries)
             s.directions_pending = bool(s.directions.pending)
             s.directions_worker_active = s.directions_pending
         for name, _kind in schedule:
@@ -158,6 +171,7 @@ class RadioDirectionJobs:
             else:
                 slot = next(iter(lane.queued))
                 force = lane.queued.pop(slot)
+                draw = lane.draws.pop(slot, None)
                 requested_at = lane.requested.pop(slot)
                 lane.running = slot
                 lane.running_force = bool(force)
@@ -172,7 +186,7 @@ class RadioDirectionJobs:
         with self.work.worker_run('radio_preview_refill' if lane.kind == REFILL
                                   else 'radio_stream_replacement') as execution:
             try:
-                result = self.listening.prepare_direction(s, slot, force=force,
+                result = self.listening.prepare_direction(s, slot, force=force, draw=draw,
                     cancelled=lambda: not self._current(s) or self._lanes.get(name) is not lane)
             except WorkClosing:
                 pass
@@ -181,7 +195,7 @@ class RadioDirectionJobs:
                 # ordinary event can try again after those retries are spent.
                 logger.warning('On Air stream preparation deferred: slot=%s kind=%s',
                                slot, lane.kind, exc_info=True)
-            finished = finalize(self._finish, name, lane, slot, result, force)
+            finished = finalize(self._finish, name, lane, slot, result, force, draw)
             if execution is not None:
                 execution.status = 'completed' if result is not None else 'deferred'
                 execution.result = (f'episode={s.episode_id} slot={slot} transition={s.transition} '
@@ -189,7 +203,7 @@ class RadioDirectionJobs:
                     f'prepare_publish={time.monotonic() - started_at:.3f}s')
             return finished
 
-    def _finish(self, name, lane, slot, result, force=False):
+    def _finish(self, name, lane, slot, result, force=False, draw=None):
         with self.lock:
             s = lane.session
             if self._lanes.get(name) is not lane:
@@ -210,6 +224,8 @@ class RadioDirectionJobs:
                     # Retry a transient read without holding a reader or the
                     # writer during backoff. Later alternatives go first.
                     delay = .5 * 2 ** (attempts - 1) if not lane.queued else 0
+                    if draw is not None and not lane.queued.get(slot):
+                        lane.draws[slot] = draw
                     lane.queued[slot] = force or lane.queued.get(slot, False)
                     lane.requested.setdefault(slot, time.monotonic())
             else:

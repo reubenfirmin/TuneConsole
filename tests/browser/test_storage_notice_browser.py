@@ -185,10 +185,15 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     expect(banner).to_be_hidden()
     if width == 1536:
         account = store.accounts.get_master_account().id
-        capture = playback_feedback.capture(store, 'player', account, {'kind': 'state', 'state': 'paused'}, 2)
-        assert poll()['pending_feedback'] == 1
-        expect(banner).to_be_hidden()
-        assert page.request.post(url + '/settings/lastfm-key', form={'key': 'feedback-pending'}).status == 204
+        # Hold the existing replay gate while inspecting the pending state:
+        # capture wakes the real journal worker even with background_work off.
+        with store.playback_feedback.queue.replaying:
+            capture = playback_feedback.capture(store, 'player', account, {'kind': 'state', 'state': 'paused'}, 2)
+            assert playback_feedback.drain(store) == 0
+            assert poll()['pending_feedback'] == 1
+            assert not store.playback_feedback.repository.has_receipt(capture)
+            expect(banner).to_be_hidden()
+            assert page.request.post(url + '/settings/lastfm-key', form={'key': 'feedback-pending'}).status == 204
         drain_captured_feedback(store, capture)
         assert poll()['pending_feedback'] == 0
         expect(banner).to_be_hidden()

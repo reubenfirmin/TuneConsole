@@ -47,12 +47,7 @@ def start_local_audio(page):
         audio.writeframes(b'\0\0' * 8000 * 120)
     page.route('**/local-audio/1891', lambda route: route.fulfill(
         body=data.getvalue(), content_type='audio/wav'))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
-    page.route('**/bridge/track-end', lambda route: route.fulfill(json={'connected': False}))
     page.route('**/commands/local-playback', lambda route: route.fulfill(json={'ok': True}))
-    # These checks start a standalone local song, not an On Air handoff. The
-    # lightweight Home fixture intentionally omits the radio command router.
-    page.route('**/radio/status', lambda route: route.fulfill(json={'active': False}), times=1)
     console = []
     page.on('console', lambda message: console.append(message.text))
     result = page.evaluate('''async () => {

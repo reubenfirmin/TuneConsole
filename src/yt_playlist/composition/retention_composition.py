@@ -4,6 +4,7 @@ from pathlib import Path
 from yt_playlist.controllers.managed_file_retention import ManagedFileRetention
 from yt_playlist.core import file_paths, album_description_files
 from yt_playlist.repos import sample_files, metadata_runtime_files
+from yt_playlist.repos.state_document_files import OWNERS as DOCUMENT_OWNERS
 from yt_playlist.repos.managed_file_retention import ManagedFileRetentionRepo
 
 
@@ -14,6 +15,7 @@ def managed_retention(database, inbox, memory_key, *, store=None):
         (album_description_files.root_for_database(path, memory_key), 'descriptions'),
         (sample_files.root_for_database(path, memory_key), 'samples'),
         (metadata_runtime_files.root_for_database(path, memory_key), 'metadata-runtime'),
+        *((file_paths.root_for_database(path, memory_key, domain), domain) for domain in DOCUMENT_OWNERS),
     )
     retired_roots = (
         file_paths.root_for_database(path, memory_key, 'policies'),

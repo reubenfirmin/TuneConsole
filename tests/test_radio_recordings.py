@@ -509,10 +509,10 @@ def test_recording_radio_recovers_initial_streams_after_transient_planning_failu
         def fail_once(session, slot, **kwargs):
             assert radio.work.coordinator.current
             attempts.append(slot)
-            if slot == 0 and attempts.count(0) == 1:
+            if slot == session.directions.active and attempts.count(slot) == 1:
                 raise RuntimeError('temporary planner failure')
             result = original(session, slot, **kwargs)
-            if slot == 0:
+            if slot == session.directions.active:
                 planned.set()
             return result
 
@@ -528,7 +528,7 @@ def test_recording_radio_recovers_initial_streams_after_transient_planning_failu
         radio.join()
         assert radio.session.monitoring
         assert any(branch['tracks'] for branch in radio.status()['directions'])
-        assert attempts.count(0) > 1
+        assert attempts.count(radio.session.directions.active) > 1
         radio.stop()
         assert radio.work.wait(10)
 
@@ -873,6 +873,9 @@ def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(stor
         repo = store.playlists.repository
         remote = 'PL_ON_AIR_MIRROR'
         marker = 'radio-mirror-test'
+        # Saving the initial successors changes the playlist revision.
+        # Finish that write before attaching the test mirror to the queue.
+        wait_for_preparation(radio)
         revision = repo.mirror_state(local_id)['local_revision']
         assert repo.choose_mirror_account(local_id, account)
         assert repo.set_mirror_attempt(local_id, revision, {'kind': 'create', 'marker': marker})
@@ -1169,7 +1172,8 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
         assert api.set_playlist_source(started['local_id'], target['occurrenceId'], playlist['content_hash'],
             **({'policy': 'local'} if choice == 'local-policy' else {'pin': ordered[target_position]['id']}))
         before = store.playlists.device_playlist(started['local_id'])
-        branch = next(branch for branch in radio.session.directions.slots if branch)
+        directions = radio.session.directions
+        branch = directions.slots[directions.active]
         branch['tracks'] = [radio.session.tracks[target_position]]
         history = list(radio.session.heard)
         selected = client.post('/radio/select', json={

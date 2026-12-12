@@ -163,7 +163,7 @@ class PlaybackCommands:
                  and getattr(getattr(self.radio, 'session', None), 'local_id', None) == native_entry['playlistId'])
                 or (source_playlist_id is not None and source_playlist_id == session.get('local_id')))
             if session.get('active') and radio_matches:
-                source = dict(kind='radio', title=session['title'], url='/#radio', external=False)
+                source = dict(kind='radio', title=session['title'], url='/?panel=radio#radio', external=False)
             playing = {**playing, 'source': source, 'snapshot_age': max(0, self.monotonic() - seen) if seen else 0}
         resumable = (resumable_raw if bridge.connected and resumable_raw
                      and resumable_raw.get('paused') else None)
@@ -171,6 +171,9 @@ class PlaybackCommands:
             resumable = {**resumable, 'snapshot_age': max(0, self.monotonic() - retained_at)
                          if retained_at is not None else None}
         return dict(connected=bridge.connected, now_playing=playing,
+            radio_episode=session.get('episode_id') if session.get('active') else None,
+            last_end=getattr(bridge, 'last_track_end', None),
+            uncertain_end=getattr(bridge, 'last_uncertain_end', None),
             resumable_player=resumable,
             sensor_health=getattr(bridge, 'sensor_health', None), radio=bool(session.get('active')),
             radio_ready=bool(session.get('active') and not session.get('starting')))
@@ -205,7 +208,10 @@ class PlaybackCommands:
                                     queue_index=queue_index if type(queue_index) is int else None,
                                     at=requested_at,
                                     position=playing.get('position'), duration=playing.get('duration'))
-            return self.save_rating(recording, status, requested_at, playback=playback, **kwargs)
+            result = self.save_rating(recording, status, requested_at, playback=playback, **kwargs)
+            if recording and result.get('ok') and self.radio is not None:
+                self.radio.record_rating(recording, status, requested_at)
+            return result
         try:
             return await self.work.to_thread(save)
         except Exception:

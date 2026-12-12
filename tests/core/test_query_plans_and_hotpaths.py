@@ -160,12 +160,10 @@ def test_batch_writes_and_batched_repo_helpers_preserve_behavior(store):
     # Create Liked Music playlist
     lm_id = store.playlists.upsert_playlist(account, 'LM', 'Liked Music', 0, 'h0', 100.0)
 
-    # Batch 10 track upserts inside batch_writes()
-    with store.tracks.batch_writes():
-        entries = [
-            store.tracks.upsert_track(f'vid_b_{i}', f'Batch Song {i}', f'Batch Artist {i}', library=True)
-            for i in range(10)
-        ]
+    entries = store.tracks.upsert_tracks_batch([
+        dict(video_id=f'vid_b_{i}', title=f'Batch Song {i}', artist=f'Batch Artist {i}', library=True)
+        for i in range(10)
+    ])
     assert len(entries) == 10
 
     # track_ids_for_videos batched lookup

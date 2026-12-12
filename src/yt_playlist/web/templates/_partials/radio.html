@@ -3,7 +3,7 @@
      :class="{'is-artwork-paused': !artworkRunning}"
      @bridge-status.window="syncRecordPlayback($event.detail)"
      @playback-state.window="syncPlayback($event.detail)"
-     @radio-state.window="if ($event.detail.episode_id === state.episode_id) applyState($event.detail)"
+     @radio-live-update.window="receiveState($event.detail)"
      @resize.window.debounce.100ms="fitSpace()" @scroll.window.throttle.100ms="measureQueues()">
   {% include "_partials/radio_field.html" %}
   <div class="gen-stage radio-launch" x-ref="launch" x-show="launching" x-cloak role="status" aria-live="polite" aria-label="Starting radio">
@@ -13,7 +13,7 @@
   </div>
   <div class="radio-seed-wait" x-show="showSeeds && !seeds.length" x-cloak>
     <p x-show="seedRequest || loading" role="status">Finding starter songs…</p>
-    <button type="button" x-show="!seedRequest && !loading" @click="seedRetryAt = 0; loadSeeds()">Find starter songs</button>
+    <button type="button" x-show="!seedRequest && !loading" @click="loadSeeds()">Find starter songs</button>
   </div>
   <div class="radio-seeds" x-ref="seeds" x-show="showSeeds && visibleSeeds.length" :aria-busy="busy || loading">
     <template x-for="song in visibleSeeds" :key="song.recording_id || song.key">

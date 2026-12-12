@@ -17,6 +17,7 @@ from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.core.migrations import action_history_retention, consolidate_schema_triggers
 from yt_playlist.core.migrations import drop_dead_schema_columns, optimize_schema_views, query_index_cleanup
 from yt_playlist.core.migrations import radio_command_retirement, retire_legacy_modes_and_mood_events
+from yt_playlist.core.migrations import recommendation_policy_retirement
 from yt_playlist.core.migrations import simplify_recommendation_publication, slow_sql_indexes
 from yt_playlist.core.migrations import source_metadata_checked, vibe_version_removal
 from yt_playlist.composition.store import Store
@@ -162,11 +163,27 @@ def test_database_that_already_completed_old_cutover_still_opens(tmp_path, monke
         statements = drop_dead_schema_columns.predecessor(statements)
         statements = optimize_schema_views.predecessor(statements)
         statements = consolidate_schema_triggers.predecessor(statements)
-        added_indexes = (*query_index_cleanup.ADDED_INDEXES, *slow_sql_indexes.ADDED_INDEXES)
+        # These installations predate the inline-provenance retirement too.
+        # Restore its actual table and indexes before recording old history.
+        served_indexes = ('ix_rec_served_pool', 'ix_rec_served_video_at')
+        statements = tuple(
+            recommendation_policy_retirement.IMPRESSION_REPLACEMENT.replace(
+                'rec_served_impressions_replacement', 'rec_served_impressions')
+            if sql.startswith('CREATE TABLE "rec_served_impressions" ') else sql
+            for sql in statements
+            if not any(sql.startswith(f'CREATE INDEX {name} ') for name in served_indexes)
+        )
+        statements += tuple(sql for sql in destination_schema.release_definition()['statements']
+                            if any(sql.startswith(f'CREATE INDEX {name} ') for name in served_indexes))
+        added_indexes = (*query_index_cleanup.ADDED_INDEXES, *slow_sql_indexes.ADDED_INDEXES,
+                         'playlist_merge_dismissal_member_scope')
+        added_tables = {'genre_catalog_state', 'genre_default_baseline',
+                        'playlist_merge_dismissals', 'playlist_merge_dismissal_members'}
         statements = tuple(
             sql.replace(action_history_retention.NEW_WHEN, action_history_retention.OLD_WHEN, 1)
             if sql.startswith(f'CREATE TRIGGER {action_history_retention.TRIGGER} ') else sql
             for sql in statements
+            if not (sql.startswith('CREATE TABLE ') and sql.split()[2].strip('"') in added_tables)
             if not any(sql.startswith(f'CREATE INDEX {idx} ') or sql.startswith(f'CREATE UNIQUE INDEX {idx} ')
                        for idx in added_indexes)
         )
@@ -183,6 +200,7 @@ def test_database_that_already_completed_old_cutover_still_opens(tmp_path, monke
         seeds = [
             sql.replace(');', ',NULL);') if sql.startswith('INSERT INTO "vibe_definitions" VALUES(') else sql
             for sql in document['destination_seeds']
+            if not sql.startswith('INSERT INTO "genre_catalog_state" ')
         ]
         with conn.atomic():
             schema_bootstrap.install(conn, statements, seeds,

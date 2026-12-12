@@ -2,7 +2,7 @@
 from pathlib import Path
 import json
 from urllib.parse import parse_qs
-from time import monotonic
+from tests.browser.playback_socket import mock_playback
 from unittest.mock import Mock
 
 import pytest
@@ -33,21 +33,22 @@ def music_app(store, without_metadata_providers, request):
         yield f'http://127.0.0.1:{port}', catalog
 
 
-def prepare_page(page, width):
+def prepare_page(page, width, *, mock_song=True):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 1080 if width == 1920 else 1000})
     page.route('https://example.com/**', lambda route: route.fulfill(
         path='tests/browser/fixtures/tiny.png', content_type='image/png'))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True,
-        'now_playing': {'video_id': 'still-playing', 'title': 'Still playing', 'artist': 'Artist', 'paused': False}}))
+    if mock_song:
+        mock_playback(page, {'connected': True, 'now_playing': {
+            'video_id': 'still-playing', 'title': 'Still playing', 'artist': 'Artist', 'paused': False}})
     return errors
 
 
 def test_sources_and_catalog_sections_finish_independently(music_app, store, page):
     base, _ = music_app
     store.tracks.upsert_track('local-song', 'A local favorite', 'Favorite artist')
-    errors = prepare_page(page, 1440)
+    errors = prepare_page(page, 1440, mock_song=False)
     held = []
     page.route('**/search/catalog/sections?*', lambda route: held.append(route))
     page.goto(base + '/playlists')
@@ -216,16 +217,11 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
                     'paused': False, 'output_ready': True, 'snapshot_age': 0,
                     **({'playlist_ytm_id': catalog.created[0][0]} if catalog.created else {})}
 
-    def video_state(route):
-        route.fulfill(json={'connected': True, 'seen_at': monotonic(),
-                            'playing': playing()})
 
     # Only the external YouTube connection is controlled. Playlist selection,
     # the music API, and its browser-player websocket all run normally.
     page.route(f'{base}/play', start_video)
-    page.route('**/bridge/status', lambda route: route.fulfill(
-        json={'connected': True, 'now_playing': playing()}))
-    page.route('**/bridge/track-end', video_state)
+    push = mock_playback(page, lambda: {'connected': True, 'now_playing': playing()})
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     page.goto(base)
     dismiss_welcome(page)
@@ -277,7 +273,7 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
         page.evaluate('(state) => window.dispatchEvent(new CustomEvent("playback-state", {detail: state}))', state)
         expect(page.locator('[data-onboarding-artists]')).to_have_count(1)
     remote['confirmed'] = True
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('[data-onboarding-artists]')).to_have_count(0)
     state = page.evaluate('window.playbackController.state()')
     assert state['entry']['playlistId'] == playlist

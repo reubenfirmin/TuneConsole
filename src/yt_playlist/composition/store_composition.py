@@ -196,7 +196,8 @@ def bind(self):
             progress=self.onboarding_progress)
         self.recap = Recap(RecapRepo(self), self.genres)
         self.radio_checkpoints = RadioCheckpoints(RadioCheckpointRepo(self), self.tracks,
-            collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)), lambda: self._lock)
+            collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
+            lambda: self._lock, evidence=lambda: self.rec_ledger.evidence())
         self.sync = LibrarySync(SyncRepo(self),
             collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
             changed=lambda now: onboarding_evidence.library_changed(self, now))

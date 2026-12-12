@@ -556,12 +556,13 @@ def test_completed_setup_survives_offer_loss_and_a_database_restart(
     ('choice_window:albums', {'window': '4', 'opportunity_id': 'actual-menu'}),
 ])
 def test_existing_actual_home_offers_backfill_setup_completion(store, surface, payload):
-    from yt_playlist.library import onboarding_upgrade_outputs
+    from yt_playlist.core.migrations.onboarding_upgrade_outputs import setup_completed
+    from yt_playlist.rec.choice_evidence import opportunity
 
     _synced_thin(store)
     store.rec_proposals.put_proposals(surface, payload, 999)
     _, client = _client(store)
-    assert onboarding_upgrade_outputs.setup_completed(store)
+    assert setup_completed(store, opportunity)
     store.onboarding_progress.record(1000, setup_complete=True)
     html = client.get('/').text
     assert 'id="onboarding-feed"' not in html
@@ -580,7 +581,8 @@ def test_existing_actual_home_offers_backfill_setup_completion(store, surface, p
 def test_empty_or_invalid_historical_offers_do_not_complete_setup(
         store, monkeypatch, surface, payload):
     from yt_playlist.rec import onboarding
-    from yt_playlist.library import onboarding_upgrade_outputs
+    from yt_playlist.core.migrations.onboarding_upgrade_outputs import setup_completed
+    from yt_playlist.rec.choice_evidence import opportunity
 
     # These malformed rows predate the typed offer owner; current writers reject them.
     _synced_thin(store)
@@ -588,7 +590,7 @@ def test_empty_or_invalid_historical_offers_do_not_complete_setup(
     monkeypatch.setattr(store.rec_proposals, 'get_proposals',
                         lambda name, *args, **kwargs: payload if name == surface else read(name, *args, **kwargs))
     assert onboarding.initial_setup_pending(store, 1000)
-    assert not onboarding_upgrade_outputs.setup_completed(store)
+    assert not setup_completed(store, opportunity)
 
 
 def test_snapshot_readiness_does_not_write_setup_completion(store, monkeypatch):
@@ -670,22 +672,22 @@ def test_imported_likes_and_dismissal_cannot_open_an_empty_home(store):
 def test_unusable_prepared_offers_do_not_end_setup(store, home_routes_only):
     from tests.home_fixture_support import publish_menu
     from yt_playlist.rec import onboarding
-    from yt_playlist.library import onboarding_upgrade_outputs
+    from yt_playlist.composition import onboarding_inputs
 
     _, client = _client(store)
     store.settings.set_setting("last_sync_at", "1000")
     publish_menu(store, count=3, tracks_per_card=1, surface='home_tuned')
-    assert not onboarding_upgrade_outputs.mixes_ready(store, 1000)
+    assert not onboarding_inputs.mixes_ready(store, 1000)
     assert onboarding.initial_setup_pending(store, 1000)
     assert not client.get("/home/onboard/status").json()["setup"]["complete"]
     assert 'id="onboarding-feed"' in client.get("/").text
     assert store.rec_proposals.get_proposals('home_tuned') is None
-    assert not onboarding_upgrade_outputs.mixes_ready(store, 1000)
+    assert not onboarding_inputs.mixes_ready(store, 1000)
     assert onboarding.initial_setup_pending(store, 1000)
     assert not client.get("/home/onboard/status").json()["setup"]["complete"]
     # Four distinct playable offers remain ready after one song is disliked.
     payload = publish_menu(store, prefix='complete', tracks_per_card=8, surface='home_tuned')
-    assert onboarding_upgrade_outputs.mixes_ready(store, 1000)
+    assert onboarding_inputs.mixes_ready(store, 1000)
     track = payload['menus'][0]['protos'][0]['tracks'][0]
     seed_dislike(store, track['key'], until=None, now=1000)
-    assert onboarding_upgrade_outputs.mixes_ready(store, 1000)
+    assert onboarding_inputs.mixes_ready(store, 1000)

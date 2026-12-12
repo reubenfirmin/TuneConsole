@@ -28,7 +28,7 @@ const ownership = {
         discovery_origin_tokens discovery_sources recordings
     `,
     genre_catalog: `
-        genre_alias genre_family
+        genre_alias genre_family genre_catalog_state genre_default_baseline
     `,
     home_display_publications: `
         home_genre_requests
@@ -55,7 +55,8 @@ const ownership = {
         spotify_history_listens takeout_imports trend_first_play
     `,
     playlist_scopes: `
-        playlist_overlap_decisions quarantined_playlists
+        playlist_overlap_decisions playlist_merge_dismissals playlist_merge_dismissal_members
+        quarantined_playlists
     `,
     playlists: `
         active_playlists playlist_items

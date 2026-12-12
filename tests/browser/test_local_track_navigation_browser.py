@@ -65,6 +65,7 @@ def test_scrolled_local_song_opens_at_top_and_back_restores_list(local_navigatio
     expect(page.locator('.track-detail h1')).to_be_in_viewport()
     expect(page.locator('main')).to_have_css('opacity', '1')
     output = Path(request.config.getoption('output'))
+    output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=output / f'local-to-track-{width}.png')
 
     page.go_back()
@@ -126,6 +127,7 @@ def test_track_history_fragment_and_quiet_refresh_keep_their_positions(local_nav
     expect(page.locator('#review-versions')).to_be_in_viewport()
     assert page.evaluate('window.__reviewNavigationDocument') is True
     output = Path(request.config.getoption('output'))
+    output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=output / f'local-navigation-boundaries-{width}.png')
     (output / f'local-navigation-boundaries-{width}.json').write_text(json.dumps({
         'local_scroll': local_scroll, 'track_scroll': track_scroll,

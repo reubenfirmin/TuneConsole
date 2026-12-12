@@ -1,7 +1,6 @@
 """TrackRepo: track rows and their genre/year enrichment."""
 from contextlib import contextmanager
 import json
-from yt_playlist.core import local_source_policy
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import catalog_grooming, recording_relationships, version_group_rollout, worker_settings
 from yt_playlist.repos import local_sources, metadata_runtime, metadata_writes as metadata
@@ -318,9 +317,10 @@ class TrackRepo(Repo):
                                                now=now, reason=options.get('reason'))
 
     @synchronized
-    def publish_local_music(self, snapshot, now, *, finish_scan=False, previous=None):
+    def publish_local_music(self, snapshot, now, *, changes, finish_scan=False, previous=None):
         with self.catalog_transaction():
-            return local_sources.publish(self.conn, snapshot, now, finish_scan=finish_scan, previous=previous)
+            return local_sources.publish(self.conn, snapshot, now, finish_scan=finish_scan, previous=previous,
+                                         changes=changes)
 
     @synchronized
     def restore_local_albums(self, snapshot, now):
@@ -329,18 +329,7 @@ class TrackRepo(Repo):
                 local_sources.publish_albums(self.conn, snapshot, now)
 
     @synchronized
-    def local_identification_metadata(self, snapshot, previous):
-        before = {identity: match for identity, _, _, match in local_source_policy.local_recordings(previous or {})}
-        publications = {}
-        for identity, row, _, match in local_source_policy.local_recordings(snapshot):
-            if not match or not match.get('musicbrainz') or before.get(identity) == match:
-                continue
-            display = local_source_policy.display_metadata(row)
-            fields = {('mb_year' if field == 'year' else field): str(value)
-                      for field in ('title', 'artist', 'album', 'year')
-                      if (value := match.get(field)) not in (None, '') and str(display[field]) == str(value)}
-            if fields:
-                publications[identity] = fields
+    def local_identification_metadata(self, publications):
         if not publications:
             return []
         placeholders = in_placeholders(publications)
@@ -357,11 +346,67 @@ class TrackRepo(Repo):
             "WHERE source_type='local' AND local_present=1 LIMIT 1").fetchone() is not None
 
     @snapshot_read
+    def youtube_imports(self, videos):
+        """Read existing source facts and any listening work admission would repair."""
+        result = {}
+        for batch in chunked(list(videos)):
+            for row in self.conn.execute(f"""
+                    SELECT c.id,c.video_id,c.recording_id,c.identity_key,c.title,c.artist,c.album,c.duration_s,
+                           c.available,c.video_type,c.album_browse_id,c.artist_browse_id,c.thumbnail,
+                           s.association_history <> '[]' admitted,cr.display_credit,cr.members_json,
+                           (SELECT count(*) FROM entry_artists e WHERE e.entry_id=c.id) performers,
+                           (c.album_browse_id IS NULL OR EXISTS (
+                               SELECT 1 FROM album_provider_ids p JOIN album_item_observations a ON a.album_id=p.album_id
+                               WHERE p.provider='youtube' AND p.provider_id=c.album_browse_id
+                                 AND a.entry_id=c.id AND a.provider='youtube')) linked,
+                           EXISTS (SELECT 1 FROM play_events e WHERE e.recording_id IS NULL
+                                   AND (e.video_id=c.video_id OR (e.unresolved_subject_key=c.identity_key
+                                        AND NULLIF(trim(e.video_id),'') IS NOT NULL
+                                        AND NOT EXISTS (SELECT 1 FROM track_sources y WHERE y.video_id=e.video_id)))) pending
+                    FROM track_sources s JOIN catalog_tracks c ON c.id=s.id
+                    LEFT JOIN artist_credit_observations o ON o.entry_id=s.id AND o.source='youtube'
+                        AND o.is_capture_head=1 AND o.retired=0
+                    LEFT JOIN artist_credits cr ON cr.id=o.credit_id
+                    WHERE s.video_id IN ({in_placeholders(batch)})""", batch):
+                result[row['video_id']] = dict(row, aliases=set(), years={})
+        by_recording = {}
+        for row in result.values():
+            by_recording.setdefault(row['recording_id'], []).append(row)
+        for batch in chunked(list(by_recording)):
+            for recording, scope, entity, digest in self.conn.execute(f"""
+                    SELECT l.recording_id,s.scope,s.entity_id,s.accepted_hash
+                    FROM rec_musical_links l JOIN rec_musical_sources s ON s.source_key=l.source_key
+                    WHERE l.recording_id IN ({in_placeholders(batch)}) AND s.provider='youtube'
+                    AND s.scope IN ('item','release')""", batch):
+                for row in by_recording[recording]:
+                    row['years'][scope, entity] = digest
+            for recording, alias, direct, pending in self.conn.execute(f"""
+                    WITH keys(recording_id,alias,direct) AS (
+                        SELECT recording_id,alias,0 FROM recording_aliases WHERE recording_id IN ({in_placeholders(batch)})
+                        UNION ALL SELECT id,identity_key,1 FROM recordings WHERE id IN ({in_placeholders(batch)}))
+                    SELECT a.recording_id,a.alias,a.direct,
+                           EXISTS (SELECT 1 FROM play_events WHERE recording_id IS NULL AND raw_identity_key=a.alias
+                                   AND NULLIF(trim(video_id),'') IS NULL)
+                        OR EXISTS (SELECT 1 FROM listening_observations WHERE recording_id IS NULL AND raw_identity_key=a.alias)
+                    FROM keys a""", (*batch, *batch)):
+                # An ambiguous title cannot repair a listen. Use the same
+                # recording lookup as playback before scheduling a write.
+                target = catalog.resolve_key(self.conn, alias) if pending else None
+                for row in by_recording[recording]:
+                    if not direct:
+                        row['aliases'].add(alias)
+                    if target == row['identity_key']:
+                        row['pending'] = True
+        return result
+
+    @snapshot_read
     def local_youtube_metadata_sources(self, video=None):
         """Read source metadata once; matching must not join normalized names per file."""
         from yt_playlist.repos import catalog_artist_evidence
 
-        rows = [dict(row) for row in self.conn.execute('''
+        videos = (video,) if isinstance(video, str) else video
+        selected = f'AND s.video_id IN ({in_placeholders(videos)})' if videos else ''
+        rows = [dict(row) for row in self.conn.execute(f'''
             WITH reviews AS (
                 SELECT input_video_id,value,COALESCE(review_disposition,'confirmed') disposition,
                        ROW_NUMBER() OVER (PARTITION BY input_video_id ORDER BY id DESC) position
@@ -378,9 +423,9 @@ class TrackRepo(Repo):
             JOIN recordings r ON r.id=s.recording_id
             LEFT JOIN reviews review ON review.input_video_id=s.video_id AND review.position=1
             WHERE (s.source_type='local' AND s.local_present=1)
-               OR (s.source_type='youtube' AND (? IS NULL OR s.video_id=?))
+               OR (s.source_type='youtube' {selected})
             ORDER BY s.id
-        ''', (video, video))]
+        ''', videos or ())]
         credits = catalog_artist_evidence.source_credits(self.conn, [row['source_id'] for row in rows]) if rows else {}
         names = {}
         if rows:
@@ -400,6 +445,18 @@ class TrackRepo(Repo):
                 row['performer_ids'] = catalog_artist_evidence.supported_credit(row, credits)
                 row['credits'] = names.get(row['source_id'], [])
         return rows
+
+    @lookup_read
+    def match_still_current(self, row, local):
+        from yt_playlist.repos.recording_relationships import youtube_link_unlinked
+        video = row['video_id']
+        return not youtube_link_unlinked(self.conn, video) and self.conn.execute("""
+            SELECT 1 FROM track_sources l JOIN catalog_tracks y ON y.video_id=?
+            WHERE l.local_id=? AND l.local_present=1 AND l.local_revision=? AND l.local_details=?
+              AND l.recording_id=? AND y.recording_id=? AND y.title IS ? AND y.artist IS ?
+              AND y.album IS ? AND y.duration_s IS ?""", (video, local['local_id'], local['local_revision'],
+            local['local_details'], local['recording_id'], row['recording_id'], row['title'], row['artist'],
+            row['album'], row['duration'])).fetchone() is not None
 
     @lookup_read
     def local_media_source(self, identity, now):

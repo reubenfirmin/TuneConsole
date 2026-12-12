@@ -569,6 +569,13 @@ function homeDashboard(defaultPanel) {
     fromHash() {
       const destination = this.homePanel(location.hash.slice(1));
       if ([...this.$el.querySelectorAll('[data-dash]')].some(el => el.dataset.dash === destination)) {
+        // A return link can specify the initial panel for the server. Keep
+        // it aligned with later tab changes so reload opens the current tab.
+        const url = new URL(location.href);
+        if (url.searchParams.has('panel') && url.searchParams.get('panel') !== destination) {
+          url.searchParams.set('panel', destination);
+          history.replaceState(history.state, '', url);
+        }
         this.openPanel(destination);
       }
     },

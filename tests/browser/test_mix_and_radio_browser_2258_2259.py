@@ -131,7 +131,7 @@ def test_mix_play_buttons_never_stay_disabled_after_saved_return_reconcile_error
 
 
 
-def test_on_air_polls_while_streams_pending_during_hidden_tab_and_resumes_on_focus(page, radio_ui, live_app):
+def test_on_air_receives_streams_while_hidden_without_status_reads_on_focus(page, radio_ui, live_app):
     api = radio_ui
     page.add_init_script('''() => {
       window.__tcHidden = false;
@@ -164,12 +164,12 @@ def test_on_air_polls_while_streams_pending_during_hidden_tab_and_resumes_on_foc
     expect(session.locator('.radio-direction-tuning:visible')).to_have_count(0, timeout=6000)
     expect(session.locator('.radio-direction').nth(1).locator('.radio-direction-heading')).to_be_enabled()
 
-    # Once streams are loaded, hiding pauses polling and returning via focus resumes it.
-    with page.expect_request('**/radio/status', timeout=6000):
-        page.evaluate('''() => {
-          window.__tcHidden = false;
-          window.dispatchEvent(new Event('focus'));
-        }''')
+    page.evaluate('''() => {
+      window.__tcHidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+    }''')
+    assert not page.evaluate("performance.getEntriesByType('resource').some(r => r.name.endsWith('/radio/status'))")
 
 
 def test_clicking_logo_on_home_hash_reloads_when_shell_or_assets_change(updating_home, page):

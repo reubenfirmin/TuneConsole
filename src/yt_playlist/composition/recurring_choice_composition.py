@@ -4,7 +4,7 @@ from heapq import nlargest
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, MAX_GROUP_FACETS, SCHEMA, SURFACE
+from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, MAX_GROUP_FACETS, SURFACE
 from yt_playlist.library.listening_evidence import eligible_plays
 from yt_playlist.library.listening_window import choice_timezone
 from yt_playlist.rec import group_viz, layers, musical_character, rec_params, recurring_choice_fit, recurring_choices
@@ -28,7 +28,7 @@ def prepare(store, now):
     # listening snapshot must not mark a choice missed by the earlier Vibe
     # read as consumed. Choices after this replay's time belong to a later pass.
     inputs = _listening_inputs(store, now)
-    source = {'schema': SCHEMA, 'watermark': watermark, 'generation': None, 'timezone': timezone,
+    source = {'watermark': watermark, 'generation': None, 'timezone': timezone,
               'context_policy': CONTEXT_POLICY,
               'audio_version': musical_character.VERSION, 'taxonomy_version': genre_catalog.REVISION}
     if (all(previous.get(key) == value for key, value in source.items())

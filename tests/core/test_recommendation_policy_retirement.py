@@ -19,12 +19,12 @@ def test_current_served_impression_schema_records_facts_without_policy_identity(
     for statement in destination_schema.statements():
         conn.execute(statement)
     conn.execute('''INSERT INTO rec_served_impressions
-        (request_id,surface,lane,identity_key,rank,score,provenance,served_at,
+        (request_id,surface,lane,identity_key,rank,score,policy_kind,served_at,
          ranker,video_id,artist,genre,diagnostic_expired)
-        VALUES ('request','home','explore','song',2,0.7,'{}',100.,
+        VALUES ('request','home','explore','song',2,0.7,'live',100.,
                 'lane','video','Artist','house',1)''')
     before = conn.execute('''SELECT id,request_id,surface,lane,identity_key,rank,score,
-        provenance,served_at,ranker,video_id,artist,genre,diagnostic_expired
+        policy_kind,served_at,ranker,video_id,artist,genre,diagnostic_expired
         FROM rec_served_impressions''').fetchall()
     conn.execute("UPDATE sqlite_sequence SET seq=100 WHERE name='rec_served_impressions'")
 
@@ -32,7 +32,7 @@ def test_current_served_impression_schema_records_facts_without_policy_identity(
     retire_policy_archive_indexes.validate(conn)
 
     assert conn.execute('''SELECT id,request_id,surface,lane,identity_key,rank,score,
-        provenance,served_at,ranker,video_id,artist,genre,diagnostic_expired
+        policy_kind,served_at,ranker,video_id,artist,genre,diagnostic_expired
         FROM rec_served_impressions''').fetchall() == before
     assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name='ix_rec_served_key_at'").fetchone()
     assert conn.execute("SELECT seq FROM sqlite_sequence WHERE name='rec_served_impressions'").fetchone()[0] == 100

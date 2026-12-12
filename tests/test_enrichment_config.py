@@ -1,6 +1,4 @@
 """Enrichment provider config: load merges/repairs, save validates."""
-import json
-
 import pytest
 
 from yt_playlist.providers import enrichment as E
@@ -19,8 +17,8 @@ def test_load_seeds_default_order_all_enabled(store):
 
 def test_load_drops_unknown_and_appends_missing(store):
     # Saved state knows only deezer (+ a bogus name); the rest must be appended, enabled.
-    store.settings.set_setting("enrichment_order", json.dumps(
-        [{"name": "bogus", "enabled": True}, {"name": "deezer", "enabled": False}]))
+    store.settings.set_values({'enrichment:bogus:position': '0', 'enrichment:bogus:enabled': '1',
+                               'enrichment:deezer:position': '0', 'enrichment:deezer:enabled': '0'})
     cfg = E.load_config(store)
     assert "bogus" not in names(cfg)
     assert names(cfg)[0] == "deezer"                       # saved order preserved
@@ -30,14 +28,15 @@ def test_load_drops_unknown_and_appends_missing(store):
 
 
 def test_load_repairs_acousticbrainz_after_musicbrainz(store):
-    store.settings.set_setting("enrichment_order", json.dumps(
-        [{"name": "acousticbrainz", "enabled": True}, {"name": "musicbrainz", "enabled": True}]))
+    store.settings.set_values({'enrichment:acousticbrainz:position': '0',
+                               'enrichment:musicbrainz:position': '1'})
     cfg = names(E.load_config(store))
     assert cfg.index("acousticbrainz") > cfg.index("musicbrainz")
 
 
-def test_load_tolerates_corrupt_json(store):
-    store.settings.set_setting("enrichment_order", "{not json")
+def test_load_tolerates_invalid_positions(store):
+    store.settings.set_values({'enrichment:deezer:position': 'invalid',
+                               'enrichment:lastfm:position': '-1'})
     assert names(E.load_config(store)) == [p["name"] for p in E.PROVIDERS]
 
 

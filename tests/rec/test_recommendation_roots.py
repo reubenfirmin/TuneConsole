@@ -11,7 +11,7 @@ from tests.legacy_recommendation_fixture_support import recommendations
 from tests.repos.test_typed_recommendation_publication import (
     publish, plan, collect,
 )
-from yt_playlist.core import group_documents
+from yt_playlist.core import file_paths
 from yt_playlist.repos import home_outputs
 from yt_playlist.repos import mix_choices
 from yt_playlist.repos import recommendation_custody
@@ -111,13 +111,13 @@ def test_reader_without_a_head_leaves_no_pending_sql_or_lifetime_file(recommenda
         store.conn.execute('PRAGMA query_only=OFF')
     assert not any(sql.startswith(('BEGIN', 'INSERT', 'UPDATE', 'DELETE')) for sql in statements)
     assert not roots(store, 'pending')
-    assert not list(store._db_path.parent.glob(store._db_path.name + '.groups/.pending/*.lock'))
+    assert not list(store._db_path.parent.glob(store._db_path.name + '.recommendations/.pending/*.lock'))
 
 
 @pytest.mark.parametrize('has_head', [False, True])
 def test_sql_reader_during_evidence_publication_retains_its_head_until_reaped(recommendations, has_head):
     store = recommendations
-    directory = group_documents.root_for_database(store._db_path, store._evidence_key) / '.pending'
+    directory = file_paths.root_for_database(store._db_path, store._evidence_key, 'recommendations') / '.pending'
     first, close = None, None
     if has_head:
         first = publish(store, plan(store)).generation_id

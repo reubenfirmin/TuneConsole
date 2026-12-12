@@ -4,7 +4,6 @@ from datetime import date, timedelta
 
 from yt_playlist.repos import graph_gap, listening_views, recording_library
 from yt_playlist.core.listening_calendar import day_at
-from . import served_impression_facts
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS, INTENSITY_ENERGIZE, INTENSITY_RELEASE
 from yt_playlist.core import vibe_confidence
 from yt_playlist.repos.catalog_query import (
@@ -65,17 +64,15 @@ _LISTENING_CANDIDATES = '''
         SELECT id,MAX(started) AS last_started FROM listening GROUP BY id
     )
 '''
-_LIVE_IMPRESSION = served_impression_facts.expression(
-    'policy_kind', "COALESCE(json_extract(i.provenance,'$.policy_kind'),'live')", alias='i')
 # Look up each subject by identity. SQLite can otherwise choose the live-policy
 # index and scan its live entries again for every subject.
-_OFFERED_CANDIDATES = f'''
+_OFFERED_CANDIDATES = '''
     offered AS (
         SELECT q.id,MAX(i.served_at) AS last_offered FROM subjects q
         CROSS JOIN rec_served_impressions i INDEXED BY ix_rec_served_key_at
           ON i.identity_key=q.identity_key
         WHERE i.surface IN ('radio_seed','radio_directions')
-          AND {_LIVE_IMPRESSION}='live'
+          AND i.policy_kind='live'
         GROUP BY q.id
     )
 '''
@@ -351,6 +348,15 @@ class RadioCatalogRepo(Repo):
             SELECT {_METADATA} FROM sources u CROSS JOIN catalog_tracks t ON t.id=u.entry_id
             {_AUDIO_JOIN} ORDER BY u.entry_id
         ''', {'maximum': maximum})]
+
+    @lookup_read
+    def recording_group(self, recording_id):
+        """Snapshot the current group for one queue occurrence."""
+        row = self.conn.execute('''
+            SELECT g.external_key FROM group_members m JOIN taste_groups g ON g.id=m.group_id
+            WHERE m.recording_id=? AND g.current_definition IS NOT NULL
+        ''', (recording_id,)).fetchone()
+        return row[0] if row else None
 
     @lookup_read
     def launch_pools(self, key):

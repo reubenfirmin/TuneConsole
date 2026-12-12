@@ -8,6 +8,7 @@ from threading import Thread
 from uuid import uuid4
 
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 import pytest
 
 from tests.audio_model_support import save_measured_vibe
@@ -37,8 +38,8 @@ def sampled_energize_range(store):
             save_measured_vibe(conn, recording, 'energize', score)
 
 
-def playback_route(route, state):
-    route.fulfill(json={'connected': True, 'now_playing': {
+def playback_stream(page, state):
+    page.push_audio = mock_playback(page, lambda: {'connected': True, 'now_playing': {
         'video_id': 'vibe_song', 'title': 'Song for a vibe check', 'artist': 'Observed artist',
         'metadata_verified': False, 'paused': False, 'snapshot_age': 0, **state}})
 
@@ -188,7 +189,7 @@ def saved_banner(page, live_app, store, count=3, **changes):
     page.add_init_script('if (!localStorage.getItem(' + json.dumps(RUN) + ')) localStorage.setItem(' + json.dumps(RUN) + ', JSON.stringify('
                          + json.dumps(cached)[:-1] + ',"updated_at":Date.now()}));')
     state = {'position': 35, 'duration': 240, 'video_id': first['video_id'], 'title': first['title']}
-    page.route('**/bridge/status', lambda route: playback_route(route, state))
+    playback_stream(page, state)
     return values, state
 
 
@@ -203,7 +204,7 @@ def publish_run_view(page, run_id):
 def play_sampled_run(page, store, state, *, video_id, title, artist='Observed artist', count=3):
     # Let the bridge observer admit the occurrence before attaching samples.
     state.update(video_id=video_id, title=title, artist=artist)
-    page.evaluate('playbackStatus.refresh()')
+    page.push_audio()
     run_id = page.wait_for_function('''([runKey, cardsKey, video]) => {
       const run = JSON.parse(localStorage.getItem(runKey));
       const cards = JSON.parse(localStorage.getItem(cardsKey)) || [];
@@ -249,7 +250,7 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
     enable_models(monkeypatch)
     state = {'position': 0, 'duration': 240}
     page.set_viewport_size({'width': 1400, 'height': 900})
-    page.route('**/bridge/status', lambda route: playback_route(route, state))
+    playback_stream(page, state)
     fake_extension(page)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -261,7 +262,7 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
     assert page.evaluate('vibeCaptures.length') == 0
     for index, position in enumerate((30, 120, 160), start=1):
         state['position'] = position
-        page.evaluate('playbackStatus.refresh()')
+        page.push_audio()
         wait_samples(page, index)
         if index < 3:
             expect(banner).to_be_visible()
@@ -342,7 +343,7 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
     page.reload()
     expect(banner).to_be_hidden()
     state.update(video_id='another_song', position=0)
-    page.evaluate('playbackStatus.refresh()')
+    page.push_audio()
     expect(banner).to_be_visible()
     assert errors == []
 
@@ -354,18 +355,18 @@ def test_sampling_finalizes_the_prediction_when_the_last_eligible_check_is_misse
     enable_models(monkeypatch)
     state = {'position': 0, 'duration': 240}
     page.set_viewport_size({'width': 1400, 'height': 900})
-    page.route('**/bridge/status', lambda route: playback_route(route, state))
+    playback_stream(page, state)
     fake_extension(page)
     page.goto(live_app + '/#directions')
     dismiss_welcome(page)
     for index, position in enumerate((30, 120), start=1):
         state['position'] = position
-        page.evaluate('playbackStatus.refresh()')
+        page.push_audio()
         wait_samples(page, index)
     card = visible_card(page)
     expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction so far: Energize')
     state['position'] = 190
-    page.evaluate('playbackStatus.refresh()')
+    page.push_audio()
     expect(card.get_by_role('img', name='Two-thirds: skipped')).to_be_visible()
     expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Energize')
     expect(card.locator('[data-vibe-checks] [data-complete="true"]')).to_have_count(2)
@@ -390,14 +391,14 @@ def test_previous_song_prediction_waits_for_captured_check_delivery(
             route.continue_()
 
     page.set_viewport_size({'width': 1440, 'height': 900})
-    page.route('**/bridge/status', lambda route: playback_route(route, state))
+    playback_stream(page, state)
     page.route('**/audio-vibes/samples', deliver)
     fake_extension(page)
     page.goto(live_app + '/#directions')
     dismiss_welcome(page)
     for index, position in enumerate((30, 120), start=1):
         state['position'] = position
-        page.evaluate('playbackStatus.refresh()')
+        page.push_audio()
         wait_samples(page, index)
     card = visible_card(page)
     choice = card.get_by_role('button', name=DESCRIPTIONS['release'], exact=True)
@@ -405,9 +406,9 @@ def test_previous_song_prediction_waits_for_captured_check_delivery(
     expect(card.locator('[data-vibe-feedback-status]')).to_have_text('Saved')
     state['position'] = 160
     with page.expect_response(lambda res: res.url.endswith('/audio-vibes/samples') and res.status == 503):
-        page.evaluate('playbackStatus.refresh()')
+        page.push_audio()
     state.update(video_id='next_song', title='Next playback', position=0)
-    page.evaluate('playbackStatus.refresh()')
+    page.push_audio()
     page.wait_for_function('''key => JSON.parse(localStorage.getItem(key))?.video_id === 'next_song' ''', arg=RUN)
 
     def check_pending():

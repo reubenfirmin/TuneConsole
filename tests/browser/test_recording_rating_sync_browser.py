@@ -22,7 +22,6 @@ def test_recording_copies_and_now_playing_share_hearts_and_skulls(song_app, page
     # to establish that clicks synchronize every copy without rating polling.
     page.evaluate('''({recording, storage}) => {
         window.playbackStatus.stop();
-        window.playbackStatus.refresh = () => Promise.resolve();
         const player = Alpine.$data(document.querySelector('.global-now-playing'));
         if (storage === 'local') {
             player.applyQueue({entry:{recordingId:recording, mediaUrl:'/local-audio/local-song',

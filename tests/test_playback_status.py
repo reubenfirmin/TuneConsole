@@ -80,14 +80,8 @@ class FakeWebSocket extends EventTarget {
 const snapshot = vid => ({connected: true, radio: true, radio_ready: true,
   sensor_health: {verified: true}, now_playing: {video_id: vid, title: vid, artist: 'Artist',
     paused: false, likeStatus: 'LIKE', playlist_ytm_id: 'PLRADIO', source: {kind: 'radio'}}});
-let liveHeader = '0';
-const okJson = body => Promise.resolve({ok: true,
-  headers: {get: name => name.toLowerCase() === 'x-live-version' ? liveHeader : null},
-  json: async () => body});
-let response = () => okJson(snapshot('one'));
 function fetch(url, options) {
   calls.push({url, options});
-  if (url === '/bridge/status') return response(options);
   if (url.endsWith('/cells')) return Promise.resolve({ok: true, json: async () => ({cells: [], pending: 1})});
   if (url === '/sync/active' || url === '/sync/recent') return Promise.resolve({json: async () => ({})});
   throw Error('Unexpected request ' + url);
@@ -124,26 +118,17 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(sockets[0].url, 'ws://localhost/live/ws');
   sockets[0].open();
   await flush();
-  assert.equal(count('/bridge/status'), 1, 'initial load fetches once without steady-state polling');
-  // Matching hello version causes zero redundant fetch; newer hello version reconciles immediately.
-  sockets[0].push({type: 'hello', playback: 0});
-  await flush();
-  assert.equal(count('/bridge/status'), 1, 'matching hello version does not double-fetch');
-  liveHeader = '1';
-  response = () => okJson(snapshot('one'));
-  sockets[0].push({type: 'hello', playback: 1});
-  await flush();
-  assert.equal(count('/bridge/status'), 2, 'advanced hello version reconciles missed startup event');
+  const opening = window.playbackStatus.currentAudio();
+  sockets[0].push({type: 'playback', state: snapshot('one')});
+  assert.equal((await opening).now_playing.video_id, 'one');
+  assert.equal(count('/bridge/status'), 0);
   assert.equal(first.dock.nowPlaying.video_id, 'one');
   assert(rows[0].classList.contains('now-playing'));
   if (home) assert.equal(home.radioPlaybackState, 'playing');
 
-  // Server push invalidation updates every mounted consumer without any polling interval.
-  liveHeader = '2';
-  response = () => okJson(snapshot('two'));
-  sockets[0].push({type: 'playback'});
+  sockets[0].push({type: 'playback', state: snapshot('two')});
   await flush();
-  assert.equal(count('/bridge/status'), 3);
+  assert.equal(count('/bridge/status'), 0);
   assert.equal(first.dock.nowPlaying.video_id, 'two');
   assert(rows[1].classList.contains('now-playing'));
   if (home) {
@@ -152,19 +137,16 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     assert.equal(window.playbackStatus.snapshot.now_playing.likeStatus, 'LIKE');
   }
 
-  // Radio live subscription forwards subscribe state, reconciles missed updates via subscribed version, and dispatches radio-live-update.
-  let radioPushes = 0;
-  window.addEventListener('radio-live-update', () => { radioPushes++; });
-  window.playbackStatus.noteRadioVersion('1');
+  const radios = [];
+  window.addEventListener('radio-live-update', e => radios.push(e.detail.menu_id));
   window.playbackStatus.subscribeRadio(true);
   assert.deepEqual(sockets[0].sent.at(-1), {type: 'subscribe', radio: true});
-  sockets[0].push({type: 'subscribed', radio: 1});
-  assert.equal(radioPushes, 0, 'matching subscribed radio version does not double-fetch');
-  sockets[0].push({type: 'subscribed', radio: 2});
-  assert.equal(radioPushes, 1, 'advanced subscribed radio version reconciles missed transition');
-  window.playbackStatus.noteRadioVersion('2');
-  sockets[0].push({type: 'radio'});
-  assert.equal(radioPushes, 2);
+  sockets[0].push({type: 'radio', state: {menu_id: 1}});
+  window.playbackStatus.subscribeRadio(false);
+  sockets[0].push({type: 'radio', state: {menu_id: 2}});
+  window.playbackStatus.subscribeRadio(true);
+  sockets[0].push({type: 'radio', state: {menu_id: 3}});
+  assert.deepEqual(radios, [1, 3]);
 
   // A new table and dock receive the cached snapshot without creating another WebSocket.
   first.unmount();
@@ -178,50 +160,26 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   vm.runInContext(tableSource, context);
   window.playbackStatus.start();
   assert.equal(sockets.length, 1);
-  assert.equal(count('/bridge/status'), 3);
-
-  // Transient HTTP failures retain the song, preserve radio state, and recover cleanly.
-  for (const failure of [
-    () => Promise.reject(Error('offline')),
-    () => Promise.resolve({ok: false}),
-    () => Promise.resolve({ok: true, json: async () => { throw Error('invalid JSON'); }}),
-    () => Promise.resolve({ok: true, json: async () => ({})}),
-  ]) {
-    response = failure;
-    window.playbackStatus.refresh(); await flush();
-    assert.equal(replacement.connected, true, 'preserve known connection on a transient failure');
-    assert.equal(replacement.nowPlaying.video_id, 'two', 'the dock retains the last confirmed song');
-    assert.equal(replacement.statusPending, true);
-    assert.equal(replacement.timing.position, null);
-    assert.equal(window.playbackStatus.snapshot.now_playing, undefined);
-    assert.equal(window.playbackStatus.snapshot.radio, true, 'preserve active radio across transient fetch failure');
-    assert(rows.every(r => !r.classList.contains('now-playing')));
-    if (home) {
-      assert.equal(home.radioPlaybackState, '');
-      assert.equal(home.sensorHealth, null);
-    }
-  }
+  assert.equal(count('/bridge/status'), 0);
 
   // Hidden tab stays subscribed across a brief bridge disconnect and recovers on reconnect (#2412).
   document.hidden = true;
   document.dispatchEvent(new Event('visibilitychange')); await flush();
-  response = () => Promise.resolve({ok: true, json: async () => ({connected: false, radio: true, radio_ready: true})});
-  sockets[0].push({type: 'playback'}); await flush();
+  sockets[0].push({type: 'playback', state: {connected: false, radio: true, radio_ready: true}}); await flush();
   assert.equal(replacement.connected, false);
   assert.equal(replacement.nowPlaying, null);
   assert.equal(replacement.statusPending, false);
-  response = () => Promise.resolve({ok: true, json: async () => snapshot('one')});
-  sockets[0].push({type: 'playback'}); await flush();
+  sockets[0].push({type: 'playback', state: snapshot('one')}); await flush();
   assert.equal(replacement.connected, true, 'hidden tab recovers immediately after bridge reconnect');
   assert.equal(replacement.nowPlaying.video_id, 'one');
   assert(rows[0].classList.contains('now-playing'));
   if (home) assert.equal(home.radioPlaybackState, 'playing');
 
-  // Returning to the visible tab refreshes immediately.
-  const beforeVisible = count('/bridge/status');
+  // The visible tab already has current playback.
   document.hidden = false;
   document.dispatchEvent(new Event('visibilitychange')); await flush();
-  assert.equal(count('/bridge/status'), beforeVisible + 1);
+  window.dispatchEvent(new Event('focus'));
+  assert.equal(count('/bridge/status'), 0);
 
   const cells = count('/playlist/7/cells');
   tickInterval(2500); await flush();
@@ -229,58 +187,51 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     'metadata continues independently of status push');
 
   // WebSocket drop reconnects with backoff, re-subscribes radio, and refreshes status.
-  const beforeDrop = count('/bridge/status');
-  const beforeRadioReconnect = radioPushes;
   sockets[0].close();
+  assert.equal(replacement.connected, true);
+  assert.equal(replacement.nowPlaying.video_id, 'one');
+  assert.equal(replacement.statusPending, true);
+  assert.equal(replacement.timing.position, null);
+  assert.equal(window.playbackStatus.snapshot.now_playing, null);
+  assert.equal(window.playbackStatus.snapshot.radio, true);
+  assert(rows.every(r => !r.classList.contains('now-playing')));
+  if (home) {
+    assert.equal(home.radioPlaybackState, '');
+    assert.equal(home.sensorHealth.verified, true);
+  }
   tickTimeout(250);
   assert.equal(sockets.length, 2);
   sockets[1].open(); await flush();
   assert.deepEqual(sockets[1].sent.at(-1), {type: 'subscribe', radio: true});
-  assert.equal(count('/bridge/status'), beforeDrop + 1);
-  assert.equal(radioPushes, beforeRadioReconnect + 1);
+  sockets[1].push({type:'radio', state:{menu_id:4}});
+  assert.deepEqual(radios, [1, 3, 4]);
 
-  // A resumable paused player remains actionable through a timed-out status request.
+  // A resumable paused player remains actionable on reconnect.
   const saved = {video_id:'saved', title:'Saved player', paused:true};
-  response = () => Promise.resolve({ok:true,json:async () => ({connected:true,resumable_player:saved})});
-  window.playbackStatus.refresh(); await flush();
+  sockets[1].push({type:'playback',state:{connected:true,resumable_player:saved}});
   assert.equal(replacement.nowPlaying.video_id,'saved');
   assert.equal(replacement.resumeMode,'player');
-  let timedOutSignal;
-  response = options => new Promise((resolve,reject) => {
-    timedOutSignal=options.signal;
-    options.signal.addEventListener('abort', () => reject(Error('timeout')), {once:true});
-  });
-  const beforeTimeout=count('/bridge/status');
-  window.playbackStatus.refresh();
-  assert.equal(count('/bridge/status'),beforeTimeout+1);
   tickTimeout(7000); await flush();
-  assert(timedOutSignal.aborted);
   assert.equal(replacement.nowPlaying.video_id,'saved');
   assert.equal(replacement.nowPlaying.paused,true);
   assert.equal(window.playbackStatus.snapshot.now_playing,undefined);
-  response = () => Promise.resolve({ok:true,json:async () => snapshot('one')});
-  tickTimeout(2000); await flush();
+  sockets[1].push({type:'playback',state:snapshot('one')});
   assert.equal(replacement.resumeMode,null);
   assert.equal(replacement.nowPlaying.video_id,'one');
 
-  // Slow requests cannot overlap. Suspending the page closes the socket, aborts them, and ignores stale completion.
-  let release, signal;
-  response = options => { signal = options.signal; return new Promise(resolve => { release = resolve; }); };
-  const before = count('/bridge/status');
-  window.playbackStatus.refresh();
+  // A suspended page ignores late messages from its old socket.
   window.playbackStatus.start();
-  assert.equal(count('/bridge/status'), before + 1);
   window.dispatchEvent(new Event('pagehide'));
-  assert.equal(signal.aborted, true);
   assert.equal(sockets[1].readyState, FakeWebSocket.CLOSED);
-  response = () => Promise.resolve({ok: true, json: async () => snapshot('two')});
   window.dispatchEvent(new Event('pageshow'));
   window.dispatchEvent(new Event('pageshow'));
   await flush();
   assert.equal(sockets.length, 3);
   sockets[2].open(); await flush();
-  release({ok: true, json: async () => snapshot('one')}); await flush();
-  assert.equal(count('/bridge/status'), before + 2);
+  sockets[2].push({type:'playback',state:snapshot('two')});
+  sockets[1].push({type:'playback',state:snapshot('one')});
+  assert.equal(count('/bridge/status'), 0);
+  assert.equal(count('/radio/status'), 0);
   assert.equal(replacement.nowPlaying.video_id, 'two');
   assert(rows[1].classList.contains('now-playing'));
 

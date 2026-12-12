@@ -106,7 +106,6 @@ class RoadTripTransitions:
                 known = facts.recording_keys(state)
             excluded = facts.excluded(state, now)
         if stale:
-            policy.normalize_shape(state)
             return self.repick(state, now, own_pool=own)
         return policy.normalized_values(state, policy.DraftInputs(
             own, axes, {}, ranking=ranking, excluded=excluded, version_keys=known))

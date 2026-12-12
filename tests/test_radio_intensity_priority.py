@@ -89,6 +89,32 @@ def candidate(store, **tuning):
     return RadioCandidates(store, 1000, {**radio_tuning.DEFAULTS, 'theme': 1, 'energy': 0, **tuning})
 
 
+@pytest.mark.parametrize('one_artist', [False, True])
+def test_parallel_choices_space_collaborators_and_keep_thin_previews_full(
+        intensity_inputs, request, monkeypatch, one_artist):
+    inputs = intensity_inputs
+    seed = inputs.pools['1'][0]
+    credits = {}
+    for group, tracks in inputs.pools.items():
+        for index, track in enumerate(tracks):
+            if track is not seed:
+                # Unique displayed collaborations with one performer in common
+                # across the otherwise highest-ranked recordings of each group.
+                credits[track['key']] = [1 if one_artist else 1 + index, 1000 + len(credits)]
+    inputs.store.artists.track_keys = lambda *, keys: {k: credits[k] for k in keys if k in credits}
+    c = candidate(inputs.store, theme=.5, energy=.5)
+    request.addfinalizer(c.close)
+    monkeypatch.setattr(c, '_score', lambda t, *_: -100 * credits[t['key']][0])
+    menu = RadioDirections(c, seed)
+    menu.active = 3
+    for slot in (3, 0, 1, 2):
+        menu.update_slot(slot, [seed], [], 0, force=True, draw=('adjacent', set()))
+    assert all(len(branch['tracks']) == 6 for branch in menu.slots)
+    if not one_artist:
+        for index in range(6):
+            assert len({branch['tracks'][index]['artist_ids'][0] for branch in menu.slots}) == 4
+
+
 @pytest.mark.parametrize('depth', [1, 6])
 def test_on_air_previews_nearby_and_distant_destinations(intensity_inputs, request, monkeypatch, depth):
     c = candidate(intensity_inputs.store, theme=.5, energy=.5)

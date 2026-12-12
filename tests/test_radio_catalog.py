@@ -665,7 +665,9 @@ def test_retained_alternative_rechecks_artist_spacing_after_history_changes(stor
                         lambda _context, group, _direction: group != membership[narrow[0]['key']])
     monkeypatch.setattr(RadioDirections, '_alternate_roles', lambda _, slots: dict.fromkeys(slots, 'adjacent'))
     directions = RadioDirections(model, heard)
-    directions.update([heard], [], 0)
+    # Leave Two Bands available to open an alternative. A competing active
+    # opening by the same artist would steer every alternative away from it.
+    directions.update([heard], [varied[0]], 0)
     slot = next(slot for slot in range(4) if slot != directions.active
                 and directions.slots[slot]['tracks'][0]['artist'] == 'Two Bands')
     before = directions.slots[slot]['tracks']
@@ -775,9 +777,9 @@ def test_tuning_finds_latest_live_radio_offer_by_recording_identity(store):
     with store.conn:
         store.conn.executemany(
             'INSERT INTO rec_served_impressions '
-            '(request_id,surface,lane,identity_key,rank,provenance,served_at) '
+            '(request_id,surface,lane,identity_key,rank,policy_kind,served_at) '
             "VALUES (?,?,'radio',?,1,?,?)",
-            [(str(at), surface, key, json.dumps({'policy_kind': kind}), at)
+            [(str(at), surface, key, kind, at)
              for at, surface, key, kind in [
                  (10, 'radio_seed', offered['key'], 'live'),
                  (20, 'radio_directions', offered['key'], 'live'),

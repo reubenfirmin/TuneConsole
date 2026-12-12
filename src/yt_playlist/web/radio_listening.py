@@ -8,9 +8,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from uuid import uuid4
 
+from yt_playlist.core import radio_journal
 from yt_playlist.core.activity import check_stopping, cancellable_work
 from yt_playlist.core.rec_model_policy import SESSION_IDLE_S
-from yt_playlist.rec import choice_evidence, measurement, musical_character, radio_tuning
+from yt_playlist.rec import choice_evidence, measurement, musical_character, radio_rotation, radio_tuning
 from yt_playlist.rec.radio_restored import RestoredCandidates
 from yt_playlist.rec.radio_directions import DEPTH
 from yt_playlist.rec.radio_identity import excluded as track_excluded
@@ -69,7 +70,7 @@ class RadioListening:
             heard, _ = self._direction_history(source, history)
             return source.work_slots(heard, history.transition, force=force)
 
-    def prepare_direction(self, s, slot, *, force=False, cancelled):
+    def prepare_direction(self, s, slot, *, force=False, cancelled, draw=None):
         """Calculate one detached stream; Stop and playback keep the session lock."""
         with self.lock:
             source = s.directions
@@ -94,7 +95,8 @@ class RadioListening:
                 if hasattr(private, '_credit_cache'):
                     private._credit_cache = dict(private._credit_cache)
                 planned.candidates = private
-            planned.update_slot(slot, deepcopy(heard), deepcopy(scheduled), history.transition, force=force)
+            planned.update_slot(slot, deepcopy(heard), deepcopy(scheduled), history.transition,
+                                force=force, draw=draw)
         return result
 
     def publish_direction(self, s, result):
@@ -166,8 +168,10 @@ class RadioListening:
                     # Preserve a still-valid non-empty offer rather than blanking the deck.
                     return ()
             before_keys = [track['key'] for track in branch['tracks']]
+            old_keys = [track['key'] for track in old['tracks']] if old else []
+            prior_active = old if result.active else result.planned.slots[source.active]
             source.slots[slot] = branch
-            repaired = self._distinct_direction_heads(source, slot)
+            repaired = self._distinct_direction_heads(source, slot, prior_active)
             if slot in repaired:
                 previous_heads = {
                     other['tracks'][0]['key']
@@ -175,7 +179,10 @@ class RadioListening:
                     if other_slot != slot and other and other['tracks']
                 }
                 stripped = before_keys[:len(before_keys) - len(branch['tracks'])]
-                if all(key in previous_heads for key in stripped):
+                after_keys = [track['key'] for track in branch['tracks']]
+                if all(key in previous_heads for key in stripped) and (
+                    not after_keys or after_keys == old_keys
+                ):
                     repaired.remove(slot)
             if not result.active and not branch['tracks'] and before_keys:
                 old_valid = bool(old and old['tracks'] and all(
@@ -211,7 +218,7 @@ class RadioListening:
             return (slot, *repaired)
 
     @staticmethod
-    def _distinct_direction_heads(source, published_slot):
+    def _distinct_direction_heads(source, published_slot, prior_active):
         """Resolve only concrete head conflicts between independently read plans.
 
         The active saved prefix wins. Otherwise an already issued alternative
@@ -223,7 +230,11 @@ class RadioListening:
                   if slot not in (source.active, published_slot))]
         if published_slot != source.active:
             order.append(published_slot)
-        heads, repaired = set(), []
+        active = source.slots[source.active]
+        active_head = active['tracks'][:1] if active else []
+        changed = active_head and (not prior_active or not prior_active['tracks']
+                                  or prior_active['tracks'][0]['key'] != active_head[0]['key'])
+        heads, openings, repaired = set(), [], []
         for slot in order:
             branch = source.slots[slot]
             if not branch:
@@ -232,11 +243,20 @@ class RadioListening:
             first = 0
             while first < len(tracks) and tracks[first]['key'] in heads:
                 first += 1
+            # Only the active reader can race an alternative. Respect a
+            # planner's deliberate artist fallback in a thin catalog. Retrying
+            # the same known conflict could keep cutting a repaired preview.
+            if (changed and slot != source.active and published_slot in (source.active, slot)
+                    and first < len(tracks) and not radio_rotation.spaced([tracks[first]], active_head)):
+                first = next((i for i in range(first, len(tracks))
+                              if tracks[i]['key'] not in heads
+                              and radio_rotation.artist_gap(tracks[i], openings) > radio_rotation.ARTIST_GAP), first)
             if first:
                 branch['tracks'] = tracks[first:]
                 repaired.append(slot)
             if branch['tracks']:
                 heads.add(branch['tracks'][0]['key'])
+                openings.append(branch['tracks'][0])
         return repaired
 
     def direction_lost_songs(self, s, result):
@@ -371,6 +391,8 @@ class RadioListening:
                 return {"ok": True}, ()
             s.seen_menus.add(exposure_id)
             menu_capture = self.prepare_menu_capture(s)
+            now = self.now_fn()
+            radio_journal.offered(s.journal, menu_capture, now)
             visible_ids = [branch["id"] for branch in branches]
             items = [{**track, "lane": branch["id"], "serving_context": {**track.get('serving_context', {}),
                 **musical_character.provenance(track),
@@ -385,7 +407,6 @@ class RadioListening:
             slot = selected_slot(s)
         # Journal capture and read-only impression enrichment run outside
         # session/operation locks and off the single SQLite writer thread.
-        now = self.now_fn()
         self.write_menu_capture(menu_capture, now=now)
         choice_evidence.safe_respond(self.store, exposure_id, "visible", now,
                                     visible=visible_ids, details={'panel_only': True})

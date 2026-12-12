@@ -28,11 +28,11 @@ function radioHome(initial = {}) {
     state, seeds, visible: false, loading: !seeds.length, busy: false, resolving: !!state.resolving,
     playback: globalThis.window?.playbackController?.state?.(),
     bridgeStatus: globalThis.window?.playbackStatus?.snapshot || null,
-    loaded: !!seeds.length, seedRequest: null, seedRetryAt: 0, seedRetryTimer: null,
-    retryTimer: null, playlistKey: '', playlistSessionId: null, destroyed: false,
+    loaded: !!seeds.length, seedRequest: null,
+    playlistKey: '', playlistSessionId: null, destroyed: false,
     playlistRequest: null,
     busyAction: '', seedMenu: seeds.length ? initial.seedMenu : null,
-    seenMenu: null, recordedMenu: null, currentVideo: null, requestSerial: 0,
+    seenMenu: null, recordedMenu: null, currentVideo: null,
     recordCoverUrl: '',
     launchSong: pendingLaunch?.song || initial.launchPlaylist || (state.active && state.starting ? state.tracks?.[0] || {} : null),
     launchPlaylist: initial.launchPlaylist || null,
@@ -175,8 +175,8 @@ function radioHome(initial = {}) {
     get displayDirections() {
       if (this.streamsPending) {
         const upcoming = (this.state.tracks || []).slice(Math.max(0, this.state.position ?? 0) + 1);
-        return Array.from({length: 4}, (_, slot) => ({slot, active: slot === 0, preparing: true,
-          tracks: slot === 0 ? upcoming : []}));
+        return Array.from({length: 4}, (_, slot) => ({slot, active: slot === this.activeSlot, preparing: true,
+          tracks: slot === this.activeSlot ? upcoming : []}));
       }
       const pending = this.pendingSong;
       return (this.state.directions || []).map(branch => {
@@ -230,9 +230,7 @@ function radioHome(initial = {}) {
         intent.values.journey = this.tuningJourney || null;
       this.tuningIntent = intent;
       this.saveTuningIntent();
-      const selectionSerial = this.switchSerial;
       ++this.tuningSerial;
-      ++this.requestSerial;
       this.tuningBusy = true;
       this.$refs.tuningDialog.close();
       try {
@@ -242,9 +240,6 @@ function radioHome(initial = {}) {
         if (this.destroyed || this.tuningIntent?.id !== intent.id) return;
         if (typeof result.ok !== 'boolean') throw new Error('Missing tuning receipt');
         this.tuningIntent = {...intent, status: result.ok ? 'unconfirmed' : 'rejected', reason: result.tune_reason};
-        // A choice made while planning owns its selection snapshot. Reconcile
-        // the tuning through a fresh status instead of restoring an old menu.
-        if (typeof result.active === 'boolean' && selectionSerial === this.switchSerial) this.applyState(result);
         this.saveTuningIntent();
       } catch (error) {
         console.debug('[Radio] tuning deferred', error);
@@ -253,11 +248,10 @@ function radioHome(initial = {}) {
           this.saveTuningIntent();
         }
       } finally {
-        ++this.requestSerial;
         this.tuningBusy = false;
       }
     },
-    get activeSlot() { return this.state.directions?.find(branch => branch.active)?.slot ?? 0; },
+    get activeSlot() { return this.state.directions?.find(branch => branch.active)?.slot ?? this.state.active_slot ?? 0; },
     get previewSlot() { return this.hoveredSlot ?? this.focusedSlot; },
     get connectedSlot() { return this.previewSlot ?? this.selectedSlot ?? this.activeSlot; },
     queueColor(slot) { return `var(--radio-queue-${slot % 4})`; },
@@ -320,7 +314,6 @@ function radioHome(initial = {}) {
         this.seeds = [];
         this.seedMenu = null;
         this.loaded = false;
-        this.seedRetryAt = 0;
       }
       const changed = (state.directions || []).filter(branch => {
         const old = this.state.directions?.find(previous => previous.slot === branch.slot);
@@ -386,7 +379,6 @@ function radioHome(initial = {}) {
         const saved = JSON.parse(sessionStorage.getItem('radio-launch'));
         if (saved?.id === this.launchAttempt) sessionStorage.removeItem('radio-launch');
       } catch (_) {}
-      this.clearRetry();
       this.launchAttempt = null;
       this.launchRequest = null;
       this.launchUncertain = false;
@@ -396,45 +388,8 @@ function radioHome(initial = {}) {
     deferLaunch() {
       this.launchUncertain = true;
       this.launchSong ||= this.recoverySong;
-      // Preserve the existing launch presentation while its application job
-      // is pending. Lost delivery is not a rejection or a reason to show seeds.
-      this.scheduleRetry();
-    },
-    clearRetry() {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    },
-    clearSeedRetry() {
-      clearTimeout(this.seedRetryTimer);
-      this.seedRetryTimer = null;
-    },
-    scheduleSeedRetry(delayMs = 5000) {
-      this.clearSeedRetry();
-      if (this.destroyed || !this.visible || this.state.active || this.loaded) return;
-      this.seedRetryTimer = setTimeout(() => {
-        this.seedRetryTimer = null;
-        this.loadSeeds();
-      }, delayMs);
-    },
-    scheduleRetry(delayMs = 2000) {
-      this.clearRetry();
-      if (this.destroyed || !this.visible) return;
-      this.retryTimer = setTimeout(() => {
-        this.retryTimer = null;
-        this.sync();
-      }, delayMs);
     },
     init() {
-      this._onRadioLive = () => {
-        if (!this.destroyed && this.visible) this.sync();
-      };
-      this._onResume = () => {
-        if (!this.destroyed && this.visible && !document.hidden) this.sync();
-      };
-      globalThis.window?.addEventListener?.('radio-live-update', this._onRadioLive);
-      document.addEventListener('visibilitychange', this._onResume);
-      globalThis.window?.addEventListener?.('focus', this._onResume);
-      globalThis.window?.addEventListener?.('pageshow', this._onResume);
       this.syncRecordPlayback(globalThis.window?.playbackStatus?.snapshot);
       this.initArtwork();
       this.publishSessionState();
@@ -473,8 +428,7 @@ function radioHome(initial = {}) {
       catch (_) {}
     },
     async loadSeeds() {
-      if (!this.visible || this.state.active || this.seedRequest || this.loaded ||
-          performance.now() < this.seedRetryAt) return;
+      if (!this.visible || this.state.active || this.seedRequest || this.loaded) return;
       const controller = new AbortController();
       this.seedRequest = controller;
       try {
@@ -482,12 +436,7 @@ function radioHome(initial = {}) {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
         });
         if (this.destroyed || controller.signal.aborted || this.state.active) return;
-        if (!offer.menu_id || !offer.tracks?.length || offer.menu_id === this.state.used_seed_menu) {
-          this.seedRetryAt = performance.now() + 5000;
-          this.scheduleSeedRetry(5000);
-          return;
-        }
-        this.clearSeedRetry();
+        if (!offer.menu_id || !offer.tracks?.length || offer.menu_id === this.state.used_seed_menu) return;
         this.seeds = offer.tracks;
         this.seedMenu = offer.menu_id;
         this.loaded = true;
@@ -495,8 +444,6 @@ function radioHome(initial = {}) {
         this.$nextTick(() => { this.fitSpace(); document.dispatchEvent(new Event('listening-options')); });
       } catch (error) {
         if (!controller.signal.aborted) {
-          this.seedRetryAt = performance.now() + 5000;
-          this.scheduleSeedRetry(5000);
           console.debug('[Radio] seed refresh deferred', error);
         }
       } finally { this.seedRequest = null; this.loading = false; }
@@ -509,12 +456,9 @@ function radioHome(initial = {}) {
         this.$nextTick(() => { this.fitSpace(); document.dispatchEvent(new Event('listening-options')); });
         globalThis.window?.playbackStatus?.subscribeRadio?.(true);
         this.loadSeeds();
-        this.sync();
       }
       else {
         globalThis.window?.playbackStatus?.subscribeRadio?.(false);
-        this.clearRetry();
-        this.clearSeedRetry();
         this.seedRequest?.abort();
         cancelSeedFocus?.();
       }
@@ -522,14 +466,6 @@ function radioHome(initial = {}) {
     destroy() {
       this.destroyed = true;
       globalThis.window?.playbackStatus?.subscribeRadio?.(false);
-      this.clearRetry();
-      this.clearSeedRetry();
-      if (this._onRadioLive) globalThis.window?.removeEventListener?.('radio-live-update', this._onRadioLive);
-      if (this._onResume) {
-        document.removeEventListener('visibilitychange', this._onResume);
-        globalThis.window?.removeEventListener?.('focus', this._onResume);
-        globalThis.window?.removeEventListener?.('pageshow', this._onResume);
-      }
       this.seedRequest?.abort();
       this.playlistRequest?.controller.abort();
       coverLoad?.cancel();
@@ -537,19 +473,12 @@ function radioHome(initial = {}) {
       this.destroyArtwork();
     },
     async json(path, options) {
-      const send = () => fetch('/radio/' + path, ['status', 'select', 'tune'].includes(path)
-        ? {signal: AbortSignal.timeout(8000), ...options} : options);
       // Recording starts and selections return entries for the shared player.
       // Keep its current audio until acceptance; preparing a replacement or
       // receiving a stale/lost reply must not clear the playing or paused queue.
-      const response = await send();
+      const response = await fetch('/radio/' + path, {signal: AbortSignal.timeout(8000), ...options});
       if (!response.ok) throw new Error('Could not reach Radio. Try again.');
-      const liveVersion = path === 'status' ? response.headers?.get?.('x-live-version') : null;
-      const body = await response.json();
-      if (liveVersion !== null && liveVersion !== undefined) {
-        globalThis.window?.playbackStatus?.noteRadioVersion?.(liveVersion);
-      }
-      return body;
+      return response.json();
     },
     async refreshPlaylist(state) {
       const key = this.tableKey(state);
@@ -598,20 +527,25 @@ function radioHome(initial = {}) {
       });
       if (current) this.currentVideo = current;
     },
-    async refresh() {
-      const serial = ++this.requestSerial;
-      if (this.launchUncertain && this.launchAttempt) {
-        const launchId = this.launchAttempt;
+    async recoverLaunch() {
+      if (!this.launchUncertain || !this.launchAttempt || this.busy || this.state.starting) return;
+      const launchId = this.launchAttempt;
+      try {
         const result = await window.playbackController.reconcileRadioLaunch(launchId, this.launchRequest);
-        if (this.destroyed || serial !== this.requestSerial || this.busy || this.launchAttempt !== launchId) return;
-        if (result.pending === true) return;
-        this.launchUncertain = false;
+        if (this.destroyed || this.busy || this.launchAttempt !== launchId || result.pending) return;
         if (!result.ok) this.clearLaunch();
-        else this.applyState(result);
+        else {
+          this.launchUncertain = false;
+          this.finishLaunch();
+        }
+      } catch (error) {
+        console.debug('[Radio] launch receipt unavailable', error);
       }
-      const state = await this.json('status');
-      if (this.destroyed || serial !== this.requestSerial || this.busy) return;
+    },
+    receiveState(state) {
+      if (this.destroyed || !this.visible) return;
       this.applyState(state);
+      this.recoverLaunch();
       if (!this.loaded && !state.active) this.loadSeeds();
       this.loading = false;
       this.refreshPlaylist(state);
@@ -666,14 +600,12 @@ function radioHome(initial = {}) {
     },
     async cancelUnconfirmedLaunch() {
       const launchId = this.launchAttempt;
-      ++this.requestSerial;
       this.busy = true;
       try {
         const state = await window.playbackController.cancelRadioLaunch(launchId);
         if (this.destroyed || this.launchAttempt !== launchId) return false;
         if (state?.ok !== true || typeof state.active !== 'boolean') throw new Error('Missing Radio stop receipt');
         this.clearLaunch();
-        this.applyState(state);
         return true;
       } catch (error) {
         console.debug('[Radio] end attempt not confirmed', error);
@@ -690,13 +622,11 @@ function radioHome(initial = {}) {
         (fromPlaylist ? this.recoverySong?.id === song.id : this.recoverySong?.key === song.key);
       const retry = this.launchUncertain && sameSelection;
       if (this.launchUncertain && !retry && !await this.cancelUnconfirmedLaunch()) {
-        if (!this.destroyed) await this.refresh().catch(error => console.debug('[Radio] refresh deferred', error));
         return;
       }
       cancelSeedFocus?.();
       const clickedAt = Date.now();
       const serial = ++this.launchSerial;
-      ++this.requestSerial;
       if (!retry) {
         this.launchPreviousId = this.sessionId() ?? null;
         this.launchAttempt = crypto.randomUUID();
@@ -735,12 +665,10 @@ function radioHome(initial = {}) {
           if (result.refresh_seeds && this.seedMenu === clickedMenu) {
             this.seeds = this.seeds.filter(track => track.key !== song.key);
             this.loaded = false;
-            this.seedRetryAt = 0;
             this.loadSeeds();
           }
           return;
         }
-        this.applyState(result);
       } catch (error) {
         if (this.destroyed || serial !== this.launchSerial) return;
         console.debug('[Radio] launch request interrupted', error);
@@ -752,11 +680,7 @@ function radioHome(initial = {}) {
           this.busyAction = '';
           this.finishLaunch();
           if (this.showSeeds) this.focusSeedWhenReady(previousFocus);
-          await this.refresh().catch(error => {
-            console.debug('[Radio] refresh deferred', error);
-            this.scheduleRetry();
-          });
-          if (this.launchUncertain) this.scheduleRetry();
+          if (this.launchUncertain) await this.recoverLaunch();
         }
       }
     },
@@ -785,7 +709,6 @@ function radioHome(initial = {}) {
         console.debug('[Radio] song selection unsupported by the current capability response');
         return;
       }
-      ++this.requestSerial;
       this.selectedSlot = branch.slot;
       this.switchChoice = {proposal_id: branch.id, menu_id: this.state.menu_id,
         slot: branch.slot, playlistId: this.state.playlist_id, leadId: branch.tracks[0] && this.songId(branch.tracks[0]),
@@ -812,10 +735,9 @@ function radioHome(initial = {}) {
         if (result?.ok === true && typeof result.active === 'boolean') return result;
         if (result?.ok !== false || !result.stale) throw new Error(result?.reason || 'Missing selection receipt');
         if (choice.tuningSerial !== this.tuningSerial) return null;
-        const state = await this.json('status');
-        if (this.destroyed || choice.serial !== this.switchSerial || choice.tuningSerial !== this.tuningSerial) return null;
-        ++this.requestSerial;
-        this.applyState(state);
+        // The rejection includes the current offer. Use it to retry this
+        // choice only. The socket owns the displayed menu.
+        const state = result;
         if (!state.active || state.playlist_id !== choice.playlistId) return null;
         const branch = state.directions?.find(branch => branch.slot === choice.slot);
         const selectedSong = choice.recording_key;
@@ -862,8 +784,6 @@ function radioHome(initial = {}) {
           // An accepted choice can finish during a newer Apply. Its snapshot
           // must not restore the old tuning and menu.
           if (result && choice.tuningSerial === this.tuningSerial) {
-            ++this.requestSerial;
-            this.applyState(result);
             if (result.entries?.length) {
               const started = await window.playbackController.play(result.entries, 0, () => false);
               if (started === false && this.pendingSong?.serial === choice.serial) {
@@ -877,47 +797,33 @@ function radioHome(initial = {}) {
         }
       } finally {
         this.switchSending = false;
-        if (!this.destroyed) await this.refresh().catch(error => console.debug('[Radio] refresh deferred', error));
       }
     },
     async newRadio() {
       if (this.busy) return;
-      ++this.requestSerial;
+      const episode = this.state.episode_id;
       this.switchChoice = null; this.selectedSlot = null; this.pendingSong = null; ++this.switchSerial;
       this.busy = true;
       try {
-        const state = await this.json('stop', {method: 'POST', signal: AbortSignal.timeout(8000)});
+        const ending = window.playbackController?.radioInterruption?.(episode);
+        const state = await this.json('stop', {method: 'POST', signal: AbortSignal.timeout(8000),
+          ...(ending ? {headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({episode_id: episode, ...ending})} : {})});
         if (state?.ok !== true || typeof state.active !== 'boolean') throw new Error('Missing Radio stop receipt');
         if (state.ok === true && state.active === false) {
-          if (this.playback?.entry?.radio?.episode_id === this.state.episode_id) {
+          if (this.playback?.entry?.radio?.episode_id === episode) {
             await window.playbackController.stop();
           }
           this.tuningIntent = null;
           this.saveTuningIntent();
         }
         this.clearLaunch();
-        this.applyState(state);
       }
       catch (error) {
         console.debug('[Radio] new radio request interrupted', error);
       } finally {
         this.busy = false;
-        await this.refresh().catch(error => console.debug('[Radio] refresh deferred', error));
       }
-    },
-    async sync() {
-      this.clearRetry();
-      if (this.destroyed || !this.visible) return;
-      if (!this.busy) this.loadSeeds();
-      try {
-        if (!this.busy) await this.refresh();
-      } catch (error) {
-        console.debug('[Radio] refresh deferred', error);
-        this.loading = false;
-        this.scheduleRetry();
-        return;
-      }
-      if (this.launchUncertain) this.scheduleRetry();
     },
   }, Object.getOwnPropertyDescriptors(radioArtwork()));
 }

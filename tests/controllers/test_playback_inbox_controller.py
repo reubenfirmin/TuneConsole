@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Event
 
 import pytest
 
@@ -67,6 +68,46 @@ def test_single_copy_offer_lookup_references_and_restart(tmp_path):
     assert reopened.get('menu') == record
     reopened.get('menu')['options'].clear()
     assert queue.get('menu')['options'] == [{'id': 'a'}]
+
+
+@pytest.mark.parametrize('by_capture', [True, False])
+def test_finished_offers_leave_both_indexes(tmp_path, by_capture):
+    queue = inbox_for_database(tmp_path / 'state.db', 'private')
+    for index in range(10):
+        queue.record('choice_offer', {'record': {'id': index}}, 100)
+        row = queue.next()
+        if by_capture:
+            queue.acknowledge(row['capture_id'])
+        else:
+            queue.discard(row)
+        assert not queue._offer_files and not queue._file_offers
+
+
+def test_concurrent_cold_reader_and_new_capture_survive_old_listing(tmp_path, monkeypatch):
+    database = tmp_path / 'state.db'
+    inbox_for_database(database, 'first').record('choice_offer', {'record': {'id': 'old'}}, 100)
+    queue = inbox_for_database(database, 'second')
+    listed, resume = Event(), Event()
+    names = queue.file.names
+
+    def pause_first_listing():
+        result = names()
+        if not listed.is_set():
+            listed.set()
+            assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(queue.file, 'names', pause_first_listing)
+    with ThreadPoolExecutor(1) as workers:
+        pending = workers.submit(queue.get, 'old')
+        try:
+            assert listed.wait(5)
+            assert queue.get('old') == {'id': 'old'}
+            queue.record('choice_offer', {'record': {'id': 'new'}}, 101)
+        finally:
+            resume.set()
+        assert pending.result() == {'id': 'old'}
+    assert set(queue._offer_files) == {'old', 'new'}
 
 
 def test_upgrade_removes_duplicate_envelopes_without_losing_events(tmp_path, monkeypatch):

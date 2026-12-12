@@ -2,6 +2,8 @@
 import json
 import sqlite3
 import wave
+from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,6 +32,75 @@ def snapshot(folder):
             'tagged': True, 'audio_digest': str(index), 'artwork_stream': None,
         }
     return {'folders': {str(folder): {'identity': file_revision(folder.stat())[:2]}}, 'files': files}
+
+
+def test_scan_refresh_during_publication_does_not_hide_new_files_from_identification(store, tmp_path, monkeypatch):
+    local = LocalMusic(store, SimpleNamespace(accepting=False), lambda: False, now=lambda: 20)
+    publish = store.tracks.publish_local_music
+    original = snapshot(tmp_path)
+
+    def refresh_before_commit(*args, **kwargs):
+        with monkeypatch.context() as read:
+            read.setattr(store.tracks, 'local_display_metadata', lambda: {})
+            assert not local.snapshot['files']
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(store.tracks, 'publish_local_music', refresh_before_commit)
+    local._publish(original)
+    assert local._published[0]['files'] == original['files']
+
+
+def test_identification_preserves_concurrent_file_edit(store, tmp_path):
+    original = snapshot(tmp_path)
+    store.tracks.publish_local_music(original, 10)
+    edited = deepcopy(original)
+    edited['files']['local-file-0']['metadata'] = {'title': 'Listener edit'}
+    store.tracks.publish_local_music(edited, 20, previous=original)
+    pending = deepcopy(original)
+    for row in pending['files'].values():
+        row['review_token'] = 'checked'
+    store.tracks.publish_local_music(pending, 30, previous=original)
+    saved = store.tracks.load_local_music(30)['files']
+    assert saved['local-file-0'] == edited['files']['local-file-0']
+    assert saved['local-file-1']['review_token'] == 'checked'
+    assert pending['files'] == saved
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_scan_retains_previous_files_until_last_publication(store, tmp_path, monkeypatch, cancel):
+    from yt_playlist.core.local_source_policy import SCAN_CHECKPOINT
+
+    original = snapshot(tmp_path)
+    store.tracks.publish_local_music(original, 10)
+    local = LocalMusic(store, SimpleNamespace(accepting=False), lambda: False, now=lambda: 20)
+    monkeypatch.setattr(local, '_schedule_retry', lambda: None)
+    sample = original['files']['local-file-0']
+    files = {f'new-{i}': dict(sample, file=f'{i + 10}.wav', title=f'New {i}', audio_digest=f'digest{i}')
+             for i in range(34)}
+    saved_counts = []
+    publish = store.tracks.publish_local_sources
+
+    def capture(*args, **kwargs):
+        publish(*args, **kwargs)
+        saved = store.tracks.load_local_music(20)['files']
+        saved_counts.append(len(saved))
+        if not kwargs.get('finish_scan'):
+            assert original['files'].keys() <= saved.keys()
+            if cancel:
+                local._scan_cancel.set()
+
+    monkeypatch.setattr(store.tracks, 'publish_local_sources', capture)
+    root = str(tmp_path)
+    identity = original['folders'][root]['identity']
+    local._finish_scan(dict(original, files=files, missing_files={}), root, identity, files, finish_scan=True)
+    assert saved_counts == ([18] if cancel else [18, 34, 34])
+    checkpoint = store.settings.get_setting(SCAN_CHECKPOINT)
+    if cancel:
+        assert local.last_failure == 'scan_cancelled'
+        assert json.loads(checkpoint)['files'] == files
+    else:
+        assert not local.last_failure and not checkpoint
+        assert local.snapshot['files'] == files
 
 
 @pytest.mark.parametrize('interrupted', [False, True])

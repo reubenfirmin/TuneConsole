@@ -247,6 +247,8 @@ def radio_controller(monkeypatch, store, pool):
 
     monkeypatch.setattr(radio_session, "RadioCandidates", Candidates)
     monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', Candidates)
+    # Scripted stream selections and decay deadlines assume an initial slot.
+    monkeypatch.setattr(radio_recording_playback, 'randrange', lambda count: 0)
     app = create_app(store, lambda: {identity: remote}, bridge=bridge,
                      now_fn=lambda: 1234., background_work=False)
     controller = app.state.ctx.radio

@@ -1,7 +1,7 @@
 """Displayed mix descriptors, independent of track membership and group history."""
 import json
 
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import CONTEXTS
 from . import choice_learning_publications as choice_learning_state
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.mix_choice_policy import PRECISION, GROUP_FIELDS, visible_option, context, menu_plan, project as project_record
@@ -77,8 +77,8 @@ def project(conn, record):
 def projection_facts(conn, opportunity_id, context_id, *, mixes):
     facts = {'context': None, 'context_at': None, 'options': {}}
     if not mixes:
-        raw = worker_settings.read(conn, CONTEXT_PREFIX + 'independent:' + context_id) if context_id is not None else None
-        return {**facts, 'context': json.loads(raw)['context'] if raw else None}
+        captured = CONTEXTS.read(conn, CONTEXT_PREFIX + 'independent:' + context_id) if context_id is not None else None
+        return {**facts, 'context': captured['context'] if captured else None}
     menu = conn.execute('SELECT context,context_at,options FROM mix_choice_menus WHERE opportunity_id=?', (opportunity_id,)).fetchone()
     if menu is None:
         return facts

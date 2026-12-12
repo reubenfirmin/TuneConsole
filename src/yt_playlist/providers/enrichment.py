@@ -10,12 +10,10 @@ one it requires (AcousticBrainz is keyed by MusicBrainz recording MBIDs, so it f
 """
 from yt_playlist.providers import enrichment_policy
 from yt_playlist.providers.enrichment_policy import (
-    PROVIDERS, GENRE_POLICY_VERSION, normalize_config, serialize_config,
+    PROVIDERS, GENRE_POLICY_VERSION,
     repair_order as _repair_order,
 )
 from yt_playlist.util import genre_catalog
-
-_SETTING_KEY = enrichment_policy.SETTING_KEY
 
 
 def provider_configuration(store, registry, config=None):
@@ -34,10 +32,12 @@ def load_config(store):
     """The canonical, always-valid provider config: an ordered list of dicts merged from the registry,
     each `{name, label, blurb, key, requires, enabled}`. Unknown saved names are dropped; providers
     absent from saved state are appended (enabled); ordering is repaired to respect `requires`."""
-    return normalize_config(store.settings.get_setting(_SETTING_KEY))
+    from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
+    return EnrichmentConfiguration(store.settings, store.genres).query()
 
 
 def save_config(store, items):
     """Persist an ordered list of `{name, enabled}`. Raises ValueError if a name is unknown or the
     order violates a `requires` constraint (a provider before its prerequisite)."""
-    store.settings.set_setting(_SETTING_KEY, serialize_config(items))
+    from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
+    EnrichmentConfiguration(store.settings, store.genres).save(items)

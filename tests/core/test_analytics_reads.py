@@ -11,6 +11,7 @@ from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.file_collection import collector
 from yt_playlist.repos.metadata_runtime_files import directory as metadata_runtime_directory
 from yt_playlist.composition.store import Store
+from yt_playlist.composition import file_owners
 from yt_playlist.repos.base import Repo, snapshot_read
 
 
@@ -92,10 +93,11 @@ def test_file_reader_pins_committed_state_without_copying_database(file_backed_s
         assert store.settings.get_setting('forbidden') is None
         assert Analytics(store).value() == 'new'
         added = set(tmp_path.iterdir()) - before
-        assert added <= {tmp_path / ('store.db.' + domain) for domain in (
+        domains = {
             'policies', 'groups', 'recommendations', 'evidence', 'served', 'collections',
-            'metadata', 'metadata-runtime', 'archives', 'vibe-provenance', 'vibe-models', 'profiles',
-            'embeddings', 'policy-history', 'onboarding')}
+            'metadata', 'metadata-runtime', 'archives', 'policy-history', *file_owners.owners(),
+        }
+        assert added <= {tmp_path / ('store.db.' + domain) for domain in domains}
         # Empty owner stores still establish their reader-lifetime lock before
         # pinning SQL. They must not create a database or output snapshot.
         for directory in added:

@@ -103,6 +103,10 @@ def compile_definition():
                     change.apply(conn, Context(0.))
                     change.validate(conn)
                     conn.execute('INSERT INTO schema_changes VALUES (?,?,?)', (change.version, change.name, 0.))
+                    if change.name == rebuild_history.NUMBERED_RETIREMENT:
+                        # The compiler's synthetic numbered history is not an
+                        # installed user's archive and must never create files.
+                        conn.execute('DELETE FROM settings WHERE key=?', (rebuild_history.KEY,))
                 # A new database has no previous installation to archive.
                 conn.execute('DELETE FROM settings WHERE key=?', (rebuild_history.KEY,))
                 if conn.execute('PRAGMA foreign_key_check').fetchone():

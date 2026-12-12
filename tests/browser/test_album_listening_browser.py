@@ -1,7 +1,7 @@
 """Album playback makes its cover primary without creating a second player."""
 import socket
 import threading
-from time import monotonic
+from tests.browser.playback_socket import mock_playback
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -94,10 +94,8 @@ def _player(page, app):
                     'likeStatus': app.store.tracks.repository.recording_rating_status(recording)}
         return song
 
-    page.route('**/bridge/status', lambda route: route.fulfill(json={**status,
-        'connected': app.active and app.bridge.connected, 'now_playing': sample()}))
-    page.route('**/bridge/track-end', lambda route: route.fulfill(json={
-        'connected': app.active and app.bridge.connected, 'seen_at': monotonic(), 'playing': sample()}))
+    app.push = mock_playback(page, lambda: {**status,
+        'connected': app.active and app.bridge.connected, 'now_playing': sample()})
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     page.route('**/album-cover.svg', lambda route: route.fulfill(body=_COVER, content_type='image/svg+xml'))
     return status
@@ -115,7 +113,7 @@ def test_album_cover_primary_and_shared_controls_return_to_tracks(album_app, pag
     expect(dialog).to_be_hidden()
     _capture(page, action_evidence + '-album-before-play.png')
     status['now_playing']['paused'] = True
-    page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     page.wait_for_function('window.playbackStatus.snapshot.now_playing.paused === true')
     with page.expect_response('**/api/music/play') as response:
         page.get_by_role('button', name='Play Late Night', exact=True).click()
@@ -123,7 +121,7 @@ def test_album_cover_primary_and_shared_controls_return_to_tracks(album_app, pag
     assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
     expect(dialog).to_be_hidden()
     status['now_playing']['paused'] = False
-    page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     assert len(album_app.sent) == 1
     assert album_app.sent[0]['url'] == 'https://music.youtube.com/watch?v=one'
     assert album_app.sent[0]['playbackId']
@@ -141,6 +139,7 @@ def test_album_cover_primary_and_shared_controls_return_to_tracks(album_app, pag
 
     def toggle(route):
         status['now_playing']['paused'] = not status['now_playing']['paused']
+        album_app.push()
         route.fulfill(json={'ok': True})
 
     page.route('**/now-playing/toggle*', toggle)
@@ -169,6 +168,7 @@ def test_album_cover_primary_and_shared_controls_return_to_tracks(album_app, pag
     def skip(route):
         skips.append(route.request.post_data_json)
         status['now_playing'].update(video_id='two', title='After Hours', thumbnail='/different-track-cover.svg')
+        album_app.push()
         route.fulfill(json={'ok': True})
 
     page.route('**/now-playing/next', skip)
@@ -182,7 +182,7 @@ def test_album_cover_primary_and_shared_controls_return_to_tracks(album_app, pag
     assert len(album_app.sent) == 1
     page.keyboard.press('Escape')
     expect(dialog).to_be_hidden()
-    page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     expect(dialog).to_be_hidden()
     page.reload()
     expect(dialog).to_be_hidden()
@@ -200,16 +200,16 @@ def test_album_cover_primary_and_shared_controls_return_to_tracks(album_app, pag
     expect(dialog).to_be_visible()
     # A missing status sample keeps the cover and its exit available.
     song = status.pop('now_playing')
-    page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     assert page.evaluate('window.playbackStatus.snapshot?.now_playing ?? null') is None
     expect(dialog).to_be_visible()
     expect(dialog.get_by_role('link', name='Back to tracks', exact=True)).to_be_visible()
     status['now_playing'] = song
-    page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     status['now_playing'].update(playlist_ytm_id='RADIO',
         source={'kind': 'radio', 'url': '/#radio', 'title': 'On Air'})
     page.evaluate('window.playbackController.stop()')
-    page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     expect(dialog).to_be_hidden(timeout=6000)
     expect(page.get_by_role('button', name='Show album artwork')).to_be_hidden()
     assert errors == []
@@ -230,8 +230,7 @@ def test_failed_album_start_and_missing_artwork_keep_playback_usable(album_app, 
         page.get_by_role('button', name='Play Late Night', exact=True).click()
     assert response.value.json()['status'] == 'unavailable'
     status['now_playing']['playlist_ytm_id'] = 'ALBUM_QUEUE'
-    with page.expect_response('**/bridge/status'):
-        page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     expect(dialog).to_be_hidden()
     expect(page.get_by_role('button', name='Show album artwork')).to_be_hidden()
     # Start a new album request, then let its exact queue arrive without artwork.
@@ -242,7 +241,7 @@ def test_failed_album_start_and_missing_artwork_keep_playback_usable(album_app, 
         page.get_by_role('button', name='Play Late Night', exact=True).click()
     assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
     status['now_playing']['playlist_ytm_id'] = 'ALBUM_QUEUE'
-    page.evaluate('window.playbackStatus.refresh()')
+    album_app.push()
     expect(dialog).to_be_visible(timeout=6000)
     expect(dialog.get_by_role('img', name='Album artwork unavailable')).to_be_visible()
     assert failures and all(code == 404 for code in failures)
@@ -273,7 +272,7 @@ def test_superseded_album_play_does_not_open_artwork_for_a_stale_queue(album_app
         try:
             assert entered.wait(4)
             status['now_playing']['playlist_ytm_id'] = 'ALBUM_QUEUE'
-            page.evaluate('window.playbackStatus.refresh()')
+            album_app.push()
             page.wait_for_function("window.playbackStatus.snapshot.now_playing.playlist_ytm_id === 'ALBUM_QUEUE'")
             assert page.request.post(album_app.base + '/play', data={'url': newer}).json()['ok']
         finally:
@@ -298,7 +297,7 @@ def test_delayed_album_reply_cannot_open_artwork_after_a_newer_song(album_app, p
         completed = route.fetch()
         assert completed.json()['status'] in {'playing', 'dispatched'}, completed.json()
         status['now_playing']['playlist_ytm_id'] = 'ALBUM_QUEUE'
-        page.evaluate('window.playbackStatus.refresh()')
+        album_app.push()
         page.wait_for_function("window.playbackStatus.snapshot.now_playing.playlist_ytm_id === 'ALBUM_QUEUE'")
         assert page.evaluate('(url) => window.tcPlay(url)', newer)
         route.fulfill(response=completed)
@@ -328,6 +327,7 @@ def test_private_album_play_opens_artwork_when_observed(album_app, page, action_
     assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
     assert len(album_app.sent) == 1 and album_app.sent[0]['url'] == 'https://music.youtube.com/watch?v=one'
     assert album_app.sent[0]['playbackId']
+    album_app.push()
     expect(page.get_by_role('dialog', name='Private release', exact=True)).to_be_visible()
     _capture(page, action_evidence + '-private-album-playing.png')
 
@@ -361,6 +361,7 @@ def test_search_album_play_opens_the_same_artwork_view(album_app, store, page, s
         assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
     else:
         assert response.value.status == 204
+    album_app.push()
     expect(page.get_by_role('dialog', name='Late Night', exact=True)).to_be_visible()
     assert len(album_app.sent) == 1
     _capture(page, action_evidence + '-search-album-playing.png')

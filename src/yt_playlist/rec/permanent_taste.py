@@ -124,13 +124,12 @@ def _collect(reader, work, page_size):
 
 
 def _inputs(reader, through):
-    content, _ = reader.prepared_content.counters()
     _, _, next_play = reader.history.taste_play_extent(through)
     # Track exact historical play_events extent/sums through the cutoff so
     # forward listens and unrelated playlist/evidence writes never invalidate an
     # in-progress replay, while historical edits, date moves, and deletions do.
     play_signature = list(reader.history.taste_play_signature(through))
-    version = [POLICY, content, play_signature, reader.history.taste_rating_revision(through),
+    version = [POLICY, play_signature, reader.history.taste_rating_revision(through),
                (reader.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE) or {}).get('version'),
                reader.player_events.steering_revision(through),
                reader.player_events.recommendation_feedback_revision(through),
@@ -223,10 +222,7 @@ def _same_replay_inputs(previous, current):
     # group grooming, and end-merged supplements (choices, steering, feedback).
     # Restart only when policy or historical plays/ratings within the replay
     # cutoff actually changed.
-    return bool(previous and len(previous) == len(current)
-                and previous[0] == current[0]
-                and previous[2] == current[2]
-                and previous[3] == current[3])
+    return bool(previous and len(previous) == len(current) and previous[:3] == current[:3])
 
 
 def _facet_publication(facets):
@@ -411,8 +407,9 @@ def _prepare_history(store, now, *, page_size):
                            for event in prior.get('evidence', {}).get(axis, [])):
                         for key in ('facets', 'weights', 'evidence'):
                             target[key][axis] = prior[key][axis]
-            published_inputs = [work['inputs'][0], work['inputs'][1], version[2], version[3],
-                                version[4], version[5], version[6], work['inputs'][7]]
+            # Group facets were accumulated across pages. Keep the original
+            # placement so a move during replay remains due for the next pass.
+            published_inputs = [*version[:-1], work['inputs'][-1]]
             store.rec_proposals.put_proposals(PERMANENT_SURFACE, {
                 'inputs': published_inputs, 'policy': POLICY, 'through': work['until'], 'next_at': next_at,
                 **publication, 'playlist_feedback': playlist_feedback, 'playback': work['playback'],

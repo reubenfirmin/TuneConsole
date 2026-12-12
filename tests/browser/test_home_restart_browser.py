@@ -6,10 +6,37 @@ from urllib.parse import urlsplit
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.home_fixture_support import browser_store as store, returning_listener
 from tests.home_restart_support import home_asset_builds, start_local_audio, assert_local_audio_continues
 from tests.onboarding_support import publish_live_mix_inputs, publish_personal_album
+
+
+def test_browser_app_reopens_replaced_static_assets(store, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from yt_playlist.web import app as webapp
+
+    # Exercise the package path used by the browser fixtures without changing
+    # files in the checkout or interfering with another browser worker.
+    home = Path(webapp.__file__).parent / 'static' / 'home.js'
+    source = tmp_path / 'home.js'
+    original_open = Path.open
+
+    def open_asset(path, *args, **kwargs):
+        return original_open(source if path == home else path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', open_asset)
+    for version in ('first', 'second'):
+        replacement = tmp_path / 'next.js'
+        replacement.write_text(f'window.browserAsset = "{version}";')
+        replacement.replace(source)
+        app = webapp.create_app(store, dict, background_work=False)
+        with TestClient(app, base_url='http://localhost') as client:
+            script = client.get('/static/home.js')
+            bundle = client.get('/static/home-shell.js')
+            assert script.content == source.read_bytes()
+            assert script.content in bundle.content
 
 
 @pytest.fixture
@@ -36,9 +63,9 @@ def test_home_tab_recovers_after_three_script_failures(home_with_tabs, page, req
         'seconds': round(time.monotonic() - started, 3),
         'url': failed.url, 'failure': failed.failure}))
     page.route('https://**', lambda route: route.abort())
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
+    mock_playback(page, {
         'connected': True, 'now_playing': {'video_id': 'still-playing',
-        'title': 'Current song', 'artist': 'Current artist', 'paused': False}}))
+        'title': 'Current song', 'artist': 'Current artist', 'paused': False}})
 
     def unavailable_script(route):
         attempts.append(time.monotonic() - started)

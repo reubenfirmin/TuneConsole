@@ -2352,8 +2352,8 @@ def test_anonymous_media_end_is_available_to_queue_without_creating_history(stor
                     'videoVerified': True, 'outputReady': True, 'position': position,
                 })
                 def observed():
-                    snapshot = client.get('/bridge/track-end').json()
-                    if (snapshot.get('playing') or {}).get('position') == position:
+                    snapshot = client.get('/bridge/status').json()
+                    if (snapshot.get('now_playing') or {}).get('position') == position:
                         return snapshot
                 wait_until(observed)
                 return observed()
@@ -2364,10 +2364,10 @@ def test_anonymous_media_end_is_available_to_queue_without_creating_history(stor
             assert observe(current, 1.3)['last_end'] is None
             extension.send_json({'type': 'now-heartbeat', 'videoId': video, 'title': 'Example',
                                  'videoVerified': True, 'outputReady': True, 'position': 1.4})
-            wait_until(lambda: (client.get('/bridge/track-end').json().get('playing') or {}).get('position') == 1.4)
+            wait_until(lambda: (client.get('/bridge/status').json().get('now_playing') or {}).get('position') == 1.4)
             extension.send_json({'type': 'pevent', 'kind': 'ended', 'videoId': video, 'outputEnded': True})
-            wait_until(lambda: client.get('/bridge/track-end').json().get('uncertain_end'))
-            uncertain = client.get('/bridge/track-end').json()
+            wait_until(lambda: client.get('/bridge/status').json().get('uncertain_end'))
+            uncertain = client.get('/bridge/status').json()
             assert uncertain['last_end'] is None
             assert uncertain['uncertain_end']['playback_id'] == current
             end(current)
@@ -2376,7 +2376,7 @@ def test_anonymous_media_end_is_available_to_queue_without_creating_history(stor
             assert snapshot['last_end'] == {'video_id': video,
                                             'sequence': uncertain['uncertain_end']['sequence'] + 1,
                                             'playback_id': current}
-            assert snapshot['playing']['playback_id'] == current
-            assert snapshot['playing']['output_ready']
+            assert snapshot['now_playing']['playback_id'] == current
+            assert snapshot['now_playing']['output_ready']
             assert not store.accounts.get_accounts()
-        assert client.get('/bridge/track-end').json()['last_end'] is None
+        assert client.get('/bridge/status').json()['last_end'] is None

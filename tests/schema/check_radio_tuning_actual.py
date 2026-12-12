@@ -43,6 +43,8 @@ def _actual_controller(monkeypatch, store, now):
     """
     from yt_playlist.web import radio_recording_playback, radio_session as sessions
 
+    # The library image mounts the source tree without installed package metadata.
+    monkeypatch.setattr('yt_playlist.composition.updatecheck._raw_version', lambda: '0.0.0.dev0')
     with monkeypatch.context() as controlled, radio_controller(controlled, store, []) as state:
         controlled.setattr(sessions, 'RadioCandidates', RadioCandidates)
         controlled.setattr(radio_recording_playback, 'RadioCandidates', RadioCandidates)
@@ -170,7 +172,7 @@ def test_actual_library_tuning(request, tmp_path, monkeypatch):
     for name in ('rec/radio_candidates.py', 'rec/radio_rotation.py', 'rec/stored_radio.py',
                  'rec/radio_directions.py', 'repos/radio_catalog.py',
                  'repos/recommendation_publications.py', 'controllers/recommendation_publications.py',
-                 'core/db_reads.py', 'core/store.py',
+                 'core/db_reads.py', 'composition/store.py',
                  'repos/listening_views.py', 'web/radio_listening.py',
                  'web/radio_session.py', 'web/radio_recording_playback.py', 'web/radio_direction_jobs.py',
                  'web/radio_persistence.py', 'web/radio_state.py', 'web/static/radio.js'):
@@ -187,7 +189,7 @@ def test_actual_library_tuning(request, tmp_path, monkeypatch):
         saved, _ = store.radio_checkpoints.load()
         report['checkpoint_sha256'] = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest()
         report['dataset'] = {name: store.conn.execute('SELECT count(*) FROM ' + name).fetchone()[0]
-                             for name in ('recordings', 'catalog_entries', 'play_events', 'listening_observations')}
+                             for name in ('recordings', 'track_sources', 'play_events', 'listening_observations')}
         if rotation:
             _rotation(store, report, report_path, monkeypatch)
             report['phase'] = 'complete'

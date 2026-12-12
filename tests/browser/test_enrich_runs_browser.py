@@ -84,7 +84,9 @@ def test_enrichment_runs_are_distinct_in_desktop_chart(live_app, store, page, re
     expect(chart.locator('.enrich-run-label')).to_have_count(0)
     chart.locator('.enrich-repeat-series .enrich-run-dot').last.hover()
     expect(chart.locator('.enrich-run-readout:visible')).to_contain_text('Latest run · 1 track')
+    page.mouse.move(0, 0)
     chart.locator('.enrich-repeat-series').first.focus()
+    expect(chart.locator('.enrich-repeat-series').first).to_be_focused()
     expect(chart.locator('.enrich-run-readout:visible')).to_contain_text('Re-enrichment · 2 tracks')
     colors = chart.locator('.enrich-repeat-series .enrich-run-dot').evaluate_all(
         '(dots) => dots.map(dot => getComputedStyle(dot).fill)')
@@ -132,8 +134,12 @@ def test_fifteen_runs_show_date_and_count_when_inspecting_each_line(live_app, st
         expect(readout.locator('.enrich-run-dates')).to_contain_text('Nov')
         expect(run).to_have_class('enrich-series enrich-repeat-series is-active')
     page.screenshot(path=Path(request.config.getoption('output')) / 'enrichment-runs-fifteen-hover.png', full_page=True)
+    # End pointer inspection before testing keyboard focus. SVG focus can scroll
+    # the chart beneath a stationary pointer and select another hovered run.
+    page.mouse.move(0, 0)
     for index in range(14):
         repeats.nth(index).focus()
+        expect(repeats.nth(index)).to_be_focused()
         expect(chart.locator('.enrich-run-readout:visible')).to_contain_text(f'{4 + index} tracks')
     chart.locator('.enrich-first-series').focus()
     expect(chart.locator('.enrich-run-readout:visible')).to_contain_text('First checks · 60 tracks')

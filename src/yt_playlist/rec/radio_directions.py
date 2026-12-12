@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
+import random
 from uuid import uuid4
 
 from yt_playlist.util import genre_map
@@ -15,6 +16,16 @@ from yt_playlist.rec.radio_restored import RestoredCandidates
 DEPTH = 6
 DECAY_TRANSITIONS = 3
 INITIAL_DECAY_TRANSITIONS = (5, 4, 3)
+
+
+def draw_roles(slots, rng=random):
+    """One regeneration, even when the previews will publish one at a time.
+
+    A single alternative gets equal odds. Two get distinct roles and three
+    cover all roles. Never draw for the active stream or persist these roles.
+    """
+    roles = rng.sample(('adjacent', 'nearby', 'distant'), len(slots))
+    return dict(zip(slots, roles, strict=True))
 
 
 def decay_progress(deadline, transition):
@@ -99,7 +110,7 @@ class RadioDirections:
         return None
 
     def continue_sequence(self, history, prefix, anchor, excluded, *, depth=DEPTH, reserved=(),
-                          picker=None, prepared=False, allow_relax=True):
+                          picker=None, prepared=False, allow_relax=True, head_excluded=()):
         """Extend an unsent branch using the current candidate and feedback policy."""
         current = history[-1] if history else anchor
         genres = self._genres(history, current=current)
@@ -125,12 +136,15 @@ class RadioDirections:
             else:
                 pick = stream(sequence, destination, self.feedback, blocked) if stream else None
                 if pick is None:
+                    hard_excluded = self.blocked | {t['key'] for t in proposal}
+                    if not proposal and head_excluded:
+                        hard_excluded |= set(head_excluded)
                     pick = self.candidates.next_track(sequence, target=destination,
                         feedback=self.feedback, excluded=blocked, current=current,
                         destination=[(t['key'], t['video_id']) for t in sequence],
                         recipe={'surface': 'radio', 'tuning': dict(getattr(self.candidates, 'tuning', {}))}, policy='source',
                         mix_position=position, reserved=reserved,
-                        hard_excluded=self.blocked | {t['key'] for t in proposal},
+                        hard_excluded=hard_excluded,
                         allow_relax=allow_relax)
             if pick is None:
                 break
@@ -164,8 +178,15 @@ class RadioDirections:
         """
         if not slots or not getattr(self.candidates, 'can_route_streams', False):
             return {}
-        roles = self.candidates.rng.sample(('adjacent', 'nearby', 'distant'), len(slots))
-        return dict(zip(slots, roles, strict=True))
+        return draw_roles(slots, self.candidates.rng)
+
+    def _compare_streams(self, rows, slot, history):
+        """Prefer different performers across each visible row, especially the opening."""
+        rows.clear()
+        for other, branch in enumerate(self.slots):
+            if other != slot and branch:
+                for index, track in enumerate(branch['tracks'], len(history)):
+                    rows.setdefault(index, []).append(track)
 
     def _guided_tracks(self, role, history, prefix, anchor, excluded, depth, *, picker=None,
                        recurring=None, record_recurring=False, guide_entries):
@@ -201,10 +222,12 @@ class RadioDirections:
         candidates = (self.candidates.planning_model() if isinstance(self.candidates, RestoredCandidates)
                       else self.candidates)
         prepared = getattr(candidates, 'prepared', None)
-        with prepared.planning_read() if prepared is not None else nullcontext():
-            return self._update(history, scheduled, transition, force=force, depth=depth)
+        with (prepared.planning_read() if prepared is not None else nullcontext(),
+              radio_rotation.stream_comparison() as rows):
+            return self._update(history, scheduled, transition, force=force, depth=depth, rows=rows)
 
-    def _update(self, history, scheduled, transition, *, force=False, depth=DEPTH, only=None):
+    def _update(self, history, scheduled, transition, *, force=False, depth=DEPTH, only=None,
+                rows, draw=None):
         catalog, versions = self._version_policy()
         context = (tuple(t["key"] for t in history[-8:]),
                    tuple(t["key"] for t in scheduled), transition, self.active,
@@ -262,6 +285,7 @@ class RadioDirections:
         prepared = position is None and getattr(self.candidates, 'prepared_streams', False)
         proposal = old
         if only is None or only == self.active:
+            self._compare_streams(rows, self.active, history)
             proposal = self._active_tracks(history, scheduled, anchor, force=force, depth=depth,
                                            prepared=prepared)
             if active is None or [t["key"] for t in old] != [t["key"] for t in proposal] or force:
@@ -292,7 +316,12 @@ class RadioDirections:
 
         alternatives = [slot for slot in range(4) if slot != self.active and (only is None or slot == only)]
         refill = [slot for slot in alternatives if stale(slot, self.slots[slot])]
-        roles = self._alternate_roles(refill) if depth == DEPTH else {}
+        guide_entries = set()
+        if draw is not None and refill and getattr(self.candidates, 'can_route_streams', False):
+            role, guide_entries = draw
+            roles = {only: role}
+        else:
+            roles = self._alternate_roles(refill) if depth == DEPTH else {}
         pools, retained_anchors = {}, []
         if prepared:
             retained = [branch for slot, branch in enumerate(self.slots)
@@ -308,8 +337,8 @@ class RadioDirections:
                        if any(role != 'adjacent' for role in roles.values())
                        and getattr(self.candidates, '_tuning_read', False)
                        else None)
-        guide_entries = set()
         for slot in alternatives:
+            self._compare_streams(rows, slot, history)
             old = self.slots[slot]
             if slot in refill:
                 reserved = {t["key"] for other, branch in enumerate(self.slots)
@@ -343,7 +372,13 @@ class RadioDirections:
                         excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position,
                         hard_excluded=self.blocked, allow_relax=False)
                 if target is None:
-                    # Try sharing heads under strict tuning before relaxing tuning constraints.
+                    # Relax tuning constraints while still keeping stream heads distinct.
+                    exclusions = played | self.retired | heads
+                    target = self.candidates.direction_anchor(history, [],
+                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position,
+                        hard_excluded=self.blocked | heads, allow_relax=True)
+                if target is None:
+                    # Last resort for tiny libraries with fewer than four distinct songs: share heads.
                     exclusions = played | self.retired
                     target = self.candidates.direction_anchor(history, [],
                         excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position,
@@ -369,7 +404,7 @@ class RadioDirections:
                 # Keep its anchor, valid songs and original deadline.
                 tracks = old['tracks']
                 prefix = radio_rotation.spaced_prefix(tracks, history)
-                if len(prefix) < len(tracks) or only == slot:
+                if len(prefix) < len(tracks) or len(prefix) < depth or only == slot:
                     reserved = {t['key'] for other, branch in enumerate(self.slots)
                                 if other not in (slot, self.active) and branch for t in branch['tracks']}
                     repaired = self.continue_sequence(history, prefix, old['anchor'], used | reserved,
@@ -378,13 +413,18 @@ class RadioDirections:
                         repaired = self.continue_sequence(history, prefix, old['anchor'],
                                                           played | self.retired | heads,
                                                           depth=depth, prepared=prepared, allow_relax=False)
+                    if not repaired:
+                        repaired = self.continue_sequence(history, prefix, old['anchor'],
+                                                          played | self.retired | heads,
+                                                          depth=depth, prepared=prepared, allow_relax=True,
+                                                          head_excluded=heads)
                     if repaired and len(repaired) < depth:
                         repaired = self.continue_sequence(history, repaired, old['anchor'], (),
                                                           depth=depth, prepared=prepared, allow_relax=True)
                     elif not repaired:
                         repaired = self.continue_sequence(history, prefix, old['anchor'], (),
                                                           depth=depth, prepared=prepared, allow_relax=True)
-                    if len(radio_rotation.spaced_prefix(repaired, history)) > len(prefix):
+                    if len(radio_rotation.spaced_prefix(repaired, history)) > len(prefix) or len(repaired) > len(tracks):
                         self.slots[slot] = self._proposal(old['anchor'], repaired)
                         changed = True
             branch = self.slots[slot]
@@ -468,7 +508,7 @@ class RadioDirections:
         for slot, branch in enumerate(self.slots):
             if slot == self.active:
                 continue
-            if (force or branch is None or not branch['tracks'] or slot == expired or self.filling
+            if (force or branch is None or len(branch['tracks']) < DEPTH or slot == expired or self.filling
                     or any(track_excluded(track, self.blocked | current_played if track.get('_radio_replay')
                                           else played)
                            or not self._allowed(track) for track in branch['tracks'])
@@ -479,7 +519,7 @@ class RadioDirections:
         return slots
 
     @work_span('radio: plan one stream')
-    def update_slot(self, slot, history, scheduled, transition, *, force=False):
+    def update_slot(self, slot, history, scheduled, transition, *, force=False, draw=None):
         """Use the ordinary planner, calculating only the named stream.
 
         Active continuations preserve their visible choice ID. Stale alternatives
@@ -488,9 +528,10 @@ class RadioDirections:
         """
         prepared = getattr(self.candidates, 'prepared', None)
         previous = self.slots[slot]
-        with prepared.planning_read() if prepared is not None else nullcontext():
+        with (prepared.planning_read() if prepared is not None else nullcontext(),
+              radio_rotation.stream_comparison() as rows):
             self._update(history, scheduled, transition,
-                         force=force, only=slot)
+                         force=force, only=slot, draw=draw, rows=rows)
         if slot == self.active and previous is not None:
             self.slots[slot]['id'] = previous['id']
 
@@ -504,7 +545,8 @@ class RadioDirections:
     def fill(self, history, *, selected):
         """Extend the first songs just published by Apply, keeping their choice IDs."""
         prepared = getattr(self.candidates, 'prepared', None)
-        with prepared.planning_read() if prepared is not None else nullcontext():
+        with (prepared.planning_read() if prepared is not None else nullcontext(),
+              radio_rotation.stream_comparison() as rows):
             intensity_active = self.mix_position(history) is not None
             picker = None
             if getattr(self.candidates, '_tuning_read', False):
@@ -517,6 +559,7 @@ class RadioDirections:
             roles = self._alternate_roles(refill)
             guide_entries = set()
             for slot in (selected, *(slot for slot in range(4) if slot != selected)):
+                self._compare_streams(rows, slot, history)
                 branch = self.slots[slot]
                 if branch is None:
                     continue

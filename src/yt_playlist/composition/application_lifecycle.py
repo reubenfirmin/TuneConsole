@@ -18,13 +18,15 @@ class ApplicationLifecycle:
     @staticmethod
     def prepare_migration(session, name, now):
         if name == 'compact_choice_capture':
-            from yt_playlist.library.choice_capture_upgrade import capture
+            from yt_playlist.core.migrations.choice_capture_upgrade import capture
+            from yt_playlist.rec.choice_evidence import freeze_context
             session._bind_repositories()
-            return capture(session, now)
+            return capture(session, freeze_context)
         if name == 'onboarding_progress_file':
-            from yt_playlist.library.onboarding_upgrade import capture
+            from yt_playlist.core.migrations.onboarding_upgrade import capture
+            from yt_playlist.composition import onboarding_inputs
             session._bind_repositories()
-            return capture(session, now)
+            return capture(session, now, onboarding_inputs)
 
     @staticmethod
     def attach(session):

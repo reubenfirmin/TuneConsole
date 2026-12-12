@@ -44,14 +44,8 @@ class RecommendationModel:
             return {**permanent['weights'], **{axis: 0. for axis, row in records.items()
                     if axis.startswith('genre:') and row['weight'] == 0.}}
         now = time.time() if now is None else now
-        events = self.repository.legacy_dislike_weight_events() if records else {}
-        weights = {}
-        for axis, row in records.items():
-            history = events.get((axis, row['weight'], row['updated_at']))
-            if history:
-                row = {**row, 'weight': rec_model_policy.startup_weight(history, revert_halflife_d)}
-            weights[axis] = rec_model_policy.effective(axis, row, now, revert_halflife_d)
-        return weights
+        return {axis: rec_model_policy.effective(axis, row, now, revert_halflife_d)
+                for axis, row in records.items()}
 
     def get_session_weights(self, now=None):
         if not (raw := self.settings.get_setting(rec_model_policy.SESSION_WEIGHTS)):

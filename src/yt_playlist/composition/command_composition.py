@@ -10,7 +10,7 @@ def custom_commands(ctx):
     store = ctx.store
     repo = CommandsRepo(store)
     return CustomCommands(
-        store.settings,
+        repo,
         CommandLog(logs_dir() / 'command-executions.jsonl'),
         lambda recording: music_api(ctx).metadata(recording),
         repo.resolve,

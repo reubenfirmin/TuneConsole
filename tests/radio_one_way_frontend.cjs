@@ -225,11 +225,7 @@ test('pending launch keeps its existing presentation through loss and reload, th
     home.$nextTick = fn => fn();
     for (const name of ['fitSpace', 'markPlayingRow', 'syncArtworkMotion', 'animateQueues', 'loadSeeds',
       'prepareSession', 'refreshPlaylist']) home[name] = () => {};
-    home.json = async path => {
-      assert.equal(path, 'status');
-      assert(done, 'old inactive status must not settle a pending launch');
-      return complete;
-    };
+    home.visible = true;
     return home;
   }
   const home = mount();
@@ -247,10 +243,13 @@ test('pending launch keeps its existing presentation through loss and reload, th
   assert.equal(reloaded.launching, true);
   assert.equal(reloaded.showSeeds, false);
   assert.equal(reloaded.launchTracks[0].title, 'Seed');
-  await reloaded.refresh();
-  assert.equal(starts, 1, 'reload and polling must not resubmit preparation or Play');
+  reloaded.receiveState({active: false});
+  await flush();
+  assert.equal(reloaded.launchUncertain, true);
+  assert.equal(starts, 1, 'reload must not resubmit preparation or Play');
   done = true;
-  await reloaded.refresh();
+  reloaded.receiveState(complete);
+  await flush();
   assert.equal(reloaded.state.episode_id, 'episode');
   assert.equal(reloaded.launchUncertain, false);
   assert.equal(reloaded.launching, false);
@@ -259,17 +258,11 @@ test('pending launch keeps its existing presentation through loss and reload, th
   assert(reads >= 3);
 });
 
-test('YouTube to local monitors only the source boundary and waits for confirmed silence', async () => {
-  let ended = false, observed, takeover, release;
-  const seen = new Promise(resolve => { observed = resolve; });
+test('YouTube to local uses the pushed end and waits for confirmed silence', async () => {
+  let takeover, release;
   const crossing = new Promise(resolve => { takeover = resolve; });
   const env = environment(async path => {
     if (path === '/play') return reply({ok: true, playback_id: 'mixed-intent'});
-    if (path === '/bridge/track-end') {
-      observed();
-      return reply({connected: true, playing: {video_id: 'seed', playback_id: 'mixed-intent',
-        output_ready: !ended, paused: ended, ended, volume: 100}});
-    }
     if (path === '/home/tv/takeover') {
       takeover();
       return new Promise(resolve => { release = () => resolve(reply({ok: true})); });
@@ -281,9 +274,8 @@ test('YouTube to local monitors only the source boundary and waits for confirmed
     async start() { localStarts++; }, async stop() {},
   }});
   await controller.play([seed, {source: 'local', mediaUrl: '/local-audio/next'}]);
-  await seen;
   assert.equal(localStarts, 0);
-  ended = true;
+  controller.observeYouTube({connected: true, last_end: {video_id: 'seed', playback_id: 'mixed-intent'}}, 100);
   await crossing;
   assert.equal(localStarts, 0, 'local cannot overlap unconfirmed YouTube silence');
   release();
@@ -343,7 +335,7 @@ for (const kind of ['radio', 'mix']) {
         {source: 'local', mediaUrl: '/local-audio/next'}]), true);
     }
     await flush();
-    assert.equal(observations, 1, 'only the newly known source crossing starts a monitor');
+    assert.equal(observations, 0, 'even a newly known crossing requires no status requests');
     assert.equal(env.calls.filter(call => call.path === '/play').length, 1);
     await env.controller.stop();
   });
@@ -420,6 +412,8 @@ test('local queue completion publishes the same generic app slot contract', asyn
   assert.deepEqual(bodies, [{episode_id: 'episode', occurrence_id: 17}]);
   end(); end();
   await flush();
+  const continuation = env.calls.find(call => call.path === '/radio/continue');
+  assert.deepEqual(JSON.parse(continuation.options.body).exit, {reason: 'completed'});
   assert.equal(controller.state().entry.occurrenceId, 18);
   assert.deepEqual(bodies, [{episode_id: 'episode', occurrence_id: 17},
     {episode_id: 'episode', occurrence_id: 18}]);

@@ -81,7 +81,7 @@ def test_heartbeat_preparation_waits_until_maintenance_finishes(poc, monkeypatch
 
 @pytest.mark.parametrize('reader_first', [False, True])
 def test_prepared_reader_retires_its_lease_before_database_close(file_backed_store, reader_first):
-    from yt_playlist.core import group_documents
+    from yt_playlist.core import file_paths
     from yt_playlist.rec.stored_radio import PreparedRadio
 
     store = file_backed_store
@@ -89,7 +89,7 @@ def test_prepared_reader_retires_its_lease_before_database_close(file_backed_sto
     generation = publish_bundles(store, {'all': {}}, now=1000)
     reader = PreparedRadio(store, 1001)
     assert reader.generation == generation and reader._lifetime.alive
-    pending = group_documents.root_for_database(store._db_path, store._evidence_key) / '.pending'
+    pending = file_paths.root_for_database(store._db_path, store._evidence_key, 'recommendations') / '.pending'
     assert len(list(pending.glob('*.lock'))) == 1
     from yt_playlist.repos import recommendation_custody
     assert store.conn.execute(

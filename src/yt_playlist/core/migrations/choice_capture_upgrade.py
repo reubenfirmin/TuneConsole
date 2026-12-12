@@ -1,9 +1,8 @@
 """Convert prepared album data and unprocessed observations at the cutover."""
 from yt_playlist.core import album_choice_capture as albums, mix_choice_policy
-from yt_playlist.rec.choice_evidence import freeze_context
 
 
-def capture(store, now):
+def capture(store, freeze_context):
     ledger = store.rec_ledger.evidence()
     payload = store.rec_proposals.get_proposals('album_prepared')
     if payload and 'items' in payload:

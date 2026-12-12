@@ -61,7 +61,7 @@ def _identity_inputs(store):
 @pytest.mark.parametrize('change', ['artist'])
 def test_refresh_retains_playable_menus_usage_and_tv_until_replacement(store, change):
     from tests.onboarding_support import publish_personal_mix
-    from yt_playlist.library.onboarding_upgrade_outputs import mixes_ready
+    from yt_playlist.composition.onboarding_inputs import mixes_ready
     from yt_playlist.rec import tv, tv_artwork
     from yt_playlist.util.matching import search_squash
 

@@ -44,7 +44,7 @@ def reader_store(tmp_path, native_sql_calls, without_query_timing):
 @pytest.mark.parametrize('blocked_by', ['sql_writer', 'cancelled_work'])
 def test_database_close_releases_radio_readers_when_retirement_cannot_commit(reader_store, monkeypatch, blocked_by):
     from tests.recommendation_support import publish_bundles
-    from yt_playlist.core import group_admission, group_documents
+    from yt_playlist.core import file_paths, group_admission
     from yt_playlist.core.activity import WorkClosing, cancellable_work
     from yt_playlist.composition.store import Store
     from yt_playlist.rec import group_roots
@@ -60,7 +60,7 @@ def test_database_close_releases_radio_readers_when_retirement_cannot_commit(rea
     with mock_snapshot_coordinator(store, monkeypatch):
         publish_bundles(store, {'all': {}}, now=1000)
     readers = [PreparedRadio(store, 1001) for _ in range(2)]
-    directory = group_documents.root_for_database(store._db_path, store._evidence_key) / '.pending'
+    directory = file_paths.root_for_database(store._db_path, store._evidence_key, 'recommendations') / '.pending'
     assert all(reader._lifetime.alive for reader in readers)
     assert len(list(directory.glob('*.lock'))) == 2
     other = sqlite3.connect(store._db_path, timeout=0)

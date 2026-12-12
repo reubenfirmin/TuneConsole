@@ -1,9 +1,14 @@
 """Public-site connection changes, setup instructions, and keyboard access."""
 from pathlib import Path
 import time
+from urllib.parse import urlsplit
 
 import pytest
 from playwright.sync_api import expect
+
+from tests.browser.test_extension_setup_browser import (
+    _disconnected_extension, _wait_setup_tab, setup_site,  # noqa: F401
+)
 
 
 EXT = Path(__file__).resolve().parents[2] / "extension"
@@ -135,45 +140,38 @@ def test_delayed_header_and_stale_status_reply_do_not_lose_connected_state(page)
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
-def test_real_extension_reuses_player_tab_in_another_window(playwright, browser_type_launch_args, tmp_path, host):
+def test_real_extension_reuses_player_tab_in_another_window(
+        playwright, browser_type_launch_args, tmp_path, host, setup_site):
     """Use Chrome's actual tabs API: mocked URL queries missed alias/match-pattern bugs."""
+    extension = _disconnected_extension(tmp_path)
+    setup_port, _ = setup_site
     context = playwright.chromium.launch_persistent_context(
-        tmp_path, **{**browser_type_launch_args, "channel": "chromium"},
-        args=[f"--disable-extensions-except={EXT}", f"--load-extension={EXT}"],
+        tmp_path / 'profile', **{**browser_type_launch_args, "channel": "chromium"},
+        args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}",
+              '--ignore-certificate-errors', '--no-proxy-server',
+              f'--host-resolver-rules=MAP tuneconsole.com 127.0.0.1:{setup_port}, '
+              f'MAP www.tuneconsole.com 127.0.0.1:{setup_port}'],
     )
     try:
         context.route("https://tuneconsole.com/**", lambda route: route.fulfill(
             content_type="text/html", body=HEADER))
-        context.route(f"http://{host}:8765/**", lambda route: route.fulfill(
-            content_type="text/html", body="<h1>Local player</h1>"))
         context.route("https://unrelated.example/**", lambda route: route.fulfill(
             content_type="text/html", body="<title>Private browsing tab</title>"))
         worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker")
-        # Let fresh-install navigation finish before arranging inactive player tabs.
-        # Otherwise its initial connection wait can activate the player during this test.
-        worker.evaluate("""async () => {
-            const deadline = Date.now() + 5000;
-            while (Date.now() < deadline) {
-                const tabs = await chrome.tabs.query({});
-                if (tabs.some(tab => [tab.url, tab.pendingUrl].some(url =>
-                    url === 'https://tuneconsole.com/extension-setup' ||
-                    url === 'http://127.0.0.1:8765/'))) return;
-                await new Promise(resolve => setTimeout(resolve, 25));
-            }
-            throw Error('Initial extension navigation did not finish');
-        }""")
-        # A real app may already be running on the developer's machine. Its fresh-install
-        # tab belongs to this isolated browser profile; remove it before arranging one player.
-        worker.evaluate(r"""async () => {
-            const tabs = await chrome.tabs.query({});
-            const initial = tabs.filter(tab => [tab.url, tab.pendingUrl].some(url =>
-                /^http:\/\/(127\.0\.0\.1|localhost):8765\//.test(url || '')));
-            if (initial.length) await chrome.tabs.remove(initial.map(tab => tab.id));
-        }""")
+        # Observe completed first-install navigation, rather than a pending URL,
+        # before arranging the tabs. The unused bridge port isolates this profile
+        # from any app already running on the developer's machine.
+        initial = _wait_setup_tab(worker, context, [], 'first-install')
+        assert worker.evaluate('tuneConsole.transport.connected') is False
+        worker.evaluate('ids => chrome.tabs.remove(ids)', [tab['id'] for tab in initial])
+        app_port = urlsplit(worker.evaluate('TC_CONFIG.appOrigin')).port
+        player_url = f'http://{host}:{app_port}/playlists?sort=recent'
+        context.route(f"http://{host}:{app_port}/**", lambda route: route.fulfill(
+            content_type="text/html", body="<h1>Local player</h1>"))
         # Supply only the bridge's connected state; tab discovery, activation, window focus,
         # content scripts, and runtime messaging all use the installed extension and real APIs.
         player = context.new_page()
-        player.goto(f"http://{host}:8765/playlists?sort=recent")
+        player.goto(player_url)
         # Leave the player inactive, with an unrelated tab whose metadata Chrome must hide.
         unrelated = context.new_page()
         unrelated.goto("https://unrelated.example/private")
@@ -209,13 +207,15 @@ def test_real_extension_reuses_player_tab_in_another_window(playwright, browser_
             if (active and focused) or time.monotonic() >= deadline:
                 break
             site.wait_for_timeout(25)
-        assert {tab["id"] for tab in after} == {tab["id"] for tab in before}
+        assert {tab["id"] for tab in after} == {tab["id"] for tab in before}, {
+            'before': before, 'after': after,
+        }
         assert next(tab for tab in after if tab["id"] == player_tab["id"])["active"]
         # Headless Chromium reports every window focused; OS focus needs a headed run.
         if not browser_type_launch_args.get("headless", True):
             focused = worker.evaluate("chrome.windows.getLastFocused()")
             assert focused["id"] == player_tab["windowId"]
-        assert player.url == f"http://{host}:8765/playlists?sort=recent"
+        assert player.url == player_url
         assert site.url == "https://tuneconsole.com/"
     finally:
         context.close()

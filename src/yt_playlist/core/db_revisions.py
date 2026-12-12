@@ -55,13 +55,14 @@ _SNAPSHOT_KEY_COLUMNS = {**_KEY_COLUMNS, 'playlists': 'playlist_scope_id',
                          'unresolved_preparation_inputs': 'raw_key',
                          'rec_musical_source_profiles': 'source_key',
                          'metadata_file_references': 'owner_key',
-                         'collection_file_writes': ('metadata_owner_key', 'content_digest', 'file_address', 'display_key',
+                         'collection_file_writes': ('owner_id', 'metadata_owner_key', 'content_digest', 'file_address', 'display_key',
                                                     'chunk_generation_id'),
                          'playlist_scopes': 'provider_playlist_id',
                          'playlist_items': 'playlist_id',
                          'choice_learning_publications': 'surface'}
 # Chunk generations and file addresses can have the same numeric ID.
-_SNAPSHOT_KEY_NAMESPACES = {('collection_file_writes', 'chunk_generation_id'): 'chunk-generation:'}
+_SNAPSHOT_KEY_NAMESPACES = {('collection_file_writes', 'chunk_generation_id'): 'chunk-generation:',
+                            ('collection_file_writes', 'owner_id'): 'owner:'}
 # Keyed musical-link readers consume membership and verified classifier values. The
 # delivery token fences incoming alternatives; changing it alone must not
 # discard a model calculation. Unannotated reads still guard the complete row.

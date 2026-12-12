@@ -40,6 +40,52 @@ def session():
     return s, listening
 
 
+@pytest.mark.parametrize('count', [1, 2, 3])
+def test_sequential_replacements_share_one_draw_and_opening_groups(monkeypatch, count):
+    s, listening = session()
+    s.directions.active = 2
+    s.candidates.can_route_streams = True
+    work = Activity()
+    openings, draws, published = [], [], []
+    slots = [0, 1, 3][:count]
+    complete = threading.Event()
+
+    def sample(roles, size):
+        draws.append((set(roles), size))
+        return ['nearby', 'distant', 'adjacent'][:size]
+
+    def guide(history, anchor, excluded, *, distant, avoid_entries, **options):
+        openings.append((distant, set(avoid_entries)))
+        return lambda sequence, target, feedback, blocked, *_: s.candidates.next_track(sequence, blocked)
+
+    monkeypatch.setattr('yt_playlist.rec.radio_directions.random.sample', sample)
+    s.candidates.stream_bridge = guide
+
+    def published_stream(current, slot):
+        published.append(slot)
+        if not current.directions.pending:
+            complete.set()
+
+    jobs = RadioDirectionJobs(work, listening, lambda current: current is s, published_stream)
+    try:
+        jobs.request(s, slots=slots, force=True, defer_replacements=True)
+        jobs.request(s, slots=slots, defer_replacements=True)
+        assert draws == [({'adjacent', 'nearby', 'distant'}, count)]
+        assert not published
+        jobs.release_replacements(s)
+        assert complete.wait(5)
+        assert work.wait(5)
+        assert published == slots
+        assert openings == [(False, set()), (True, {'local'})][:count]
+        assert len(draws) == 1
+        assert all('role' not in branch and len(branch['tracks']) == 6
+                   for branch in s.directions.public([], transition=s.transition))
+    finally:
+        jobs.cancel(s)
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+
+
 def test_single_stream_uses_ordinary_policy_without_calculating_other_streams(monkeypatch):
     s, listening = session()
     menu = s.directions
@@ -196,14 +242,28 @@ def test_forced_single_stream_replacement_reserves_other_issued_heads():
     assert len(result.planned.slots[3]['tracks']) == 6
 
 
+def test_known_artist_fallback_does_not_trigger_another_refill():
+    s, listening = session()
+    result = listening.prepare_direction(s, 3, force=True, cancelled=lambda: False)
+    tracks = result.planned.slots[3]['tracks']
+    tracks[0]['artist'] = s.directions.slots[s.directions.active]['tracks'][0]['artist']
+    assert listening.publish_direction(s, result) == (3,)
+    assert s.directions.slots[3]['tracks'] == tracks
+
+
 @pytest.mark.parametrize('held_slot', [0, 3], ids=['active-publishes-last', 'alternative-publishes-last'])
-def test_independent_head_conflict_keeps_saved_prefix_and_refills_useful_tail(monkeypatch, held_slot):
+@pytest.mark.parametrize('collision', ['recording', 'collaborator'])
+def test_independent_head_conflict_keeps_saved_prefix_and_refills_useful_tail(monkeypatch, held_slot, collision):
     s, listening = session()
     work = Activity()
     both_prepared = threading.Barrier(2)
     release, first_published, settled = threading.Event(), threading.Event(), threading.Event()
     prepare = listening.prepare_direction
     shared = dict(key='199', video_id='199', title='199', artist='Artist 199')
+    competing = shared
+    if collision == 'collaborator':
+        shared.update(artist_ids=[199, 197])
+        competing = dict(key='198', video_id='198', title='198', artist='Duo', artist_ids=[198, 197])
     # The committed app queue is authoritative even when an alternative was
     # calculated before its new active head became visible in the stream menu.
     s.tracks[1] = shared
@@ -214,7 +274,7 @@ def test_independent_head_conflict_keeps_saved_prefix_and_refills_useful_tail(mo
         calls[slot] = calls.get(slot, 0) + 1
         if calls[slot] == 1:
             if slot == 3:
-                result.planned.slots[slot]['tracks'][0] = shared
+                result.planned.slots[slot]['tracks'][0] = competing
                 useful.extend(track['key'] for track in result.planned.slots[slot]['tracks'][1:])
             # Both detached results exist before either publishes. This tests
             # the real publication boundary without relying on thread timing.
@@ -243,6 +303,7 @@ def test_independent_head_conflict_keeps_saved_prefix_and_refills_useful_tail(mo
         assert s.directions.slots[0]['tracks'][:2] == s.tracks[1:]
         alternative = s.directions.slots[3]['tracks']
         assert len(alternative) == 6
+        assert alternative[0]['key'] != competing['key']
         assert set(useful).issubset(track['key'] for track in alternative)
         assert calls[3] == 2
         assert s.heard == [s.tracks[0]], 'Conflict repair needs no new playback event'

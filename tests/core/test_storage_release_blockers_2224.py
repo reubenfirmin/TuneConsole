@@ -24,10 +24,8 @@ def test_device_generated_playlist_edits_do_not_bump_evidence_and_ordinary_appen
     gen_pid = store.playlists.create_device_playlist('On Air', entries[:5], generated=True)
     rev = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (gen_pid,)).fetchone()[0]
 
-    ev_before = int(store.settings.get_setting('recommendation_evidence_revision') or '0')
     rf_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
     assert store.playlists.edit_device_playlist(gen_pid, rev, 'append', added=[entries[5]])
-    assert int(store.settings.get_setting('recommendation_evidence_revision') or '0') == ev_before
     assert int(store.settings.get_setting('recommendation_refresh_revision') or '0') == rf_before
 
     rev2 = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (gen_pid,)).fetchone()[0]
@@ -35,15 +33,16 @@ def test_device_generated_playlist_edits_do_not_bump_evidence_and_ordinary_appen
         'SELECT id FROM playlist_items WHERE playlist_id=? ORDER BY position LIMIT 1', (gen_pid,)
     ).fetchone()[0]
     assert store.playlists.edit_device_playlist(gen_pid, rev2, 'truncate_after', occurrence=first_occ)
-    assert int(store.settings.get_setting('recommendation_evidence_revision') or '0') == ev_before
+    assert int(store.settings.get_setting('recommendation_refresh_revision')) == rf_before
     assert store.conn.execute('SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?', (gen_pid,)).fetchone()[0] == 1
 
     # Ordinary device playlist append inserts only the new suffix row (+1, not 2N+1)
     ord_pid = store.playlists.create_device_playlist('My Mix', entries[:5], generated=False)
     ord_rev = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (ord_pid,)).fetchone()[0]
-    ev_ord = int(store.settings.get_setting('recommendation_evidence_revision') or '0')
+    before = store.rec_refresh.pending_count()
     assert store.playlists.edit_device_playlist(ord_pid, ord_rev, 'append', added=[entries[5]])
-    assert int(store.settings.get_setting('recommendation_evidence_revision') or '0') == ev_ord + 1
+    assert store.rec_refresh.pending_count() == before + 1
+    assert store.settings.get_setting('recommendation_evidence_revision') is None
 
 
 def test_artist_invalidation_respects_cooldown_and_embedding_pack_reuse(tmp_path, monkeypatch):

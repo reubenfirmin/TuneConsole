@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 
 @pytest.mark.parametrize('width', [800, 1024])
@@ -15,11 +16,11 @@ def test_narrow_desktop_navigation_and_floating_player(live_app, page, request, 
         '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">'
         '<rect width="64" height="64" fill="#ad493c"/>'
         '<path d="M0 45 20 20 43 45 64 12V64H0Z" fill="#e7cfb0"/></svg>')))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
-        'connected': True, 'now_playing': current}))
+    push = mock_playback(page, {'connected': True, 'now_playing': current})
 
     def toggle(route):
         current['paused'] = not current['paused']
+        push()
         route.fulfill(json={'ok': True, 'paused': current['paused']})
 
     page.route('**/now-playing/toggle?*', toggle)
@@ -121,9 +122,9 @@ def test_narrow_desktop_navigation_and_floating_player(live_app, page, request, 
 @pytest.mark.parametrize('destination', ['/model-admin', '/schema-admin'])
 def test_narrow_desktop_maps_leave_room_for_the_player(live_app, page, request, destination):
     page.set_viewport_size({'width': 1024, 'height': 900})
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
+    mock_playback(page, {
         'connected': True, 'now_playing': {'video_id': 'map-song', 'title': 'Current song',
-                                         'artist': 'Artist', 'paused': False, 'snapshot_age': 0}}))
+                                         'artist': 'Artist', 'paused': False, 'snapshot_age': 0}})
     page.goto(live_app + destination)
     card = page.locator('.global-now-playing')
     expect(card.locator('.hs-now-title')).to_have_text('Current song')

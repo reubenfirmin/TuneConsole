@@ -35,10 +35,16 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
     }))''')
     live_sockets = {}
 
+    def frame(topic):
+        state = api.state if topic == 'radio' else {
+            "connected": True, "now_playing": {**api.playing, 'snapshot_age': 0} if api.playing else None,
+            "radio_episode": api.state.get("episode_id") if api.state.get("active") else None}
+        return json.dumps({'type': topic, 'state': state})
+
     def push_live(topic):
-        payload = json.dumps({'type': topic})
+        payload = frame(topic)
         for ws, radio_on in list(live_sockets.items()):
-            if topic == 'radio' and not radio_on:
+            if topic == 'radio' and (not radio_on or api.hold_radio):
                 continue
             try:
                 ws.send(payload)
@@ -50,15 +56,19 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
             super().__setattr__(name, value)
             if name == 'state' and getattr(self, '_live_push', False):
                 push_live('radio')
+            if name == 'playing' and getattr(self, '_live_push', False):
+                push_live('playback')
 
     api = _RadioApi(state={"active": False}, starts=[], seeds=[], plays=[], playlists=[], stops=[],
                     launches={}, launch_reads=[], controls=[],
-                    hold_seed=False, hold_playlist=False, playing=None, errors=[], tracks=tracks,
+                    hold_seed=False, hold_playlist=False, hold_radio=False, playing=None, errors=[], tracks=tracks,
                     _live_push=False)
     api.push_live = push_live
+    api.disconnect = lambda: [ws.close(code=1001, reason='Disconnected') for ws in list(live_sockets)]
 
     def live_ws(ws):
         live_sockets[ws] = False
+        ws.send(frame('playback'))
 
         def on_msg(data):
             try:
@@ -67,10 +77,8 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
                 return
             if msg.get('type') == 'subscribe' and 'radio' in msg:
                 live_sockets[ws] = bool(msg.get('radio'))
-            elif msg.get('type') == 'sync':
-                ws.send(json.dumps({'type': 'playback'}))
-                if live_sockets.get(ws):
-                    ws.send(json.dumps({'type': 'radio'}))
+                if live_sockets.get(ws) and not api.hold_radio:
+                    ws.send(frame('radio'))
 
         ws.on_message(on_msg)
         ws.on_close(lambda code, reason: live_sockets.pop(ws, None))
@@ -110,7 +118,6 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
             window.dispatchEvent(new CustomEvent('playback-state', {
                 detail: {entry, paused: false, starting: false, index: 0, length: 1}
             }));
-            return window.playbackStatus?.refresh();
         }''', queue_entry)
 
     api.observe = observe
@@ -137,6 +144,9 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
         api.plays.append(request)
         token = request.get('playbackId') or f'fixture-playback-{len(api.plays)}'
         vid = parse_qs(urlsplit(request['url']).query)['v'][0]
+        if getattr(api, 'silent_player', False):
+            route.fulfill(json={'ok': True, 'playback_id': token})
+            return
         track = next((t for t in tracks if t['video_id'] == vid), None)
         queue_entry = ({**entry(track), 'radio': {'episode_id': api.state['episode_id']}}
                        if track and api.state.get('episode_id') else None)
@@ -180,7 +190,6 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
     page.route("**/radio-art/*.svg", art)
     page.route("**/radio/seeds", lambda route: route.fulfill(json={"tracks": tracks, "menu_id": "seeds"}))
     page.route("**/radio/seed", seed)
-    page.route("**/radio/status", lambda route: route.fulfill(json=api.state))
     page.route("**/radio/start", lambda route: api.starts.append(route))
     page.route('**/radio/launch/*', launch)
     page.route("**/radio/playlist", playlist)
@@ -192,10 +201,6 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
     page.route("**/play", play)
     page.route('**/now-playing/toggle?*', control)
     page.route("**/home/tv/takeover", takeover)
-    page.route("**/bridge/track-end", lambda route: route.fulfill(json={
-        "connected": True, "playing": api.playing, "seen_at": len(api.plays) + 1}))
-    page.route("**/bridge/status", lambda route: route.fulfill(json={
-        "connected": True, "now_playing": {**api.playing, 'snapshot_age': 0} if api.playing else None}))
     page.set_viewport_size({"width": 1440, "height": 1000})
     if open_radio:
         page.goto(f"{live_app}/#radio")

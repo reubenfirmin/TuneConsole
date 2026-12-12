@@ -59,7 +59,8 @@ class PreparedRadio:
         self._intensity_headings = None
         # Membership is read afresh for each planning pass. The ranked
         # publication still needs a session lifetime while it is serving.
-        if not getattr(store, '_read_only', False) and store.activity_paused:
+        private_reader = getattr(store, '_is_private_reader', getattr(store, '_read_only', False))
+        if not private_reader and store.activity_paused:
             # Select the published generation during cleanup. The live session
             # saves its lease when library writes resume.
             with store.read_view() as reader:
@@ -69,7 +70,7 @@ class PreparedRadio:
             self.generation, close = group_roots.pending_head(store, PUBLICATION_SURFACES, at)
         else:
             self.generation = generation
-            close = None if getattr(store, '_read_only', False) else group_roots.pending(
+            close = None if private_reader else group_roots.pending(
                 store, {'recommendation_generations': [generation]}, at)
         self._lifetime = weakref.finalize(self, close) if close is not None else None
         self.has_intensity = False
@@ -90,8 +91,9 @@ class PreparedRadio:
     def retain(self, at):
         """Retain the selected generation once library writes resume."""
         owner = getattr(self, '_lease_owner', self)
+        private_reader = getattr(self.store, '_is_private_reader', getattr(self.store, '_read_only', False))
         if (owner._lifetime is None and self.generation is not None
-                and not getattr(self.store, '_read_only', False) and not self.store.activity_paused):
+                and not private_reader and not self.store.activity_paused):
             close = group_roots.pending(self.store, {'recommendation_generations': [self.generation]}, at)
             if close is not None:
                 owner._lifetime = weakref.finalize(owner, close)

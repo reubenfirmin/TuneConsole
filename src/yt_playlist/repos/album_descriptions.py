@@ -81,12 +81,6 @@ class AlbumDescriptionsRepo(Repo):
         return row[0] if row else None
 
     @lookup_read
-    def legacy_request(self, identity):
-        row = self.conn.execute('SELECT id FROM album_description_requests '
-            "WHERE legacy_identity=? AND resolution_status='legacy_unresolved'", (identity,)).fetchone()
-        return row[0] if row else None
-
-    @lookup_read
     def usage(self, period):
         return self.conn.execute('SELECT COALESCE(sum(units),0) FROM album_description_requests '
             "WHERE usage_id IS NOT NULL AND provider='deepseek' AND period=? AND usage_kind='requests'",

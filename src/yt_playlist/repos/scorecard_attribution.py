@@ -1,6 +1,5 @@
 """Bounded detached scorecard timelines, with no report transaction."""
 from yt_playlist.core.activity import check_cancellable_work
-from . import served_impression_facts
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.core.sql import chunked, in_placeholders
@@ -15,12 +14,11 @@ def _chunks(values):
 class ScorecardFacts(Repo):
     @synchronized
     def owners(self, keys, since, until, *, policy_kind):
-        live = served_impression_facts.expression('policy_kind', "COALESCE(json_extract(provenance,'$.policy_kind'),'live')")
         rows = []
         for chunk, placeholders in _chunks(keys):
             rows.extend(dict(row) for row in self.conn.execute(
                 'SELECT id,identity_key,served_at FROM rec_served_impressions '
-                f'WHERE identity_key IN ({placeholders}) AND {live}=? '
+                f'WHERE identity_key IN ({placeholders}) AND policy_kind=? '
                 'AND served_at>=? AND served_at<=?', (*chunk, policy_kind, since, until)))
         return rows
 
@@ -47,13 +45,11 @@ class ScorecardFacts(Repo):
 
     @synchronized
     def video_owners(self, videos, since, until, *, policy_kind):
-        live = served_impression_facts.expression('policy_kind', "COALESCE(json_extract(provenance,'$.policy_kind'),'live')")
-        video = served_impression_facts.expression('video_id', "json_extract(provenance,'$.candidate.video_id')")
         rows = []
         for chunk, placeholders in _chunks(videos):
             rows.extend(dict(row) for row in self.conn.execute(
-                f'SELECT id,identity_key,served_at,{video} video_id FROM rec_served_impressions '
-                f'WHERE {video} IN ({placeholders}) AND {live}=? '
+                'SELECT id,identity_key,served_at,video_id FROM rec_served_impressions '
+                f'WHERE video_id IN ({placeholders}) AND policy_kind=? '
                 'AND served_at>=? AND served_at<=?', (*chunk, policy_kind, since, until)))
         return rows
 

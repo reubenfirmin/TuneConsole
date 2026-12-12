@@ -2,7 +2,6 @@
 import json
 from contextlib import contextmanager
 
-from yt_playlist.repos.content_preparation_state import EVIDENCE_REVISION
 from yt_playlist.repos import listening_writes as listening
 from yt_playlist.repos import rating_actions
 from yt_playlist.repos import catalog_keys, listening_repair, worker_settings
@@ -72,7 +71,6 @@ class HistoryRepo(Repo):
                         WHERE local_capture_id=? AND local_completed_at IS NULL
                     ''', (played_at, audible, capture))
                     if updated.rowcount:
-                        worker_settings.increment(self.conn, EVIDENCE_REVISION)
                         recommendation_invalidation.queue_refresh(self.conn)
                 return True
             if playlist_id is not None and self.conn.execute(
@@ -500,15 +498,21 @@ class HistoryRepo(Repo):
         total = self.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0]
         later, next_at = self.conn.execute(
             'SELECT COUNT(*),MIN(played_at) FROM play_events WHERE played_at>?', (through,)).fetchone()
+        completion = self.conn.execute(
+            'SELECT MIN(local_completed_at) FROM play_events WHERE local_capture_id IS NOT NULL '
+            'AND played_at<=? AND local_completed_at>?', (through, through)).fetchone()[0]
+        if completion is not None and (next_at is None or completion < next_at):
+            next_at = completion
         return total, total - later, next_at
 
     @snapshot_read
     def taste_play_signature(self, through):
-        """Detect historical play inserts, date edits, or deletions within the replay cutoff."""
+        """Include corrected recording assignments and completions on existing plays."""
         row = self.conn.execute(
             'SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id),0),'
-            'COALESCE(SUM(CAST(played_at AS INTEGER)),0) FROM play_events WHERE played_at<=?',
-            (through,)).fetchone()
+            'COALESCE(SUM(CAST(played_at AS INTEGER)),0),COALESCE(SUM(recording_id),0),'
+            'COUNT(CASE WHEN local_completed_at<=? THEN 1 END) FROM play_events WHERE played_at<=?',
+            (through, through)).fetchone()
         return tuple(row)
 
     @snapshot_read

@@ -83,7 +83,6 @@ def test_native_music_play_retires_tv_and_mix_play_pauses_the_retained_iframe(
     other.wait_for_function('!document.querySelector("video").paused')
     lifecycle._sample(h, other)
     h.eventually(lambda: (h.bridge.now_playing or {}).get('muted') is True)
-    page.evaluate('window.playbackStatus.refresh()')
     expect(card.locator('.hs-now-title')).to_have_text('Video 0')
     assert page.evaluate('!window.embeddedMedia.paused && window.tvPlaybackControls.active()')
     # A real unmuted Play travels through MAIN, the worker and the server.
@@ -91,7 +90,6 @@ def test_native_music_play_retires_tv_and_mix_play_pauses_the_retained_iframe(
     lifecycle._sample(h, other)
     h.eventually(lambda: (h.bridge.now_playing or {}).get('muted') is False)
     h.eventually(lambda: (h.bridge.now_playing or {}).get('paused') is False)
-    page.evaluate('window.playbackStatus.refresh()')
     expect(card.locator('.hs-now-title')).to_have_text('First song')
     expect(card.locator('.hs-source')).to_have_count(0)
     page.wait_for_function('window.embeddedMedia.paused && !window.tvPlaybackControls.active()')
@@ -120,7 +118,6 @@ def test_native_music_play_retires_tv_and_mix_play_pauses_the_retained_iframe(
     }''', arg=pid)
     h.eventually(lambda: (h.bridge.now_playing or {}).get('video_id') == 'mix-song')
     h.eventually(lambda: (h.bridge.now_playing or {}).get('output_ready') is True)
-    page.evaluate('window.playbackStatus.refresh()')
     expect(card.locator('.hs-now-title')).to_have_text('First song')
     expect(card.get_by_role('button', name='Pause', exact=True)).to_be_visible()
     expect(card.locator('.hs-source')).to_have_count(0)

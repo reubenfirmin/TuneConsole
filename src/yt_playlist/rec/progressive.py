@@ -175,7 +175,7 @@ def basis_reason(previous, *, changed, has_model, has_evidence, coherent, genre_
 
 def full_due_values(previous, config, fitted, artist_fitted, changed, evidence_changed, now):
     saved = previous.get('config')
-    if saved is None or config[:4] != saved[:4] or not fitted:
+    if config != saved or not fitted:
         return True
     if not artist_fitted:
         last_at = previous.get('at')
@@ -528,21 +528,18 @@ class Preparation:
         artist_fitted = self.store.rec_model.artist_state().fit_fingerprint
         if full_due_values(previous, config, fitted, artist_fitted, 0, 0, now):
             return True
-        _content, evidence = self.store.prepared_content.counters()
         changed = self.store.prepared_content.changed_since(previous['content'])
-        evidence_changed = evidence - previous['evidence']
+        evidence_changed = self.store.rec_refresh.pending_count()
         due = full_due_values(previous, config, fitted, artist_fitted, changed, evidence_changed, now)
         if not due and (changed or evidence_changed):
             self._record('waiting', 'accumulating-evidence')
         return bool(due)
 
     def full_checkpoint(self, now=None):
-        content, evidence = self.store.prepared_content.counters()
         return {
-            'content': content, 'evidence': evidence, 'at': now,
+            'content': self.store.prepared_content.serial(), 'at': now,
             'rows': self.store.prepared_content.changed_since(-1),
-            # The installed checkpoint format still reserves three legacy columns.
-            'config': [*_config(self.store), None, None, None]}
+            'config': _config(self.store)}
 
     def completed_full(self, checkpoint):
         self.store.settings.set_setting(FULL_STATE, json.dumps(checkpoint))

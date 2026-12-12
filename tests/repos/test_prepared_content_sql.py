@@ -66,13 +66,13 @@ def test_retries_do_not_count_the_same_accepted_digest_twice(store):
     row = empty_capture('missing', 1)
     fields = prepared_inputs.flatten(json.loads(row[2]))
     values = [('missing', fields, row[3], True)]
-    before = repository.counters()
+    before = repository.serial()
     assert repository.publish_capture(values, 100) == 1
     assert not store.conn.in_transaction
     assert repository.publish_capture(values, 101) == 0
-    assert repository.counters() == (before[0] + 1, before[1])
+    assert repository.serial() == before + 1
     assert store.conn.execute('SELECT input_revision,built_at FROM prepared_recording_inputs '
-                              "WHERE raw_key='missing'").fetchone()[:] == (before[0] + 1, 100)
+                              "WHERE raw_key='missing'").fetchone()[:] == (before + 1, 100)
 
 
 def test_same_empty_digest_moves_to_an_admitted_recording(store):
@@ -139,7 +139,7 @@ def test_late_acknowledgement_failure_keeps_inputs_and_notification_for_retry(st
     with store.conn:
         content_work.enqueue(store.conn, ('missing',))
     pending = repository.pending()
-    before = repository.counters()
+    before = repository.serial()
     def fail(pending):
         raise RuntimeError('late failure')
     with monkeypatch.context() as patch:
@@ -147,13 +147,13 @@ def test_late_acknowledgement_failure_keeps_inputs_and_notification_for_retry(st
         with pytest.raises(RuntimeError, match='late failure'):
             store.prepared_content.publish_capture([empty_capture('missing', 1)], 100)
     assert repository.pending() == pending
-    assert repository.counters() == (before[0] + 1, before[1])
+    assert repository.serial() == before + 1
     assert store.rec_refresh.revision() is not None
     rows = store.prepared_content.capture(repository.pending())
     assert rows[0][-1] is False
     store.prepared_content.publish_capture(rows, 101)
     assert not repository.pending()
-    assert repository.counters() == (before[0] + 1, before[1])
+    assert repository.serial() == before + 1
 
 
 def test_ordered_snapshot_publication_has_no_outer_transaction_and_keeps_prior_commits(store):

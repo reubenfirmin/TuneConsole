@@ -6,7 +6,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from yt_playlist.core.local_source_policy import (
     SCAN_CHECKPOINT, artwork_url, confirmed_source, display_metadata,
-    local_recordings, source_available, valid_saved_association,
+    local_changes, source_available, valid_saved_association,
 )
 from yt_playlist.repos import album_memberships, album_tracklists, rating_observations, track_sources, worker_settings
 from yt_playlist.repos import recommendation_invalidation
@@ -258,26 +258,33 @@ def publish_albums(conn, snapshot, now, *, only_keys=None):
             stale_observations)
 
 
-def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
+def publish(conn, snapshot, now, *, finish_scan=False, previous=None, changes=None):
     folders = snapshot.get('folders', {})
-    registered = tuple(local_recordings(snapshot))
-    affected = None
-    if previous is not None:
-        before = {identity: (row, origin, match) for identity, row, origin, match in local_recordings(previous)}
-        after = {identity: (row, origin, match) for identity, row, origin, match in registered}
-        affected = {identity for identity in before.keys() | after.keys()
-                    if before.get(identity) != after.get(identity)}
-        affected.update(identity for identity, row, _, _ in registered
-                        if previous.get('folders', {}).get(row['root']) != folders[row['root']])
-        affected.update(identity for identity, row in snapshot.get('missing_files', {}).items()
-                        if previous.get('missing_files', {}).get(identity) != row)
+    changes = changes or local_changes(snapshot, previous)
+    before, after, affected = changes.before, changes.after, changes.affected
     sources = registered_sources(conn, affected)
     availability_only = set()
     if previous is not None:
+        # A review, edit or rescan may have landed during matching. Keep the
+        # current file and still apply independent results for other files.
+        for identity in tuple(sources.keys() & before.keys()):
+            source = sources[identity]
+            saved = _read_file(source)
+            if source['local_present'] and saved == before[identity][0]:
+                continue
+            sources.pop(identity)
+            affected.discard(identity)
+            changes.metadata.pop(identity, None)
+            for key in ('files', 'missing_files'):
+                snapshot[key] = snapshot.get(key, {}).copy()
+                snapshot[key].pop(identity, None)
+            snapshot['files' if source['local_present'] else 'missing_files'][identity] = saved
+            after.pop(identity, None)
         availability_only = {identity for identity in affected & before.keys() & after.keys()
                              if before[identity] == after[identity] and identity in sources
                              and sources[identity]['local_present']
                              and sources[identity]['library_origin'] is not None}
+    registered = [(identity, *facts) for identity, facts in after.items()]
     references = {match['recording_id'] for identity, _, _, match in registered
                   if match and (affected is None or identity in affected)
                   and identity not in availability_only}
@@ -435,8 +442,9 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
         publish_albums(conn, snapshot, now)
     elif albums_changed:
         publish_albums(conn, snapshot, now, only_keys=affected_album_keys)
-    worker_settings.save(conn, CONFIG_KEY, json.dumps({key: value for key, value in snapshot.items()
-                                                     if key not in ('files', 'missing_files')}))
+    config = {key: value for key, value in snapshot.items() if key not in ('files', 'missing_files')}
+    if previous is None or config != {k: v for k, v in previous.items() if k not in ('files', 'missing_files')}:
+        worker_settings.save(conn, CONFIG_KEY, json.dumps(config))
     if finish_scan:
         worker_settings.save(conn, SCAN_CHECKPOINT, None)
     return credits

@@ -247,6 +247,8 @@ def validate(conn, *, foreign_keys=True, data=True):
     from . import local_listening_playlist
     from . import consolidate_schema_triggers, drop_dead_schema_columns, optimize_schema_views
     from . import simplify_recommendation_publication, retire_legacy_modes_and_mood_events, storage_retention_and_trigger_fixes
+    from . import enrichment_preference_storage, playlist_merge_dismissal_storage
+    from . import provenance_cutover
 
     applied = _applied_changes(conn)
     if len(applied) < destination_schema.RELEASE_CHANGE:
@@ -277,6 +279,19 @@ def validate(conn, *, foreign_keys=True, data=True):
     if source_metadata_checked.NAME not in applied:
         statements = source_metadata_checked.predecessor(statements)
     expected = _schema_contract(statements)
+    if provenance_cutover.NAME not in applied and 'retire_metadata_evidence' in applied:
+        expected['rec_served_impressions'] = ('table', _reference_table(
+            'rec_served_impressions', recommendation_policy_retirement.IMPRESSION_REPLACEMENT.replace(
+                'rec_served_impressions_replacement', 'rec_served_impressions')))
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in ('ix_rec_served_pool', 'ix_rec_served_video_at'):
+            expected[name] = baseline[name]
+    if enrichment_preference_storage.NAME not in applied:
+        for name in enrichment_preference_storage.TABLES:
+            expected.pop(name, None)
+    if playlist_merge_dismissal_storage.NAME not in applied:
+        for name in (*playlist_merge_dismissal_storage.TABLES, playlist_merge_dismissal_storage.INDEX):
+            expected.pop(name, None)
     if local_listening_playlist.NAME not in applied:
         sql = next(sql for sql in statements if sql.startswith('CREATE TABLE "collection_file_writes" ('))
         sql = sql.replace(local_listening_playlist.BACKUP_OWNER, local_listening_playlist.PREVIOUS_BACKUP_OWNER, 1)

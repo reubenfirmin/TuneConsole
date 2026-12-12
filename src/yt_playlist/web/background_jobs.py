@@ -263,6 +263,9 @@ class BackgroundJobs:
             # no retry until YouTube agrees; the extension owns all of that.
             published = ctx.store.playlists.publish_membership(playlist_id, ctx.clients() or {})
             dispatch()
+            # A seed can already be playing when its saved playlist becomes identifiable.
+            if published and current() and (live := getattr(ctx, 'live_events', None)):
+                live.notify('playback')
             if published and (ctx.store.playlists.mirror_state(playlist_id) or {}).get('mirror_attempt'):
                 self.wake('playlist mirror', playlist_id=playlist_id)
             if not published:

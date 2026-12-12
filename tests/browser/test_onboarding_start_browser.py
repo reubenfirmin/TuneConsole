@@ -4,6 +4,7 @@ from tests.derived_rating_support import seed_like
 import re
 
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 import pytest
 
 from tests.conftest import FakeClient, _track
@@ -15,10 +16,15 @@ def test_partial_sync_opens_ready_mixes_without_reloading_or_waiting_for_enrichm
     from tests.onboarding_support import finish_partial_import, publish_live_mix_inputs
 
     finish_partial_import(store, now=1)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
+    mock_playback(page, {
         'connected': True, 'now_playing': {'video_id': 'still-playing', 'title': 'Still playing',
-                                          'artist': 'Artist', 'paused': False}}))
+                                          'artist': 'Artist', 'paused': False}})
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
+    # Keep readiness requests in flight while the fixture publishes albums and
+    # then mixes. The transition under test starts with both formats available.
+    readiness_requests = []
+    hold_readiness = lambda route: readiness_requests.append(route)
+    page.route('**/home/onboard/status', hold_readiness)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 1000})
@@ -30,9 +36,16 @@ def test_partial_sync_opens_ready_mixes_without_reloading_or_waiting_for_enrichm
     from tests.test_growth_journey import early_journey
     reserve = early_journey(store)
     publish_live_mix_inputs(store, now=1, fresh_reserve=reserve)
+    assert readiness_requests
+    page.unroute('**/home/onboard/status', hold_readiness)
+    for route in readiness_requests:
+        response = route.fetch()
+        assert response.ok and response.json()['setup']['mixes_ready']
+        route.fulfill(response=response)
     expect(page.locator('#onboarding-feed')).to_have_count(0, timeout=12000)
     expect(page.get_by_role('tab', name='Mix tapes', exact=True)).to_be_visible()
     expect(page.locator('#home-mode-cards .gen-card')).to_have_count(4)
+    expect(page.locator('#home-mode-cards .gen-card-body[data-tracks]')).to_have_count(4)
     expect(page.locator('.setup-banner')).to_be_hidden()
     expect(page.locator('.global-now-playing')).to_contain_text('Still playing')
     assert page.evaluate('arrivalDocument === document && arrivalPlayer === document.querySelector(".global-now-playing")')
@@ -42,6 +55,11 @@ def test_partial_sync_opens_ready_mixes_without_reloading_or_waiting_for_enrichm
     page.reload()
     expect(page.get_by_role('tab', name='Mix tapes', exact=True)).to_be_visible()
     expect(page.locator('#onboarding-feed')).to_have_count(0)
+    expect(page.locator('#home-mode-cards .gen-card-body[data-tracks]')).to_have_count(4)
+    expect(page.locator('.global-now-playing')).to_contain_text('Still playing')
+    page.wait_for_function('''() => document.querySelector('main').getAnimations({subtree: true})
+        .every(animation => animation.effect.getComputedTiming().iterations === Infinity
+            || animation.playState === 'finished')''')
     assert page.locator('body').evaluate('body => body.scrollWidth <= innerWidth')
     assert not errors
 
@@ -58,9 +76,9 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     returning_listener(store, 'mixes')
     seed_catalog_track(store, 'listening|artist', 'Still playing', 'Artist',
                        video_id='listening', genre='house')
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
+    mock_playback(page, {
         'connected': True, 'now_playing': {'video_id': 'listening', 'title': 'Still playing',
-                                          'artist': 'Artist', 'paused': False}}))
+                                          'artist': 'Artist', 'paused': False}})
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -168,7 +186,7 @@ def test_first_album_is_playable_before_sync_and_cues_only_its_player(live_app, 
         'artist': 'Another artist', 'paused': False, 'playlist_ytm_id': 'OTHER'}}
     viewports = [(1280, 1000), (960, 540)]
     page.set_viewport_size({'width': 1280, 'height': 1000})
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.route('**/onboarding-album-cover.svg', lambda route: route.fulfill(body=_COVER, content_type='image/svg+xml'))
     page.route('**/album/play', lambda route: route.fulfill(status=204, headers={'HX-Trigger': json.dumps({
         'album-play-started': {'browse': 'MPRE_starter', 'playlist': 'ALBUM_QUEUE',
@@ -214,17 +232,17 @@ def test_first_album_is_playable_before_sync_and_cues_only_its_player(live_app, 
     # A song with album metadata in an unrelated playlist cannot satisfy the handoff.
     status['now_playing'].update(title='An album song', album_browse_id='MPRE_starter',
         source={'kind': 'playlist', 'url': '/playlist/1'})
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(player).not_to_have_class(re.compile('is-onboarding-cue'))
     expect(byline).to_have_text('Your first set is ready')
     status['now_playing'].update(video_id='first', artist='An artist', playlist_ytm_id='ALBUM_QUEUE', paused=True,
         position=12, duration=200,
         source={'kind': 'album', 'url': '/album?browse=MPRE_starter', 'title': 'The first record'})
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(player).not_to_have_class(re.compile('is-onboarding-cue'))
     expect(byline).to_have_text('Your first set is ready')
     status['now_playing']['paused'] = False
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(player).to_have_class(re.compile('is-onboarding-cue'))
     dialog = page.get_by_role('dialog', name='The first record', exact=True)
     expect(dialog).to_be_visible()
@@ -303,7 +321,7 @@ def test_generated_first_sounds_tour_survives_the_play_redirect(live_app, store,
         seed_catalog_track(store, f'first {i}|artist', f'First song {i}', 'Artist', video_id=f'first-{i}')
     status = {'connected': True, 'now_playing': {'video_id': 'unrelated', 'title': 'Other music',
               'artist': 'Artist', 'paused': False, 'playlist_ytm_id': 'OTHER'}}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.set_viewport_size({'width': 1440, 'height': 1000})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -322,10 +340,10 @@ def test_generated_first_sounds_tour_survives_the_play_redirect(live_app, store,
     expect(page.locator('.onboarding-player-tour')).to_have_count(0)
     assert page.evaluate("JSON.parse(sessionStorage.getItem('tc-onboarding-playback')).playlist") == 'FIRST_SOUNDS'
     status['now_playing'].update(video_id='first-0', title='First song 0', playlist_ytm_id='FIRST_SOUNDS', paused=True)
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('.onboarding-player-tour')).to_have_count(0)
     status['now_playing']['paused'] = False
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     tour = page.get_by_role('region', name='Your music is playing', exact=True)
     expect(tour).to_be_visible()
     page.clock.install()

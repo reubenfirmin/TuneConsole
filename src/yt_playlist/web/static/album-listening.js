@@ -41,7 +41,6 @@ function albumListening() {
           Date.now() > this.pending.until) return;
       this.candidate = {browse: detail.browse, id: detail.id, playlist: detail.playlist || '', title: detail.title || '',
         artist: detail.artist || '', thumbnail: detail.thumbnail || ''};
-      window.playbackStatus?.refresh();
       this.update(window.playbackStatus?.snapshot);
     },
     matches(album, song) {

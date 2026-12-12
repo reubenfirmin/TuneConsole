@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 
 pytestmark = pytest.mark.browser
@@ -18,18 +19,18 @@ def test_rendered_player_can_clear_and_restore_its_track(live_app, page, paused)
     page.on('pageerror', lambda error: errors.append(str(error)))
     presence = {'connected': True, 'now_playing': {
         'video_id': 'current-song', 'title': 'Current song', 'artist': 'Artist', 'paused': paused}}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=presence))
+    push = mock_playback(page, presence)
     page.goto(live_app + '/artists')
     card = page.locator('.global-now-playing')
     expect(card.locator('.hs-now-title')).to_have_text('Current song')
     expect(card.get_by_role('button', name='Play' if paused else 'Pause', exact=True)).to_be_visible()
     assert ('favicon.svg' if paused else 'favicon-playing.svg') in page.locator('link[rel="icon"]').get_attribute('href')
     presence['now_playing'] = None
-    page.evaluate("data => window.dispatchEvent(new CustomEvent('bridge-status', {detail: data}))", presence)
+    push()
     expect(card).to_be_hidden()
     expect(card.locator('.hs-now')).to_have_count(0)
     presence['now_playing'] = {'video_id': 'next-song', 'title': 'Next song', 'artist': 'Next artist', 'paused': False}
-    page.evaluate("data => window.dispatchEvent(new CustomEvent('bridge-status', {detail: data}))", presence)
+    push()
     expect(card.locator('.hs-now-title')).to_have_text('Next song')
     expect(card.locator('.hs-now-artist')).to_have_text('Next artist')
     expect(card.get_by_role('button', name='Pause', exact=True)).to_be_visible()
@@ -39,7 +40,7 @@ def test_rendered_player_can_clear_and_restore_its_track(live_app, page, paused)
 
 
 def test_owned_queue_updates_playing_favicon_only_after_output_is_confirmed(live_app, page):
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
+    mock_playback(page, {'connected': False})
     page.goto(live_app + '/artists')
     icon = page.locator('link[rel="icon"][data-playing-href]')
     expect(icon).to_have_count(1)
@@ -65,7 +66,7 @@ def test_owned_queue_updates_playing_favicon_only_after_output_is_confirmed(live
 
 @pytest.fixture
 def navigating_queue(page):
-    remote = {'playing': None, 'sequence': 0, 'confirm': True, 'events': []}
+    remote = {'playing': None, 'confirm': True, 'events': []}
     starts, continuations, pauses = [], [], []
     entries = [{'source': 'youtube', 'videoId': f'song-{index}', 'playlistId': 1,
                 'occurrenceId': index + 1, 'recordingId': index + 1,
@@ -86,10 +87,6 @@ def navigating_queue(page):
             remote['events'].append('stop:' + remote['playing']['video_id'])
             remote['playing'].update(paused=True, output_ready=False)
             route.fulfill(json={'ok': True})
-        elif path == '/bridge/track-end':
-            remote['sequence'] += 1
-            route.fulfill(json={'connected': True, 'seen_at': remote['sequence'],
-                                'playing': remote['playing'], 'last_end': None})
         elif path == '/radio/continue':
             occurrence = route.request.post_data_json['occurrence_id']
             continuations.append(occurrence)
@@ -122,6 +119,32 @@ def navigate(page):
     assert restored['index'] == 0 and restored['entry']['videoId'] == 'song-0'
     assert restored['restored']
     assert restored['paused'], 'Navigation has not yet confirmed the native output'
+
+
+def test_restored_tab_cannot_start_a_second_local_successor(navigating_queue, page):
+    remote, _, continuations, _ = navigating_queue
+    other = page.context.new_page()
+    try:
+        other.goto(ORIGIN + '/tools')
+        other.evaluate('''() => {
+            const key = 'tuneconsole.playback.queue';
+            const saved = JSON.parse(localStorage.getItem(key));
+            saved.entries[0].localAfter = true;
+            localStorage.setItem(key, JSON.stringify(saved));
+        }''')
+        other.add_script_tag(content=CONTROLLER.read_text())
+        assert other.evaluate('window.playbackController.state().restored')
+        other.evaluate('''async playing => {
+            const end = {video_id: playing.video_id, playback_id: playing.playback_id};
+            await window.playbackController.observeYouTube({connected: true, last_end: end}, performance.now());
+            await navigator.locks.request('tuneconsole-playback', {ifAvailable: true}, lock => {
+                if (lock) throw Error('The original tab lost playback ownership');
+            });
+        }''', remote['playing'])
+        assert not continuations
+        assert other.evaluate('window.playbackController.state().restored')
+    finally:
+        other.close()
 
 
 def test_explicit_play_moves_ownership_from_another_tab(navigating_queue, page):
@@ -183,7 +206,7 @@ def test_restored_card_controls_preserve_intent_without_claiming_output(navigati
     page.add_script_tag(content=PLAYER_CARD.read_text())
     page.evaluate('''() => {
         window.tcRatings = {observe() {}, current: () => null};
-        window.playbackStatus = {progress: () => null, refresh() {}, snapshot: {connected: true,
+        window.playbackStatus = {progress: () => null, snapshot: {connected: true,
             now_playing: {video_id: 'song-0', title: 'Song 0', artist: 'Artist', paused: true}}};
         window.card = playerStatus();
         window.card.applyProgress = () => {};

@@ -91,7 +91,7 @@ def test_compact_writes_deduplicate_and_keep_policy_subject_facts(store):
     offer(store, 'one')
     assert store.conn.execute('SELECT count(*) FROM rec_served_impressions WHERE policy_kind IS NOT NULL').fetchone()[0] == 1
     row = store.conn.execute('SELECT * FROM rec_served_impressions').fetchone()
-    assert json.loads(row['provenance']) == {}
+    assert 'provenance' not in row.keys()
     assert row['raw_identity_key'] == 'song|artist' and row['recording_id'] is None
     assert 'model_version' not in row.keys()
     assert 'primary_policy_version' not in row.keys()

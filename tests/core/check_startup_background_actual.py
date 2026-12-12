@@ -36,7 +36,7 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
     from tests.conftest import FakeClient, _track
     from tests.test_playlist_mirroring import MirrorClient
     from tests.sync_support import sync_identity
-    from yt_playlist.rec import rec_params, recurring_choice_fit
+    from yt_playlist.rec import radio_rotation, rec_params, recurring_choice_fit
     from uuid import uuid4
     from yt_playlist.core.music_api_contract import PlayMusic
     from yt_playlist.composition.music_api_composition import music_api
@@ -127,6 +127,7 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
                                                             if key in ('video_id', 'menu_id')})
             assert selected.status_code == 200 and selected.json()['ok'], selected.text
             entry = selected.json()['entry']
+            source.update(recording_key=entry['recordingKey'], seed_playlist_id=entry['playlistId'])
         else:
             entries = await asyncio.to_thread(music_api(ctx).queue,
                                               PlayMusic(kind='playlist', id=source['playlist_id']))
@@ -156,6 +157,8 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
         assert response.status_code==200, (response.status_code,response.text)
         result = response.json()
         assert result.get('ok'), result
+        if 'seed_playlist_id' in source:
+            assert result['local_id'] == source['seed_playlist_id']
         occurrence = result['entries'][0]['occurrenceId']
         rotated = await client.post('/radio/rotate', json={
             'episode_id': result['episode_id'], 'occurrence_id': occurrence})
@@ -186,7 +189,7 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
             while time.monotonic() < deadline:
                 state = (await client.get('/radio/status')).json()
                 directions = state['directions']
-                if len(directions) == 4 and not any(branch['filling'] for branch in directions):
+                if len(directions) == 4 and all(branch['tracks'] and not branch['filling'] for branch in directions):
                     break
                 await asyncio.sleep(.1)
             else:
@@ -200,8 +203,11 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
             local_fallback = groups == {'local'}
             launch['menu_source'] = 'local' if local_fallback else 'prepared'
             if not local_fallback:
-                assert len(groups) == 4 and 'local' not in groups and None not in groups, launch
+                assert 'local' not in groups and None not in groups, launch
             assert all(branch['tracks'] for branch in directions), launch
+            # Adjacent routes can share a group. Check the actual first songs.
+            heads = [branch['tracks'][0] for branch in directions]
+            assert all(radio_rotation.spaced([track], heads[:i]) for i, track in enumerate(heads)), heads
             active = next(branch for branch in directions if branch['active'])
             assert [track['video_id'] for track in active['tracks'][:len(saved_queue) - 1]] == saved_queue[1:]
             assert len(active['tracks']) == 6
@@ -277,12 +283,14 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
                           'enrichment waterfall and artwork network calls suppressed; '
                           'provider availability controlled false; generated-playlist GC deferred.'}
     join, configure = PlaylistRadio.join, enrichment.provider_configuration
+    joined = threading.Event()
 
     def observed_join(manager, *args, **kwargs):
         counts['radio_join_attempts'] += 1
         result = join(manager, *args, **kwargs)
         if manager.session is not None:
             counts['radio_checkpoint_restored'] += 1
+        joined.set()
         return result
 
     def observed_configuration(*args, **kwargs):
@@ -294,14 +302,16 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
         report_path.write_text(json.dumps(report, indent=2))
 
     store = Store(path)
+    # Request readers override store.conn and store._lock in their own context.
+    # Check ownership of the original shared connection throughout the replay.
+    serving_connection, serving_lock = store.conn, store._lock
     protected_queries = {
         'paid_requests':'SELECT * FROM album_description_requests ORDER BY id',
         'saved_recipes':'''SELECT id,recipe_id,recipe_revision,recipe_created_at,recipe_media,recipe_model,recipe_journey,
             recipe_opportunity_id,recipe_option_id,recipe_recovery_filename,recipe_recovery_digest,recipe_recovery_bytes,
             recipe_facets FROM playlist_scopes WHERE recipe_revision IS NOT NULL ORDER BY recipe_id''',
         'road_trip_recipes':'SELECT * FROM road_trip_recipes ORDER BY id',
-        'user_choices':('SELECT s.id,h.key,h.atom FROM track_sources s,json_each(s.choice_observations) h '
-                        'ORDER BY s.id,h.key'),
+        'user_choices':'SELECT * FROM current_runtime_choices ORDER BY id',
     }
     def fingerprints(*, added_recipe_id=None):
         result = {}
@@ -321,11 +331,11 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
     acquired_at,lock_stats = {},{}
     def observed_acquire(lock,*args,**kwargs):
         acquired = acquire(lock,*args,**kwargs)
-        if lock is store._lock and acquired and lock._local.depth == 1:
+        if lock is serving_lock and acquired and lock._local.depth == 1:
             acquired_at[threading.get_ident()] = time.monotonic()
         return acquired
     def observed_release(lock):
-        started = acquired_at.pop(threading.get_ident(),None) if lock is store._lock and lock._local.depth == 1 else None
+        started = acquired_at.pop(threading.get_ident(),None) if lock is serving_lock and lock._local.depth == 1 else None
         release(lock)
         if started is not None:
             stats = lock_stats.setdefault(threading.current_thread().name,{'count':0,'max_hold_seconds':0})
@@ -400,7 +410,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
             record_sql(stats, 'transaction', sql, started)
 
     def owned_call(cursor, stage, target, *args):
-        if check_ownership and cursor.connection is store.conn and not store._lock.held_by_current_thread:
+        if check_ownership and cursor.connection is serving_connection and not serving_lock.held_by_current_thread:
             error = {'thread': threading.current_thread().name, 'stage': stage,
                      'stack': traceback.format_stack(limit=15)}
             if len(ownership_errors) < 20:
@@ -498,6 +508,8 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
                                 assert state['active'] == matching
                         await asyncio.to_thread(transient.radio_list_ids, store)
                         await asyncio.sleep(.1)
+                    # Status can project the saved queue before warm-up finishes.
+                    assert await asyncio.to_thread(joined.wait, 12), counts
                     if matching:
                         assert counts['radio_checkpoint_restored'], counts
                         assert ctx.radio.session.episode_id == checkpoint['episode_id']

@@ -192,7 +192,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     page.on('request', lambda request: reports.append(request.post_data_json)
             if request.url.endswith('/discovery/impressions') else None)
     api.state['directions'][0]['id'] = 'replacement-stream'
-    page.evaluate('() => Alpine.$data(document.querySelector(".radio-home")).refresh()')
+    api.push_live('radio')
     expect(tile).to_have_attribute('data-discovery-offer', 'on-air-stream:replacement-stream')
     assert tile.evaluate('(tile, previous) => tile === previous', reused_row)
     discovery_dwell(page, tile)
@@ -206,7 +206,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     # identity change must cancel the previous dwell and observe the new song.
     _, refreshed = discovery_track(store, 'refreshed-radio', 'Refreshed preview')
     api.state['directions'][0]['tracks'][0]['recording_id'] = refreshed
-    page.evaluate('() => Alpine.$data(document.querySelector(".radio-home")).refresh()')
+    api.push_live('radio')
     tile = page.locator(f'.radio-proposed-track[data-discovery-recording-id="{refreshed}"]')
     expect(tile).to_be_visible()
     assert tile.evaluate('(tile, previous) => tile === previous', reused_row)

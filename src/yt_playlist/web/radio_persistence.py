@@ -3,7 +3,7 @@ import json
 import logging
 import threading
 
-from yt_playlist.core import radio_checkpoint
+from yt_playlist.core import radio_checkpoint, radio_journal
 from yt_playlist.core.radio_checkpoint import encoder_digest
 from yt_playlist.core.worker_coordinator import finalizer
 
@@ -39,7 +39,7 @@ def encode(s: Session) -> str:
     state = {"version": 2, "phase": s.phase.value, "playlist": None, "local_id": s.local_id,
         "identity": None, "title": s.title, "episode_id": s.episode_id, "app_owned": True,
         "started_at": s.started_at, "tracks": s.tracks, "position": s.position, "furthest": s.furthest,
-        "heard": s.heard, "transition": s.transition,
+        "heard": s.heard, "transition": s.transition, "journal": s.journal,
         "launch_id": s.launch_id, "seed_playback_id": s.seed_playback_id,
         "seed_video_id": s.seed_video_id,
         "tuning": s.candidates.tuning, "recent_states": s.edits.recent_states,
@@ -69,10 +69,12 @@ def restore(state: dict, candidates) -> Session:
         raise ValueError('Native Radio checkpoint must be upgraded before restoration')
     s = Session(candidates, state["title"], phase=state["phase"])
     for key in ("local_id", "episode_id", "started_at", "tracks", "position",
-                "heard", "transition", "choices"):
+                "heard", "transition", "choices", "journal"):
         if key in state:
             setattr(s, key, state[key])
     s.furthest = state.get("furthest", s.position)
+    if 'journal' not in state:
+        s.journal = radio_journal.historical(state)
     s.launch_id = state.get("launch_id")
     s.seed_playback_id = state.get('seed_playback_id')
     s.seed_video_id = state.get('seed_video_id')
@@ -110,6 +112,7 @@ class RadioPersistence:
         self.snapshot = snapshot
         self.transient = None
         self.last_saved = None
+        self.replaced = None
         self.lock = threading.RLock()
         _, self.revision = checkpoints.load()
 
@@ -202,7 +205,11 @@ class RadioPersistence:
                 self.transient = encoded
                 return
         if encoded != self.last_saved or self.transient is not None:
-            self.revision = self.checkpoints.save(encoded, expected=self.revision)
+            previous = self.replaced
+            extra = {'replaced': previous} if previous else {}
+            self.revision = self.checkpoints.save(encoded, expected=self.revision, **extra)
+            if previous and self.revision[0] != previous[0] and self.replaced is previous:
+                self.replaced = None
         if encoded != self.last_saved:
             self.last_saved = encoded
         self.transient = None

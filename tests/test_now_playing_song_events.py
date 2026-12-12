@@ -51,6 +51,12 @@ assert.equal(card.nowPlaying.paused,true);
 card.applyQueue({entry:{source:'local',recordingId:3,title:'Local song',mediaUrl:'/local-audio/file'},paused:false});
 card.apply(snapshot);
 assert.equal(card.nowPlaying.title,'Local song');
+assert.equal(card.sourceLinkVisible(),false);
+card.applyQueue({entry:{...card.mixedEntry,radio:{episode_id:'episode'}},paused:true});
+assert.equal(card.nowPlaying.source.url,'/?panel=radio#radio');
+assert.equal(card.sourceLinkVisible(),true);
+card.currentLocation = new URL(card.nowPlaying.source.url, card.currentLocation).href;
+assert.equal(card.sourceLinkVisible(),false);
 """
     subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1], check=True)
 
@@ -127,7 +133,7 @@ const actual = () => ({connected:true,now_playing:{video_id:'actual',recording_i
   await card.rate('dislike');
   assert.equal(writes[0].url,'/track/recording/2/rating');
   assert.equal(writes[0].body.get('advance'),'false');
-  assert.deepEqual(commands,[['next','actual']]);
+  assert.deepEqual(commands,[['next','actual',true]]);
   // A stale entry with a substituted video must never rate its old recording.
   queued = {...queued,recordingId:1};
   card.apply(actual());

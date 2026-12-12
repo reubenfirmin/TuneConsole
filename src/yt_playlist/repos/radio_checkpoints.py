@@ -2,7 +2,6 @@
 import json
 
 from yt_playlist.repos import radio_provenance, radio_storage
-from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.repos import collection_file_writes
 
@@ -75,6 +74,39 @@ class RadioCheckpointRepo(Repo):
         return {'header': dict(header) if header else None, 'queue': queue}
 
     @snapshot_read
+    def journal_header(self, episode):
+        row = self.conn.execute('SELECT * FROM radio_sessions WHERE id=? AND revision IS NOT NULL',
+                                (episode,)).fetchone()
+        return dict(row) if row else None
+
+    @snapshot_read
+    def journal_observations(self, episode, start, end):
+        # The same playlist can be reported by its app scope or its YouTube mirror.
+        # Local listening captures carry the playlist membership instead.
+        scope, mirror = self.conn.execute('''
+            SELECT s.playlist_scope_id,p.provider_playlist_id FROM radio_sessions s
+            LEFT JOIN playlist_scopes p ON p.id=s.playlist_scope_id WHERE s.id=?
+        ''', (episode,)).fetchone()
+        plays = self.conn.execute('''
+            SELECT recording_id,played_at,account_id,video_id,audible_s,local_completed_at,local_capture_id
+            FROM play_events WHERE played_at BETWEEN ? AND ? AND recording_id IS NOT NULL
+            AND (playlist_ytm_id IN (?,?) OR membership_ref_id IN (
+                SELECT id FROM playlists WHERE playlist_scope_id=?))
+            ORDER BY played_at,id
+        ''', (start, end, scope, mirror, scope))
+        feedback = self.conn.execute('''
+            SELECT account_id,video_id,kind,at,
+                CASE WHEN json_valid(payload) THEN payload->>'rating_advance' END AS rating_advance,
+                CASE WHEN json_valid(payload) THEN payload->>'status' END AS status
+            FROM player_events WHERE at BETWEEN ? AND ?
+            AND kind IN ('next','ended','track_exit','bye','confirmed_rating')
+            AND (kind!='bye' OR CASE WHEN json_valid(payload) THEN payload->>'continuation' END IS NOT 1)
+            AND (playlist_ytm_id IN (?,?) OR (kind='confirmed_rating' AND playlist_ytm_id IS NULL))
+            ORDER BY at,id
+        ''', (start, end, scope, mirror))
+        return [dict(row) for row in plays], [dict(row) for row in feedback]
+
+    @snapshot_read
     def save_facts(self, owner):
         head = self.conn.execute('SELECT id,revision,recovery_filename,recovery_digest,recovery_bytes '
                                  'FROM radio_sessions WHERE selected=1').fetchone()
@@ -83,7 +115,7 @@ class RadioCheckpointRepo(Repo):
         return {'head': dict(head) if head else None, 'existing': dict(existing) if existing else None}
 
     @synchronized
-    def publish(self, state, phase, revision, reference, queue, *, file_id, expected, now):
+    def publish(self, state, phase, revision, reference, queue, *, file_id, expected, now, archive=None):
         owner, account = state['episode_id'], state['identity']
         with self.conn.atomic(join=True):
             head = self.conn.execute(radio_storage.SELECTED_REVISION).fetchone()
@@ -102,6 +134,14 @@ class RadioCheckpointRepo(Repo):
                                            observed=head[0] if head else None)
             self._publish_queue(owner, queue, new_session=head is None or head[0] != owner)
             if head is None or head[0] != owner:
+                if archive is not None:
+                    previous = head[0]
+                    archive_id, archived = archive
+                    collection_file_writes.complete(self.conn, archive_id, 'radio-session', previous, archived)
+                    self.conn.execute("""UPDATE radio_sessions SET status='stopped',revision=revision+1,
+                        recovery_filename=?,recovery_digest=?,recovery_bytes=? WHERE id=?""",
+                        (*archived, previous))
+                    self.conn.execute('DELETE FROM radio_queue_items WHERE session_id=?', (previous,))
                 radio_storage.select_session(self.conn, owner)
         return owner, revision
 
@@ -119,8 +159,7 @@ class RadioCheckpointRepo(Repo):
 
     @snapshot_read
     def playlist_ids(self):
-        with setting_reads(self._store, (radio_provenance.UNRESOLVED,)):
-            return radio_provenance.ids(self.conn)
+        return radio_provenance.ids(self.conn)
 
     @synchronized
     def remember_playlists(self, playlists, account=None):

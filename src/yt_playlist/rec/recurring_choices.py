@@ -4,7 +4,7 @@ from datetime import datetime
 import re
 
 from yt_playlist.core.listening_calendar import zone
-from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, SCHEMA, SURFACE
+from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, SURFACE
 from yt_playlist.library.listening_window import choice_timezone
 from yt_playlist.rec import musical_character, musical_profiles
 from yt_playlist.util import genre_catalog
@@ -19,28 +19,28 @@ _WORDS = {'chill': 'intensity:low', 'mellow': 'intensity:low', 'quiet': 'intensi
 
 
 def publication(store):
-    """The snapshot memo tracks the exact choice owner's setting revision."""
+    """The snapshot memo tracks the report's committed file receipt."""
     proposals = getattr(store, 'rec_proposals', None)
     reader = getattr(proposals, 'recurring_choice_publication', None)
     if not callable(reader):
         return None
-    value = store.memoized_read(('recurring-now', SCHEMA), reader, owner=SURFACE)
+    value = store.memoized_read(('recurring-now',), reader, owner=SURFACE)
     return value if isinstance(value, dict) else None
 
 
 def listening_inputs(store, now):
-    return [*store.prepared_content.counters(), store.player_events.latest_id(),
+    return [*store.history.taste_play_signature(now), store.player_events.latest_id(),
             store.player_events.steering_revision(now) or 0]
 
 
 def listening_changed(store, previous, now, *, inputs=None):
     old = previous.get('listening_inputs')
     inputs = listening_inputs(store, now) if inputs is None else inputs
-    return (old is None or len(old) != len(inputs) or old[:2] != inputs[:2]
-            or old[3] != inputs[3] or old[2] > inputs[2]
+    return (old is None or len(old) != len(inputs) or old[:-2] != inputs[:-2]
+            or old[-1] != inputs[-1] or old[-2] > inputs[-2]
             # An already-recorded exit can become eligible as the replay's
             # time window advances, without the latest event ID changing.
-            or store.player_events.completion_evidence_added(old[2], previous['at'], now))
+            or store.player_events.completion_evidence_added(old[-2], previous['at'], now))
 
 
 def context(now, timezone, *, history=(), started_at=None, previous_at=None, axes=None, play_count=None,

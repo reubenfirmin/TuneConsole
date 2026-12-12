@@ -77,6 +77,7 @@ class Session:
     # confirms or clears this intent. The app's rotation consumes it.
     selected_occurrence_id: int | None = None
     heard: list = field(default_factory=list)
+    journal: list = field(default_factory=list)
     rejected: set = field(default_factory=set)
     monitoring: bool = False
     feedback_dirty: bool = False

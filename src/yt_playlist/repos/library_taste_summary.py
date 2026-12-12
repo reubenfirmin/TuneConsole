@@ -1,30 +1,24 @@
 """Current publication of library-wide listening facets for Home."""
-import json
-
-from yt_playlist.core.db_revisions import setting_reads
+from yt_playlist.repos.state_document_files import HOME
 
 
 KEY = 'library_taste_summary'
 
 
 def read(conn):
-    with setting_reads(conn, (KEY,)):
-        row = conn.execute('SELECT value FROM settings WHERE key=?', (KEY,)).fetchone()
-    return json.loads(json.loads(row[0])['payload']) if row else None
+    value = HOME.read(conn, 'taste-summary')
+    return value['payload'] if value is not None else None
 
 
 def present(conn):
-    with setting_reads(conn, (KEY,)):
-        return conn.execute('SELECT 1 FROM settings WHERE key=?', (KEY,)).fetchone() is not None
+    return HOME.reference(conn, 'taste-summary') is not None
 
 
 def publish(conn, summary, now):
     if not isinstance(summary, dict):
         raise ValueError('Library taste summary must be a JSON object')
-    value = json.dumps({'payload': json.dumps(summary, allow_nan=False), 'built_at': now}, allow_nan=False)
-    conn.execute('INSERT INTO settings(key,value) VALUES (?,?) '
-                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (KEY, value))
+    HOME.write(conn, 'taste-summary', {'payload': summary, 'built_at': now})
 
 
 def clear(conn):
-    conn.execute('DELETE FROM settings WHERE key=?', (KEY,))
+    HOME.clear(conn, 'taste-summary')

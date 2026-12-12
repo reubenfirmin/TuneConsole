@@ -100,7 +100,7 @@ def test_import_report_file_precedes_sql_admission(import_jobs):
     import_jobs.repository.reserve_file.side_effect = lambda *args: events.append('reserve') or 41
     import_jobs.recovery.publish_reserved.side_effect = lambda *args, **kwargs: events.append('file') or ('report', 'digest', 50)
     import_jobs.repository.save_spotify_import_job.side_effect = lambda *args: events.append('sql') or 'new-revision'
-    job = {'status': 'running', 'identity_id': 7, 'report': {'found': 2}, 'phase': 'import'}
+    job = {'status': 'running', 'account_id': 7, 'report': {'found': 2}, 'phase': 'import'}
     assert import_jobs.save_spotify_import_job(job) == 'new-revision'
     assert events == ['reserve', 'file', 'sql']
     import_jobs.recovery.publish_reserved.assert_called_once_with(41, 'spotify-import', 12, {'report': {'found': 2}},

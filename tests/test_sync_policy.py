@@ -21,7 +21,7 @@ def test_retry_policy_retains_nested_success_and_caps_backoff_without_a_database
     items = account['resources']['playlists']['items']
     assert items['healthy'] == old['accounts']['1']['resources']['playlists']['items']['healthy']
     assert items['retry'] == {'status': 'failed', 'last_attempt_at': 200,
-                              'last_success_at': 100, 'failures': 16, 'retry_at': 3800}
+                              'last_success_at': 100, 'failures': 16, 'retry_at': 200 + 86400}
     assert account['last_success_at'] == 100 and account['last_attempt_at'] == 200
     assert account['resources']['history'] == {'status': 'complete', 'last_attempt_at': 200,
                                                'last_success_at': 200, 'failures': 0}

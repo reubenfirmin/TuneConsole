@@ -1,7 +1,6 @@
 """OverlapRepo: the Cleanup page's dismissal state: suppressed overlap pairs, overlap-ignored
 playlists, kept pairs, plus the category-scoped cleanup ignores (per-playlist empty/tiny dismissals
 and per-merge dismissals)."""
-import json
 from yt_playlist.repos import playlist_scope_state as scope_state
 from yt_playlist.repos.playlist_scopes import ensure
 from yt_playlist.repos.base import Repo, synchronized
@@ -139,41 +138,35 @@ class OverlapRepo(Repo):
 
     # --- per-merge ignores (Exact / Near-duplicate groups) ---------------------------------------
     # A changed member set has a new signature and produces a new suggestion.
-    def _merge_dismissals(self):
-        row = self.conn.execute('SELECT value FROM settings WHERE key=?', (scope_state.MERGE_DISMISSALS,)).fetchone()
-        return json.loads(row[0]) if row else {}
-
-    def _save_merge_dismissals(self, dismissals):
-        self.conn.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE '
-                          'SET value=excluded.value', (scope_state.MERGE_DISMISSALS, json.dumps(dismissals)))
-
     @synchronized
     def ignore_merge(self, signature, members, now) -> None:
         with self.conn.atomic(join=True):
             members = sorted({ensure(self.conn, member) for member in members})
             signature = '|'.join(members)
-            dismissals = self._merge_dismissals()
-            if signature not in dismissals:
-                dismissals[signature] = {'members': members, 'created_at': now}
-                self._save_merge_dismissals(dismissals)
+            inserted = self.conn.execute('INSERT INTO playlist_merge_dismissals(signature,created_at) VALUES (?,?) '
+                                         'ON CONFLICT(signature) DO NOTHING', (signature, now)).rowcount
+            if inserted:
+                self.conn.executemany('INSERT INTO playlist_merge_dismissal_members VALUES (?,?)',
+                                      [(signature, member) for member in members])
 
     @synchronized
     def unignore_merge(self, signature) -> None:
         with self.conn.atomic(join=True):
-            dismissals = self._merge_dismissals()
-            if signature in dismissals:
-                del dismissals[signature]
-                self._save_merge_dismissals(dismissals)
+            self.conn.execute('DELETE FROM playlist_merge_dismissals WHERE signature=?', (signature,))
 
     @synchronized
     def get_ignored_merge_sigs(self) -> set:
         """Just the signatures, for filtering groups out of the cleanup view and the home count."""
-        return set(self._merge_dismissals())
+        return {row[0] for row in self.conn.execute('SELECT signature FROM playlist_merge_dismissals')}
 
     @synchronized
     def get_ignored_merges(self) -> list:
         """[{signature, members:[ytm]}] newest-first, for the 'Ignored cleanups' display + un-ignore."""
-        dismissals = self._merge_dismissals()
-        signatures = sorted(dismissals, key=lambda signature: (
-            dismissals[signature]['created_at'] is not None, dismissals[signature]['created_at']), reverse=True)
-        return [{'signature': signature, 'members': dismissals[signature]['members']} for signature in signatures]
+        groups = {}
+        for signature, member in self.conn.execute('''SELECT d.signature,m.playlist_scope_id
+                FROM playlist_merge_dismissals d LEFT JOIN playlist_merge_dismissal_members m USING(signature)
+                ORDER BY d.created_at DESC,d.signature,m.playlist_scope_id'''):
+            groups.setdefault(signature, [])
+            if member is not None:
+                groups[signature].append(member)
+        return [{'signature': signature, 'members': members} for signature, members in groups.items()]

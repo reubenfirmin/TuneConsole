@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import numpy as np
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from yt_playlist.rec import rec_params
 from yt_playlist.repos import recording_neighbor_edges
@@ -230,13 +231,13 @@ def test_profile_liked_landscape_keeps_all_groups_in_a_compact_card(store, page,
         [(row[1], row[2]) for row in rows], links)
     monkeypatch.setattr(taste_analysis, 'liked_landscape', lambda *args, **kwargs: landscape)
     monkeypatch.setattr(taste_analysis, 'liked_group_graph', lambda *args: graph_data)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
+    mock_playback(page, {
         'connected': True, 'now_playing': {
             'video_id': 'saved-song', 'title': 'Saved song', 'artist': 'Saved artist',
             'paused': True, 'source': {'kind': 'playlist', 'title': 'Saved playlist',
                                      'url': '/playlists/1'},
         },
-    }))
+    })
     live_app = request.getfixturevalue('live_app')
     page.set_viewport_size({'width': 1024, 'height': 960})
     page.goto(live_app + '/taste#profile')

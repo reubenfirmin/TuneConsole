@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.conftest import FakeClient
 from tests.live_server import LiveServer
@@ -205,7 +206,7 @@ def test_playlist_header_has_no_version_override(live_playlist_app, page, reques
     page.route('https://fixture-art.invalid/**', lambda route: route.fulfill(
         content_type='image/svg+xml', body='<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256">'
         f'<rect width="256" height="256" fill="{colors[int(route.request.url.rsplit("/", 1)[1][:-4]) % len(colors)]}"/></svg>'))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
+    mock_playback(page, {'connected': False})
     page.set_viewport_size({'width': 1440, 'height': 960})
     page.goto(f'{base}/playlist/{pid}')
     hero = page.locator('.pl-head')
@@ -313,10 +314,10 @@ def test_suggestion_metadata_survives_an_older_completion(
     store, pid, base = case['store'], case['pid'], case['base']
     added = _bonus_suggestion(case)
     page.clock.install()
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
+    mock_playback(page, {
         'connected': True, 'now_playing': {'video_id': 'v0', 'title': 'Song A',
             'artist': 'Artist X', 'paused': False, 'playlist_ytm_id': 'PL1'},
-    }))
+    })
     cells_url = f'{base}/playlist/{pid}/cells'
     reads, initial = [], []
 
@@ -526,7 +527,7 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
             expect(page.locator('.head-tools a[href$="/export"]')).to_have_count(0)
 
     page.on('response', loaded)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
+    push = mock_playback(page, {'connected': False})
     page.set_viewport_size({'width': 1280, 'height': 1000})
     page.goto(f'{base}/playlist/{ordinary.id}')
     heading = page.locator('#pl-title h1')
@@ -555,13 +556,13 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
       }));
       dispatchEvent(new Event('generated-playback-pending'));
     }''')
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('[data-generated-playback], #playback-error')).to_have_count(0)
     play = page.locator('.playlist-play')
     expect(play).to_be_visible()
     expect(play).to_be_enabled()
     play.focus()
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(play).to_be_focused()
     for playlist, paused in [('OTHER', False), ('PLG', True), ('PLG', False)]:
         page.evaluate('''([playlist, paused]) => dispatchEvent(new CustomEvent('bridge-status', {

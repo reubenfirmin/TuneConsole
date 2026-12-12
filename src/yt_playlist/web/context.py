@@ -125,8 +125,6 @@ class Ctx:
             self.logger.warning('Frontend journal retained for retry', exc_info=True)
             return Again(5)
         if completed:
-            if (live := getattr(self, 'live_events', None)) is not None:
-                live.notify('playback', immediate=False)
             self._schedule_journal('observation journal', self._apply_observations, priority=EVIDENCE)
             return Again(0)
 
@@ -139,8 +137,6 @@ class Ctx:
             self.logger.warning('Observation journal retained for retry', exc_info=True)
             return Again(5)
         if completed:
-            if (live := getattr(self, 'live_events', None)) is not None:
-                live.notify('playback', immediate=False)
             if (delivery := getattr(self, '_deliver_ratings', None)) is not None:
                 self._schedule_journal('rating delivery', delivery, priority=EVIDENCE)
             return Again(0)
@@ -542,7 +538,7 @@ class Ctx:
         def save_rating(*args, **kwargs):
             result = rating_actions.save(store, *args, **kwargs)
             if live is not None and isinstance(result, dict) and result.get('ok'):
-                live.notify('playback', immediate=True)
+                live.notify('playback')
             return result
         return PlaybackCommands(self.bridge, getattr(store, 'accounts', None), getattr(store, 'tracks', None),
             getattr(store, 'playlists', None), getattr(store, 'playlist_recipes', None),

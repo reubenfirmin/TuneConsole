@@ -105,9 +105,6 @@ const context = vm.createContext({
       if (!connected) return {ok: false, status: 409, json: async () => ({ok: false, error: 'disconnected'})};
       return {ok: true, json: async () => ({ok: true, paused: true})};
     }
-    if (path.startsWith('/bridge/track-end')) {
-      return {ok: true, json: async () => ({connected, playing: connected ? window.playbackStatus.snapshot.now_playing : null})};
-    }
     if (path.startsWith('/radio/continue')) {
       return {ok: true, json: async () => ({ok: true, entries: [{
         source: 'local', recordingId: 2, playlistId: 10, occurrenceId: 2,
@@ -125,15 +122,14 @@ vm.runInContext(source, context);
     source: 'youtube', videoId: 'yt1', recordingId: 1, playlistId: 10, occurrenceId: 1,
     duration: 200, radio: {episode_id: 'ep1'},
   }]);
-  // 1) One-way YouTube seek returns {ok: true} without position: must still update position and refresh status.
+  // One-way seek updates the position locally until the next observation.
   await yt.observeYouTube({connected: true, now_playing: window.playbackStatus.snapshot.now_playing}, 2000);
   const beforeRefresh = statusRefreshes;
   await yt.seek(42);
   assert.equal(seekCalls, 1);
   assert.equal(yt.state().position, 42);
-  assert(statusRefreshes > beforeRefresh, 'one-way YouTube seek must trigger playbackStatus.refresh()');
-  // 2) Boundary watch must have been armed by queue_entry.localAfter === true heartbeat.
-  assert(calls.some(c => c.startsWith('/bridge/track-end')), 'localAfter heartbeat must arm /bridge/track-end boundary watch');
+  assert.equal(statusRefreshes, beforeRefresh);
+  assert(!calls.some(c => c.startsWith('/bridge/track-end')));
   // 3) Manual Next before localAfter must NOT call /now-playing/next; it must advance via /radio/transition.
   await yt.command('next', 'yt1');
   assert.equal(nextCalls, 0, 'manual Next before local track must not route to /now-playing/next');
@@ -143,6 +139,7 @@ vm.runInContext(source, context);
   connected = true;
   await yt.play([{source: 'youtube', videoId: 'yt2', recordingId: 3, duration: 180}]);
   connected = false;
+  window.playbackStatus.audioSnapshot = {connected};
   await yt.stop();
   assert.equal(yt.state(), null, 'stop() must release current YouTube entry when extension is disconnected');
   process.exit(0);

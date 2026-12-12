@@ -43,7 +43,7 @@ def test_idle_now_playing_resume_reports_confirmed_output(installed_bridge):
         _sample(h, music)
         h.worker.evaluate('tuneConsole.playback.drained')
         h.eventually(lambda: (h.bridge.now_playing or {}).get('paused') is False)
-        page.evaluate('window.playbackStatus.refresh()')
+        expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
         actual = page.evaluate('''() => ({
             command: window.resumeResult,
             status: window.playbackStatus.snapshot.now_playing,
@@ -52,7 +52,6 @@ def test_idle_now_playing_resume_reports_confirmed_output(installed_bridge):
         assert actual['command']['result'] is True
         assert actual['status']['video_id'] == 'idle-resume'
         assert actual['status']['paused'] is False
-        expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
     finally:
         page.close()
         music.close()
@@ -144,7 +143,6 @@ def test_now_playing_resumes_idle_radio_episode(installed_bridge):
         assert music.evaluate("!document.querySelector('video').paused")
         assert music.url == before_url, 'resume must keep the current playable video'
         assert h.bridge.now_playing.get('playback_id') == before_token
-        page.evaluate('window.playbackStatus.refresh()')
         expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
         expect(card.locator('.hs-now-title')).to_have_text('Idle song 0')
         expect(page.locator(

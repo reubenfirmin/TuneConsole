@@ -70,7 +70,7 @@ def experiment_inputs():
             experiment=dict(cohort='cohort', cluster='one', comparison_id=str(index),
                             ranker_controlled=controlled, ppr_policy={'algorithm': 'unknown-legacy-cache'}))
         rows.append(dict(id=index, served_at=100 + index, identity_key=f'key{index}',
-                         surface='home', lane='wheelhouse', mode_id=1, provenance=json.dumps(trace)))
+                         surface='home', lane='wheelhouse', mode_id=1, provenance=trace))
     return rows, Attribution(rows, [], [dict(identity_key='key0', played_at=110, is_generated=0)], [], [], 86400)
 
 

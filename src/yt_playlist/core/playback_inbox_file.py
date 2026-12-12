@@ -204,9 +204,15 @@ class InboxFile:
         return any(name.endswith('.json') and name[21:].split('-', 1)[0] in kinds for name in found)
 
     def acknowledge(self, capture):
+        removed = []
         with self.admission():
             for path in self.records.glob(f'*-{capture}.json'):
                 self._delete(path)
+                removed.append(path.name)
+        return removed
+
+    def still_pending(self, row):
+        return self._record(row).is_file()
 
     def discard(self, row):
         """Acknowledge a record already in hand, without searching for it."""

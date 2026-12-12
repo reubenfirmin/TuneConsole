@@ -39,8 +39,7 @@ from yt_playlist.rec.road_trip_artists import artist_item, recipe_inputs, select
 from yt_playlist.rec.road_trip_mix import _axis_genre, _bucket, _mix_source, _quota_weights
 from yt_playlist.rec.road_trip_neighborhoods import ArtistNeighborhoods
 from yt_playlist.rec.road_trip_ranking import TrackRanking, sample_order, source_id
-from yt_playlist.rec.road_trip_state import (DraftState, MAX_OTHER_POOL, ROW_FIELDS, draft_tracks,
-                                          normalize_shape, restat)
+from yt_playlist.rec.road_trip_state import DraftState, MAX_OTHER_POOL, ROW_FIELDS, draft_tracks, restat
 
 AVG_TRACK_S = road_trip_mix.AVG_TRACK_S
 POOL_SLACK = 3.0           # candidates per slot, so sliders/rerolls have somewhere to go
@@ -173,7 +172,6 @@ def repick_values(state: DraftState, inputs: DraftInputs) -> DraftState:
     state["picked"] = [_picked_row(c) for c in ordered]
     state["picks"] = [source_id(c) for c in ordered]
     state["stats"] = {"short": short, "version_short": result.version_short}
-    state["mix_version"] = 2
     restat(state)
     state["axes"] = {"mine": road_trip_axes.merge(state.get("axes", {}).get("mine"), mine,
                                          groups["yours"] + groups["blend"]),
@@ -276,7 +274,8 @@ def start_values(recipe, seed, inputs: DraftInputs, previous=None) -> DraftState
              # enough to keep the panel polling.
              "building": bool(pending) or bare > 0,
              "phase": "theirs" if pending else "mine",
-             "pending": pending, "done_inputs": [], "own_facts_left": bare,
+             "pending": pending, "done_inputs": [], "own_facts_left": bare, "own_facts_done": 0,
+             "build_error": None,
              "other_limit": other_size, "other_cap": other_cap(recipe["artists"], recipe["genres"],
                                                                other_size),
              # What the recipe looked like when this draft was drawn, so a later edit can tell what
@@ -365,12 +364,7 @@ def finish_values(state: DraftState, inputs: DraftInputs) -> DraftState:
 
 
 def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> DraftState:
-    """Bring a stored draft up to the current shape. A draft is persisted JSON, so one written by an
-    earlier build can outlive the code that wrote it (the page reopens the last draft); every field
-    added since then has to arrive with a default rather than as a missing key the template blows up
-    on. Mutates and returns `state`. With a store, refresh current families without redrawing;
-    stale artist clusters and older mix versions can require a re-pick from the corrected pool."""
-    normalize_shape(state)
+    """Refresh current genre families, artist neighborhoods, eligibility and balances."""
     if inputs is not None and _refresh_genre_families(state, inputs.genre_axes):
         # A family edit changes availability too. Refresh the local eligibility
         # pool only when meanings change, while retaining every selected slot.
@@ -381,10 +375,7 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
                                        and _mix_source(inputs.ranking.annotate(c), state) == 'blend'
                                        for c in own)
     repaired = _repair_artist_clusters(state)
-    # Existing unsaved drafts otherwise retain the old duration-based, underfilled Blend draw
-    # indefinitely. Reopening repairs it locally; a playlist already saved to YouTube stays put.
-    old_mix = state.get("picked") and state.get("mix_version") != 2 and not state["saved_playlist_id"]
-    if inputs is not None and (repaired or old_mix):
+    if inputs is not None and repaired and not state["saved_playlist_id"]:
         return repick_values(state, inputs)
     if repaired:
         # Without a library handle, keep the existing order and repair its passenger rows too.
@@ -404,9 +395,6 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
     for axis in state["axes"]["theirs"]:
         if axis["kind"] == "genre":
             axis["artists"] = list(_neighborhoods(state).for_genre(axis["name"]))
-    for key in ("minutes", "own_count", "their_count", "own_minutes", "their_minutes"):
-        state.setdefault("stats", {}).setdefault(key, 0)
-    state["stats"].setdefault("short", {})
     restat(state)
     for party in ("mine", "theirs"):
         state["axes"][party] = road_trip_axes.normalize(state["axes"][party], state["targets"][party])
@@ -416,11 +404,9 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
 def normalization_requires_pool(state, axes):
     """Whether repairing this snapshot needs current library eligibility."""
     state = deepcopy(state)
-    normalize_shape(state)
     changed = _refresh_genre_families(state, axes)
     repaired = _repair_artist_clusters(state)
-    old_mix = state.get('picked') and state.get('mix_version') != 2 and not state['saved_playlist_id']
-    return bool(changed or repaired or old_mix)
+    return changed or repaired
 
 
 def set_share_values(state: DraftState, party, axis, share, inputs: DraftInputs) -> DraftState:

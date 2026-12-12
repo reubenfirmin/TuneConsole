@@ -116,7 +116,8 @@ def test_refresh_alternate_id_disable_and_key_change_reuse_paid_copy(store, gene
     assert copy.get(store, other, 999999)[0] == description
     assert copy.read(store, other) == description
     assert len(generated) == 1
-    assert copy.identity(ALBUM) != copy.identity({**ALBUM, 'title': ALBUM['title'].replace('DJ Mix', 'Unmixed')})
+    unmixed = other_album(store, ALBUM['title'].replace('DJ Mix', 'Unmixed'))
+    assert copy.read(store, unmixed) is None
 
 
 def test_durable_copy_survives_database_reopen_and_home_cache_eviction(file_backed_store, description_provider):

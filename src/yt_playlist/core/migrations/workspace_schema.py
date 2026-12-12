@@ -9,7 +9,7 @@ SCHEMAS = {
         'CREATE TABLE ordering(rank INTEGER PRIMARY KEY,key TEXT,artist TEXT,album TEXT,taste REAL,fit REAL)',
     ),
     'companion_ordering': (
-        'CREATE TABLE tracks(recording INTEGER PRIMARY KEY,metadata TEXT)',
+        'CREATE TABLE tracks(recording INTEGER PRIMARY KEY)',
         'CREATE TABLE ranking(album INTEGER,recording INTEGER,score REAL,'
         'PRIMARY KEY(album,recording)) WITHOUT ROWID',
         'CREATE INDEX ranking_order ON ranking(album,score DESC,recording)',

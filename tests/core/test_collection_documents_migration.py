@@ -11,11 +11,11 @@ from yt_playlist.web.spotify_import import load_job, save_job
 def test_stale_import_completion_cannot_replace_report_or_change_account(store):
     first = store.accounts.upsert_account('First',None,True)
     second = store.accounts.upsert_account('Second',None,False)
-    job = {'status':'running','identity_id':first}
+    job = {'status':'running','account_id':first}
     save_job(store,job)
     stale = dict(job)
     with pytest.raises(ValueError,match='account cannot change'):
-        save_job(store,{**job,'identity_id':second})
+        save_job(store,{**job,'account_id':second})
     save_job(store,{**job,'status':'done','report':{'complete':True}})
     with pytest.raises(ValueError,match='replaced or updated'):
         save_job(store,{**stale,'status':'error'})
@@ -24,7 +24,7 @@ def test_stale_import_completion_cannot_replace_report_or_change_account(store):
         save_job(store,stale)
     assert load_job(store) is None
     with pytest.raises(ValueError,match='requires its account'):
-        save_job(store,{'status':'running','identity_id':999})
+        save_job(store,{'status':'running','account_id':999})
 
 
 def test_current_recipe_facets_follow_merge_while_capture_remains(store):

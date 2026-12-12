@@ -38,16 +38,15 @@ def test_consolidated_triggers_preserve_revisions_recovery_and_abort_messages(st
     assert int(store.settings.get_setting('content_pending_serial')) == pending_before + 1
     assert conn.execute('SELECT count(*) FROM content_refreshes WHERE identity_key=?', (key,)).fetchone()[0] == 1
 
-    # 2. Paired rec_capture_* bumps both recommendation_refresh_revision and recommendation_evidence_revision
+    # 2. Feedback requests one refresh.
     refresh_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
-    evidence_before = int(store.settings.get_setting('recommendation_evidence_revision') or '0')
     with conn:
         conn.execute(
             "INSERT INTO rec_feedback(item_key,recording_id,surface,kind,created_at) VALUES (?,?,'home','dismiss',10)",
             (key, rec_id),
         )
     assert int(store.settings.get_setting('recommendation_refresh_revision')) == refresh_before + 1
-    assert int(store.settings.get_setting('recommendation_evidence_revision')) == evidence_before + 1
+    assert store.settings.get_setting('recommendation_evidence_revision') is None
 
     # 3. Consolidated settings guards preserve every exact abort message
     cases = (

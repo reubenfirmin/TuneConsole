@@ -1,0 +1,163 @@
+"""On Air playback facts survive recovery, replacement and collection."""
+import json
+from pathlib import Path
+
+import pytest
+
+from tests.file_custody_support import collect_collections, expire_file
+from tests.test_radio_queue_rotation import _slot, _rotate, _settled, _start, queue_radio, silent_extension
+from tests.test_radio_stream_play import select
+from yt_playlist.composition.store import Store
+from yt_playlist.core import radio_journal
+from yt_playlist.library.rating_projection import record_confirmed
+
+
+def test_visible_options_choice_and_local_replay(queue_radio):
+    h = queue_radio
+    _start(h)
+    _rotate(h, 0)
+    _settled(h, position=0)
+    s = h.radio.session
+    menu = s.directions.menu_id
+    for _ in range(2):
+        assert h.client.post('/radio/seen', json={'menu_id': menu}).json()['ok']
+    target = (s.directions.active + 1) % 4
+    head = s.directions.slots[target]['tracks'][0]['recording_id']
+    assert select(h, target)['ok']
+    _settled(h, position=0)
+    body = {**_slot(h, 0), 'exit': {'reason': 'skip', 'started': s.started_at, 'audible': .2}}
+    for _ in range(2):
+        assert h.client.post('/radio/continue', json=body).json()['ok']
+    _rotate(h, 1)
+    _settled(h, position=1)
+    assert select(h, target, 0)['ok']
+    assert h.radio.work.wait(5)
+    saved, _ = h.store.radio_checkpoints.load()
+    assert saved['journal'] == s.journal
+    events = h.store.radio_checkpoints.journal(s.episode_id)['journal']
+    offered, = [e for e in events if e['kind'] == 'menu' and e['menu'] == menu]
+    assert len(offered['options']) == 4
+    assert next(o for o in offered['options'] if o['slot'] == target)['recordings'][0] == head
+    choice, = [e for e in events if e['kind'] == 'choice']
+    assert choice['slot'] == target and choice['recording'] == head
+    assert len([e for e in events if e['kind'] == 'song']) == 1
+    heard, = [e for e in events if e['kind'] == 'play']
+    assert heard['exit'] == 'skip' and heard['audible_s'] == .2
+    assert heard['at'] <= choice['at'] <= heard['ended_at']
+    assert any(e['kind'] == 'slot' and e['recording'] == head for e in events)
+    assert not any(key in json.dumps(events) for key in ('thumbnail', 'artist', 'title', 'posterior'))
+
+
+def test_archive_keeps_native_observations_and_collects_recovery(file_backed_store):
+    store = file_backed_store
+    account = store.accounts.upsert_account('Owner', None, True)
+    source = store.tracks.upsert_track('song', 'Title', 'Artist')
+    rid = store.tracks.recording_for_source('song')
+    playlist = store.playlists.create_device_playlist('On Air', [(source, rid, None, None, None)], generated=True)
+    scope = store.playlists.get_playlist(playlist).playlist_scope_id
+    track = store.radio_catalog.details(['song'])['song']
+    events = []
+    radio_journal.slot(events, track, 31, 100, group='rock')
+    state = dict(version=2, phase='playing', episode_id='first', identity=None, started_at=99,
+                 app_owned=True, local_id=playlist, tracks=[track], heard=[track], journal=events)
+    checkpoints = store.radio_checkpoints
+    token = checkpoints.save(json.dumps(state), expected=None)
+    original = Path(checkpoints.repository.journal_header('first')['recovery_filename'])
+    store.history.record_play_event(account, track['key'], 'song', 100, playlist_ytm_id=scope,
+                                    browser_listen_id='listen')
+    store.history.record_browser_duration(account, 'song', 'listen', 8, audible=True)
+    record_confirmed(store, account, 'song', 'DISLIKE', 108, playlist=scope)
+    for kind, at, payload in [('bye', 102, {'continuation': True}),
+                              ('next', 109, {'rating_advance': True}), ('track_exit', 110, {})]:
+        store.player_events.record_player_event(account, kind, 'song', 1520, 1700, scope,
+                                               json.dumps(payload), at)
+    store.player_events.record_player_event(account, 'next', 'song', 0, 0, 'other', None, 111)
+    new = dict(state, episode_id='second', journal=[], heard=[])
+    checkpoints.save(json.dumps(new), expected=token)
+    store.history.record_browser_duration(account, 'song', 'listen', 9, audible=True)
+    archive = Path(checkpoints.repository.journal_header('first')['recovery_filename'])
+    assert archive != original
+    for path in (archive, original):
+        expire_file(path)
+    collect_collections(store.conn)
+    assert archive.exists() and not original.exists()
+    assert not store.conn.execute("SELECT 1 FROM radio_queue_items WHERE session_id='first'").fetchone()
+    reopened = Store(store._db_path)
+    try:
+        reopened.init_schema()
+        assert reopened.radio_checkpoints.load()[0]['episode_id'] == 'second'
+        saved = reopened.radio_checkpoints.journal('first')
+        assert saved['archived'] and not saved['partial'] and 'tracks' not in saved
+        play, rating = saved['journal']
+        assert play['at'] == 100 and play['group'] == 'rock' and play['audible_s'] == 9
+        assert play['exit'] == 'rating_advance' and play['ended_at'] == 109
+        assert rating == dict(kind='rating', at=108, status='DISLIKE', recording=rid)
+    finally:
+        reopened.conn.close()
+
+
+@pytest.mark.parametrize('reason', ['completed', 'rating_advance', 'interrupted', 'skip', 'unknown', 'failed'])
+def test_local_repeat_and_duplicate_continuation(reason):
+    events = []
+    track = {'recording_id': 13, 'duration': 200}
+    radio_journal.slot(events, track, 12, 100)
+    radio_journal.finish(events, 12, 113, reason, started=102, audible=10 if reason != 'failed' else None)
+    radio_journal.finish(events, 12, 114, 'skip')
+    radio_journal.slot(events, track, 12, 130)
+    first, second = radio_journal.timeline(events, [], [])
+    assert first['kind'] == ('slot' if reason == 'failed' else 'play')
+    assert first['exit'] == reason and first['ended_at'] == 113
+    assert second['kind'] == 'slot' and 'exit' not in second
+
+
+def test_replay_keeps_failed_start_and_short_listen_separate():
+    track = {'recording_id': 13}
+    events = []
+    radio_journal.slot(events, track, 1, 100)
+    radio_journal.finish(events, 1, 101, 'failed')
+    radio_journal.slot(events, track, 2, 120)
+    radio_journal.finish(events, 2, 124, 'skip', started=121, audible=3, capture='short')
+    radio_journal.slot(events, track, 1, 130)
+    radio_journal.finish(events, 1, 190, 'interrupted', started=135, audible=50, capture='long')
+    play = dict(recording_id=13, played_at=165, local_capture_id='long', video_id=None,
+                local_completed_at=None, audible_s=30)
+    timeline = radio_journal.timeline(events, [play], [])
+    assert [(p['exit'], p.get('audible_s')) for p in timeline] == [
+        ('failed', None), ('skip', 3), ('interrupted', 50)]
+    assert radio_journal.timeline(timeline, [play], []) == timeline
+
+
+def test_invalid_failure_ignored_and_confirmed_failure_kept_once(queue_radio):
+    h = queue_radio
+    _start(h)
+    s = h.radio.session
+    body = {**_slot(h, 0), 'unplayed': True, 'exit': {'reason': 'failed'}}
+    assert not h.client.post('/radio/continue', json={**body, 'unplayed_reason': 'timeout'}).json()['ok']
+    assert [e['kind'] for e in s.journal] == ['seed']
+    for _ in range(2):
+        assert h.client.post('/radio/continue', json={**body, 'unplayed_reason': 'media_decode'}).json()['ok']
+    failure, = [e for e in s.journal if e['kind'] == 'failure']
+    assert failure['recording'] == s.tracks[0]['recording_id']
+    assert not s.heard
+
+
+def test_local_rating_and_immediate_replacement(queue_radio):
+    h = queue_radio
+    _start(h)
+    _rotate(h, 0)
+    _settled(h, position=0)
+    s = h.radio.session
+    recording = s.tracks[0]['recording_id']
+    assert h.client.post(f'/track/recording/{recording}/rating', data={'status': 'LIKE'}).json()['ok']
+    previous = dict(occurrence_id=_slot(h, 0)['occurrence_id'],
+                    exit=dict(reason='interrupted', started=s.started_at, audible=.1))
+    assert h.client.post('/radio/rotate', json={**_slot(h, 1), 'previous': previous}).json()['ok']
+    assert h.client.post('/radio/resume', json={
+        'episode_id': s.episode_id, 'playlist_id': s.local_id, 'position': 0}).json()['ok']
+    _start(h, seed=4, launch='replace')
+    events = h.store.radio_checkpoints.journal(s.episode_id)['journal']
+    rating, = [e for e in events if e['kind'] == 'rating']
+    played, = [e for e in events if e['kind'] == 'play']
+    assert rating['recording'] == played['recording'] == recording and rating['status'] == 'LIKE'
+    assert played['exit'] == 'interrupted' and played['audible_s'] == .1
+    assert events[-1]['kind'] == 'replay' and events[-1]['recording'] == recording

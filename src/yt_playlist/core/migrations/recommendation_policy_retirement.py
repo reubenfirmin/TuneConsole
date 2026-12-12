@@ -139,7 +139,7 @@ def install(conn, _context):
 
 def validate(conn):
     columns = {row[1] for row in conn.execute('PRAGMA table_info(rec_served_impressions)')}
-    if columns != set(IMPRESSION_COLUMNS):
+    if columns not in (set(IMPRESSION_COLUMNS), set(IMPRESSION_COLUMNS) - {'provenance'}):
         raise MigrationError('Served-impression facts retain policy version columns')
     for table, removed in (
         ('recommendation_generations', 'policy_version'),

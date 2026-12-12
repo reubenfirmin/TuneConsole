@@ -203,7 +203,7 @@
         }
         const unplayed = saved.unplayed === true && unplayableReasons.has(saved.unplayedReason);
         this.#current = {entry, index: saved.index, playbackId: saved.playbackId, paused: true, restored: true,
-          continuation: saved.continuation === true, position, listen: saved.listen,
+          continuation: saved.continuation === true, position, listen: saved.listen, radioExit: saved.radioExit,
           pauseFromPresence: saved.pauseFromPresence === true,
           pauseFromFailure: saved.pauseFromFailure === true,
           unplayed,
@@ -228,7 +228,7 @@
         if (this.#current) {
           const {entry, index, position, continuation, listen, playbackId} = this.#current;
           window.localStorage.setItem(queueKey, JSON.stringify({entries: this.#entries, index, position, continuation, playbackId,
-            continuationPending: this.#current.continuationPending === true,
+            continuationPending: this.#current.continuationPending === true, radioExit: this.#current.radioExit,
             unplayed: this.#current.unplayed === true,
             unplayedReason: this.#current.unplayedReason,
             pauseRequested: this.#pauseRequested, pauseFromPresence: this.#current.pauseFromPresence === true,
@@ -295,7 +295,8 @@
         Number.isSafeInteger(selected?.occurrenceId) && selected.occurrenceId > 0 ? {
           playlistId: selected.playlistId, occurrenceId: selected.occurrenceId,
           recordingId: selected.recordingId,
-          ...(selected.radio?.episode_id ? {radio: {episode_id: selected.radio.episode_id}} : {}),
+          ...(selected.radio?.episode_id ? {radio: {episode_id: selected.radio.episode_id,
+            ...(this.#current.previousExit ? {previous: this.#current.previousExit} : {})}} : {}),
         } : null;
       const identity = entry ? JSON.stringify([entry.playlistId, entry.occurrenceId, entry.radio?.episode_id ?? null]) : null;
       if (identity === this.#playingSlot) return;
@@ -315,6 +316,7 @@
       if (listen.sent && !generated) return;
       if (range) listen.ranges = addAudibleRange(listen.ranges, ...range);
       const audible = listen.ranges.reduce((total, [start, end]) => total + end - start, 0);
+      if (audible > 0) listen.startedAt ??= Date.now() / 1000 - audible;
       const completed = generated && ended && audible >= entry.duration * .85;
       if (!completed && (listen.sent || audible < Math.min(30, entry.duration / 2))) return;
       listen.sent = true;
@@ -391,7 +393,10 @@
         await this.#releaseSource(previous, {handoff: previous.entry.source !== entry?.source && !!entry});
       if (selection !== this.#selection) return;
       this.#entries = nextEntries;
+      const previousExit = !resuming && !previous?.radioExit && entry?.radio?.episode_id
+        ? this.radioInterruption(entry.radio.episode_id) : undefined;
       this.#current = entry ? {entry, index, paused: true, position, continuation} : null;
+      if (previousExit) this.#current.previousExit = previousExit;
       if (!this.#current || this.#pauseRequested) {
         if (this.#current) this.#current.checkRemote = true;
         this.#publish();
@@ -498,17 +503,14 @@
           }
         }, signal, error => {
           if (!signal.aborted) this.#sourceFailure(start, error);
-        }, position, continuation, () => {
-          if (!signal.aborted) this.#advance(start, true, true);
-        }, playbackId => {
+        }, position, continuation, playbackId => {
           if (this.#current !== start || signal.aborted) return;
           // A document can leave after /play accepts this request but before
           // output is ready. Retain its transport identity for the next page.
           start.playbackId = playbackId;
           start.awaitingOutput = true;
           this.#checkpoint();
-        }, observation => this.#nativeYouTube(start, observation),
-        nextEntries[index + 1]?.source === 'local' || entry.localAfter === true);
+        });
         start.playbackId = started?.playbackId;
         // This preallocated ID belongs only to the initial dispatch. Later
         // explicit replays must acquire a new request identity.
@@ -525,7 +527,6 @@
         start.awaitingOutput = started?.pending === true && !start.started;
         start.started = !start.awaitingOutput;
         if (!resuming && start.started) this.#commandEvent(start, 'now_playing');
-        if (entry.source === 'youtube') window.playbackStatus?.refresh();
         start.paused = start.awaitingOutput || paused;
         source.reportProgress?.();
       } catch (error) {
@@ -553,6 +554,12 @@
         return this.#continue(start, true, false, selection);
       }
       this.#publish();
+      // The extension can report output before the Play receipt arrives.
+      const audio = window.playbackStatus?.audioSnapshot;
+      if (entry.source === 'youtube' && !signal.aborted && audio && start.playbackId &&
+          (audio.now_playing?.playback_id === start.playbackId || audio.last_end?.playback_id === start.playbackId)) {
+        this.observeYouTube(audio, performance.now());
+      }
     }
 
     async #releaseSource(current, {handoff = false} = {}) {
@@ -604,6 +611,19 @@
       return this.#manage(() => this.#continue(observed, automatic, reconcileRemoteEnd, selection));
     }
 
+    radioInterruption(episode) {
+      const current = this.#current;
+      if (current?.entry.radio?.episode_id === episode && current?.listen?.startedAt)
+        return {occurrence_id: current.entry.occurrenceId, exit: this.#radioExit(current, 'interrupted')};
+    }
+
+    #radioExit(current, reason) {
+      const listen = current?.listen;
+      if (!listen?.startedAt) return {reason};
+      return {reason, capture: listen.id, started: listen.startedAt,
+        audible: listen.ranges.reduce((total, [start, end]) => total + end - start, 0)};
+    }
+
     async #continue(observed, automatic, reconcileRemoteEnd, selection) {
       const current = this.#current;
       if (selection !== this.#selection || !current || current !== observed || (automatic && current.failed)) return;
@@ -650,9 +670,13 @@
                   body: JSON.stringify({session: guestRadio.session, occurrence: guestRadio.occurrence}), signal,
                 });
               } else if (radio) {
+                current.radioExit ??= this.#radioExit(current, current.unplayed ? 'failed' :
+                  current.ratingAdvance ? 'rating_advance' : !automatic ? 'skip' :
+                  reconcileRemoteEnd ? 'unknown' : 'completed');
                 response = await fetch('/radio/continue', {
                   method: 'POST', headers: {'Content-Type': 'application/json', 'X-Playback-Client': clientAsset},
                   body: JSON.stringify({episode_id: radio.episode_id, occurrence_id: occurrenceId,
+                    exit: current.radioExit,
                     ...(current.unplayed ? {unplayed: true, unplayed_reason: current.unplayedReason} : {})}), signal,
                 });
               } else {
@@ -710,8 +734,7 @@
       if (automatic && current.nativePlaylist && occurrenceId && !current.unplayed &&
           !reconcileRemoteEnd && current.entry.source === 'youtube' && entries[index]?.source === 'youtube') {
         // The companion already has the desired successor and handles Music's
-        // native boundary. Disarm any local-crossing poll and adopt its
-        // independent playing observation instead of racing with Play.
+        // native boundary. Adopt its independent playing observation.
         this.#entries = entries;
         this.#followYouTubeBoundary(current);
         current.awaitingNative = true;
@@ -726,16 +749,15 @@
       if (!episode && !nextEpisode) {
         // A fresh tab has no local queue, but On Air can still own playback on
         // the server. Resolve that episode before another source takes over.
-        const response = await fetch('/radio/status', {signal: AbortSignal.timeout(3500)});
-        if (!response.ok) throw new Error('Radio handoff was not confirmed');
-        const state = await response.json();
-        if (state.active) episode = state.episode_id;
+        const state = await window.playbackStatus?.currentAudio?.();
+        episode = state?.radio_episode;
       }
       if (!episode || episode === nextEpisode) return;
       // Replacing On Air ends its session as well as its audio queue. Keep this
       // in the shared player so files and YouTube have the same lifecycle.
       const response = await fetch('/radio/stop', {method: 'POST',
-        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({episode_id: episode}),
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({episode_id: episode,
+          ...this.radioInterruption(episode)}),
         signal: AbortSignal.timeout(3500)});
       if (!response.ok) throw new Error('Radio handoff was not confirmed');
       const state = await response.json();
@@ -754,7 +776,13 @@
         this.#pauseRequested = false;
         return this.#manage(async () => {
           if (selection !== this.#selection) return;
-          await this.#leaveRadio(items[index]?.radio?.episode_id);
+          const previous = this.#current;
+          if (previous) previous.releasing = true;
+          try {
+            await this.#leaveRadio(items[index]?.radio?.episode_id);
+          } finally {
+            if (previous) previous.releasing = false;
+          }
           if (selection !== this.#selection) return;
           window.tvPlaybackControls?.release();
           return this.#move(index, [...items]);
@@ -1050,12 +1078,10 @@
         if (Number.isFinite(position)) {
           current.position = position;
           this.#checkpoint();
-          window.playbackStatus?.refresh();
         } else if (current.entry.source === 'youtube') {
           const duration = current.entry.duration;
           current.position = Math.max(0, Math.min(seconds, Number.isFinite(duration) ? duration : seconds));
           this.#checkpoint();
-          window.playbackStatus?.refresh();
         }
       });
     }
@@ -1066,11 +1092,38 @@
 
     #followYouTubeBoundary(current) {
       if (current.entry.source !== 'youtube') return;
-      // Worker results can reveal a local successor after the seed dispatch.
-      // Arm only that source crossing; attaching identity never replays audio.
-      this.#sources.youtube.adopt?.(current.entry, () => this.#advance(current, true), current.playbackId,
-        this.#hasLocalSuccessor(current), () => this.#advance(current, true, true),
-        sample => this.#nativeYouTube(current, sample));
+      this.#sources.youtube.adopt?.(current.entry);
+      // The queue can reveal a local successor after the end event.
+      this.#checkBoundary(current, window.playbackStatus?.audioSnapshot);
+    }
+
+    #checkBoundary(current, data) {
+      if (!data?.connected || current.releasing || current.contextPaused || current.endHandled ||
+          !this.#hasLocalSuccessor(current)) return;
+      const {videoId} = current.entry;
+      const matches = event => event?.video_id === videoId &&
+        matchesYouTubePlayback(event, videoId, current.playbackId, !!current.playbackId);
+      const retained = data.resumable_player;
+      const playing = data.now_playing || (retained?.snapshot_age < 300 && retained.playback_id ? retained : null);
+      // Other tabs restore the same saved queue. Only the audio owner may
+      // start the local successor when the end is broadcast to everyone.
+      const advance = uncertain => this.#whileOwned(() => this.#advance(current, true, uncertain));
+      if (matches(data.last_end) || (playing?.ended && matches(playing))) {
+        clearTimeout(current.uncertainTimer);
+        current.endHandled = true;
+        void advance(false);
+      } else if (!matches(data.uncertain_end)) {
+        clearTimeout(current.uncertainTimer);
+        current.uncertainTimer = null;
+      } else if (!current.uncertainTimer) {
+        // An ambiguous end for a repeated source still requires a confirmed
+        // pause before local audio can start. Resumed output cancels this.
+        current.uncertainTimer = setTimeout(() => {
+          if (this.#current === current && this.#hasLocalSuccessor(current)) {
+            void advance(true);
+          }
+        }, 8000);
+      }
     }
 
     #adoptYouTube(current, playbackId = current.playbackId, observedAt = performance.now()) {
@@ -1195,6 +1248,9 @@
             Number.isFinite(age) && age >= 0 && age < 8 &&
             (local.acquiredAt === undefined || requestedAt - age * 1000 >= local.acquiredAt) &&
             this.#pauseUnrelatedYouTube(local, {connected: data.connected, playing})) return;
+        if (!this.#starting && !this.#nativeYouTubeEntry(local, {connected: data.connected, playing})) {
+          this.#checkBoundary(local, data);
+        }
         // A heartbeat can still describe the state before an in-flight Play or
         // Pause. Its response must not replace the listener's pending intent.
         // An observation carrying this dispatch's exact playback_id cannot have
@@ -1210,7 +1266,7 @@
             !Number.isFinite(age) || age < 0 || age >= (data.now_playing ? 8 : 300) ||
             (!matchingPlayback && local.acquiredAt !== undefined && requestedAt - age * 1000 < local.acquiredAt)) return;
         const reconcile = async () => {
-          if (this.#current !== local || this.#starting) return;
+          if (this.#current !== local || this.#starting || local.releasing || local.pauseCommand) return;
           const recovering = local.failed || local.pauseFromFailure;
           if (recovering && playing.ended !== true &&
               (!local.pauseFromFailure || playing.video_id !== local.entry.videoId ||
@@ -1227,7 +1283,6 @@
           // Presence changes presentation only. Native YouTube continuation
           // and execution retries belong to the extension; an end observation
           // cannot prepare a playlist, finish a command or navigate again.
-          // A YouTube/local crossing has its separate source monitor below.
           if (playing.ended === true) {
             local.awaitingOutput = false;
             local.paused = true;
@@ -1288,7 +1343,7 @@
       return playing?.video_id ? playing : null;
     }
 
-    command(action, expectedVideo) {
+    command(action, expectedVideo, ratingAdvance = false) {
       const native = this.nativeStatus();
       const actual = native?.connected && native.now_playing;
       const resumable = native?.connected && !actual &&
@@ -1304,12 +1359,10 @@
         // attached. Its song-change event will advance that queue. Do not
         // call /radio/continue or wait for a native skip acknowledgement here.
         if (this.#nativeAction) return this.#nativeAction;
-        this.#nativeAction = this.#controlNative(action, native, actual)
+        this.#nativeAction = this.#controlNative(action, native, actual, expectedVideo, ratingAdvance)
           .catch(error => { console.debug('Skip dispatch failed', error); return false; })
           .finally(() => {
             this.#nativeAction = null;
-            window.playbackStatus?.refresh();
-            window.playbackStatus?.refreshSoon?.();
           });
         return this.#nativeAction;
       }
@@ -1331,6 +1384,7 @@
           if (action === 'next') {
             this.#starting?.abort();
             this.#pauseRequested = false;
+            this.#current.ratingAdvance = ratingAdvance;
             return this.#advance(this.#current);
           }
           return this.#setPaused(action === 'toggle' ? !this.#pauseRequested : action === 'pause');
@@ -1359,23 +1413,21 @@
             (playing.playlist_ytm_id && target.playlist_ytm_id !== playing.playlist_ytm_id) ||
             (playing.queue_item?.index != null && target.queue_item?.index != null &&
              target.queue_item.index !== playing.queue_item.index))) return false;
-        return this.#controlNative(action, current, target, expectedVideo);
+        return this.#controlNative(action, current, target, expectedVideo, ratingAdvance);
       })
         .catch(error => { console.debug('Playback command dispatch unavailable', error); return false; })
         .finally(() => {
           this.#nativeAction = null;
-          window.playbackStatus?.refresh();
-          window.playbackStatus?.refreshSoon?.();
         });
       return this.#nativeAction;
     }
 
-    async #controlNative(action, status, playing, expectedVideo = null) {
+    async #controlNative(action, status, playing, expectedVideo = null, ratingAdvance = false) {
       const videoId = playing.video_id;
       const controller = new AbortController();
       const options = {method: 'POST', signal: controller.signal};
       let url = '/now-playing/next';
-      let body = {videoId};
+      let body = {videoId, ...(ratingAdvance ? {ratingAdvance: true} : {})};
       if (action !== 'next') {
         const params = new URLSearchParams({action});
         if (action !== 'toggle' || expectedVideo) {
@@ -1574,21 +1626,11 @@
 
   function youtubeSource() {
     let entry = null;
-    let interval = null;
-    let watching = null;
-    async function get(path, options = {}, signal) {
-      const deadline = AbortSignal.timeout(10000);
-      const response = await fetch(path, {...options,
-        signal: AbortSignal.any([deadline, options.signal, signal].filter(Boolean))});
+    async function command(path, options = {}) {
+      const response = await fetch(path, {method: 'POST', ...options,
+        signal: AbortSignal.any([AbortSignal.timeout(10000), options.signal].filter(Boolean))});
       if (!response.ok) throw new Error('YouTube Music did not respond.');
-      return response.json();
-    }
-    async function observe(signal) {
-      const sample = await get('/bridge/track-end', {}, signal);
-      return sample;
-    }
-    async function command(path, options) {
-      const result = await get(path, {method: 'POST', ...options});
+      const result = await response.json();
       if (!result.ok) {
         const error = new Error(result.error || 'YouTube Music command was not admitted.');
         error.rejected = result.control_rejected === true;
@@ -1601,96 +1643,14 @@
       const params = new URLSearchParams({videoId: entry.videoId, position});
       return (await command('/now-playing/seek?' + params)).position;
     }
-    let watchTarget = null;
-    function followBoundary(next, onEnded, playbackId, boundary = false, onUncertainEnd, onNative) {
-      if (boundary && watching && !watching.signal.aborted &&
-          watchTarget?.videoId === next?.videoId && watchTarget?.playbackId === playbackId) {
-        entry = next;
-        return;
-      }
-      watching?.abort();
-      watching = null;
-      watchTarget = null;
-      clearTimeout(interval);
-      entry = next;
-      // This is the sole YouTube completion monitor: a following local file
-      // cannot start until remote output ends and the source handoff silences
-      // YouTube. Ordinary YouTube queues have no application completion loop.
-      if (!boundary) return;
-      watching = new AbortController();
-      watchTarget = {videoId: next?.videoId, playbackId};
-      const watchSignal = watching.signal;
-      let uncertain = null;
-      let uncertainDeadline = 0;
-      let uncertainSequence = 0;
-      let ended = false;
-      const watch = async () => {
-        let observation;
-        try {
-          observation = await observe(AbortSignal.any([watchSignal, AbortSignal.timeout(3000)]));
-          if (watchSignal.aborted) return;
-          if (await onNative?.(observation)) return;
-          if (watchSignal.aborted) return;
-          const end = observation.last_end;
-          if (!ended && observation.connected && end?.video_id === next.videoId &&
-              matchesYouTubePlayback(end, next.videoId, playbackId, !!playbackId)) {
-            ended = true;
-            onEnded();
-          }
-          const playing = observation.playing;
-          const matching = matchesYouTubePlayback(playing, next.videoId, playbackId);
-          if (!ended && observation.connected && playing?.ended === true &&
-              playing.video_id === next.videoId && matching) {
-            ended = true;
-            onEnded();
-          }
-          const reported = observation.uncertain_end;
-          if (observation.connected && reported?.sequence > uncertainSequence &&
-              reported.video_id === next.videoId &&
-              matchesYouTubePlayback(reported, next.videoId, playbackId, true)) {
-            if (!uncertain) uncertainDeadline = performance.now() + 8000;
-            uncertain = reported;
-            uncertainSequence = reported.sequence;
-          }
-          if (uncertain && observation.connected && observation.seen_at > uncertain.seen_at &&
-              matching &&
-              playing.output_ready && playing.paused === false && !playing.muted && !playing.tab_muted) {
-            uncertain = null;
-          }
-        } catch (error) {
-          if (watchSignal.aborted) return;
-          console.debug('YouTube playback observation deferred', error);
-        }
-        if (uncertain && performance.now() >= uncertainDeadline) {
-          // Reconcile an unresolved end through the serialized coordinator;
-          // it confirms remote audio is stopped before advancing the queue.
-          onUncertainEnd?.();
-          return;
-        }
-        // A throttled tab or lost bridge can resume without restarting audio.
-        // Missing telemetry alone never advances the queue or changes playback.
-        // Poll briskly near track end or uncertain state; relax mid-song.
-        const current = observation?.playing;
-        let delay = 150;
-        if (!uncertain && current && current.paused === false &&
-            typeof current.duration === 'number' && current.duration > 0 &&
-            typeof current.position === 'number' && current.duration - current.position > 10) {
-          delay = 500;
-        }
-        if (!ended) interval = setTimeout(watch, delay);
-      };
-      void watch();
-    }
     return {
-      adopt: followBoundary,
-      observe,
+      adopt(next) { entry = next; },
       async pauseIfPlaying() {
         // A missing or paused heartbeat cannot establish that every YouTube
         // tab is silent. The extension checks and confirms the pause itself.
-        if ((await observe()).connected) await command('/home/tv/takeover');
+        if ((await window.playbackStatus?.currentAudio?.())?.connected !== false) await command('/home/tv/takeover');
       },
-      async start(next, onEnded, signal, onFailure, position, continuation, onUncertainEnd, onIdentified, onNative,
-          boundary = false) {
+      async start(next, onEnded, signal, onFailure, position, continuation, onIdentified) {
         entry = next;
         // A launch whose provider playlist already exists opens that playlist
         // (never a one-song Mix); the rest is delivered one-way afterward.
@@ -1718,9 +1678,6 @@
         if (!playbackId) throw new Error('Playback dispatch response has no request token.');
         signal.throwIfAborted();
         onIdentified?.(playbackId);
-        // The receipt identifies the intent, not its completion. Execution and
-        // retries stay in the extension; only a mixed-source crossing monitors.
-        followBoundary(entry, onEnded, playbackId, boundary, onUncertainEnd, onNative);
         return {playbackId, pending: true};
       },
       seek,
@@ -1731,10 +1688,6 @@
         await command('/now-playing/toggle?' + params);
       },
       async stop({pause = true, handoff = false} = {}) {
-        watching?.abort();
-        watching = null;
-        watchTarget = null;
-        clearTimeout(interval);
         if (entry && pause) {
           // Source crossings require silence before starting local output.
           // An ordinary stop only dispatches Pause, with no extension reply.
@@ -1744,8 +1697,7 @@
           } catch (error) {
             // If the extension bridge is explicitly disconnected, no YouTube
             // player is reachable to pause; release cleanly instead of trapping.
-            const status = await observe().catch(() => null);
-            if (status?.connected !== false) throw error;
+            if (window.playbackStatus?.audioSnapshot?.connected !== false) throw error;
           }
         }
         if (pause) entry = null;

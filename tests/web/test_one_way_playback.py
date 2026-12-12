@@ -128,4 +128,4 @@ def test_local_handoff_can_read_failure_for_the_verified_output(failure):
     bridge.now_playing = snapshot
     bridge.now_playing_seen_at = time.monotonic()
     with TestClient(_app(bridge)) as client:
-        assert client.get('/bridge/track-end').json()['playing']['playback_failure'] == failure
+        assert client.get('/bridge/status').json()['now_playing']['playback_failure'] == failure

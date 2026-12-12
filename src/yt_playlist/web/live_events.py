@@ -1,10 +1,4 @@
-"""Server-to-UI WebSocket notification stream for playback and On Air state.
-
-Clients open a single localhost WebSocket (/live/ws) and receive lightweight
-invalidation frames ({"type": "playback"} or {"type": "radio"}) whenever server
-state changes, then fetch the authoritative HTTP snapshot. This replaces steady-
-state browser polling loops and avoids hidden-tab timer throttling or freezes.
-"""
+"""Push current playback and On Air state in order on a single UI socket."""
 from __future__ import annotations
 
 import asyncio
@@ -17,16 +11,20 @@ from urllib.parse import urlsplit
 
 from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
+from starlette.concurrency import run_in_threadpool
+
+from yt_playlist.web.routes.bridge import playback_snapshot
+from yt_playlist.web.routes.radio_session import radio_snapshot
 
 logger = logging.getLogger(__name__)
 
 LOCAL_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
-HEARTBEAT_COALESCE_S = 4.0
 NOW_PLAYING_EXPIRY_S = 8.0
 _SIGNIFICANT_PLAYBACK_KEYS = (
     'video_id', 'paused', 'ended', 'output_ready', 'muted', 'tab_muted',
     'playlist_ytm_id', 'playlist_context', 'queue_item',
-    'likeStatus', 'brand_id', 'brand_known', 'title', 'artist', 'thumbnail',
+    'likeStatus', 'brand_id', 'brand_known', 'title', 'artist', 'thumbnail', 'metadata_verified',
     'album_browse_id', 'album_context',
     'duration', 'duration_verified', 'playback_id', 'playback_failure',
 )
@@ -53,7 +51,7 @@ def _is_significant_observation(previous_pair, current_pair) -> bool:
             expected = prev_pos + max(0.0, cur_seen - prev_seen)
             if abs(cur_pos - expected) > 2.0:
                 return True
-        elif abs(cur_pos - prev_pos) > 2.0:
+        elif cur_pos != prev_pos:
             return True
     return False
 
@@ -64,29 +62,21 @@ class _LiveClient:
     loop: asyncio.AbstractEventLoop
     wake: asyncio.Event
     radio: bool = False
-    pending: dict[str, bool] = field(default_factory=dict)
-    control: list[dict] = field(default_factory=list)
+    pending: set[str] = field(default_factory=lambda: {'playback'})
     closed: bool = False
 
 
 class LiveEvents:
-    """Thread-safe invalidation fan-out for connected UI WebSockets."""
+    """Keep one pending snapshot per topic while the socket is sending."""
 
     def __init__(self, *, bridge=None, monotonic=time.monotonic,
-                 coalesce_s: float = HEARTBEAT_COALESCE_S,
                  expiry_s: float = NOW_PLAYING_EXPIRY_S):
         self._bridge = bridge
         self._monotonic = monotonic
-        self._coalesce_s = coalesce_s
         self._expiry_s = expiry_s
         self._lock = threading.Lock()
         self._clients: set[_LiveClient] = set()
-        self._versions: dict[str, int] = {'playback': 0, 'radio': 0}
         self._closed = False
-
-    def version(self, topic: str) -> int:
-        with self._lock:
-            return self._versions.get(topic, 0)
 
     @property
     def closed(self) -> bool:
@@ -99,7 +89,6 @@ class LiveEvents:
             if self._closed:
                 client.closed = True
             else:
-                client.control.append({'type': 'hello', 'playback': self._versions['playback']})
                 self._clients.add(client)
         return client
 
@@ -109,87 +98,48 @@ class LiveEvents:
             self._clients.discard(client)
 
     def set_radio(self, client: _LiveClient, enabled: bool) -> None:
-        wake_target = None
         with self._lock:
-            if self._closed or client.closed:
+            if self._closed or client.closed or client.radio == enabled:
                 return
-            client.radio = bool(enabled)
-            if client.radio:
-                client.control.append({'type': 'subscribed', 'radio': self._versions['radio']})
-                wake_target = (client.loop, client.wake)
-            else:
-                client.pending.pop('radio', None)
-        if wake_target is not None:
-            self._wake_client(*wake_target)
-
-    def sync_client(self, client: _LiveClient) -> None:
-        wake_target = None
-        with self._lock:
-            if self._closed or client.closed:
+            client.radio = enabled
+            if not enabled:
+                client.pending.discard('radio')
                 return
-            client.pending['playback'] = True
-            if client.radio:
-                client.pending['radio'] = True
-            wake_target = (client.loop, client.wake)
-        if wake_target is not None:
-            self._wake_client(*wake_target)
+            client.pending.add('radio')
+        self._wake_client(client.loop, client.wake)
 
-    def notify(self, topic: str, *, immediate: bool = False) -> None:
+    def notify(self, topic: str) -> None:
         if topic not in ('playback', 'radio'):
             return
         targets = []
         with self._lock:
             if self._closed:
                 return
-            self._versions[topic] = self._versions.get(topic, 0) + 1
             for client in self._clients:
-                if client.closed:
+                if client.closed or topic in client.pending:
                     continue
                 if topic == 'radio' and not client.radio:
                     continue
-                client.pending[topic] = client.pending.get(topic, False) or immediate
+                client.pending.add(topic)
                 targets.append((client.loop, client.wake))
         for loop, wake in targets:
             self._wake_client(loop, wake)
 
     def bridge_changed(self, kind: str, previous=None, current=None) -> None:
-        if kind == 'observe':
-            immediate = _is_significant_observation(previous, current)
-            self.notify('playback', immediate=immediate)
+        if kind == 'touch' or (kind == 'observe' and not _is_significant_observation(previous, current)):
             return
-        if kind == 'touch':
-            self.notify('playback', immediate=False)
+        if kind == 'sensor' and previous and current and all(
+                previous.get(k) == current.get(k)
+                for k in ('healthy', 'recovering', 'ytm_tabs', 'responding_tabs', 'error')):
             return
-        if kind == 'sensor':
-            immediate = (
-                previous is None
-                or current is None
-                or any(previous.get(k) != current.get(k)
-                       for k in ('healthy', 'recovering', 'ytm_tabs', 'responding_tabs', 'error'))
-            )
-            self.notify('playback', immediate=immediate)
-            return
-        self.notify('playback', immediate=True)
+        self.notify('playback')
+        if kind in ('connect', 'disconnect'):
+            self.notify('radio')
 
-    def pop_ready(self, client: _LiveClient, last_sent: dict[str, float]) -> tuple[list[dict], list[str], float | None]:
-        now = self._monotonic()
-        control = []
-        ready = []
-        next_delay = None
+    def pop_ready(self, client: _LiveClient) -> set[str]:
         with self._lock:
-            if self._closed or client.closed:
-                return [], [], None
-            if client.control:
-                control, client.control = client.control, []
-            for topic, immediate in list(client.pending.items()):
-                elapsed = now - last_sent.get(topic, -1e9)
-                if immediate or elapsed >= self._coalesce_s:
-                    ready.append(topic)
-                    del client.pending[topic]
-                else:
-                    remaining = max(0.05, self._coalesce_s - elapsed)
-                    next_delay = remaining if next_delay is None else min(next_delay, remaining)
-        return control, ready, next_delay
+            ready, client.pending = client.pending, set()
+            return ready
 
     def check_expiry(self) -> tuple[bool, float | None]:
         """Expire stale bridge.now_playing if untouched past expiry_s; return (expired, next_wait)."""
@@ -265,9 +215,12 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
         if client.closed:
             await socket.close(code=1001)
             return
-        last_sent: dict[str, float] = {}
-
         sender_done = asyncio.Event()
+
+        def snapshot(topic):
+            state = (playback_snapshot(ctx, monotonic=live._monotonic)
+                     if topic == 'playback' else radio_snapshot(ctx))
+            return {'type': topic, 'state': jsonable_encoder(state)}
 
         async def sender():
             try:
@@ -275,19 +228,15 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                     client.wake.clear()
                     # expire_now_playing() emits 'expire' -> bridge_changed('expire')
                     # which notifies all connected clients once; do not double-notify here.
-                    _, expiry_wait = live.check_expiry()
-                    control, ready, coalesce_wait = live.pop_ready(client, last_sent)
-                    if control or ready:
-                        for frame in control:
-                            await socket.send_json(frame)
-                        now = live._monotonic()
+                    _, wait = live.check_expiry()
+                    ready = live.pop_ready(client)
+                    if ready:
                         for topic in ready:
-                            await socket.send_json({'type': topic})
-                            last_sent[topic] = now
+                            frame = await run_in_threadpool(snapshot, topic)
+                            if topic == 'radio' and not client.radio:
+                                continue
+                            await socket.send_json(frame)
                         continue
-                    wait = coalesce_wait
-                    if expiry_wait is not None:
-                        wait = expiry_wait if wait is None else min(wait, expiry_wait)
                     try:
                         if wait is None:
                             await client.wake.wait()
@@ -295,8 +244,11 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                             await asyncio.wait_for(client.wake.wait(), timeout=wait)
                     except TimeoutError:
                         continue
-            except (WebSocketDisconnect, RuntimeError):
+            except WebSocketDisconnect:
                 pass
+            except Exception:
+                logger.warning('Failed to send live state', exc_info=True)
+                await socket.close(code=1011)
             finally:
                 sender_done.set()
                 if live.closed:
@@ -325,8 +277,6 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                 kind = message.get('type')
                 if kind == 'subscribe' and 'radio' in message:
                     live.set_radio(client, bool(message.get('radio')))
-                elif kind == 'sync':
-                    live.sync_client(client)
         except (WebSocketDisconnect, ValueError, RuntimeError):
             pass
         finally:

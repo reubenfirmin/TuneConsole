@@ -2,23 +2,24 @@
 import json
 
 from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE, PERMANENT_WORK
+from yt_playlist.repos.state_document_files import LISTENER
 
 
 SURFACES = (PERMANENT_SURFACE, PERMANENT_WORK, CHOICE_SUPPORT_SURFACE)
+FILES = dict(zip(SURFACES, LISTENER.names, strict=True))
 
 
 def encoded(conn, surface):
-    row = conn.execute('SELECT value FROM settings WHERE key=?', (surface,)).fetchone()
-    return json.loads(row[0])['payload'] if row else None
+    value = LISTENER.read(conn, FILES[surface])
+    return json.dumps(value['payload'], allow_nan=False) if value is not None else None
 
 
 def present(conn, surface):
-    return conn.execute('SELECT 1 FROM settings WHERE key=?', (surface,)).fetchone() is not None
+    return LISTENER.reference(conn, FILES[surface]) is not None
 
 
 def write(conn, surface, raw, now):
-    if surface not in SURFACES or not isinstance(json.loads(raw), dict):
+    value = json.loads(raw)
+    if surface not in SURFACES or not isinstance(value, dict):
         raise ValueError('Invalid listener model document')
-    value = json.dumps({'payload': raw, 'updated_at': now}, allow_nan=False)
-    conn.execute('INSERT INTO settings(key,value) VALUES (?,?) '
-                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (surface, value))
+    LISTENER.write(conn, FILES[surface], {'payload': value, 'updated_at': now})

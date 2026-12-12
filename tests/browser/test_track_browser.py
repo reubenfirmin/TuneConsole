@@ -4,6 +4,7 @@ import re
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.browser.test_song_actions_browser import song_app  # noqa: F401 - shared fixture
 from tests.test_rating_capture import eventually
@@ -680,7 +681,7 @@ def test_native_counterpart_highlights_planned_row_without_fuzzy_version_matchin
     actual = store.tracks.upsert_track('aekyGjGSsh4', 'El Ruso (Daymé’s Version)', 'Daymé Arocena', '', 151)
     store.playlists.set_playlist_tracks(song_app['source'], [planned, actual])
     status = {'connected': False, 'now_playing': None}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
     original = page.locator('tr[data-vid="otg8rxwvfwk"]')
     counterpart = page.locator('tr[data-vid="aekyGjGSsh4"]')
@@ -689,7 +690,7 @@ def test_native_counterpart_highlights_planned_row_without_fuzzy_version_matchin
         status.update(connected=True, now_playing={
             'video_id': video, 'title': 'El Ruso (Daymé’s Version)', 'artist': 'Daymé Arocena',
             'playlist_ytm_id': 'SOURCE', 'queue_item': item})
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
     playing('aekyGjGSsh4', {'video_id': 'otg8rxwvfwk', 'playlist': 'SOURCE', 'index': 0})
     expect(original).to_have_class('srow now-playing')
     expect(counterpart).not_to_have_class('srow now-playing')
@@ -727,7 +728,7 @@ def test_native_queue_position_cannot_highlight_a_different_song(song_app, page)
     current = store.tracks.upsert_track('want2', 'Want 2', 'Eden Aurelius', 'Plateau', 180)
     store.playlists.set_playlist_tracks(song_app['source'], [before, current])
     status = {'connected': False, 'now_playing': None}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
     for item in (None, {'video_id': 'want2', 'playlist': 'SOURCE', 'index': 0},
                  {'video_id': 'want2', 'playlist': 'SOURCE', 'index': 1},
@@ -735,23 +736,23 @@ def test_native_queue_position_cannot_highlight_a_different_song(song_app, page)
         status.update(connected=True, now_playing={
             'video_id': 'want2', 'title': 'Want 2', 'artist': 'Eden Aurelius',
             'playlist_ytm_id': 'SOURCE', 'queue_item': item})
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
         expect(page.locator('.global-now-playing')).to_contain_text('Want 2')
         expect(page.locator('tr.now-playing')).to_have_count(1)
         expect(page.locator('tr.now-playing')).to_have_attribute('data-vid', 'want2')
     status['now_playing'].update(video_id='unknown', title='Unknown song', artist='Unknown artist',
                                 queue_item={'video_id': 'unknown', 'playlist': 'SOURCE', 'index': 0})
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('tr.now-playing')).to_have_count(0)
     status['now_playing'].update(video_id='want2', title='Want 2', artist='Eden Aurelius',
                                 queue_item={'video_id': 'want2', 'playlist': 'SOURCE', 'index': 0})
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('tr.now-playing')).to_have_attribute('data-vid', 'want2')
 
 
 def test_native_position_disambiguates_repeated_videos_after_sorting(song_app, page):
     status = {'connected': False, 'now_playing': None}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
     # Local storage deduplicates YouTube videos. Add a repeated rendered entry to
     # exercise the table's handling of native queues that retain repetitions.
@@ -768,7 +769,7 @@ def test_native_position_disambiguates_repeated_videos_after_sorting(song_app, p
             'video_id': video, 'title': 'Different version', 'artist': 'Artist & Friends',
             'playlist_ytm_id': 'SOURCE',
             'queue_item': {'video_id': 'owned-song', 'playlist': 'SOURCE', 'index': 1}})
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
         expect(page.locator('tr.now-playing')).to_have_count(1)
         expect(page.locator('tr.now-playing')).to_have_attribute('data-playlist-index', '1')
 

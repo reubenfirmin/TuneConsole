@@ -128,7 +128,7 @@ def test_balance_percentages_sum_to_100(initial, edited, requested, expected):
     ([], ["Funk", "Soul"], [50, 50]),
 ])
 def test_new_passenger_genres_get_an_equal_share_of_the_new_count(initial, additions, expected):
-    state = {"axes": {"theirs": [
+    state = {"axes": {"mine": [], "theirs": [
         {"key": "genre:" + g, "kind": "genre", "name": g, "share": p / 100}
         for g, p in zip(["Rock", "Pop", "Jazz"], initial)]},
         "targets": {"mine": {"genre:Blues": .6}, "theirs": {"era:1990": .8}}}
@@ -192,10 +192,10 @@ def test_named_artists_lead_each_genre_with_related_tracks_filling_the_rest(stor
     ([0, 0, 0], [None, None, None], [34, 33, 33]),
 ])
 def test_loading_a_saved_balance_uses_one_100_percent_budget(shares, targets, expected):
-    state = {"axes": {"theirs": [
+    state = {"axes": {"mine": [], "theirs": [
         {"key": f"genre:{i}", "kind": "genre", "name": str(i), "share": share, "target": target}
         for i, (share, target) in enumerate(zip(shares, targets))]},
-        "targets": {"theirs": {f"genre:{i}": value for i, value in enumerate(targets) if value is not None}}}
+        "targets": {"mine": {}, "theirs": {f"genre:{i}": value for i, value in enumerate(targets) if value is not None}}}
     road_trip.normalized(state)
     rows = state["axes"]["theirs"]
     assert [row["balance_pct"] for row in rows] == expected

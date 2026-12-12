@@ -36,9 +36,6 @@ class PreparedContent:
     def recording_owners(self, keys):
         return self.repository.recording_owners(keys)
 
-    def counters(self):
-        return self.repository.counters()
-
     def progress(self):
         return self.repository.progress()
 

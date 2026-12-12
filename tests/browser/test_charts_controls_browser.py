@@ -191,7 +191,7 @@ def test_album_chart_thumbnail_play_and_simplified_columns(song_app, page, reque
         assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
         assert len(sent) == 1 and sent[0]['url'] == 'https://music.youtube.com/watch?v=album-song'
         assert sent[0]['playbackId']
-        page.evaluate('window.playbackStatus.refresh()')
+        player_app.push()
         page.wait_for_function('''albumId => {
             const state = window.playbackController.state();
             return state?.entry.albumId === albumId && state.entry.videoId === 'album-song'

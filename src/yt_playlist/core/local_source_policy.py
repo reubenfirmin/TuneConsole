@@ -1,5 +1,6 @@
 """Pure local-file identity, metadata and saved-association rules."""
 import json
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from uuid import NAMESPACE_URL, uuid5
@@ -83,6 +84,41 @@ def local_recordings(snapshot):
         if match is None and len(copies) == 1 and not copies.keys() & set(row.get('rejected_recordings', ())):
             match, = copies.values()
         yield identity, row, origin, match
+
+
+@dataclass
+class LocalChanges:
+    before: dict
+    after: dict
+    affected: set | None
+    metadata: dict
+
+
+def local_changes(snapshot, previous):
+    """Resolve exact copies and provider selections before acquiring the writer."""
+    def recordings(value):
+        return {identity: (row, origin, match) for identity, row, origin, match in local_recordings(value)}
+
+    before, after = recordings(previous or {}), recordings(snapshot)
+    affected = None
+    if previous is not None:
+        affected = {identity for identity in before.keys() | after.keys() if before.get(identity) != after.get(identity)}
+        affected.update(identity for identity, (row, _, _) in after.items()
+                        if previous.get('folders', {}).get(row['root'], {}).get('available', True)
+                        != snapshot['folders'][row['root']].get('available', True))
+        affected.update(identity for identity, row in snapshot.get('missing_files', {}).items()
+                        if previous.get('missing_files', {}).get(identity) != row)
+    metadata = {}
+    for identity, (row, _, match) in after.items():
+        if not match or not match.get('musicbrainz') or (identity in before and before[identity][2] == match):
+            continue
+        display = display_metadata(row)
+        fields = {('mb_year' if field == 'year' else field): str(value)
+                  for field in ('title', 'artist', 'album', 'year')
+                  if (value := match.get(field)) not in (None, '') and str(display[field]) == str(value)}
+        if fields:
+            metadata[identity] = fields
+    return LocalChanges(before, after, affected, metadata)
 
 
 def metadata_conflicts(row, candidate, *, named=None):

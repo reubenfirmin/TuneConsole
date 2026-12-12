@@ -194,7 +194,8 @@ def _catalog(snapshot, *, previous=None, catalog=None, shared=None):
     The database remains authoritative. This cache avoids rebuilding every file
     and artist when one file's tags or recording evidence changes.
     """
-    shared = shared or {}
+    if shared is None:
+        shared = {}
     before = ({identity: (row, origin, match) for identity, row, origin, match in local_recordings(previous)}
               if previous is not None else {})
     tracks = dict(catalog['tracks']) if catalog else {}
@@ -325,19 +326,15 @@ class LocalMusic:
         stored = self.store.tracks.load_local_music(self.now())
         updated = _catalog(stored, previous=snapshot, catalog=catalog, shared=shared)
         with self.lock:
-            current_snapshot, current_catalog = self._published
-            if current_catalog.get('shared') is shared:
+            _, current_catalog = self._published
+            if current_catalog is not catalog:
+                # A newer publication already won. Never label it with the
+                # shared metadata from an earlier read.
                 return current_catalog
-            if current_snapshot is snapshot and current_catalog is catalog:
-                self._published = stored, updated
-                if updated['tracks'] != catalog['tracks']:
-                    self.library_revision = uuid4().hex
-                return updated
-            rebuilt = _catalog(current_snapshot, previous=current_snapshot, catalog=current_catalog, shared=shared)
-            self._published = current_snapshot, rebuilt
-            if rebuilt['tracks'] != current_catalog['tracks']:
+            self._published = stored, updated
+            if updated['tracks'] != catalog['tracks']:
                 self.library_revision = uuid4().hex
-            return rebuilt
+            return updated
 
     def play_counts(self):
         return self.store.tracks.repository.local_play_counts()
@@ -681,20 +678,27 @@ class LocalMusic:
             return False
         return not settings.get_setting(ACOUSTID_REMINDER_DISMISSED)
 
-    def _publish(self, snapshot, *, finish_scan=False):
+    def _publish(self, snapshot, *, finish_scan=False, previous_files=None):
         with self.lock:
             previous = self._published[0] if hasattr(self, '_published') else None
             previous_catalog = self._published[1] if previous is not None else None
         snapshot = self.store.tracks.publish_local_music(
-            snapshot, self.now(), finish_scan=finish_scan, previous=previous) or snapshot
+            snapshot, self.now(), finish_scan=finish_scan, previous=previous_files or previous) or snapshot
         shared = self.store.tracks.local_display_metadata()
         catalog = _catalog(snapshot, previous=previous, catalog=previous_catalog, shared=shared)
         with self.lock:
-            self._published = snapshot, catalog
-            valid = snapshot.get('files', {}).keys()
-            if self._catalog_reviews:
-                self._catalog_reviews = {k: v for k, v in self._catalog_reviews.items() if k in valid}
-            self.library_revision = uuid4().hex
+            if previous is None or self._published[0] is previous:
+                self._published = snapshot, catalog
+                valid = snapshot.get('files', {}).keys()
+                if self._catalog_reviews:
+                    self._catalog_reviews = {k: v for k, v in self._catalog_reviews.items() if k in valid}
+                self.library_revision = uuid4().hex
+                return
+            current, display = self._published
+            self._published = current, {**display, 'shared': {}}
+        # A concurrent refresh may have read the state before our commit.
+        # Identification schedules its work directly from this cache.
+        self.catalog
 
     @staticmethod
     def _with_offline_folder(snapshot, root):
@@ -1130,7 +1134,6 @@ class LocalMusic:
             self._finish_scan(completed, root_name, root_identity, checked,
                               finish_scan=checkpoint_count > 0 or checkpoint.get('root') == root_name)
 
-    @finalizer
     def _finish_scan(self, completed, root_name, root_identity, checked, *, finish_scan):
         try:
             cancelled = self._scan_cancel.is_set()
@@ -1145,13 +1148,40 @@ class LocalMusic:
                 completed.pop('identity_retry', None)
                 if retry := current.get('identity_retry'):
                     completed['identity_retry'] = retry
-                self._publish(completed, finish_scan=finish_scan)
+                # Keep older files playable and the checkpoint intact until
+                # the final snapshot. Publish positive changes in short turns.
+                additions = [key for key, row in completed['files'].items() if current['files'].get(key) != row]
+                for start in range(0, len(additions) - 16, 16):
+                    keys = additions[start:start + 16]
+                    files = {**current['files'], **{key: completed['files'][key] for key in keys}}
+                    missing = {k: v for k, v in current.get('missing_files', {}).items() if k not in files}
+                    folders = completed['folders'].copy()
+                    indexed = sum(row['root'] == root_name for row in files.values())
+                    folders[root_name] = {**folders[root_name], 'indexed': indexed}
+                    partial = {**current, 'files': files, 'missing_files': missing, 'folders': folders}
+                    self.store.tracks.publish_local_sources(partial, self.now(), previous=current)
+                    # Carry any intervening listener edits preserved by the writer
+                    # into the final publication as well.
+                    for key in keys:
+                        if key in partial['files']:
+                            completed['files'][key] = partial['files'][key]
+                        else:
+                            completed['files'].pop(key)
+                            completed['missing_files'][key] = partial['missing_files'][key]
+                    current = partial
+                    if self._scan_cancel.is_set() or self.stopping():
+                        if checked:
+                            self._checkpoint_scan(root_name, root_identity, checked)
+                        if self._scan_cancel.is_set():
+                            self.last_failure = 'scan_cancelled'
+                        return
+                self._publish(completed, finish_scan=finish_scan, previous_files=current)
             else:
                 if cancelled:
                     with self.lock:
                         self.last_failure = 'scan_cancelled'
                 elif not stopping:
-                    self._mark_offline_unlocked(root_name)
+                    self._mark_offline(root_name)
                 if checked:
                     self._checkpoint_scan(root_name, root_identity, checked)
         except Exception:
@@ -1226,7 +1256,7 @@ class LocalMusic:
                         else:
                             self._find_catalog_candidates(identity, row, epoch)
                         if time.monotonic() - started >= IDENTIFICATION_CHECKPOINT_SECONDS:
-                            self._publish_identification(results, epoch)
+                            self._apply_identification(results, epoch)
                             results.clear()
                             started = time.monotonic()
                         continue
@@ -1263,7 +1293,7 @@ class LocalMusic:
                                 checked = min(batch['total'], batch['checked'] + checked_unidentified)
                                 self.identification_progress = {'checked': checked, 'total': batch['total']}
                     if time.monotonic() - started >= IDENTIFICATION_CHECKPOINT_SECONDS:
-                        self._publish_identification(results, epoch)
+                        self._apply_identification(results, epoch)
                         results.clear()
                         started = time.monotonic()
         except WorkClosing:
@@ -1276,7 +1306,6 @@ class LocalMusic:
         finally:
             self._finish_identification(results, epoch, retries, checked_unidentified=checked_unidentified)
 
-    @finalizer
     def _finish_identification(self, results, epoch, retries, *, checked_unidentified=0):
         pending_items = None
         try:
@@ -1339,10 +1368,6 @@ class LocalMusic:
                 self._catalog_reviews[identity] = inputs, candidates
                 self.library_revision = uuid4().hex
 
-    @finalizer
-    def _publish_identification(self, results, epoch):
-        self._apply_identification(results, epoch)
-
     def _apply_identification(self, results, epoch):
         with self.lock:
             if not results or self.progress or epoch != self._identity_epoch:
@@ -1355,7 +1380,7 @@ class LocalMusic:
                     and row.get('review_token') == previous.get('review_token')):
                 files[identity] = {**row, **result, 'review_token': uuid4().hex}
         if files != snapshot['files']:
-            self._publish({**snapshot, 'files': files})
+            self._publish({**snapshot, 'files': files}, previous_files=snapshot)
 
     def _identify_audio(self, root, row):
         try:

@@ -90,13 +90,13 @@ def test_shared_artist_fanout_is_paged_and_does_not_admit_content_refits(store):
     for tid in tids:
         observe(store, tid, [{'name': 'Metal', 'count': 10}])
     drain(store, batch=2)
-    before = store.prepared_content.counters()
+    before = store.prepared_content.serial()
     observe(store, tids[0], [{'name': 'Ambient', 'count': 10}], run='changed')
     assert musical_preparation.source_step(store, 1001, batch=2)
     assert store.conn.execute('SELECT pending_cursor FROM rec_musical_sources WHERE pending_position IS NOT NULL').fetchone()[0] > 0
     assert len(store.prepared_content.pending(32)) == 2
     drain(store, batch=2)
-    assert store.prepared_content.counters() == before
+    assert store.prepared_content.serial() == before
     values = store.musical_profiles.by_keys([f'song {i}|artist' for i in range(5)])
     assert len(values) == 5
     assert all(value['dimensions']['intensity']['value'] < .5 for value in values.values())
@@ -338,7 +338,7 @@ def test_interrupted_profile_publication_keeps_batch_queued_for_retry(store, mon
             Preparation(store).capture(1000)
     assert store.prepared_content.has_pending()
     assert store.musical_profiles.by_keys(['song|artist'])
-    assert store.prepared_content.counters()[0] == 0
+    assert store.prepared_content.serial() == 0
     drain(store)
     assert get(store)['intensity']['value'] > .5
 

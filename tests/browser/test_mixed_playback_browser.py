@@ -1,5 +1,6 @@
 """Exercise the mixed queue with real browser media and controlled sources."""
 
+from tests.browser.playback_socket import mock_playback
 from functools import lru_cache
 from io import BytesIO
 import json
@@ -1565,6 +1566,7 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
         remote.append(body['url'].split('=')[-1])
         # The app names its own playback intent; actual output reports that identity.
         playback['id'] = body.get('playbackId') or 'fallback-playback'
+        push()
         route.fulfill(json={'ok': True, 'playback_id': playback['id']})
 
     def video_sample():
@@ -1572,13 +1574,8 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
                 'title': 'First YouTube', 'artist': 'Artist',
                 'paused': False, 'position': 0.1, 'output_ready': True, 'snapshot_age': 0} if remote else None
 
-    def video_state(route):
-        route.fulfill(json={'connected': True, 'seen_at': monotonic(), 'playing': video_sample()})
-
     page.route(f'{base}/play', play_video)
-    page.route('**/bridge/track-end', video_state)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
-        'connected': True, 'now_playing': video_sample()}))
+    push = mock_playback(page, lambda: {'connected': True, 'now_playing': video_sample()})
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     # No saved source restriction prevents using another exact copy.
     store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
@@ -1820,53 +1817,39 @@ def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, pa
 
 def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_app, page, store, record_property):
     base, playlist, music = mixed_app
-    remote = {'id': 'before-local', 'start': None, 'end': None, 'sequence': 0, 'commands': []}
-
-    def extension_state(route):
-        video = remote['id']
-        if video == 'before-local':
-            route.fulfill(json={'connected': True, 'playing': None})
-            return
-        if video and monotonic() - remote['start'] >= 0.8 and remote['end'] is None:
-            remote['sequence'] += 1
-            remote['end'] = {'video_id': video, 'sequence': remote['sequence'], 'playback_id': remote['playback_id']}
-            remote['end_at'] = monotonic()
-        route.fulfill(json={'connected': True, 'last_end': remote['end'], 'seen_at': monotonic(),
-                            'playing': {'video_id': video, 'playback_id': remote['playback_id'],
-                                        'paused': False, 'position': 0.1,
-                                        'output_ready': True} if video else None})
+    remote = {'id': 'before-local', 'end': None, 'commands': []}
 
     def start_youtube(route):
         assert page.evaluate('Array.from(document.querySelectorAll("audio")).every(audio => audio.paused)')
         if 'local_end_to_youtube_command_ms' not in remote:
             remote['local_end_to_youtube_command_ms'] = page.evaluate('performance.now() - window.localAudioEnded')
         remote['id'] = route.request.post_data_json['url'].split('=')[-1]
-        remote['start'] = monotonic()
         remote['end'] = None
         remote['commands'].append(('play', remote['id']))
         # Play is one-way: the app names its own intent and the extension
         # reports that identity back with the media it actually plays.
         remote['playback_id'] = (route.request.post_data_json.get('playbackId')
                                  or f'playback-{len(remote["commands"])}')
+        push()
         route.fulfill(json={'ok': True, 'playback_id': remote['playback_id']})
 
     def stop_youtube(route):
         remote['commands'].append(('stop', remote['id']))
         remote['id'] = None
+        push()
         route.fulfill(json={'ok': True})
 
     remote_titles = {'video-a': 'First YouTube', 'video-b': 'Second YouTube'}
 
-    def bridge_status(route):
+    def bridge_status():
         video = remote['id']
         playing = ({'video_id': video, 'playback_id': remote['playback_id'],
                     'title': remote_titles.get(video, video), 'artist': 'Artist',
                     'paused': False, 'position': 0.1, 'output_ready': True, 'snapshot_age': 0}
                    if video and video != 'before-local' else None)
-        route.fulfill(json={'connected': True, 'now_playing': playing})
+        return {'connected': True, 'now_playing': playing, 'last_end': remote['end']}
 
-    page.route('**/bridge/status', bridge_status)
-    page.route('**/bridge/track-end', extension_state)
+    push = mock_playback(page, bridge_status)
     page.route(f'{base}/play', start_youtube)
     page.route('**/home/tv/takeover', stop_youtube)
     page.add_init_script("document.addEventListener('ended', event => {"
@@ -1926,6 +1909,9 @@ def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_a
     page.get_by_role('link', name='Playlists', exact=True).click()
     expect(page.get_by_role('heading', name='Playlists', exact=True)).to_be_visible()
     expect(dock.locator('.hs-now-title')).to_have_text('First YouTube')
+    remote['end_at'] = monotonic()
+    remote['end'] = {'video_id': remote['id'], 'sequence': 1, 'playback_id': remote['playback_id']}
+    push()
     expect(dock.locator('.hs-now-title')).to_have_text('Second local')
     page.wait_for_function('document.querySelector("audio")?.currentTime > 0')
     record_property('local_end_to_youtube_command_ms', round(remote['local_end_to_youtube_command_ms']))
@@ -2032,7 +2018,7 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
     harness.eventually(lambda: len(harness.store.history.play_events_since(0)) >= 4)
     events = harness.store.history.play_events_since(0)
     local = [event for event in events if event['video_id'] is None]
-    assert len(local) == 2 and all(event['account_id'] is None for event in local)
+    assert len(local) == 2 and all(event['account_id'] is None for event in local), json.dumps(events)
     videos = [event for event in events if event['video_id'] == video]
     assert len(videos) == 1 and videos[0]['account_id'] == harness.brand
 

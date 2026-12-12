@@ -122,7 +122,7 @@ def change_owner(store, key, change, now):
     else:
         with store.conn:
             if change != 'insert':
-                store.conn.execute('DELETE FROM settings WHERE key=?', (radio_provenance.UNRESOLVED,))
+                store.conn.execute('UPDATE playlist_scopes SET radio_origin=0 WHERE radio_origin=1')
             if change != 'delete':
                 radio_provenance.remember(store.conn, 'radio-' + str(now))
 

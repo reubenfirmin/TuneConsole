@@ -28,7 +28,6 @@ def _launch_mix(page, store, provider):
     playlist = int(saved.value.json()['playlist_url'].rsplit('/', 1)[1])
     remote = _published_queue(page, store, playlist, provider)
     _await_playback(page, remote)
-    page.evaluate('window.playbackStatus.refresh()')
     page.wait_for_function('''video => {
       const state = window.playbackController.state();
       return state?.entry.videoId === video && !state.starting && !state.paused && state.entry.nativeOccurrence === true;
@@ -43,10 +42,9 @@ def _queue(page):
 
 
 def _observe(page, bridge, snapshot):
-    # Enter through the same captured-player and HTTP-status path as the
+    # Enter through the same captured-player and live socket path as the
     # companion. Do not inject a queue_entry or call the JS controller directly.
     bridge.observe_player(snapshot)
-    page.evaluate('window.playbackStatus.refresh()')
     page.wait_for_function('''video =>
       window.playbackController.nativeStatus()?.now_playing?.video_id === video''',
                            arg=snapshot['video_id'])

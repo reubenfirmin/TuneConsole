@@ -1,7 +1,5 @@
 """Summary dependencies and configuration composed from database facts."""
-from yt_playlist.repos.playlist_scope_state import MERGE_DISMISSALS
 from yt_playlist.repos.rating_actions import KIND as CONFIRMED_RATING
-from yt_playlist.repos.radio_provenance import UNRESOLVED
 from yt_playlist.rec.listening_policy import PLAYER_KINDS
 
 CATALOG = {'recordings', 'youtube_items', 'track_sources', 'library_memberships',
@@ -15,7 +13,8 @@ SOURCES = {
         'published_album_occurrence_head', 'album_item_observations', 'album_track_occurrences',
         'album_occurrence_sources', 'album_library_memberships', 'account_albums',
         'album_provider_ids'},
-    'cleanup': CATALOG | PLAYLISTS | {'playlist_overlap_decisions'},
+    'cleanup': CATALOG | PLAYLISTS | {'playlist_overlap_decisions',
+                                    'playlist_merge_dismissals', 'playlist_merge_dismissal_members'},
     'analytics': CATALOG | PLAYLISTS | {'play_events', 'listening_observations', 'rec_feedback', 'item_ratings',
                                       'discovery_sources', 'discovery_origins'},
     'model_health': CATALOG | PLAYLISTS | {'recording_embedding_files',
@@ -43,9 +42,7 @@ for table in ('playlists', 'playlist_scopes'):
     DEPENDENCIES['trends'].remove((table, ''))
     DEPENDENCIES['trends'].add((table, 'group:recap'))
 DEPENDENCIES['trends'].add(('settings', 'key:takeout_imported_at'))
-DEPENDENCIES['cleanup'].add(('settings', 'key:' + MERGE_DISMISSALS))
 DEPENDENCIES['analytics'].update(('player_events', 'key:' + kind) for kind in (*PLAYER_KINDS, 'next', CONFIRMED_RATING))
-DEPENDENCIES['analytics'].add(('settings', 'key:' + UNRESOLVED))
 DEPENDENCIES['analytics'].add(('settings', 'key:listening_timezone'))
 DEPENDENCIES['model_health'].update(('settings', 'key:' + key) for key in (
     'rec_embed_method', 'rec_dim', 'rec_cooc_weighting', 'rec_param:max_track_minutes'))

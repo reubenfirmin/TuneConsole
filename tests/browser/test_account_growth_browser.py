@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.test_account_growth import catalog, ready_radio
 from tests.onboarding_support import publish_live_mix_inputs, publish_personal_album, publish_personal_mix
@@ -49,7 +50,7 @@ def test_direct_recent_page_waits_for_ordinary_mixes(live_app, store, page, monk
                                                'tv', 'vibes', 'recent'), setup_complete=True)
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.route('https://**', lambda route: route.abort())
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
 
     page.goto(live_app + '/?panel=unlocks#unlocks')
     landmark = page.get_by_role('button', name=re.compile('^Into recently,'))
@@ -101,7 +102,7 @@ def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_ap
     assert prefetched.ok and 'data-story-subject' in prefetched.text()
     assert store.rec_ledger.story_views() == before
     page.set_viewport_size({'width': 1440, 'height': 1440})
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
 
     arrivals = []
     page.on('response', lambda response: arrivals.append('styles')
@@ -306,7 +307,7 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     actual_view = account_growth.view
     monkeypatch.setattr(account_growth, 'view', lambda source, _now, **kwargs:
                         actual_view(source, clock['now'], **kwargs))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
     page.add_init_script('''if (!localStorage.getItem('tc-growth-notices-v1')) localStorage.setItem('tc-growth-notices-v1', JSON.stringify({
         seen: ['foundation', 'albums', 'discover', 'listening', 'radio', 'tv', 'vibes', 'recent', 'rediscover'],
         later: true,
@@ -384,7 +385,7 @@ def test_integration_reminders_in_needs_attention(store, page, monkeypatch, requ
     seed_catalog_track(store, 'song|artist', 'Song', 'Artist', video_id='song')
     store.history.record_play_event(account, 'song|artist', 'song', first)
     returning_listener(store, 'mixes')
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
     # Acknowledging the unlock notices must not dismiss the later reminders.
     page.add_init_script('''localStorage.setItem('tc-growth-notices-v1', JSON.stringify({
         seen: ['foundation', 'albums', 'discover', 'listening', 'radio', 'tv', 'vibes', 'recent', 'rediscover', 'lastfm', 'takeout'],
@@ -459,7 +460,7 @@ def test_home_star_uses_server_retirement_with_fresh_browser_storage(
     from yt_playlist.rec.growth_access import MAIN_PATH
 
     returning_listener(store, 'mixes')
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
     complete = {'value': True}
     retired = {'value': True}
     integration = {'value': False}
@@ -546,11 +547,11 @@ def test_home_star_retires_without_prior_story_views(store, page, monkeypatch, r
         store.history.record_play_event(account, 'song|artist', 'song',
                                         clock['now'] - first_live_days_ago * 86400)
     assert store.rec_ledger.story_views() == {}
-    from yt_playlist.library.onboarding_upgrade import prior_story_unlock_at
+    from yt_playlist.core.migrations.onboarding_upgrade import prior_story_unlock_at
     first_live_at = None if first_live_days_ago is None else clock['now'] - first_live_days_ago * 86400
     candidate = prior_story_unlock_at({}, clock['now'], first_live_at=first_live_at)
     store.onboarding_progress.record(clock['now'], usable=account_growth.MAIN_PATH, complete_at=candidate)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(live_app + '/?panel=directions#directions')
     page.wait_for_function("Alpine.$data(document.querySelector('.home-growth')).growth.nodes.length > 0")
@@ -603,7 +604,7 @@ def test_acoustid_setup_from_growth_map_and_needs_attention(store, page, monkeyp
     monkeypatch.setattr(webapp, 'create_app', timed_app)
     base = request.getfixturevalue('live_app')
     returning_listener(store, 'mixes')
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.goto(base + '/?panel=unlocks#unlocks')
     page.get_by_role('button', name=re.compile('^Richer music details,')).locator('.landmark-label').click()
@@ -653,7 +654,7 @@ def test_festival_states_notices_home_choice_and_bonus_details(
         'episodes': {'mixes': 1, 'albums': 1, 'radio': 0}}}, 1)
     # Supply completed preparation and prior use independently of worker timing.
     store.onboarding_progress.record(1, usable=('listening', 'radio'), used=('albums', 'listening'))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    mock_playback(page, {'connected': True})
     page.route('**/radio/seeds', lambda route: route.fulfill(json={'tracks': [], 'menu_id': ''}))
     page.route('https://i.ytimg.com/**', lambda route: route.fulfill(status=404))
     errors = []

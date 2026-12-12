@@ -1,9 +1,7 @@
 """Validation of a pending deliberate album queue before catalog writes."""
-from . import entity_names
 
 
 def pending_album(value):
-    value = entity_names.account_document(value)
     if value is None:
         return None
     if (not isinstance(value, dict) or set(value) - {'opportunity_id', 'browse', 'playlist', 'at', 'action_id', 'videos', 'account_id'}

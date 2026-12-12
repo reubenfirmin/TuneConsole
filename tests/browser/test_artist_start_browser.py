@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import time
 from urllib.parse import urlsplit
-
+from tests.browser.playback_socket import mock_playback
 import pytest
 import uvicorn
 from playwright.sync_api import expect
@@ -145,29 +145,16 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.route('https://example.com/**', lambda route: route.fulfill(
         path='tests/browser/fixtures/tiny.png', content_type='image/png'))
-    remote = {'started': False, 'sample': 0}
-
-    def bridge_status(route):
-        remote['sample'] += 1
-        route.fulfill(json={'connected': True, 'seen_at': remote['sample'],
-                            'now_playing': {'video_id': 'song00', 'playback_id': 'artist-first-set',
-                                            'paused': False, 'output_ready': True, 'snapshot_age': 0}
-                            if remote['started'] else None})
+    remote = {'connected': True, 'now_playing': None}
+    push = mock_playback(page, remote)
 
     def start_video(route):
-        remote['started'] = True
+        remote['now_playing'] = {'video_id': 'song00', 'playback_id': 'artist-first-set',
+                                 'paused': False, 'output_ready': True, 'snapshot_age': 0}
+        push()
         route.fulfill(json={'ok': True, 'playback_id': 'artist-first-set'})
 
-    def video_state(route):
-        remote['sample'] += 1
-        route.fulfill(json={'connected': True, 'seen_at': remote['sample'],
-                            'playing': {'video_id': 'song00', 'playback_id': 'artist-first-set',
-                                        'paused': False, 'output_ready': True}
-                            if remote['started'] else None})
-
-    page.route('**/bridge/status', bridge_status)
     page.route(f'{artist_app}/play', start_video)
-    page.route('**/bridge/track-end', video_state)
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     page.set_viewport_size({'width': width, 'height': 1000})
     page.goto(artist_app)

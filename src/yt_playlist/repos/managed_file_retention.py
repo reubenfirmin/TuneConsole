@@ -7,6 +7,7 @@ from yt_playlist.core.db_writes import atomic_write, reserved_write
 from yt_playlist.core.worker_coordinator import finalize, finalizer
 from .base import Repo, lookup_read, snapshot_read, synchronized
 from . import metadata_file_writes
+from . import state_document_files
 from yt_playlist.core.sqlite_lifecycle import incremental_vacuum, truncate_wal_checkpoint
 from yt_playlist.core.sql import chunked, in_placeholders
 
@@ -25,6 +26,8 @@ class ManagedFileRetentionRepo(Repo):
 
     @synchronized
     def required(self, domain, path, owner=None):
+        if domain in state_document_files.OWNERS:
+            return state_document_files.required(self.conn, domain, path)
         if domain == 'metadata-runtime':
             return self._metadata_required(owner)
         if domain == 'samples':

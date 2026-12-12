@@ -3,7 +3,9 @@ from pathlib import Path
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from itertools import count
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -194,8 +196,9 @@ def test_interrupted_file_writer_reservation_rolls_back_and_can_retry(recommenda
         collector.close()
 
 
+@pytest.mark.parametrize('yield_first', [False, True])
 def test_sql_turns_checkpoint_committed_prefixes_after_releasing_the_serving_lock(
-        recommendations, monkeypatch):
+        recommendations, monkeypatch, yield_first):
     from yt_playlist.core import db_checkpoint
 
     store = recommendations
@@ -218,12 +221,28 @@ def test_sql_turns_checkpoint_committed_prefixes_after_releasing_the_serving_loc
                         lambda *args: pytest.fail('Checkpointed an individual retirement prefix'))
     monkeypatch.setattr(db_checkpoint, 'checkpoint_wal', checkpoint)
     monkeypatch.setattr(group_roots, 'reap_pending', lambda *args: None)
+    # Exercise an ordinary turn and a turn whose first committed prefix uses
+    # its time budget, without changing the process-wide monotonic clock.
+    clock = count(step=.11 if yield_first else 0.)
+    monkeypatch.setattr(group_roots, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
     threshold = store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0]
     progress = group_roots.maintain_retention(store)
-    assert progress['generations'] == 1 and progress['pools'] == 1
     assert len(checkpoints) == 2
+    generations, pools = progress['generations'], progress['pools']
+    if yield_first:
+        assert progress['pending'] and progress['recommendation_rows'] > 0
+        assert generations == 0
+        assert store.conn.execute("SELECT count(*) FROM recommendation_generations WHERE status='retiring'").fetchone()[0] == 1
+        monkeypatch.setattr(group_roots, 'time', SimpleNamespace(monotonic=lambda: 0.))
+        progress = group_roots.maintain_retention(store)
+        generations += progress['generations']
+        pools += progress['pools']
+        assert len(checkpoints) == 4
+    assert not progress['pending']
+    assert generations == 1 and pools == 1
     assert store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == threshold
     assert not store.conn.execute('SELECT 1 FROM recommendation_pools WHERE id=?', (abandoned,)).fetchone()
+    assert store.recommendations.output('home', 'framing') == {'title': 'second'}
 
 
 def test_worker_retries_retirement_promptly_without_entering_storage_recovery(scheduled, monkeypatch):

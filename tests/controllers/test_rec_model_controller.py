@@ -42,7 +42,6 @@ def model():
     vectors.retained.side_effect = recovery.retained.side_effect = nullcontext
     settings.get_setting.return_value = None
     repo.weight_records.return_value = {}
-    repo.legacy_dislike_weight_events.return_value = {}
     return RecommendationModel(repo, settings, events, genres, vectors, recovery, nullcontext)
 
 

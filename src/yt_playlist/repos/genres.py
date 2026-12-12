@@ -65,9 +65,13 @@ class GenreRepo(Repo):
             'UNION ALL SELECT label,genre_key FROM genre_alias')]}
 
     @synchronized
-    def configuration_settings(self):
-        return dict(self.conn.execute("SELECT key,value FROM settings WHERE key IN "
-            "('genres_seeded','genre_catalog_revision','genre_defaults')"))
+    def catalog_state(self):
+        state = dict(self.conn.execute('SELECT initialized,catalog_revision,has_default_baseline '
+                                       'FROM genre_catalog_state WHERE id=1').fetchone())
+        return {'initialized': bool(state['initialized']), 'revision': state['catalog_revision'],
+                'defaults': [row[0] for row in self.conn.execute(
+                    'SELECT genre_name FROM genre_default_baseline WHERE catalog_id=1 ORDER BY genre_name')]
+                if state['has_default_baseline'] else None}
 
     @synchronized
     def seed_catalog(self, records, labels, families):
@@ -110,8 +114,13 @@ class GenreRepo(Repo):
                               'WHERE key=? AND redirect_key IS NULL', [(origin, key) for key, origin in enabled])
 
     @synchronized
-    def save_configuration(self, values):
-        self.conn.executemany('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)', values.items())
+    def save_catalog_state(self, *, initialized, revision, defaults):
+        self.conn.execute('UPDATE genre_catalog_state SET initialized=?,catalog_revision=?,has_default_baseline=? '
+                          'WHERE id=1', (int(initialized), revision, int(defaults is not None)))
+        self.conn.execute('DELETE FROM genre_default_baseline WHERE catalog_id=1')
+        if defaults is not None:
+            self.conn.executemany('INSERT INTO genre_default_baseline(catalog_id,genre_name) VALUES (1,?)',
+                                  [(name,) for name in sorted(set(defaults))])
 
     @synchronized
     def get_genre_whitelist(self) -> list:

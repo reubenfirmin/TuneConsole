@@ -188,9 +188,7 @@ def test_player_status_distinguishes_completion_from_pause(event):
             _ws_barrier(ws, bridge)
             playing = client.get('/bridge/status').json()['now_playing']
             assert playing['ended'] is ended and playing['paused']
-            completion = client.get('/bridge/track-end').json()
-            assert completion['playing']['ended'] is ended
-            assert completion['last_end'] is None
+            assert client.get('/bridge/status').json()['last_end'] is None
 
 
 def test_terminal_resumable_player_survives_the_short_active_presence_window(monkeypatch):
@@ -210,13 +208,11 @@ def test_terminal_resumable_player_survives_the_short_active_presence_window(mon
         assert status['now_playing'] is None
         assert status['resumable_player']['playback_id'] == 'a' * 32
         assert 10 <= status['resumable_player']['snapshot_age'] < 300
-        completion = client.get('/bridge/track-end').json()
-        assert completion['last_end'] is None
-        assert completion['playing']['ended'] is True
-        assert completion['playing']['playback_id'] == 'a' * 32
+        assert status['last_end'] is None
+        assert status['resumable_player']['ended'] is True
 
         clock[0] += 291
-        assert client.get('/bridge/track-end').json()['playing'] is None
+        assert client.get('/bridge/status').json()['resumable_player']['snapshot_age'] >= 300
 
 
 @pytest.mark.parametrize("starting", [False, True])
@@ -808,7 +804,7 @@ def test_bridge_status_links_to_playing_source(store, playlist, album, expected)
 
 
 @pytest.mark.parametrize("active,playing,kind,url", [
-    (True, "PL_radio", "radio", "/#radio"),
+    (True, "PL_radio", "radio", "/?panel=radio#radio"),
     (True, "PL_other", "playlist", "/playlist/2"),
     (False, "PL_radio", "playlist", "/playlist/1"),
 ])

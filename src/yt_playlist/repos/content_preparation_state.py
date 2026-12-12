@@ -1,20 +1,22 @@
-"""Content preparation checkpoints and input revisions in settings."""
+"""Content preparation checkpoints and input revisions."""
 import json
 from math import isfinite
 
 from yt_playlist.core.content_checkpoint_contract import CONFIG, FIELDS, KEYS, MODES, PHASES
 from yt_playlist.repos.worker_settings import read, save
+from yt_playlist.repos.state_document_files import PREPARATION
 
 
 CHECKPOINTS = {key: f'content_preparation_{phase}' for key, phase in KEYS.items()}
-CONTENT_REVISION = 'content_input_revision'
-EVIDENCE_REVISION = 'recommendation_evidence_revision'
 REFRESH_REVISION = 'recommendation_refresh_revision'
 ACKNOWLEDGED = 'recommendation_refresh_acknowledged'
 FIT_VERSION = 'content_fit_version'
 
 
 def get(conn, key, default=None):
+    if key == 'rec_preparation_full':
+        document = PREPARATION.read(conn, CHECKPOINTS[key])
+        return json.dumps(document) if document is not None else default
     return read(conn, CHECKPOINTS[key], default)
 
 
@@ -32,7 +34,10 @@ def put(conn, values):
         if not isinstance(value, dict) or set(value) - allowed:
             raise ValueError('Unsupported content preparation checkpoint')
         if not raw:
-            save(conn, CHECKPOINTS[key], None)
+            if phase == 'full':
+                PREPARATION.clear(conn, CHECKPOINTS[key])
+            else:
+                save(conn, CHECKPOINTS[key], None)
             continue
         if phase == 'fit' and value.get('state') not in (None, 'ready', 'waiting', 'deferred'):
             raise ValueError('Unsupported content fit state')
@@ -49,7 +54,7 @@ def put(conn, values):
         config, modes, phases = (value.get(field) for field in ('config', 'modes', 'phase_bytes'))
         if config is not None and (not isinstance(config, list) or len(config) != len(CONFIG)
                 or any(item is not None and not isinstance(item, str) for item in config)):
-            raise ValueError('Content configuration must retain its seven scalar settings')
+            raise ValueError('Content configuration requires four scalar settings')
         if modes is not None and (not isinstance(modes, list) or len(modes) != len(MODES)
                 or any(type(item) is not int or item <= 0 for item in modes[:2])
                 or type(modes[2]) not in (int, float) or not 0 <= modes[2] <= 1):
@@ -62,4 +67,6 @@ def put(conn, values):
         value = {field: value for field, value in value.items() if value is not None}
         if phase == 'full':
             value.setdefault('at', None)
-        save(conn, CHECKPOINTS[key], json.dumps(value, allow_nan=False))
+            PREPARATION.write(conn, CHECKPOINTS[key], value)
+        else:
+            save(conn, CHECKPOINTS[key], json.dumps(value, allow_nan=False))

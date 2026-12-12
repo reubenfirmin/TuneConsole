@@ -2,12 +2,14 @@
 import json
 import re
 from pathlib import Path
+from time import monotonic
 
 import pytest
 from playwright.sync_api import expect
 from websockets.sync.client import connect
 
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
+from tests.browser.playback_socket import mock_playback
 
 
 def test_saved_radio_survives_browser_restart_and_reclaims_playback(live_app, store, page):
@@ -40,23 +42,27 @@ def test_saved_radio_survives_browser_restart_and_reclaims_playback(live_app, st
     player = page.locator('.global-now-playing')
     with connect(live_app.replace('http://', 'ws://') + '/bridge/ws',
                  origin=EXTENSION_ORIGIN, open_timeout=5) as extension:
-        page.evaluate('window.playbackStatus.refresh()')
-        # No player heartbeat is needed to recover. Merely reconnecting never navigates.
+        page.wait_for_function('window.playbackStatus.snapshot.connected')
+
+        def next_player_command(timeout):
+            deadline = monotonic() + timeout
+            while True:
+                frame = json.loads(extension.recv(timeout=max(0, deadline - monotonic())))
+                if frame != {'ping': 1} and frame.get('type') != 'radio-session':
+                    return frame
+
+        # Reconnect can refresh the saved queue, but must never start playback.
         with pytest.raises(TimeoutError):
-            extension.recv(timeout=.2)
+            next_player_command(.2)
         with page.expect_request('**/radio/resume') as resumed:
             history_play.click()
         assert resumed.value.post_data_json == {
             'episode_id': 'recovery-episode', 'playlist_id': local_id, 'position': 0}
-        for _ in range(10):
-            frame = json.loads(extension.recv(timeout=5))
-            if frame != {'ping': 1} and frame.get('type') != 'radio-session':
-                break
+        frame = next_player_command(5)
         assert frame['type'] == 'navigate'
         assert f'v=saved-video&list={remote_id}' in frame['url']
         extension.send(json.dumps({'type': 'play', 'videoId': 'saved-video', 'title': 'Take Me (Mixed)',
             'artist': 'Ajenda', 'playlist': remote_id, 'paused': False}))
-        page.evaluate('window.playbackStatus.refresh()')
         expect(player.get_by_role('button', name='Pause', exact=True)).to_be_enabled(timeout=8000)
         expect(player.locator('.hs-now')).not_to_have_class(re.compile(r'\bpaused\b'))
         expect(player.locator('.hs-eq i').first).to_have_css('animation-play-state', 'running')
@@ -68,7 +74,7 @@ def test_expired_paused_display_resumes_existing_native_player(live_app, page):
     # that display boundary here, retaining the real paused owner and route.
     status = {'connected': True, 'now_playing': None, 'resumable_player': {
         'video_id': 'paused-video', 'title': 'Paused song', 'artist': 'Artist', 'paused': True}}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.set_viewport_size({'width': 1280, 'height': 900})
     with connect(live_app.replace('http://', 'ws://') + '/bridge/ws',
                  origin=EXTENSION_ORIGIN, open_timeout=5) as extension:
@@ -85,5 +91,5 @@ def test_expired_paused_display_resumes_existing_native_player(live_app, page):
         assert frame == {'type': 'playpause', 'action': 'play',
             'videoId': 'paused-video', 'resumeOnly': True}
         status['now_playing'] = {**status['resumable_player'], 'paused': False}
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
         expect(player.get_by_role('button', name='Pause', exact=True)).to_be_enabled()

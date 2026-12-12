@@ -247,7 +247,6 @@ def test_restored_junction_preserves_all_four_stream_shapes_without_loader_art(p
     api.playlist = web_templates().get_template('_partials/radio_playlist.html').render(
         session=api.ready, tracks=api.tracks)
     api.state = api.ready
-    page.evaluate('void Alpine.$data(document.querySelector(".radio-home")).refresh()')
     session = page.locator('.radio-session')
     expect(session).to_be_visible(timeout=10000)
     page.clock.install()
@@ -452,11 +451,9 @@ def test_artwork_resumes_its_saved_shape_after_visiting_another_page(page, radio
 
     # Home can finish mounting before the deferred Radio panel exists. Hold
     # the returning panel's status until its artwork can be observed.
-    status = []
-    page.route('**/radio/status', lambda route: status.append(route), times=1)
-    with page.expect_request('**/radio/status'):
-        page.get_by_role('link', name='Home', exact=True).click()
-        page.get_by_role('tab', name='On air', exact=True).click()
+    api.hold_radio = True
+    page.get_by_role('link', name='Home', exact=True).click()
+    page.get_by_role('tab', name='On air', exact=True).click()
     page.locator('.radio-home').evaluate('''root => {
       const model = Alpine.$data(root);
       // Capture the first restored drawing before a motion frame can advance it.
@@ -467,7 +464,8 @@ def test_artwork_resumes_its_saved_shape_after_visiting_another_page(page, radio
         queueMicrotask(() => Alpine.release(effect));
       });
     }''')
-    status[0].fulfill(json=api.state)
+    api.hold_radio = False
+    api.push_live('radio')
     expect(page.locator('.radio-session')).to_be_visible(timeout=6000)
     assert page.evaluate('window.resumedArtwork') == saved
     expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
@@ -502,8 +500,6 @@ def test_record_cover_changes_immediately_when_replaying_history(page, observed_
     page.route('**/radio/continue', lambda route: route.fulfill(json={'ok': True, 'entries': entries[1:]}))
     page.route('**/playback/playlist/1/*', lambda route: route.fulfill(json={
         'entry': entries[int(route.request.url.split('?')[0].rsplit('/', 1)[1]) - 1]}))
-    page.route('**/bridge/track-end', lambda route: route.fulfill(json={'connected': False}))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
     page.route('**/local-audio/radio-0', lambda route: pending_audio.append(route))
     audio = audio_fixture(30)
     page.route('**/local-audio/radio-1', lambda route: route.fulfill(content_type='audio/wav', body=audio))
@@ -530,7 +526,8 @@ def test_record_cover_changes_immediately_when_replaying_history(page, observed_
     # Continuing the shared queue changes the selected recording, not its history.
     with page.expect_request('**/radio/continue') as continuation:
         page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
-    assert continuation.value.post_data_json == {'episode_id': api.state['episode_id'], 'occurrence_id': 1}
+    assert continuation.value.post_data_json == {
+        'episode_id': api.state['episode_id'], 'occurrence_id': 1, 'exit': {'reason': 'skip'}}
     expect(cover).to_have_attribute('href', api.tracks[1]['thumbnail'])
     expect(rows.nth(1)).to_have_attribute('aria-current', 'true')
     expect(rows).to_have_count(3)
@@ -619,8 +616,7 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
     page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded-current.png')
     # Live status refreshes must leave the user free to scroll back through earlier tracks.
     scroller.evaluate('el => el.scrollTop = 0')
-    with page.expect_response('**/radio/status', timeout=6000):
-        api.push_live('radio')
+    api.push_live('radio')
     page.evaluate('() => new Promise(requestAnimationFrame)')
     assert scroller.evaluate('el => el.scrollTop') == 0
     page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded.png')

@@ -1104,8 +1104,8 @@ def test_retune_does_not_requeue_discarded_tracks_before_active_rebuild(store, m
         entered, release = threading.Event(), threading.Event()
         prepare = c.listening.prepare_direction
 
-        def hold_forced_active(s, slot, *, force=False, cancelled):
-            result = prepare(s, slot, force=force, cancelled=cancelled)
+        def hold_forced_active(s, slot, *, force=False, **options):
+            result = prepare(s, slot, force=force, **options)
             if slot == s.directions.active and force and not entered.is_set():
                 entered.set()
                 assert release.wait(5)

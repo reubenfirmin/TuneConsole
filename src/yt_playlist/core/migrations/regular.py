@@ -46,6 +46,9 @@ from . import action_history_retention
 from . import consolidate_schema_triggers, optimize_schema_views, drop_dead_schema_columns
 from . import repair_compaction_file_paths, retire_legacy_modes_and_mood_events, retire_native_radio_sessions, simplify_recommendation_publication, slow_sql_indexes, storage_retention_and_trigger_fixes
 from . import retire_archive_evidence_view, retire_archive_publications, retire_generic_proposals, retire_group_evidence_views, source_pin_retirement
+from . import enrichment_preference_storage, playlist_merge_dismissal_storage
+from . import provenance_cutover, runtime_cutover, state_document_storage
+from . import retire_recommendation_counters
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
 
@@ -196,6 +199,15 @@ POST_RELEASE_CHANGES = (
     Change(301, storage_retention_and_trigger_fixes.NAME,
            storage_retention_and_trigger_fixes.install,
            storage_retention_and_trigger_fixes.validate),
+    Change(302, enrichment_preference_storage.NAME,
+           enrichment_preference_storage.install, enrichment_preference_storage.validate),
+    Change(303, playlist_merge_dismissal_storage.NAME,
+           playlist_merge_dismissal_storage.install, playlist_merge_dismissal_storage.validate),
+    Change(304, provenance_cutover.NAME, provenance_cutover.install, provenance_cutover.validate),
+    Change(305, runtime_cutover.NAME, runtime_cutover.install, runtime_cutover.validate),
+    Change(306, state_document_storage.NAME, state_document_storage.install, state_document_storage.validate),
+    Change(307, retire_recommendation_counters.NAME, retire_recommendation_counters.install,
+           retire_recommendation_counters.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES

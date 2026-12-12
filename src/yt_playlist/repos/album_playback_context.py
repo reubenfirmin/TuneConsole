@@ -2,7 +2,7 @@
 import json
 from sqlite3 import IntegrityError
 
-from yt_playlist.core import collection_recovery, entity_names
+from yt_playlist.core import collection_recovery
 from yt_playlist.repos import album_catalog as albums, playlist_scopes
 from yt_playlist.core.playback_context_policy import pending_album
 from yt_playlist.core.sql import in_placeholders
@@ -38,7 +38,6 @@ def load_native(conn):
 
 
 def put(conn, value):
-    value = entity_names.account_document(value)
     value = pending_album(value)
     album = albums.observe(conn, value['browse']) if value is not None else None
     put_native(conn, value, album)

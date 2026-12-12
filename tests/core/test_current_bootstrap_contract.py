@@ -46,7 +46,6 @@ def _assert_fresh_settings(conn):
                 'prepared_listening_id_high_water', 'prepared_report_id_high_water'):
         assert settings.pop(key) == '0'
     assert settings == current.SEED_SETTINGS | {
-        content.CONTENT_REVISION: '0', content.EVIDENCE_REVISION: '0',
         content.REFRESH_REVISION: '1', content.ACKNOWLEDGED: '0',
         recording_selection.READY: '0', 'group_input_serial': '0',
         'local_music': '{}',

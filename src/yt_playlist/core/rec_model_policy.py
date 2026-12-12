@@ -57,37 +57,6 @@ def effective(axis, row, now, halflife_d):
     return reverted(row['weight'], row['updated_at'], now, halflife_d)
 
 
-def startup_weight(events, halflife_d):
-    """Reconstruct a legacy graduation weight without its dislike multipliers."""
-    # The legacy graduate path capped weights at 2. Dislikes only lowered them,
-    # so a recorded weight at the cap has already absorbed any earlier penalty.
-    cap = 2.
-    preceding, preceding_at, adjustment = 1., None, 0.
-    for source, factor, recorded, at in events:
-        if recorded >= cap or recorded <= 0. or factor <= 0.:
-            adjustment = 0.
-        else:
-            before = recorded / factor
-            if adjustment:
-                # The old reversion policy could change between writes. Use the
-                # recorded movement toward 1 to recover the actual decay.
-                if preceding == 1.:
-                    retention = 0.
-                    if abs(before - 1.) < 1e-12:
-                        retention = reverted(2., preceding_at, at, halflife_d) - 1.
-                else:
-                    retention = (before - 1.) / (preceding - 1.)
-                # A jump incompatible with decay starts a new sequence.
-                adjustment *= min(1., max(0., retention)) if -1e-12 <= retention <= 1. + 1e-12 else 0.
-            if source != 'dislike':
-                adjustment *= factor
-            else:
-                adjustment += before - recorded
-            adjustment = min(cap - recorded, max(0., adjustment))
-        preceding, preceding_at = recorded, at
-    return preceding + adjustment
-
-
 def training_delta(table, rows, current, head, settings):
     rows, current = tuple(rows), dict(current)
     version = embeddings.version(table, settings)

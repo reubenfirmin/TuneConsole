@@ -112,7 +112,8 @@ def test_full_musicbrainz_snapshot_and_sourced_aliases(store):
 def test_legacy_upgrade_preserves_additions_removals_and_splits_disabled_aliases(store):
     store.genres.set_genres([n for n in catalog.legacy_names() if n not in ("Rock", "Electronic")]
                      + ["Whack-a-doodle", "hip-hop"])
-    store.settings.set_setting("genres_seeded", "1")
+    with store.conn:
+        store.genres.repository.save_catalog_state(initialized=True, revision=None, defaults=None)
     track = store.tracks.upsert_track("v", "song", "artist", None, None)
     store.tracks.set_track_genre(track, "hip-hop")
     genres.configure(store)
@@ -135,7 +136,8 @@ def test_legacy_upgrade_preserves_additions_removals_and_splits_disabled_aliases
 
 
 def test_explicitly_empty_legacy_list_stays_empty(store):
-    store.settings.set_setting("genres_seeded", "1")
+    with store.conn:
+        store.genres.repository.save_catalog_state(initialized=True, revision=None, defaults=None)
     genres.configure(store)
     assert store.genres.get_genre_whitelist() == []
     assert genres.match_tag("rock") is None
@@ -148,8 +150,8 @@ def test_later_snapshot_adds_only_new_defaults(store):
     store.genres.remove_genre("Phonk")
     store.genres.remove_genre("Jazz")
     baseline = [n for n in catalog.builtin_names() if n != "Phonk"]
-    store.settings.set_setting("genre_defaults", json.dumps(baseline))
-    store.settings.set_setting("genre_catalog_revision", "older")
+    with store.conn:
+        store.genres.repository.save_catalog_state(initialized=True, revision='older', defaults=baseline)
     genres.configure(store)
     assert "Phonk" in store.genres.get_genre_whitelist()
     assert "Rock" not in store.genres.get_genre_whitelist()
@@ -158,14 +160,15 @@ def test_later_snapshot_adds_only_new_defaults(store):
 
 def test_failed_upgrade_rolls_back_catalog_enabled_list_and_revision(store):
     store.genres.set_genres(["Jazz", "Whack-a-doodle"])
-    store.settings.set_setting("genres_seeded", "1")
+    with store.conn:
+        store.genres.repository.save_catalog_state(initialized=True, revision=None, defaults=None)
     original = list(store.conn.execute('SELECT * FROM genre_catalog ORDER BY key'))
     store.conn.execute("CREATE TRIGGER reject_catalog BEFORE INSERT ON genre_alias "
                        "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
     with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
         genres.configure(store)
     assert store.genres.get_genre_whitelist() == ["Jazz", "Whack-a-doodle"]
-    assert store.settings.get_setting("genre_catalog_revision") is None
+    assert store.genres.repository.catalog_state()['revision'] is None
     assert list(store.conn.execute('SELECT * FROM genre_catalog ORDER BY key')) == original
 
 

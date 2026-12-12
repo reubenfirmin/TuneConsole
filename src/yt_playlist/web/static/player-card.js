@@ -89,7 +89,7 @@ function playerStatus() {
       if (window.tcRatings.pending({recordingId: this.nowPlaying.recording_id,
           videoId: this.nowPlaying.video_id})) this.publishLike();
       else if (recordingId) this.loadQueueRating(recordingId);
-      else window.playbackStatus.refresh();
+      else this.publishLike();
     },
     updateMetadata(detail) {
       const key = detail.recordingId ? 'recording:' + detail.recordingId : detail.videoId;
@@ -166,7 +166,7 @@ function playerStatus() {
       }
       this.nowPlaying = {title: entry.title, artist: entry.artist, thumbnail: entry.thumbnail,
         recording_id: entry.recordingId, video_id: entry.videoId, paused: paused ?? !!failed,
-        source: entry.radio ? {kind: 'radio', title: 'On Air', url: '/#radio'} : entry.playbackContext || null,
+        source: entry.radio ? {kind: 'radio', title: 'On Air', url: '/?panel=radio#radio'} : entry.playbackContext || null,
         likeStatus: window.tcRatings.current(entry) || 'INDIFFERENT'};
       if (entry.videoId) this.applyProgress(window.playbackStatus.progress());
       if (changedTrack && entry.recordingId) this.loadQueueRating(entry.recordingId);
@@ -225,12 +225,11 @@ function playerStatus() {
           }
         });
       const skip = advancing
-        ? Promise.resolve(window.playbackController?.command('next', entry ? undefined : videoId))
+        ? Promise.resolve(window.playbackController?.command('next', entry ? undefined : videoId, true))
             .catch(() => false)
         : Promise.resolve();
       const done = Promise.all([task, skip]).finally(() => {
         if (advancing) this.skipping = false;
-        window.playbackStatus.refresh();
         if (this.ratingTail === done) this.ratingTail = null;
       });
       this.ratingTail = done;

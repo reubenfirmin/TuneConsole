@@ -31,6 +31,11 @@ class RecRefreshRepo(Repo):
         return revision if revision != acknowledged else None
 
     @synchronized
+    def pending_count(self):
+        revision, acknowledged = numbers(self.conn, REFRESH_REVISION, ACKNOWLEDGED)
+        return max(0, revision - acknowledged)
+
+    @synchronized
     def enqueue(self):
         queue_refresh(self.conn)
         self.conn.commit()

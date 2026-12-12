@@ -130,7 +130,7 @@ def test_status_poll_preserves_report_completed_or_replaced_during_its_read(stor
                         "selection_token": selection, "identity_id": second,
                         "include_albums": "on"}).status_code == 200
                     latest = _wait_for_library_job(web)
-                    assert latest["status"] == "done" and latest["identity_id"] == second
+                    assert latest["status"] == "done" and latest["account_id"] == second
                     assert original_load(store)["account_id"] == second
                 elif handoff == "deleted":
                     assert web.post("/import/spotify-library/delete-report",

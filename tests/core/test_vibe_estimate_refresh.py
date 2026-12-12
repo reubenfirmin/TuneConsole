@@ -50,7 +50,8 @@ def test_normal_upgrade_queues_refresh_once_without_rewinding_work(tmp_path, mon
         assert [(version, name) for version, name, _at in added] == [
             (change.version, change.name) for change in regular.CHANGES[277:]]
         assert {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == (
-            before_tables - {'mood_events'})
+            before_tables - {'mood_events'} | {'genre_catalog_state', 'genre_default_baseline',
+                                             'playlist_merge_dismissals', 'playlist_merge_dismissal_members'})
 
         # Simulate worker progress before shutting down. Reopen must retain it.
         with conn.atomic():

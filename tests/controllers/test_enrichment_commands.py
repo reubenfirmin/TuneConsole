@@ -22,16 +22,20 @@ pytestmark = pytest.mark.usefixtures('no_database')
 
 def test_configuration_saves_before_waking_and_rejects_invalid_order():
     settings = create_autospec(Settings, instance=True, spec_set=True)
-    settings.get_setting.return_value = None
+    settings.get_settings.return_value = {}
     vocabulary = Mock(spec_set=['enabled_matcher', 'taxonomy', 'get_genre_whitelist'])
-    wake = Mock()
+    wake = Mock(side_effect=lambda: settings.set_values.assert_called_once())
     command = EnrichmentConfiguration(settings, vocabulary, wake=wake)
     with pytest.raises(ValueError):
         command.save([{'name': 'acousticbrainz'}, {'name': 'musicbrainz'}])
-    settings.set_setting.assert_not_called()
+    settings.set_values.assert_not_called()
     wake.assert_not_called()
     command.save([{'name': 'musicbrainz', 'enabled': False}])
-    settings.set_setting.assert_called_once()
+    settings.set_values.assert_called_once()
+    saved = settings.set_values.call_args.args[0]
+    assert saved['enrichment:musicbrainz:position'] == '0'
+    assert saved['enrichment:musicbrainz:enabled'] == '0'
+    assert len(saved) == 14 and all(isinstance(value, str) and value.isdecimal() for value in saved.values())
     wake.assert_called_once()
     assert command.query()[0]['name'] == 'musicbrainz'
 
@@ -294,8 +298,8 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
     jobs.create_or_rejoin_album.return_value = job, True
     tracks = Mock(spec_set=['entries_for_waterfall'])
     tracks.entries_for_waterfall.return_value = [{'id': 7}]
-    settings = Mock(spec_set=['get_setting'])
-    settings.get_setting.return_value = None
+    settings = Mock(spec_set=['get_settings'])
+    settings.get_settings.return_value = {}
     store = SimpleNamespace(tracks=tracks, settings=settings, genres=None)
     def run(acquired_store, acquired_tracks, config, progress):
         assert acquired_store is store and acquired_tracks == [{'id': 7}]

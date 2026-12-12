@@ -613,7 +613,6 @@ def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
     expect(page.get_by_role('tab', name='Mix tapes', exact=True)).to_have_attribute('aria-selected', 'true')
     expect(page.locator('#gen-wheelhouse')).to_be_visible()
     expect(link).to_be_visible()
-    expect(link).to_have_attribute('href', '/#radio')
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / f'on-air-return-{paused}.png')
     link.click()
     expect(page.get_by_role('tab', name='On air', exact=True)).to_have_attribute('aria-selected', 'true')
@@ -625,15 +624,42 @@ def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
     expect(link).to_be_visible()
     page.reload()
     expect(link).to_be_visible()
-    link.click()
-    expect(page.locator('.radio-session')).to_be_visible()
-    expect(link).to_have_count(0)
+    # Hold the panel response so the initial Home shell is observable. A
+    # normal click can use app navigation, while opening the link directly
+    # must send the panel to the server without relying on hash handling.
+    pending = []
+    page.route(base + '/?panel=radio&fragment=1', lambda route: pending.append(route))
+    for direct in (False, True):
+        if direct:
+            page.goto(base + '/artists')
+            expect(link).to_be_visible()
+        expect(link).to_have_attribute('href', '/?panel=radio#radio')
+        with page.expect_request(base + '/?panel=radio&fragment=1'):
+            if direct:
+                page.goto(link.evaluate('a => a.href'), wait_until='domcontentloaded')
+            else:
+                link.click()
+        try:
+            expect(page.locator('#home')).to_have_attribute('data-home-panel', 'radio')
+            expect(page.get_by_role('tab', name='On air', exact=True)).to_have_attribute('aria-selected', 'true')
+            expect(page.locator('[data-dash="directions"] [data-home-skeleton]')).to_have_count(0)
+            assert len(pending) == 1
+        finally:
+            for route in pending:
+                route.continue_()
+            pending.clear()
+        expect(page.locator('.radio-session')).to_be_visible()
+        expect(link).to_have_count(0)
+        assert len(frames) == dispatched
     # Replacing radio with an ordinary track must not keep its return context.
     entries = music_api(ctx).queue(PlayMusic(kind='track', id=selected[-1]['recording_id']))
     page.evaluate('entries => window.playbackController.play(entries)', entries)
     page.wait_for_function('window.playbackController.state()?.paused === false')
     page.get_by_role('tab', name='Mix tapes', exact=True).click()
     expect(link).to_have_count(0)
+    page.reload()
+    expect(page.locator('#home')).to_have_attribute('data-home-panel', 'directions')
+    expect(page.locator('#gen-wheelhouse')).to_be_visible()
 
 
 @pytest.mark.parametrize('refresh_menu', [True], ids=['renewed-menu'])
@@ -688,7 +714,6 @@ def test_on_air_continues_and_can_change_songs_after_first_end(
         'playlist_ytm_id': remote, 'brand_known': True, 'brand_id': '',
         'paused': False, 'output_ready': True, 'muted': False, 'tab_muted': False,
     })
-    page.evaluate('window.playbackStatus.refresh()')
     page.wait_for_function('''id => {
       const state = window.playbackController.state();
       return state?.entry.recordingId !== id && !state.starting && !state.paused;
@@ -888,7 +913,6 @@ def test_unaccepted_on_air_launch_preserves_current_song(
         page.locator('.radio-seed-play').nth(3).click()
 
     if boundary == 'session':
-        page.evaluate('window.playbackStatus.refresh()')
         page.wait_for_function('''() => {
           const state = window.playbackController.state();
           return state && !state.paused && !state.starting;
@@ -936,7 +960,7 @@ def test_unaccepted_on_air_launch_preserves_current_song(
     assert not ctx.radio.status()['active']
     if boundary == 'session' and outcome != 'rejected':
         # Lost delivery keeps the launch presentation pending and reconciles
-        # the original launch ID via GET /radio/launch/<id> on poll, never
+        # the original launch ID via GET /radio/launch/<id> after loss, never
         # returning to seeds, resubmitting POST /radio/start or replaying audio.
         expected_reconcile = f"/radio/launch/{requests[0]['launch_id']}"
         assert len(reconciles) >= 1 and set(reconciles) == {expected_reconcile}
@@ -1016,10 +1040,6 @@ def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(ge
       };
     }''')
 
-    def disconnected_bridge(route):
-        route.fulfill(json={'connected': False})
-
-    page.route('**/bridge/track-end', disconnected_bridge)
     page.evaluate('''() => window.playbackController.play([
       {source: 'local', mediaUrl: '/local-test.wav', title: 'Local track'}
     ])''')
@@ -1079,7 +1099,6 @@ def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(ge
         popups[0].screenshot(path=Path(pytestconfig.getoption('--output')) / 'mix-transition.png')
     finally:
         page.unroute('**/home/generate', hold_save)
-        page.unroute('**/bridge/track-end', disconnected_bridge)
         if 'route' in pending:
             pending.pop('route').fulfill(response=pending['response'])
     response = pending['response']
@@ -1155,7 +1174,6 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     # transition without issuing a second single-song navigation.
     bridge.observe_player({**bridge.now_playing, 'video_id': provider._tracks[remote][1]['videoId']},
                           seen_at=time.monotonic())
-    page.evaluate('window.playbackStatus.refresh()')
     expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute('data-vid', selected[1])
     assert len(frames) == 1
     expect(page.locator('main')).to_have_css('opacity', '1')
@@ -1164,7 +1182,7 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     # Starting the saved playlist again must retain its native full sequence.
     page.evaluate('window.playbackController.stop()')
     bridge.clear_players()
-    page.evaluate('window.playbackStatus.refresh()')
+    page.wait_for_function('!window.playbackStatus.snapshot.now_playing')
     play = page.locator('.pl-actions > .playlist-play')
     expect(play).to_have_attribute('aria-label', 'Play')
     play.click()

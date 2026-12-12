@@ -8,14 +8,14 @@ from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import album_playback_context
 from yt_playlist.repos import playback_bindings
 from yt_playlist.repos import recording_library
-from yt_playlist.repos import recommendation_impressions, served_impression_facts
+from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos.scorecard_attribution import ScorecardFacts
 from yt_playlist.core.sql import in_placeholders
 
 RETENTION_BATCH_SIZE = 256
 IMPRESSION_FIELDS = ('id', 'request_id', 'surface', 'lane', 'mode_id', 'identity_key', 'rank', 'score',
-                     'provenance', 'served_at')
+                     'served_at')
 
 
 def _impression(row):
@@ -86,11 +86,9 @@ class RecLedgerRepo(Repo):
     @synchronized
     def scorecard_impressions(self, start, end, *, impression_id, experiments_only):
         """Detach impressions in the supplied report range."""
-        live = served_impression_facts.expression('policy_kind', "COALESCE(json_extract(provenance,'$.policy_kind'),'live')")
-        comparison = served_impression_facts.expression('comparison_id', "json_extract(provenance,'$.experiment.comparison_id')")
         rows = self.conn.execute(
             "SELECT * FROM rec_served_impressions WHERE served_at>=? AND served_at<? "
-            f"AND {live}='live' AND (?=0 OR {comparison} IS NOT NULL) "
+            "AND policy_kind='live' AND (?=0 OR comparison_id IS NOT NULL) "
             "AND (? IS NULL OR id=?) ORDER BY served_at,id",
             (start, end, experiments_only, impression_id, impression_id))
         return [_impression(row) for row in rows]
@@ -109,13 +107,10 @@ class RecLedgerRepo(Repo):
 
     @synchronized
     def experiment_shadows(self, start, end):
-        ranker = served_impression_facts.expression('ranker', "json_extract(provenance,'$.ranker')")
-        comparison = served_impression_facts.expression('comparison_id', "json_extract(provenance,'$.experiment.comparison_id')")
-        kind = served_impression_facts.expression('policy_kind', "json_extract(provenance,'$.policy_kind')")
         shadows = self.conn.execute(
-            f"SELECT {ranker} ranker,COUNT(*) rows,COUNT(DISTINCT {comparison}) opportunities "
+            "SELECT ranker,COUNT(*) rows,COUNT(DISTINCT comparison_id) opportunities "
             "FROM rec_served_impressions WHERE served_at>=? AND served_at<? "
-            f"AND {kind}='counterfactual' GROUP BY ranker",
+            "AND policy_kind='counterfactual' GROUP BY ranker",
             (start, end)).fetchall()
         return [dict(r) for r in shadows]
 
@@ -182,10 +177,9 @@ class RecLedgerRepo(Repo):
     @synchronized
     def lane_impression_counts(self, since=None) -> dict:
         """Actual exposure counts from the unified ledger, excluding replay rows."""
-        kind = served_impression_facts.expression('policy_kind', "COALESCE(json_extract(provenance,'$.policy_kind'),'live')")
         rows = self.conn.execute(
             "SELECT lane,COUNT(*) c FROM rec_served_impressions WHERE (? IS NULL OR served_at>=?) "
-            f"AND {kind}='live' GROUP BY lane",
+            "AND policy_kind='live' GROUP BY lane",
             (since, since)).fetchall()
         return {r["lane"]: r["c"] for r in rows}
 

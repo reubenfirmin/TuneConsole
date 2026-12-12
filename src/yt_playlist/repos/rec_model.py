@@ -69,30 +69,6 @@ class RecModelRepo(Repo):
                 'FROM taste_axes a WHERE weight IS NOT NULL')}
 
     @lookup_read
-    def legacy_dislike_weight_events(self):
-        rows = self.conn.execute(f"""
-            WITH events AS MATERIALIZED (SELECT * FROM {taste_axes.GRADUATIONS}), first_dislikes AS (
-                SELECT axis_id, min(id) AS first_id FROM events
-                WHERE source='dislike' GROUP BY axis_id
-            ), recorded_weights AS (
-                SELECT w.id axis_id, w.weight, w.weight_updated_at updated_at, d.first_id, max(e.id) AS last_id
-                FROM first_dislikes d JOIN taste_axes w ON w.id=d.axis_id
-                JOIN events e ON e.axis_id=w.id
-                    AND e.id>=d.first_id AND e.created_at=w.weight_updated_at AND e.new_weight=w.weight
-                WHERE w.weight<>0 AND e.source<>'dated-support'
-                GROUP BY w.id
-            )
-            SELECT e.axis, w.weight, w.updated_at, e.source, e.factor, e.new_weight, e.created_at
-            FROM recorded_weights w JOIN events e ON e.axis_id=w.axis_id
-            WHERE e.id BETWEEN w.first_id AND w.last_id AND e.source<>'dated-support'
-            ORDER BY e.id
-        """)
-        history = {}
-        for axis, weight, updated_at, source, factor, new_weight, at in rows:
-            history.setdefault((axis, weight, updated_at), []).append((source, factor, new_weight, at))
-        return history
-
-    @lookup_read
     def weight_record(self, axis):
         with column_group_reads(self._store, 'taste_axes', 'weights'):
             row = self.conn.execute('SELECT weight,weight_updated_at updated_at FROM taste_axes '

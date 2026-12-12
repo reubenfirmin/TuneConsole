@@ -6,9 +6,6 @@ scope IDs and never reinterpret one as a provider identifier.
 import math
 
 
-MERGE_DISMISSALS = 'playlist_merge_dismissals'
-
-
 def _writing(conn):
     if not conn.in_transaction:
         raise RuntimeError('Scope state changes require an owner transaction')

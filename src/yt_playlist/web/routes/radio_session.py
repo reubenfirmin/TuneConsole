@@ -3,8 +3,9 @@ import asyncio
 from contextlib import ExitStack
 import logging
 import time
+from typing import Literal
 
-from fastapi import APIRouter, Body, HTTPException, Request, Response
+from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -21,7 +22,24 @@ class PlaybackOccurrence(BaseModel):
     occurrence_id: int = Field(gt=0)
 
 
+class RadioExit(BaseModel):
+    reason: Literal['completed', 'skip', 'rating_advance', 'failed', 'unknown', 'interrupted']
+    capture: str | None = Field(default=None, max_length=128)
+    started: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    audible: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class PreviousOccurrence(BaseModel):
+    occurrence_id: int = Field(gt=0)
+    exit: RadioExit
+
+
+class PlaybackRotation(PlaybackOccurrence):
+    previous: PreviousOccurrence | None = None
+
+
 class PlaybackContinuation(PlaybackOccurrence):
+    exit: RadioExit | None = None
     unplayed: bool = False
     unplayed_reason: str | None = Field(default=None, max_length=200)
 
@@ -61,15 +79,23 @@ async def launch_radio(ctx, data):
         return await asyncio.shield(task)
 
 
+def present_radio(ctx, state):
+    if not state.get('directions'):
+        return state
+    with ctx.store.read_view() as reader:
+        return radio_navigation(state, reader.artists)
+
+
+def radio_snapshot(ctx):
+    from yt_playlist.core.db_context import sql_only_request_read
+    with sql_only_request_read():
+        ctx.radio.prepare()
+        return present_radio(ctx, ctx.radio.state())
+
+
 def build(ctx):
     router = APIRouter()
     radio = ctx.radio
-
-    def present(state):
-        if not state.get('directions'):
-            return state
-        with ctx.store.read_view() as reader:
-            return radio_navigation(state, reader.artists)
 
     async def playback_command(command, *args, sql_only=False, **kwargs):
         # Transport reads/control must not wait for the preparation worker.
@@ -80,18 +106,12 @@ def build(ctx):
             with sql_only_request_read() if sql_only else nullcontext():
                 with RequestRead(ctx.store).entered():
                     result = command(*args, **kwargs)
-                return present(result) if isinstance(result, dict) else result
+                return present_radio(ctx, result) if isinstance(result, dict) else result
         return await run_in_threadpool(run)
 
     @router.get("/radio/status")
-    def status(response: Response):
-        live = getattr(ctx, 'live_events', None)
-        if live is not None:
-            response.headers['X-Live-Version'] = str(live.version('radio'))
-        from yt_playlist.core.db_context import sql_only_request_read
-        with sql_only_request_read():
-            radio.prepare()
-            return present(radio.state())
+    def status():
+        return radio_snapshot(ctx)
 
     @router.get('/radio/launch/{launch_id}')
     def launch_status(launch_id: str):
@@ -101,7 +121,7 @@ def build(ctx):
             return {'launch_id': launch_id, 'pending': False, 'ok': False, 'unknown': True}
         from yt_playlist.core.db_context import sql_only_request_read
         with sql_only_request_read():
-            return present(radio.launch_result(launch_id))
+            return present_radio(ctx, radio.launch_result(launch_id))
 
     @router.get("/radio/seeds")
     def seeds():
@@ -117,13 +137,12 @@ def build(ctx):
         logger.info('Radio continuation requested: episode=%s occurrence=%s unplayed=%s reason=%r client=%r',
                     data.episode_id, data.occurrence_id, data.unplayed, data.unplayed_reason,
                     request.headers.get('x-playback-client', 'unreported')[:200])
-        result = await playback_command(radio.recording_transition, data.episode_id, data.occurrence_id,
-                                       advance=True, unplayed=data.unplayed, unplayed_reason=data.unplayed_reason,
-                                       sql_only=True)
-        return result
+        return await playback_command(radio.recording_transition, data.episode_id, data.occurrence_id,
+                                      advance=True, unplayed=data.unplayed, unplayed_reason=data.unplayed_reason,
+                                      ending=data.exit.model_dump() if data.exit else None, sql_only=True)
 
     @router.post('/radio/rotate')
-    async def rotate(data: PlaybackOccurrence, request: Request):
+    async def rotate(data: PlaybackRotation, request: Request):
         # This is the app queue's playing-slot event, not a YouTube command
         # acknowledgement. Initial preparation starts with the launch itself;
         # rotation only advances that existing queue and schedules its refill.
@@ -136,7 +155,10 @@ def build(ctx):
         else:
             logger.debug('Radio rotate: episode=%s occurrence=%s client=%r',
                          data.episode_id, data.occurrence_id, client_asset)
-        return await playback_command(radio.rotate_recording, data.episode_id, data.occurrence_id, sql_only=True)
+        ending = (dict(occurrence=data.previous.occurrence_id, **data.previous.exit.model_dump())
+                  if data.previous else None)
+        return await playback_command(radio.rotate_recording, data.episode_id, data.occurrence_id,
+                                      ending=ending, sql_only=True)
 
     @router.get("/radio/playlist")
     def playlist(request: Request):
@@ -180,7 +202,7 @@ def build(ctx):
         try:
             state = await launch_radio(ctx, data)
             # Rendering uses readers, never a turn on the writer coordinator.
-            return await run_in_threadpool(present, state)
+            return await run_in_threadpool(present_radio, ctx, state)
         except access.AccessDenied as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
@@ -207,7 +229,14 @@ def build(ctx):
             return {'ok': False}
         if episode_id is not None and (not isinstance(episode_id, str) or not 1 <= len(episode_id) <= 64):
             return {'ok': False}
-        return await playback_command(radio.stop, launch_id=launch_id, episode_id=episode_id, sql_only=True)
+        ending = None
+        if episode_id and data.get('exit') and type(data.get('occurrence_id')) is int:
+            try:
+                ending = dict(occurrence=data['occurrence_id'], **RadioExit.model_validate(data['exit']).model_dump())
+            except ValueError:
+                return {'ok': False}
+        return await playback_command(radio.stop, launch_id=launch_id, episode_id=episode_id,
+                                      ending=ending, sql_only=True)
 
     @router.post("/radio/select")
     async def select(request: Request):
@@ -244,7 +273,7 @@ def build(ctx):
         prepared = radio.work.start_worker(commands.tune,
             args=(values, serial), worker='radio_tuning', priority=INTERACTIVE)
         state = await asyncio.shield(asyncio.wrap_future(prepared))
-        return await run_in_threadpool(present, state)
+        return await run_in_threadpool(present_radio, ctx, state)
 
     @router.post("/radio/seen")
     async def seen(request: Request):

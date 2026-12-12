@@ -7,6 +7,7 @@ recording when the shared player dispatches it.
 from datetime import date
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from random import randrange
 from uuid import uuid4
 import logging
 import json
@@ -144,6 +145,11 @@ class RecordingRadioPlayback:
             if playlist_id is not None:
                 self.reconcile(s)
             s.directions = RadioDirections(candidates, seeds[0])
+            # Draw once per new session, without waking the lazy candidate model.
+            s.directions.active = randrange(len(s.directions.slots))
+            s.journal.append(dict(kind='seed', at=s.started_at, menu=menu_id,
+                                  recording=seeds[0]['recording_id'], slot=s.directions.active,
+                                  tuning=dict(candidates.tuning)))
             s.choices[seeds[0]['key']] = {'id': uuid4().hex,
                 'option_id': seeds[0].get('video_id') or seeds[0]['key'], 'menu_id': menu_id or 'direct'}
             # A dispatch request is not a listen. Common listening capture owns
@@ -337,7 +343,7 @@ class RecordingRadioPlayback:
         if stream or queued is None:
             self._discard_future(s, dispatch=False)
         choice_payload = (s.directions.exposure_id, branch['id'], {
-            'episode_id': s.episode_id, 'slot': slot,
+            'episode_id': s.episode_id, 'slot': slot, 'recording_id': track['recording_id'],
             **({'recording_key': recording_key} if recording_key else {}),
         })
         if record_choice:

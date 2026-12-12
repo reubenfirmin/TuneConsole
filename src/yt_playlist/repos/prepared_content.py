@@ -5,8 +5,6 @@ from yt_playlist.core.db_revisions import column_group_reads, keyed_reads, setti
 from yt_playlist.repos import embedding_file_references, prepared_inputs
 from yt_playlist.repos import content_work
 from yt_playlist.repos.catalog_query import library_recordings_sql
-from yt_playlist.repos.content_preparation_state import CONTENT_REVISION, EVIDENCE_REVISION
-from yt_playlist.repos.worker_settings import numbers, save
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.core.sql import in_placeholders
 
@@ -30,10 +28,6 @@ class PreparedContentRepo(Repo):
         marks = in_placeholders(keys)
         return dict(self.conn.execute('SELECT identity_key,id FROM recordings '
             f'WHERE identity_key IN ({marks}) AND redirect_recording_id IS NULL', keys))
-
-    @synchronized
-    def counters(self):
-        return numbers(self.conn, CONTENT_REVISION, EVIDENCE_REVISION)
 
     @synchronized
     def progress(self):
@@ -106,7 +100,7 @@ class PreparedContentRepo(Repo):
     def publish_capture(self, rows, now):
         with self.conn.atomic(join=True):
             changed = 0
-            serial = self.counters()[0]
+            serial = self.serial()
             for key, fields, digest, empty in rows:
                 owner = self.conn.execute('SELECT r.id FROM recordings r WHERE r.identity_key=? '
                     'AND r.redirect_recording_id IS NULL', (key,)).fetchone()
@@ -118,8 +112,6 @@ class PreparedContentRepo(Repo):
                     continue
                 changed += 1
                 prepared_inputs.upsert_values(self.conn, key, fields, digest, now, serial + changed, empty=empty)
-            if changed:
-                save(self.conn, CONTENT_REVISION, serial + changed)
         return changed
 
     @synchronized

@@ -33,7 +33,8 @@ def extract(trace):
     probability = trace.get('propensity')
     if type(probability) not in (int, float) or not math.isfinite(probability):
         probability = None
-    return (trace.get('policy_kind', 'live') if trace.get('policy_kind') is not None else 'live', trace.get('ranker'), candidate.get('video_id'),
+    kind = trace.get('policy_kind')
+    return ('live' if kind is None else kind, trace.get('ranker'), candidate.get('video_id'),
             candidate.get('artist'), candidate.get('genre'), candidate.get('ownership'),
             candidate.get('last_played'), int('last_played' in candidate), int('coverage' in candidate),
             int(bool(coverage.get('genre'))), int(bool(coverage.get('year'))), int(bool(coverage.get('audio'))),
@@ -43,7 +44,7 @@ def extract(trace):
 
 
 def reporting_trace(row):
-    """Small compatibility message synthesized from typed facts, never another SQL blob."""
+    """Project captured reporting fields without opening a diagnostic file."""
     candidate = {key: row[key] for key in ('video_id', 'artist', 'genre', 'ownership')}
     if row['has_last_played']:
         candidate['last_played'] = row['last_played']
@@ -93,7 +94,6 @@ def _verified_diagnostic(encoded, row):
 
 
 def captured(row):
-    if row['policy_kind'] is not None:
-        return {key: row[key] for key in (*FIELDS, 'diagnostic_expired')}
+    return {key: row[key] for key in (*FIELDS, 'diagnostic_expired')}
 
 

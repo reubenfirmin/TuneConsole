@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 import pytest
 
 from tests.conftest import seed_catalog_track
@@ -109,7 +110,7 @@ def test_charts_home_and_analytics_ranges_and_shared_styles(prepared_charts_app,
     live_app = prepared_charts_app
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
-    page.route('**/bridge/status',lambda route:route.fulfill(json={'connected':True}))
+    mock_playback(page, {'connected': True})
     page.set_viewport_size({'width':width,'height':1100})
     page.goto(live_app + '/charts')
     panel = page.get_by_role('region',name='Listening journal',exact=True)

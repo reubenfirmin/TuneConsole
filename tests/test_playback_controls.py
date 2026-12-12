@@ -48,7 +48,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(session.playbackState,'playing'); assert.equal(session.metadata.title,'Song');
   assert(key().defaultPrevented); await flush();
   assert.equal(calls.length,1,'script remount does not duplicate a Space command');
-  assert.equal(calls[0].url,'/now-playing/toggle?action=toggle'); assert.equal(refreshes,1);
+  assert.equal(calls[0].url,'/now-playing/toggle?action=toggle'); assert.equal(refreshes,0);
   for (const property of ['repeat','isComposing','altKey','ctrlKey','metaKey','shiftKey']) {
     assert(!key({[property]:true}).defaultPrevented);
   }
@@ -160,13 +160,12 @@ let remoteSamples = 0, sequence = 0, connected = true, elapsed = 0, failure, pla
 let remoteEnded = false, nativeTerminal = false, observationUnavailable = false, takeoverFails = false;
 const send = json => ({ok: true, json: async () => json});
 const fetch = async (path, options) => {
-  if (path === '/radio/status') return send({active: false});
   if (path.startsWith('/playback/playlist/42/17?')) return send({entry: remoteA});
   if (path.startsWith('/playback/local-alternative/first-remote?')) {
     return send({entry: {source: 'youtube', videoId: 'first-remote'}});
   }
-  if (path === '/bridge/track-end' || path === '/bridge/status') {
-    if (observationUnavailable) throw new Error('observation unavailable');
+  if (path === 'test-sensor') {
+    if (observationUnavailable) return send(null);
     const outputReady = remotePlaying != null && ++remoteSamples >= 2 && !remoteEnded;
     if (remotePlaying != null && remoteSamples === 1) {
       end = {sequence: ++sequence, video_id: remotePlaying, playback_id: 'previous'};
@@ -206,7 +205,8 @@ const fetch = async (path, options) => {
 };
 const CustomEvent = class extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
 const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, AbortSignal, AbortController,
-  performance: {now: () => performance.now() + elapsed}, setTimeout, clearTimeout, console});
+  performance: {now: () => performance.now() + elapsed},
+  setTimeout: (fn, ms) => setTimeout(fn, ms === 8000 ? 50 : ms), clearTimeout, console});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8'), context);
 const local = {
   async start(entry, onEnded) {
@@ -228,13 +228,13 @@ const remoteA = {source: 'youtube', videoId: 'first-remote', playlistId: 42, occ
 const remoteB = {source: 'youtube', videoId: 'second-remote'};
 const entries = process.argv[1] === 'local-first' ? [first, remoteA, second] : [remoteA, first, remoteB];
 
+async function pushStatus() {
+  const status = await fetch('test-sensor').then(response => response.json());
+  if (status) await queue.observeYouTube(status, performance.now() + elapsed + 1);
+}
 async function waitFor(index, finished = false) {
   for (let i = 0; i < 200; i++) {
-    // Normal status polling updates presentation. It must not complete a
-    // YouTube command or advance a YouTube queue; boundary monitoring alone
-    // owns the switch to a following local file.
-    const status = await fetch('/bridge/status').then(response => response.json()).catch(() => null);
-    if (status) await queue.observeYouTube(status, performance.now() + elapsed + 1);
+    await pushStatus();
     const current = queue.state();
     if (finished ? current === null || (current?.entry.source === 'youtube' && remoteEnded && current.paused)
         : current?.index === index && !current.paused) return;
@@ -275,8 +275,7 @@ async function waitFor(index, finished = false) {
   await waitFor(0);
   connected = false;
   elapsed += 9000;
-  const gapRead = observation;
-  while (observation === gapRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   assert.equal(failure, undefined, 'telemetry gaps do not establish that audio stopped');
   assert(queue.state()?.index === 0 && !queue.state().paused && !queue.state().failed);
   assert(!localPlaying);
@@ -311,23 +310,23 @@ async function waitFor(index, finished = false) {
   await waitFor(0);
   const skipped = 'previous-playback-token';
   const currentPlayback = playbackId;
-  const firstRead = observation;
   end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: skipped};
-  while (observation === firstRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   assert.equal(queue.state().index, 0, 'delayed end from the same video must not advance the queue');
   assert.equal(playbackId, currentPlayback);
-  const audibleRead = observation;
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
-  while (observation <= audibleRead + 1) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
+  uncertainEnd = null;
+  await pushStatus();
+  await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(queue.state().index, 0, 'a stale anonymous end must not interrupt audible playback');
   assert.equal(remotePlaying, remoteA.videoId);
   failure = undefined;
   remoteEnded = true;
-  const uncertainRead = observation;
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
-  while (observation === uncertainRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   assert.equal(queue.state().index, 0, 'an uncertain boundary must first reconcile remote silence');
   observationUnavailable = true;
   elapsed += 9000;
@@ -345,8 +344,7 @@ async function waitFor(index, finished = false) {
   remoteEnded = true;
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
-  const failedRead = observation;
-  while (observation === failedRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   observationUnavailable = true;
   elapsed += 9000;
   for (let i = 0; i < 200 && !queue.state()?.failed; i++) await new Promise(resolve => setTimeout(resolve, 10));
@@ -382,15 +380,10 @@ let sent = false, observed;
 const waiting = new Promise(resolve => { observed = resolve; });
 const confirmed = body => ({ok: true, json: async () => body});
 const fetch = async (url, {signal}) => {
-  if (url === '/radio/status') return confirmed({active: false});
-  if (url === '/bridge/track-end') {
-    if (!sent) return confirmed({connected: true});
-    observed();
-    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
-  }
   if (url === '/play') {
     operations.push('youtube play');
     sent = true;
+    setImmediate(observed);
     return confirmed({ok: true, playback_id: 'unconfirmed-start'});
   }
   assert(url === '/home/tv/takeover' || url.startsWith('/now-playing/toggle?'));
@@ -576,14 +569,14 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/now-playing/toggle?action=toggle');
-  assert.equal(followUps, 1);
+  assert.equal(followUps, 0);
 
   // 2) Pressing Space again before the tab's snapshot updates still sends action=toggle so the server toggles live state.
   assert(pressSpace().defaultPrevented);
   await flush();
   assert.equal(calls.length, 2);
   assert.equal(calls[1].url, '/now-playing/toggle?action=toggle');
-  assert.equal(followUps, 2);
+  assert.equal(followUps, 0);
 
   // 3) Targeted toggle keeps expectedVideo while still letting the server resolve play vs pause.
   assert.equal(await window.playbackController.command('toggle', 'V5e79-sOH3Q'), true);
@@ -608,7 +601,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_playback_status_refresh_soon_coalesces_and_cancels():
+def test_playback_status_never_polls_when_socket_unavailable():
     node = shutil.which('node')
     if not node:
         pytest.skip('Node.js is required to exercise playback status')
@@ -634,26 +627,15 @@ vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-status.js',
 const flush = () => new Promise(resolve => setImmediate(resolve));
 (async () => {
   await flush();
-  assert.equal(fetches, 1);
-  // Coalesces multiple refreshSoon calls into one bounded follow-up timer.
-  window.playbackStatus.refreshSoon(250);
-  window.playbackStatus.refreshSoon(250);
-  const followUps = [...timeouts.entries()].filter(([, t]) => t.ms === 250);
-  assert.equal(followUps.length, 1);
-  timeouts.delete(followUps[0][0]);
-  followUps[0][1].fn();
+  assert.equal(fetches, 0);
+  window.dispatchEvent(new Event('focus'));
+  window.dispatchEvent(new Event('pageshow'));
+  document.dispatchEvent(new Event('visibilitychange'));
   await flush();
-  assert.equal(fetches, 2);
-  // Explicit refresh cancels a pending follow-up timer.
-  window.playbackStatus.refreshSoon(250);
-  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 1);
-  await window.playbackStatus.refresh();
-  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 0);
-  assert.equal(fetches, 3);
-  // stop() cancels a pending follow-up timer.
-  window.playbackStatus.refreshSoon(250);
+  assert.equal(fetches, 0);
+  assert.equal(timeouts.size, 0);
   window.playbackStatus.stop();
-  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 0);
+  assert.equal(timeouts.size, 0);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
@@ -675,8 +657,6 @@ let now = 5000;
 const fakePerformance = {now: () => now};
 const confirmed = body => ({ok: true, json: async () => body});
 const fetch = async url => {
-  if (url === '/radio/status') return confirmed({active: false});
-  if (url === '/bridge/track-end') return confirmed({connected: true});
   if (url === '/play') return confirmed({ok: true, playback_id: 'tok-current'});
   return confirmed({ok: true});
 };

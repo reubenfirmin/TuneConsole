@@ -3,6 +3,7 @@ import json
 
 from yt_playlist.core import recurring_choice_contract
 from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import PATTERNS
 from yt_playlist.core.choice_learning_state import (
     ATTRIBUTION, DESCRIPTOR_SURFACES, SURFACES, _number, decode, encode, unchanged_group_report, validate,
 )
@@ -22,6 +23,11 @@ def write(conn, surface, value, at):
         raise ValueError('Choice learning publication requires the outer transaction')
     validate(surface, value)
     _number(at)
+    if surface == recurring_choice_contract.SURFACE:
+        previous = PATTERNS.read(conn, 'current')
+        identity = previous['id'] + 1 if previous is not None else 1
+        PATTERNS.write(conn, 'current', {'id': identity, 'built_at': at, 'document': value})
+        return identity
     if surface in DESCRIPTOR_SURFACES and (raw := worker_settings.read(conn, PREFIX + surface)):
         previous = json.loads(raw)
         if surface == 'group_choice_bandit' and unchanged_group_report(previous['document'], value, at):
@@ -33,11 +39,17 @@ def write(conn, surface, value, at):
 
 
 def save(conn, surface, identity, at, document):
+    if surface == recurring_choice_contract.SURFACE:
+        PATTERNS.write(conn, 'current', {'id': identity, 'built_at': at, 'document': json.loads(document)})
+        return
     row = json.dumps({'id': identity, 'built_at': at, 'document': json.loads(document)}, separators=(',', ':'))
     worker_settings.save(conn, PREFIX + surface, row)
 
 
 def read(conn, surface, *, store=None):
+    if surface == recurring_choice_contract.SURFACE:
+        publication = recurring_publication(conn, store=store)
+        return publication['document'] if publication is not None else None
     key = PREFIX + surface
     with setting_reads(store, (key,)):
         row = conn.execute("SELECT value->'$.document' FROM settings WHERE key=?", (key,)).fetchone()
@@ -45,13 +57,10 @@ def read(conn, surface, *, store=None):
 
 
 def recurring_publication(conn, *, store=None):
-    key = PREFIX + recurring_choice_contract.SURFACE
-    with setting_reads(store, (key,)):
-        raw = worker_settings.read(conn, key)
-    if raw is None:
+    value = PATTERNS.read(conn, 'current')
+    if value is None:
         return None
     try:
-        value = json.loads(raw)
         if not isinstance(value, dict) or set(value) != {'id', 'built_at', 'document'} or type(value['id']) is not int:
             return None
         recurring_choice_contract.validate(value['document'])
@@ -91,6 +100,8 @@ def refresh_input(conn, surface, *, store=None):
 
 
 def present(conn, surface, *, store=None):
+    if surface == recurring_choice_contract.SURFACE:
+        return PATTERNS.reference(conn, 'current') is not None
     key = PREFIX + surface
     with setting_reads(store, (key,)):
         return conn.execute("SELECT 1 FROM settings WHERE key=? AND value->'$.document'<>'{}'",

@@ -70,7 +70,7 @@ def test_background_cleanup_retains_report_and_expired_findings(report, entry):
     assert MaintenanceCommands(store, lambda: expired, None).choices_due()
 
 
-@pytest.mark.parametrize('arrival', ['choice', 'steering', 'completion', 'content_revision', 'evidence_revision'])
+@pytest.mark.parametrize('arrival', ['choice', 'steering', 'completion', 'listen', 'grooming'])
 def test_worker_saves_completed_replay_before_incorporating_arrivals(report, monkeypatch, arrival):
     store, before, previous = report
     now = before + DAY
@@ -98,13 +98,18 @@ def test_worker_saves_completed_replay_before_incorporating_arrivals(report, mon
         arrive = lambda: store.player_events.record_player_event(
             account, 'ended', 'generated', 200, 200, 'PLMIX', None, now - 100)
     else:
-        key = {'content_revision': 'content_input_revision',
-               'evidence_revision': 'recommendation_evidence_revision'}[arrival]
+        account = store.accounts.upsert_account('Listener', None, True)
+        seed_catalog_track(store, 'song', 'Song', 'Artist', video_id='song', duration_s=180)
 
         def arrive():
-            with store.conn.atomic():
-                assert store.conn.execute('UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key=?',
-                                          (key,)).rowcount == 1
+            playlist = store.playlists.upsert_playlist(account, 'PL', 'New', 1, '', now)
+            track = store.tracks.upsert_track('other', 'Other', 'Original', 'Album', 200)
+            store.playlists.set_playlist_tracks(playlist, [track])
+            store.tracks.set_track_genre(track, 'Jazz')
+            pending = store.prepared_content.pending()
+            assert store.prepared_content.publish_capture(store.prepared_content.capture(pending), now)
+            if arrival == 'listen':
+                assert store.history.record_play_event(account, 'song', 'song', now - 100, source_timezone='UTC')
 
     fit = recurring_listening_fit.fit
     visible = recurring_choice_display.view(store, now)
@@ -126,6 +131,9 @@ def test_worker_saves_completed_replay_before_incorporating_arrivals(report, mon
     assert published['document']['decisions']['radio_seed']['choices'] == 0
     assert published['document']['listening']['generated'] == 0
     assert recurring_choice_display.view(store, now)['sources']
+    if arrival == 'grooming':
+        assert not MaintenanceCommands(store, lambda: now, None).choices_due()
+        return
     assert MaintenanceCommands(store, lambda: now, None).choices_due()
 
     monkeypatch.setattr(recurring_listening_fit, 'fit', fit)
@@ -135,6 +143,7 @@ def test_worker_saves_completed_replay_before_incorporating_arrivals(report, mon
     assert updated['document']['vibe_selections']['choices'] == (3 if arrival == 'steering' else 2)
     assert updated['document']['decisions']['radio_seed']['choices'] == (1 if arrival == 'choice' else 0)
     assert updated['document']['listening']['generated'] == (1 if arrival == 'completion' else 0)
+    assert updated['document']['listening']['direct'] == (1 if arrival == 'listen' else 0)
     assert not MaintenanceCommands(store, lambda: now, None).choices_due()
 
 

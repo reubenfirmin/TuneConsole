@@ -164,6 +164,23 @@ def test_all_four_chill_previews_and_continuations_keep_midpoint_rotation(intens
         candidates.close()
 
 
+def test_ranked_bridge_follows_eligible_waypoints_before_widening(intensity_inputs):
+    candidates, rows = ranked_inputs(intensity_inputs)
+    try:
+        seed = candidates.pools['1'][0]
+        picker = candidates.tuned_fill_picker([seed], energy=True)
+        excluded = set()
+        for group in ('5', '4'):
+            chosen = picker([seed], None, {}, excluded, seed, 0, (),
+                            preferred_group='5', waypoints=('5', '4'))
+            assert candidates.cluster_for(chosen) == group
+            excluded.update(row['key'] for row in rows if row['mode_key'] == group)
+        assert picker([seed], None, {}, excluded, seed, 0, (),
+                      preferred_group='5', waypoints=('5', '4'))
+    finally:
+        candidates.close()
+
+
 @pytest.mark.parametrize('different_group', [False, True])
 def test_recent_favorites_do_not_hide_an_older_fitting_alternative(
         intensity_inputs, different_group):

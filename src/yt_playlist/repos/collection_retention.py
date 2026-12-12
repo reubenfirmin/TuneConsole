@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from yt_playlist.repos import sync_state
 from yt_playlist.repos import spotify_records
 from yt_playlist.repos import action_backup_inventory
+from yt_playlist.repos.state_document_files import OWNERS as DOCUMENT_OWNERS
 from yt_playlist.repos import model_state
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.collection_owners import OWNERS, OWNER_KEYS, PLAYLIST_DOCUMENTS, TASTE_CONTROLS
@@ -116,7 +117,8 @@ class CollectionRetentionRepo(Repo):
                 removed += self.conn.execute(
                     f'DELETE FROM collection_file_writes WHERE id IN ({marks}) '
                     "AND id>0 AND display_key IS NULL AND chunk_id IS NULL AND selected=0 "
+                    f"AND kind NOT IN ({in_placeholders(DOCUMENT_OWNERS)}) "
                     "AND kind NOT IN ('playlist-backup','runtime-metadata','listening-evidence',"
                     "'profile','prediction-provenance','vibe-model','recommendation-output')",
-                    batch).rowcount
+                    (*batch, *DOCUMENT_OWNERS)).rowcount
         return removed

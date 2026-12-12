@@ -2,7 +2,6 @@
 import math
 
 SURFACE = 'recurring_now'
-SCHEMA = 10
 DECISIONS = ('mix_card', 'radio_seed', 'radio_switch', 'home_vibe')
 CONTEXT_POLICY = {'hour': 4, 'hour_wide': 6, 'session_stage': 3,
                   'session_length': [600], 'session_length_detailed': [300, 1200], 'listening_gap': [1800, 14400]}
@@ -14,10 +13,10 @@ MAX_GROUP_FACETS = 512
 
 
 def validate(value):
-    fields = {'schema', 'at', 'expires_at', 'watermark', 'generation', 'audio_version',
+    fields = {'at', 'expires_at', 'watermark', 'generation', 'audio_version',
               'taxonomy_version', 'timezone', 'context_policy', 'decisions', 'mix_facets',
               'listening', 'listening_inputs', 'live_checks', 'vibe_selections'}
-    if not isinstance(value, dict) or set(value) != fields or value['schema'] != SCHEMA:
+    if not isinstance(value, dict) or set(value) != fields:
         raise ValueError('Invalid recurring NOW publication')
     times = value['at'], value['expires_at']
     if (any(type(t) not in (int, float) or not math.isfinite(t) for t in times)
@@ -37,7 +36,7 @@ def validate(value):
         _report(report, {'choices'})
     _report(value['listening'], {'direct', 'generated'}, listening=True)
     inputs = value['listening_inputs']
-    if not isinstance(inputs, list) or len(inputs) != 4 or any(type(i) is not int or i < 0 for i in inputs):
+    if not isinstance(inputs, list) or len(inputs) != 8 or any(type(i) is not int or i < 0 for i in inputs):
         raise ValueError('Invalid recurring NOW listening source')
     vibe = value['vibe_selections']
     if (not isinstance(vibe, dict) or set(vibe) != {'choices', 'days', 'developing'}

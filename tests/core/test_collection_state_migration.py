@@ -184,7 +184,7 @@ def test_collection_sql_rejects_cross_account_scope_and_incomplete_draft(store):
     assert store.road_trip.get_road_trip_draft(recipe)['picks']==['first-video']
     with store.conn:
         album_playback_context.put(store.conn,{'opportunity_id':'choice','browse':'release','playlist':'LM',
-                                              'identity_id':first,'at':3,'videos':['first-video','first-video']})
+                                              'account_id':first,'at':3,'videos':['first-video','first-video']})
         wrong_scope = playlist_scopes.ensure(store.conn,'LM',second)
     with pytest.raises(sqlite3.IntegrityError,match='another account'),store.conn:
         store.conn.execute('UPDATE albums SET playback_playlist_scope_id=? WHERE playback_revision IS NOT NULL',

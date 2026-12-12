@@ -357,7 +357,7 @@ def test_browser_measures_audible_listening_for_command_preview_and_stdin(instal
     api = MusicAPI(MusicAPIRepo(h.store), profiles=h.store.musical_profiles, tracks=h.store.tracks,
                    playlists=h.store.playlists, music=SimpleNamespace(catalog={'tracks': {}, 'albums': {}, 'copies': {}}))
     from yt_playlist.core.activity import activity_for
-    commands = CustomCommands(h.store.settings, CommandLog(tmp_path / 'commands.jsonl'), api.metadata,
+    commands = CustomCommands(CommandsRepo(h.store), CommandLog(tmp_path / 'commands.jsonl'), api.metadata,
                               CommandsRepo(h.store).resolve, lock=h.store._lock, work=activity_for(h.store))
     capture = tmp_path / 'stdin.json'
     key = commands.save({'name': 'Read listen', 'argv': [sys.executable, '-c',
@@ -542,7 +542,6 @@ def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_m
     _sample(h, music)
     h.eventually(lambda: (h.bridge.now_playing or {}).get("video_id") == "saved-video"
                  and (h.bridge.now_playing or {}).get("paused") is False)
-    page.evaluate("window.playbackStatus.refresh()")
     expect(card.get_by_role("button", name="Pause", exact=True)).to_be_enabled()
 
     page.locator("body").click(position={"x": 8, "y": 8})
@@ -550,7 +549,6 @@ def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_m
     music.wait_for_function("document.querySelector('video').paused")
     _sample(h, music)
     h.eventually(lambda: (h.bridge.now_playing or {}).get("paused") is True)
-    page.evaluate("window.playbackStatus.refresh()")
     expect(card.get_by_role("button", name="Play", exact=True)).to_be_enabled()
     expect(card.locator(".hs-eq")).to_be_hidden()
 
@@ -559,7 +557,6 @@ def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_m
     _sample(h, music)
     h.eventually(lambda: (h.bridge.now_playing or {}).get("paused") is False)
     h.eventually(lambda: (h.bridge.now_playing or {}).get("output_ready") is True)
-    page.evaluate("window.playbackStatus.refresh()")
     expect(card.get_by_role("button", name="Pause", exact=True)).to_be_enabled()
     expect(card.locator(".hs-now-title")).to_have_text("First song")
     assert page.evaluate("window.playbackStatus.progress().videoId") == "saved-video"
@@ -870,7 +867,7 @@ def test_dislike_rates_via_api_and_skips_the_radio_queue(installed_bridge):
     assert owner.evaluate("fixture.clicks") == ["next"]
 
 
-@pytest.mark.parametrize("first", ["launch"])
+@pytest.mark.parametrize("first", ["launch", "fetch"])
 def test_library_fetch_and_launch_share_one_real_tab_and_deliver_each_request(installed_bridge, first):
     h = installed_bridge
     target = "https://music.youtube.com/?playing=true&v=launched&list=PL_launch"
@@ -885,7 +882,11 @@ def test_library_fetch_and_launch_share_one_real_tab_and_deliver_each_request(in
         if first == "fetch":
             h.bridge.send_control({"type": "navigate", "url": target})
         h.eventually(lambda: all(f.done() for f in futures), "library requests did not finish")
-        assert [f.result()[0] for f in futures] == [200, 200]
+        results = [future.result() for future in futures]
+        assert [result[0] for result in results] == [200, 200], {
+            'order': first, 'responses': results, 'requests': h.requests,
+            'tabs': h.worker.evaluate('chrome.tabs.query({})'),
+        }
     tabs = h.worker.evaluate("tuneConsole.tabs.list()")
     assert len(tabs) == 1
     assert tabs[0]["url"] == target

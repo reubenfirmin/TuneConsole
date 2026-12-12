@@ -1,5 +1,4 @@
 """Recommendation event meaning, editorial rotation and reports."""
-import json
 
 from yt_playlist.core import mix_choice_policy
 from yt_playlist.repos import served_facts
@@ -25,9 +24,7 @@ class RecommendationLedger:
         impressions = repository.scorecard_impressions(
             start, end, impression_id=impression_id, experiments_only=experiments_only)
         for row in impressions:
-            fact = row.pop('facts', None)
-            if fact is not None:
-                row['provenance'] = json.dumps(served_facts.reporting_trace(fact))
+            row['provenance'] = served_facts.reporting_trace(row.pop('facts'))
         keys = {row['identity_key'] for row in impressions}
         horizon = max(0., float(outcome_window_h)) * 3600.
         if not keys:
@@ -134,7 +131,7 @@ class RecommendationLedger:
                 continue
             provenance = item.get('provenance') or {}
             rows.append((request_id, surface, item.get('lane') or '', item.get('mode_id'), key,
-                         int(item['rank']), item.get('score'), json.dumps(provenance, sort_keys=True), now))
+                         int(item['rank']), item.get('score'), provenance, now))
         self.impressions.record(rows)
         if prune_before is not None:
             self._prune_impression_batch(prune_before)

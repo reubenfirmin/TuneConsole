@@ -32,6 +32,10 @@ class SQLiteDatabase:
     def _read_only(self):
         return self.__dict__.get('_query_only', False) or request_view(self) is not None
 
+    @property
+    def _is_private_reader(self):
+        return bool(self.__dict__.get('_query_only', False))
+
     @_read_only.setter
     def _read_only(self, value):
         self._query_only = value
