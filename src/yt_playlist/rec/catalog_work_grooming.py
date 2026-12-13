@@ -6,12 +6,11 @@ from time import monotonic
 from urllib.error import HTTPError
 from uuid import uuid4
 
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import account_access, catalog_client
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.core.worker_coordinator import checkpoint
 from yt_playlist.providers import musicbrainz
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.util.matching import normalize
 from yt_playlist.util.song_versions import song_title
 from yt_playlist.repos.catalog_grooming import SONG_SOURCE_FIELDS, WORK_REVISIT_SECONDS
@@ -61,7 +60,7 @@ def run_one(store, now, *, clients=None):
 
 def _run_credits_turn(store, now, connected):
     """Capture YouTube songwriter credits independently of MusicBrainz availability."""
-    youtube = YouTubeMusicAccess.for_client(catalog_client(connected))
+    youtube = account_access(catalog_client(connected))
     if youtube is None:
         return False
     deadline = monotonic() + CREDIT_TURN_SECONDS
@@ -152,7 +151,9 @@ def _run_work_one(store, now, *, clients=None):
     except (_IncompleteYouTubeLookup, IntegrationUnavailable, HTTPError, SubjectChanged) as error:
         pending = pending or error
     if pending is not None:
-        if candidate is None and isinstance(pending, IntegrationUnavailable) and pending.outage:
+        # Writer lookup uses both providers. Only MusicBrainz being down blocks later work searches.
+        if (candidate is None and isinstance(pending, IntegrationUnavailable)
+                and pending.outage and pending.provider == 'musicbrainz'):
             raise pending
         if isinstance(pending, IntegrationUnavailable) and pending.deferred:
             logger.debug('Composition lookup deferred for recording %s: %s: %s',
@@ -206,6 +207,18 @@ def _album_work(store, subject, now):
                  for row in payload.get('relations') or ()):
             contrary = True
 
+    def consider_unambiguous(payload, source, found):
+        nonlocal contrary
+        if musicbrainz.unambiguous_work_source(payload, [source]) is None:
+            return
+        reference = payload.get('id')
+        candidate = musicbrainz.unambiguous_work_candidate(reference, payload, [source])
+        if candidate is not None:
+            found[reference] = candidate
+        elif any(row.get('type-id') == musicbrainz.PERFORMANCE_RELATION
+                 for row in payload.get('relations') or ()):
+            contrary = True
+
     try:
         for source in sources:
             found = {}
@@ -219,18 +232,58 @@ def _album_work(store, subject, now):
                     for reference in sorted(leads):
                         consider(fetch(reference), source, found)
             if not found:
+                search_completed = False
                 try:
-                    results = musicbrainz.recording_candidates(source['orig_title'], source['orig_artist'],
-                        album=source['album'], duration_s=source['duration_s'], store=store)
+                    raw_results = musicbrainz.recording_candidates(
+                        source['orig_title'], source['orig_artist'],
+                        album=source['album'], duration_s=source['duration_s'],
+                        broaden=True, store=store)
+                    search_completed = True
                 except (HTTPError, IntegrationUnavailable) as error:
                     pending = pending or error
-                    results = []
-                results = {row['id']: row for row in results
-                           if musicbrainz.album_recording_source(row, [source]) is not None}
+                    raw_results = []
+                results = {row['id']: row for row in raw_results
+                           if isinstance(row, dict) and row.get('id')
+                           and musicbrainz.album_recording_source(row, [source]) is not None}
                 if len(results) > 4:
                     return None, None, pending
                 for reference in sorted(results):
                     consider(fetch(reference), source, found)
+                if not found and not contrary and search_completed:
+                    broad_rows = {row['id']: row for row in raw_results
+                                  if isinstance(row, dict) and row.get('id')
+                                  and musicbrainz.unambiguous_work_source(row, [source]) is not None}
+                    if broad_rows:
+                        for payload in retained.values():
+                            consider_unambiguous(payload, source, found)
+                        base_key = musicbrainz.composition_title_key(source['orig_title'])
+
+                        def rank_broad(reference):
+                            row = broad_rows[reference]
+                            length = row.get('length')
+                            delta = (abs(length / 1000 - source['duration_s'])
+                                     if type(length) is int and length > 0 else float('inf'))
+                            try:
+                                score = int(row.get('score') or 0)
+                            except (TypeError, ValueError):
+                                score = 0
+                            return (
+                                not musicbrainz.matches_recording(row, source['orig_title'], source['orig_artist']),
+                                not musicbrainz.release_matches(row, source['album']),
+                                musicbrainz.recording_title(row.get('title')) != base_key,
+                                delta,
+                                -score,
+                                reference,
+                            )
+
+                        ranked_refs = sorted(broad_rows, key=rank_broad)[:6]
+                        for item in subject['references']:
+                            if (source in item['sources']
+                                    and item['reference'] not in ranked_refs
+                                    and len(ranked_refs) < 6):
+                                ranked_refs.append(item['reference'])
+                        for reference in ranked_refs:
+                            consider_unambiguous(fetch(reference), source, found)
             complete &= bool(found)
             candidates.extend(found.values())
             references.update(found)
@@ -409,7 +462,7 @@ def _writer_work(store, sources, *, clients, now):
             if clients is None:
                 return None
             if not youtube_resolved:
-                youtube = YouTubeMusicAccess.for_client(catalog_client(clients()))
+                youtube = account_access(catalog_client(clients()))
                 youtube_resolved = True
             if youtube is None:
                 raise _DisconnectedYouTube()

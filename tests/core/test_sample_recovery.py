@@ -60,27 +60,19 @@ def test_interrupted_sample_commits_its_id_before_file_and_finishes_an_identical
         restarted.conn.close()
 
 
-def test_installed_hash_named_sample_keeps_reading_and_retrying_beside_new_id_named_samples(
-        file_consumer_store):
+def test_managed_reader_and_retry_reject_hash_paths(file_consumer_store):
     store = file_consumer_store
-    old = sample()
-    store.audio_vibes.save_sample(old, 10)
-    filename = sample_files.publish(sample_files.directory(store.conn), old)
-    with store.conn.atomic():
-        with coordinate_updates(store.conn, ['sample_attributes']):
-            store.conn.execute('UPDATE sample_attributes SET filename=?,content_digest=NULL WHERE id=?',
-                               (filename, old['id']))
-    original = Path(filename).read_bytes()
-    store.init_schema()
-    assert Path(filename).read_bytes() == original
-    assert store.audio_vibes.samples(old['run_id']) == [old]
-    store.audio_vibes.save_sample(old, 20)
-    newer = sample()
-    store.audio_vibes.save_sample(newer, 30)
-    references = {row['id']: dict(row) for row in store.conn.execute('SELECT * FROM sample_attributes')}
-    assert references[old['id']]['filename'] == filename
-    assert Path(references[newer['id']]['filename']).stem == newer['id']
-    assert store.audio_vibes.samples(newer['run_id']) == [newer]
+    value = sample()
+    files = store.audio_vibes.sample_files
+    reference = files.reference(value)
+    digest = reference['content_digest']
+    filename = files.root / digest[:2] / (digest + '.json')
+    fao.write(filename, sample_files.canonical(value))
+    reference['filename'] = str(filename)
+    with pytest.raises(ValueError, match='identity'):
+        files.read({**value, **reference})
+    with pytest.raises(ValueError, match='reserved content'):
+        files.publish_reserved(reference, value)
 
 
 def test_sample_expiry_retains_ready_files_and_active_writes_but_releases_abandoned_pending_files(
@@ -129,7 +121,8 @@ def test_noncanonical_installed_sample_bytes_remain_readable(file_consumer_store
     value = sample()
     store.audio_vibes.save_sample(value, 10)
     encoded = json.dumps(value, indent=2).encode() + b'\n'
-    filename = Path(sample_files._publish(sample_files.directory(store.conn), encoded))
+    filename = sample_files.record_path(sample_files.directory(store.conn), value['id'])
+    fao.write(filename, encoded)
     with store.conn.atomic():
         with coordinate_updates(store.conn, ['sample_attributes']):
             store.conn.execute('UPDATE sample_attributes SET filename=?,content_digest=? WHERE id=?',

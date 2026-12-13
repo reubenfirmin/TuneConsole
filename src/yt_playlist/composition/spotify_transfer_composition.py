@@ -2,7 +2,7 @@
 import threading
 import logging
 from yt_playlist.controllers.spotify_transfer import SpotifyTransfer, TransferReports, TransferRejected
-from yt_playlist.core.accounts import client_for
+from yt_playlist.controllers.youtube.accounts import client_for
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.import_selections import ImportSelections
 from yt_playlist.library import spotify_library

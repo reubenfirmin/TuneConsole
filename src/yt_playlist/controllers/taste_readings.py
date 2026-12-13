@@ -34,9 +34,9 @@ class TasteReadings:
                 'selections': selections, 'patterns': patterns}
 
     def _stored_examples(self, now):
-        head = self.q.recommendations.head('home')
+        head = self.q.recommendations.available('home')
         examples = dict.fromkeys(('wheelhouse', 'explore', 'fresh', 'comfort'))
-        if head is None:
+        if not head:
             return examples
         muted = self.q.model.muted_artists()
         for source in examples:
@@ -44,7 +44,7 @@ class TasteReadings:
             while True:
                 check_cancellable_work()
                 page = self.q.recommendations.candidate_page('home', 'all', source,
-                    generation=head['id'], after=after, limit=128)
+                    after=after, limit=128)
                 blocked = self.a.home_exclusions([t['key'] for t in page['tracks']], now)
                 example = next((t for t in page['tracks'] if t['key'] not in blocked and t.get('artist') not in muted), None)
                 if example is not None:

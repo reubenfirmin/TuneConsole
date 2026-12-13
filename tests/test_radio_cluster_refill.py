@@ -228,7 +228,7 @@ def test_stream_picker_and_group_pick_follow_live_group_consolidation(intensity_
             c.pools[mid] = []
         monkeypatch.setattr(c, '_live_group', lambda track: target_group if track['key'] == seed['key'] else None)
 
-        picker = c.stream_picker('1', anchor=seed)
+        picker = c.streams.stream_picker('1', anchor=seed)
         stream_pick = picker([seed], seed, {}, set())
         assert stream_pick is not None
         assert stream_pick['key'] in {t['key'] for t in pools[target_group]}

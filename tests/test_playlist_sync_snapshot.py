@@ -5,7 +5,8 @@ import json
 
 from tests.conftest import FakeClient, _track
 from tests.playlist_support import replace_videos
-from yt_playlist.library import executor, playlist_positions, ratings
+from yt_playlist.library import executor, ratings
+from yt_playlist.controllers.youtube import playlist_positions
 from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION
@@ -117,7 +118,7 @@ def test_complete_read_after_partial_leaves_local_order_for_mirror_reconciliatio
     client.response = {"tracks": tracks, "trackCount": len(tracks), "continuations": []}
     assert sync.sync_all(store, {iid: client}, 300)["status"] == "complete"
     assert store.playlists.get_playlist_track_ids(before.id) == ordered
-    assert store.playlists.reconcile_mirror(before.id, {iid: client}) == 'imported'
+    assert store.youtube.reconcile_mirror(before.id, {iid: client}) == 'imported'
     after = store.playlists.get_playlist(before.id)
     expected = [] if empty else [ordered[2], ordered[0]]
     assert store.playlists.get_playlist_track_ids(before.id) == expected

@@ -1,0 +1,24 @@
+{% macro signed_bar(fraction) -%}
+<span class="vb-div"><i class="{{ 'pos' if fraction > 0 else ('neg' if fraction < 0 else '') }}"
+      style="width:{{ '%.0f'|format(fraction|abs * 50) }}%"></i></span>
+{%- endmacro %}
+
+{% macro paired_shares(library, recent, delta) -%}
+<span class="taste-shift-plot" aria-hidden="true">
+  <i class="taste-shift-line" style="left:{{ [library, recent]|min * 100 }}%;width:{{ delta|abs * 100 }}%"></i>
+  <i class="taste-shift-library" style="left:{{ library * 100 }}%"></i><i class="taste-shift-recent" style="left:{{ recent * 100 }}%"></i>
+</span>
+{%- endmacro %}
+
+{# Positions already use the common signed axis. Missing periods have no dot. #}
+{% macro signed_pair(today, recent) -%}
+<div class="sound-pair" aria-hidden="true">
+  {% for period, position in [('today', today), ('recent', recent)] if position is not none %}
+  <i class="sound-dot sound-dot--{{ period }}" style="left:{{ '%.6f'|format(position) }}%"></i>
+  {% endfor %}
+</div>
+{%- endmacro %}
+
+{% macro interval_dot(estimate, low, high) -%}
+<span class="choice-range" aria-hidden="true"><i class="choice-band" style="left:{{ low*100 }}%;width:{{ (high-low)*100 }}%"></i><i class="choice-dot" style="left:{{ estimate*100 }}%"></i></span>
+{%- endmacro %}

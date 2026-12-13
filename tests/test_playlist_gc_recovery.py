@@ -13,7 +13,8 @@ from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.core import fao
 from yt_playlist.core.activity import Activity
 from yt_playlist.composition.store import Store
-from yt_playlist.library import generated_acquisition, playlist_backups, playlist_deletion, playlist_gc_retry
+from yt_playlist.library import generated_acquisition, playlist_backups, playlist_gc_retry
+from yt_playlist.controllers.youtube import playlist_deletion
 from yt_playlist.library.generated_acquisition import gc_generated_playlists
 from yt_playlist.util.action_kinds import DELETE_PLAYLIST, GC_GENERATED
 

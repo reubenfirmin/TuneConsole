@@ -2,6 +2,7 @@
 from yt_playlist.repos.artist_reconciliation import move_lastfm_cache
 from yt_playlist.repos.recommendation_invalidation import artist_reconciled
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
+from yt_playlist.repos import feedback_writes
 
 
 class ArtistStateRepo(Repo):
@@ -13,7 +14,7 @@ class ArtistStateRepo(Repo):
     @synchronized
     def apply_reconciliation(self, previous, target, edges):
         with self.conn.atomic(join=True):
-            self.conn.execute('UPDATE rec_feedback SET artist_id=? WHERE artist_id=?', (target, previous))
+            feedback_writes.patch(self.conn, {'artist_id': target}, 'artist_id=?', (previous,))
             move_lastfm_cache(self.conn, previous, target)
             self.conn.execute('DELETE FROM artist_similarity_targets WHERE source_artist_id=? OR target_artist_id=?',
                               (previous, previous))

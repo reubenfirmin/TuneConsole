@@ -17,7 +17,7 @@ from yt_playlist.repos import catalog_grooming, worker_settings
 
 
 @pytest.mark.parametrize('failure', [
-    'disconnected', 'youtube-unavailable', 'youtube-http503', 'musicbrainz-unavailable',
+    'disconnected', 'youtube-unavailable', 'youtube-outage', 'youtube-http503', 'musicbrainz-unavailable',
 ])
 def test_recurring_work_retains_failed_subject_and_serves_later_evidence_after_restart(
         file_consumer_store, monkeypatch, record_property, failure):
@@ -54,8 +54,9 @@ def test_recurring_work_retains_failed_subject_and_serves_later_evidence_after_r
     def credits(reference):
         if reference.removeprefix('MPTC') == early['video_id']:
             credit_reads.append(reference)
-            if broken and failure == 'youtube-unavailable':
-                raise IntegrationUnavailable('youtube_music', 'Controlled credits outage', clock[0] + 60, outage=False)
+            if broken and failure in ('youtube-unavailable', 'youtube-outage'):
+                raise IntegrationUnavailable('youtube_music', 'Controlled credits outage', clock[0] + 60,
+                                             outage=failure == 'youtube-outage')
             if broken and failure == 'youtube-http503':
                 raise HTTPError('https://music.youtube.com/', 503, 'Unavailable', None, None)
         return get_credits(reference)

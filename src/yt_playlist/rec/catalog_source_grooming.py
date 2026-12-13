@@ -4,14 +4,14 @@ import logging
 from time import monotonic
 from urllib.error import HTTPError
 
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import account_access, catalog_client
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.core.worker_coordinator import checkpoint
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.util.music_catalog import is_owned_youtube_album
 from yt_playlist.util.music_catalog import release_year, source_fields
+from yt_playlist.core.metadata_values import has_corrected_field
 from yt_playlist.repos.catalog_source_grooming import FIELDS, LOOKUP_FIELDS, correction_fields
 
 
@@ -22,7 +22,7 @@ TURN_SECONDS = 5
 
 def run_one(store, now, clients):
     """Repair pending sources one after another until the turn's time limit."""
-    youtube = YouTubeMusicAccess.for_client(catalog_client(clients))
+    youtube = account_access(catalog_client(clients))
     deadline = monotonic() + TURN_SECONDS
     worked, failures = False, []
     try:
@@ -95,9 +95,9 @@ def _run_one(store, now, youtube, failures=None):
     if source is None:
         # Saved proof can arrive after the provider has settled a source.
         return False if retained_only else _run_one(store, now, None)
-    corrected = json.loads(source['metadata_corrected_fields'] or '{}')
+    mask = source.get('corrected_fields_mask') or 0
     missing = {field for field in FIELDS if source[field] in (None, '')
-               and not any(corrected.get(key) for key in correction_fields(field))}
+               and not has_corrected_field(mask, *correction_fields(field))}
     fields, evidence = {}, {}
     year_missing = bool(year_only and source['album_browse_id']
                         and not is_owned_youtube_album(source['album_browse_id'])
@@ -154,13 +154,46 @@ def _run_one(store, now, youtube, failures=None):
         checked = True
         if not retain_partial():
             return False
+        def accept_song_details():
+            song_data, complete = _lookup(source['id'], youtube.get_song, source['video_id'], failures)
+            details = song_data.get('videoDetails')
+            if isinstance(details, dict) and details.get('videoId') == source['video_id']:
+                video_type = details.get('musicVideoType')
+                if not isinstance(video_type, str) or not video_type.strip():
+                    video_type = None
+                length = details.get('lengthSeconds')
+                duration_s = (
+                    int(length)
+                    if isinstance(length, (str, int)) and not isinstance(length, bool)
+                    and str(length).isdigit() and int(length) > 0
+                    else None
+                )
+                values = {'video_type': video_type, 'duration_s': duration_s}
+                proof = {'video_id': source['video_id'], 'endpoint': 'get_song',
+                         'title': details.get('title'), 'video_type': video_type, 'duration_s': duration_s}
+                accept(values, proof)
+            return complete
+
         # Once exact watch proof has been retained, an album-only retry can
         # use the identified release directly. Repeating the watch call would
         # make an unrelated watch outage block an available release lookup.
-        watch_needed = (bool((missing & set(LOOKUP_FIELDS)) - {'album'})
+        needed_lookup = (missing - fields.keys()) & set(LOOKUP_FIELDS)
+        watch_needed = (bool(needed_lookup - {'album'})
                         or not source['album_browse_id'] or year_missing)
+        has_get_song = hasattr(getattr(youtube, '_provider', youtube), 'get_song')
+        song_only = (has_get_song and needed_lookup == {'video_type'}
+                     and bool(source['album_browse_id']) and not year_missing)
+        if song_only:
+            checked = accept_song_details()
+            if checked and 'video_type' in missing - fields.keys():
+                if not retain_partial():
+                    return False
+                watch_needed = True
+            else:
+                watch_needed = False
         if watch_needed:
-            response, checked = _lookup(source['id'], youtube.get_watch_playlist, source['video_id'], failures, limit=1)
+            response, complete = _lookup(source['id'], youtube.get_watch_playlist, source['video_id'], failures, limit=1)
+            checked = (checked and complete) if song_only else complete
             for row in response.get('tracks') or []:
                 if row.get('videoId') != source['video_id']:
                     continue
@@ -176,6 +209,10 @@ def _run_one(store, now, youtube, failures=None):
                 proof = {'video_id': source['video_id'], 'endpoint': 'get_watch_playlist',
                          'title': row.get('title'), **source_fields(row)}
                 accept(values, proof)
+            if not song_only and has_get_song and 'video_type' in missing - fields.keys():
+                if not retain_partial():
+                    return False
+                checked = checked and accept_song_details()
         release = source['album_browse_id'] or fields.get('album_browse_id')
         if release and not is_owned_youtube_album(release) and ('album' in missing - fields.keys() or year_missing):
             if not retain_partial():

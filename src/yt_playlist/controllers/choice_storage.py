@@ -43,13 +43,14 @@ class EvidenceProtection:
 class ChoiceStorage:
     def __init__(self, ledger, evidence_files, *, inventory, acknowledge, more, capture,
                  pending, protected, pending_protection, retired, phase, progress, retention_days,
-                 diagnostic_days, diagnostic_fraction):
+                 diagnostic_days, diagnostic_fraction, admission=None):
         self.ledger, self.evidence_files = ledger, evidence_files
         self.inventory, self.acknowledge, self.more, self.capture = inventory, acknowledge, more, capture
         self.pending, self.protected = pending, protected
         self.pending_protection, self.retired = pending_protection, retired
         self.phase, self.progress, self.retention_days = phase, progress, retention_days
         self.diagnostic_days, self.diagnostic_fraction = diagnostic_days, diagnostic_fraction
+        self.admission = admission
 
     def run(self, now, *, required_bytes=0, protected_artifacts=(), should_yield=None):
         phase = self.evidence_files.maintenance_state()['phase']
@@ -88,7 +89,8 @@ class ChoiceStorage:
             context_byte_budget=int(self.ledger.byte_budget * self.diagnostic_fraction),
             required_bytes=required_bytes, progress=progress, pending_protection=self.pending_protection,
             should_yield=should_yield,
-            retire_references=self.retired)
+            retire_references=self.retired,
+            **({'admission': self.admission} if self.admission is not None else {}))
         if self.more() or self.protected():
             result['deferred'] = True
         return result

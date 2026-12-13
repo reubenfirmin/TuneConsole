@@ -13,7 +13,7 @@ from tests.conftest import FakeClient
 from tests.core.test_bridge import loop
 from tests.test_rating_capture import eventually
 from yt_playlist.core.bridge import Bridge
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.composition.sync_composition import commands as sync_commands
 from yt_playlist.web.app import create_app
 

@@ -49,12 +49,15 @@ class RecoveryFiles:
 
 
 def read(filename, digest, size, *, kind, owner, with_age=False):
+    if record_id(filename) is None:
+        raise ValueError('Invalid collection recovery path')
+    return read_document(filename, digest, size, kind=kind, owner=owner, with_age=with_age)
+
+
+def read_document(filename, digest, size, *, kind, owner, with_age=False):
     if kind not in KINDS or type(size) is not int or not 0 < size <= MAX_BYTES:
         raise ValueError('Invalid collection recovery reference')
     path = Path(filename)
-    native = record_id(path) is not None
-    if not native and path.stem != digest:
-        raise ValueError('Collection recovery does not match its digest')
     try:
         with fao.read(path, max_bytes=size, digest=digest) as stream:
             age = stream.info

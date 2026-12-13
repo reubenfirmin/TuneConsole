@@ -48,7 +48,7 @@ class HomeCacheRepo(Repo):
 
     @finalizer
     @synchronized
-    def publish(self, prepared, filenames, roots, *, input_revision=None, file_ids=()):
+    def publish(self, prepared, filenames, *, input_revision=None, file_ids=()):
         with self.conn.atomic(join=True):
             if self.unchanged(prepared) and not file_ids:
                 return
@@ -56,7 +56,7 @@ class HomeCacheRepo(Repo):
                 raise ValueError('Home files require their pending SQL identities')
             for identity, (surface, key, *reference) in zip(file_ids, filenames):
                 recommendation_file_writes.complete(self.conn, identity, 'home_display_files', surface, key, reference)
-            return home_display_records.publish_files(self.conn, prepared, filenames, roots=roots,
+            return home_display_records.publish_files(self.conn, prepared, filenames,
                                               input_revision=input_revision)
 
     @lookup_read

@@ -5,11 +5,12 @@ from html import unescape
 
 import numpy as np
 import pytest
-from yt_playlist.rec import home_cards, journeys, taste_analysis, mode_inputs as mode_surfaces
+from yt_playlist.rec import home_cards, journeys, taste_analysis, mode_rules as mode_surfaces
 from yt_playlist.composition import mode_composition
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from tests.home_fixture_support import home_control_routes, home_routes_only, prepared_client, publish_cards, publish_menu, without_metadata_providers
+from tests.recommendation_support import current_lists
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.web_support import account_client
 
@@ -31,14 +32,14 @@ def _client(store, now=1000.0):
 
 def prepare_home(store, now=1000.0):
     """Seed eligible subjects, then prepare candidate pools before Home as the worker does."""
-    if (not store.recommendations.head('home') and not store.recommendations.head('fresh')
+    if (not store.recommendations.pool('home', 'all', 'wheelhouse') and not store.recommendations.available('fresh')
             and store.rec_query.library_keys()):
-        assert mode_composition.prepare_bundles(store, now) is not None
+        assert mode_composition.scheduled(store, now) is not None
     taste_analysis.prepare_library_summary(store, now)
 
 
 def _seed_bundles(store):
-    from yt_playlist.rec import mode_inputs as ms
+    from yt_playlist.rec import mode_rules as ms
     def items(p, g):
         return [{"key": f"{p}{i}", "video_id": "v", "title": f"Song {p}{i}", "artist": f"Art {p}{i}",
                  "album": "", "thumbnail": None, "plays": 0, "reason": "", "lane": "", "genre": g}
@@ -276,12 +277,12 @@ def test_prepared_mode_card_copies_keep_sql_and_files_private(
         assert taste_analysis.library_summary(store) == expected
         assert taste_analysis.library_summary(other) == expected
 
-        heads = template.source.recommendations.heads()
-        assert heads == store.recommendations.heads() == other.recommendations.heads()
+        heads = current_lists(template.source)
+        assert heads == current_lists(store) == current_lists(other)
         store.settings.set_setting('mode_cards_private', 'changed')
         store.rec_proposals.publish_library_taste_summary({**expected, 'private': True}, 1001)
         assert taste_analysis.library_summary(store)['private']
         for owner in (other, template.source):
             assert owner.settings.get_setting('mode_cards_private') is None
             assert taste_analysis.library_summary(owner) == expected
-        assert template.source.recommendations.heads() == other.recommendations.heads() == heads
+        assert current_lists(template.source) == current_lists(other) == heads

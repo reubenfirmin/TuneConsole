@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from yt_playlist.core.action_policy import UNDO_RETENTION_SECONDS
+from yt_playlist.core.worker_coordinator import finalize
 
 
 def _try_unlink_lock(path):
@@ -74,16 +75,16 @@ class UndoRetention:
         """Run one bounded pass over all 7-day undo retention owners."""
         pending = False
 
-        rel_count, rel_more = self.repository.prune_relationships(
-            now, retention_seconds=self.retention_seconds)
+        rel_count, rel_more = finalize(
+            self.repository.prune_relationships, now, retention_seconds=self.retention_seconds)
         pending = pending or rel_more
 
-        edit_count, edit_more = self.repository.prune_edit_undo(
-            now, retention_seconds=self.retention_seconds)
+        edit_count, edit_more = finalize(
+            self.repository.prune_edit_undo, now, retention_seconds=self.retention_seconds)
         pending = pending or edit_more
 
-        pruned_actions, actions_more = self.repository.prune_actions(
-            now, retention_seconds=self.retention_seconds)
+        pruned_actions, actions_more = finalize(
+            self.repository.prune_actions, now, retention_seconds=self.retention_seconds)
         pending = pending or actions_more
 
         locks_removed = 0
@@ -110,7 +111,7 @@ class UndoRetention:
                 except OSError:
                     continue
             if unlinked:
-                backups_removed = self.repository.delete_playlist_backup_receipts(unlinked)
+                backups_removed = finalize(self.repository.delete_playlist_backup_receipts, unlinked)
 
         # Sweep stale unowned .lock files older than 7 days in undo-locks/.
         if locks_root.is_dir():

@@ -52,12 +52,12 @@ def prepare(store):
                     store.history.record_play_event(1,f'song-{i}-{song}',video,at,playlist_ytm_id=playlist,
                                                     publish_progress=False)
                     player_rows.append((1, 'listen_start', video, None, None, playlist,
-                                        json.dumps({'rating':'LIKE' if ago%3 else 'INDIFFERENT'}), at))
+                                        'LIKE' if ago%3 else 'INDIFFERENT', at))
                     for offset in (0,30):
-                        player_rows.append((1, 'tick', video, offset, 200, playlist, '{}', at+offset))
+                        player_rows.append((1, 'tick', video, offset, 200, playlist, None, at+offset))
         store.conn.executemany(
             'INSERT INTO player_events(account_id, kind, video_id, position, duration, '
-            'playlist_ytm_id, payload, at) VALUES (?,?,?,?,?,?,?,?)',
+            'playlist_ytm_id, rating_status, at) VALUES (?,?,?,?,?,?,?,?)',
             player_rows,
         )
     ratings.record_confirmed(store,1,'video-0-0','LIKE',NOW-86400)
@@ -266,6 +266,45 @@ def test_charts_home_and_analytics_ranges_and_shared_styles(prepared_charts_app,
     expect(page.locator('.chart-window:visible a')).to_have_text(['All time', '90d', '30d', '7d'])
     page.screenshot(path=str(Path(request.config.getoption('output')) / 'charts-songs-tabs.png'), animations='disabled')
     assert not errors, errors
+
+
+def test_story_compositions_on_resize(prepared_charts_app, store, page, request):
+    from tests.chart_gallery import story_samples
+
+    edition = store.listening_analytics.prepared('listening_edition')
+    edition['stories'] = [
+        dict(story, id=story['visual'], family=story['visual'], evidence='October 1–7', url='/charts?view=analytics')
+        for story in story_samples()[:4]
+    ]
+    store.listening_analytics.publish(json.dumps(edition), NOW + 60, 'listening_edition')
+    page.goto(prepared_charts_app + '/charts?view=home')
+    expect(page.locator('.le-weave-layer')).to_have_count(3)
+    expect(page.locator('.le-weave-thread')).to_have_count(39)
+    expect(page.locator('.le-orbit-arc')).to_have_count(14)
+    expect(page.locator('.le-orbit-echo')).to_have_count(42)
+    expect(page.locator('.le-orbit-rib')).to_have_count(0)
+    expect(page.locator('.le-subject-key .pl-play')).to_have_count(3)
+    expect(page.locator('.le-choice-shape')).to_have_count(22)
+    expect(page.locator('.le-decisions [data-decision-day]')).to_have_attribute('data-decision-day', '2026-10-06')
+    expect(page.locator('.le-song-thread')).to_have_count(3)
+    expect(page.locator('.le-thread')).to_have_count(27)
+    expect(page.locator('.le-score .le-score-note')).to_have_count(14)
+    page.evaluate('document.fonts.ready')
+    output = Path(request.config.getoption('output'))
+    for width in (1024, 1440, 1920):
+        page.set_viewport_size({'width': width, 'height': 1080})
+        page.evaluate("window.scrollTo({top:0,behavior:'instant'})")
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        capture(page, path=output / f'stories-{width}.png', full_page=True, animations='disabled')
+        if width == 1440:
+            for story in edition['stories']:
+                visual = story['visual']
+                capture(page.locator(f'.le-{visual} .le-composition'),
+                        path=output / f'story-{visual}.png', animations='disabled')
+    layer = page.locator('.le-weave-layer').first
+    layer.focus()
+    expect(layer).to_be_focused()
+    expect(layer).to_have_attribute('aria-label', re.compile('Albums: 66 minutes'))
 
 
 @pytest.mark.parametrize('family', ['rating_actions'])
@@ -624,6 +663,8 @@ def test_daily_orbit_players_follow_their_arcs_without_overlapping_dates(live_ap
         store.history.record_play_event(1,key,video,NOW-ago*86400)
     assert listening_analytics.build(store,NOW)
     page.set_viewport_size({'width':width,'height':1100})
+    plays = []
+    page.on('request', lambda req: plays.append(req.post_data_json) if req.url.endswith('/play') else None)
     page.route('**/play',lambda route:route.fulfill(json={'ok':True}))
     page.route('**/test-cover-*.svg',lambda route:route.fulfill(content_type='image/svg+xml',
         body='<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56"><rect width="56" height="56" fill="gold"/></svg>'))
@@ -631,6 +672,8 @@ def test_daily_orbit_players_follow_their_arcs_without_overlapping_dates(live_ap
     lead=page.locator('.le-lead')
     expect(lead.locator('h2')).to_have_text('Back to Returning artist.')
     players=lead.locator('.le-song-play')
+    expect(lead.locator('.le-orbit-rib')).to_have_count(14 * 9)
+    expect(lead.locator('.le-orbit-echo')).to_have_count(14 * 3)
     expect(players).to_have_count(14)
     expect(players.locator('img')).to_have_count(14)
     assert players.locator('img').evaluate_all('''images => images.every(image =>
@@ -659,6 +702,7 @@ def test_daily_orbit_players_follow_their_arcs_without_overlapping_dates(live_ap
         players.first.click()
     assert playback.value.post_data_json=={'url':'https://music.youtube.com/watch?v=daily-video-13'}
     assert len(page.context.pages)==1
+    assert plays == [playback.value.post_data_json]
 
 
 def test_editorial_covers_load_without_referrers_and_recover_from_broken_urls(live_app,store,page):
@@ -866,6 +910,9 @@ def test_home_has_no_journal_and_hidden_charts_stories_do_not_count(prepared_cha
     live_app = prepared_charts_app
     publish_menu(store,1)
     requests=[]
+    impressions = []
+    page.on('request', lambda req: impressions.extend(req.post_data_json['stories'])
+            if req.url.endswith('/charts/listening-impressions') else None)
     page.on('request',lambda req: requests.append(req.url))
     page.clock.install()
     page.goto(live_app + '/#directions')
@@ -887,17 +934,102 @@ def test_home_has_no_journal_and_hidden_charts_stories_do_not_count(prepared_cha
         const edition = document.querySelector('[data-listening-edition]');
         return edition && Alpine.$data(edition).timers.size > 0;
     }""")
-    with page.expect_response('**/charts/listening-impressions'):
+    with page.expect_response('**/charts/listening-impressions') as exposure:
         page.clock.fast_forward(1800)
+    assert exposure.value.ok
+    order = page.locator('.le-story').evaluate_all('els => els.map(el => el.dataset.storyId)')
+    assert impressions == [order[0]]
     assert any('/charts/listening-impressions' in url for url in requests)
     assert not any('/charts/listening-data' in url or '/charts/listening-chunk' in url for url in requests)
+    # Switching tabs in place keeps the existing reading.
+    tabs = page.locator('.chart-views')
+    tabs.get_by_role('button', name='Top songs', exact=True).click()
+    expect(page.locator('.le-lead')).to_be_hidden()
+    tabs.get_by_role('button', name='Home', exact=True).click()
+    expect(page.locator('.le-lead')).to_be_visible()
+    page.clock.run_for(50)
+    page.clock.fast_forward(1800)
+    assert impressions == [order[0]]
     with page.expect_response('**/charts/listening-data', timeout=20_000) as manifest:
         page.locator('.chart-views').get_by_role('button',name='Listening analytics',exact=True).click()
     assert manifest.value.status == 200
     # The worker still has to load and aggregate the prepared chunks.
     expect(page.locator('.lp-summary')).to_be_visible(timeout=20_000)
-    page.go_back()
+    # History traversal fetches and mounts a fresh Charts page. Only a new
+    # qualifying dwell on that page should send another impression.
+    with page.expect_response('**/charts?view=home'):
+        page.go_back()
     expect(page.locator('.le-lead')).to_be_visible()
+    page.wait_for_function("""() => {
+        const edition = document.querySelector('[data-listening-edition]');
+        return edition && Alpine.$data(edition).timers.size > 0;
+    }""")
+    assert impressions == [order[0]]
+    with page.expect_response('**/charts/listening-impressions') as exposure:
+        page.clock.fast_forward(1800)
+    assert exposure.value.ok
+    page.clock.fast_forward(1800)
+    assert page.locator('.le-story').evaluate_all('els => els.map(el => el.dataset.storyId)') == order
+    assert impressions == [order[0], order[0]]
+
+
+@pytest.mark.parametrize('first_result', ['delayed', 'http-error', 'network-error'])
+def test_story_impression_across_tab_changes(prepared_charts_app, page, first_result):
+    page.set_viewport_size({'width': 1440, 'height': 720})
+    page.clock.install()
+    page.goto(prepared_charts_app + '/charts?view=songs')
+    page.wait_for_function("() => Alpine.$data(document.querySelector('[data-listening-edition]')).observer")
+    lead = page.locator('.le-lead')
+    story = lead.get_attribute('data-story-id')
+    tabs = page.locator('.chart-views')
+
+    # Delay delivery to the page only after the real server has accepted the report.
+    page.evaluate("""first => {
+        const send = window.fetch;
+        window.reports = [];
+        window.fetch = async (url, options) => {
+            if (url !== '/charts/listening-impressions') return send(url, options);
+            reports.push(...JSON.parse(options.body).stories);
+            if (reports.length > 1) return send(url, options);
+            if (first === 'http-error') return new Response(null, {status: 503});
+            if (first === 'network-error') throw new TypeError('Failed to fetch');
+            const response = await send(url, options);
+            await new Promise(resolve => window.releaseReport = resolve);
+            return response;
+        };
+    }""", first_result)
+
+    def read_lead():
+        tabs.get_by_role('button', name='Home', exact=True).click()
+        expect(lead).to_be_visible()
+        page.wait_for_function("""id => Alpine.$data(
+            document.querySelector('[data-listening-edition]')).visible.has(id)""", arg=story)
+        page.clock.fast_forward(1800)
+
+    def return_to_lead():
+        tabs.get_by_role('button', name='Top songs', exact=True).click()
+        expect(lead).to_be_hidden()
+        read_lead()
+
+    if first_result == 'delayed':
+        with page.expect_response('**/charts/listening-impressions') as accepted:
+            read_lead()
+        assert accepted.value.status == 204
+        page.wait_for_function('() => !!window.releaseReport')
+        return_to_lead()
+        assert page.evaluate('reports') == [story]
+        page.evaluate('releaseReport()')
+        expected = [story]
+    else:
+        read_lead()
+        page.clock.fast_forward(1800)
+        assert page.evaluate('reports') == [story]
+        with page.expect_response('**/charts/listening-impressions') as retry:
+            return_to_lead()
+        assert retry.value.status == 204
+        expected = [story, story]
+    return_to_lead()
+    assert page.evaluate('reports') == expected
 
 
 def test_sparse_history_hides_charts_home_and_sightings_do_not_create_filler(live_app,store,page):

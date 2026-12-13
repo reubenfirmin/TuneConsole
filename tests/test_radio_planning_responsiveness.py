@@ -33,7 +33,7 @@ def test_ongoing_planning_keeps_bridge_status_and_readers_available(poc, monkeyp
     radio.ctx.bridge.resumable_player = None
     app.include_router(bridge_routes(radio.ctx))
     with TestClient(app) as client, ThreadPoolExecutor(4) as callers:
-        radio.direction_jobs.request(session, force=True, slots=[3])
+        radio.queue.directions.request(session, force=True, slots=[3])
         try:
             assert entered.wait(5)
             polls = [callers.submit(client.get, '/bridge/status') for _ in range(3)]
@@ -74,7 +74,7 @@ def test_late_alternative_cannot_replace_the_stream_the_listener_selected(poc, m
         return result
 
     monkeypatch.setattr(radio.listening, 'prepare_direction', held)
-    radio.direction_jobs.request(session, force=True, slots=[3])
+    radio.queue.directions.request(session, force=True, slots=[3])
     try:
         assert entered.wait(5)
         state = radio.status()

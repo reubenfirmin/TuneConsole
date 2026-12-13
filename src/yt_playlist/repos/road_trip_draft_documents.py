@@ -2,7 +2,9 @@
 from uuid import uuid4
 
 from yt_playlist.core import collection_recovery
+from yt_playlist.repos import collection_documents
 from yt_playlist.core.catalog_state import rekey_state
+from yt_playlist.repos import collection_recovery_epoch
 
 
 def rekey(conn, keymap):
@@ -21,6 +23,7 @@ def rekey(conn, keymap):
         if revised == state:
             continue
         revision = revised['revision'] = uuid4().hex
-        reference = collection_recovery.publish(conn, 'road-trip-draft', owner, revised)
-        conn.execute('UPDATE road_trip_recipes SET draft_revision=?,recovery_filename=?,recovery_digest=?,'
-                     'recovery_bytes=? WHERE draft_id=? AND draft_revision=?', (revision, *reference, owner, previous))
+        reference = collection_documents.publish(conn, 'road-trip-draft', owner, revised)
+        with collection_recovery_epoch.changing(conn, 'road_trip_recipes', 'draft_id=?', (owner,)):
+            conn.execute('UPDATE road_trip_recipes SET draft_revision=?,recovery_filename=?,recovery_digest=?,'
+                         'recovery_bytes=? WHERE draft_id=? AND draft_revision=?', (revision, *reference, owner, previous))

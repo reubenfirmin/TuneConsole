@@ -9,7 +9,7 @@ from yt_playlist.core import fao, recommendation_content
 from yt_playlist.composition.store import Store
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
-RECEIPTS = ('SELECT json_extract(owner_id,\'$[0]\') id,file_status,content_digest '
+RECEIPTS = ('SELECT subject_id id,file_status,content_digest '
             "FROM collection_file_writes WHERE kind='recommendation-output'")
 
 
@@ -81,3 +81,13 @@ def test_reused_home_preparation_cannot_replace_a_later_head_with_an_empty_publi
     assert store.conn.execute("SELECT count(*) FROM collection_file_writes "
                               "WHERE display_key GLOB 'prepared_home:*' AND kind='recommendation-output'").fetchone()[0] == 1
     assert not store.conn.in_transaction
+
+
+def test_repeated_single_part_listening_edition_has_two_real_receipts(file_consumer_store):
+    store = file_consumer_store
+    save(store, 'listening', 'same', 10)
+    save(store, 'listening', 'same', 20)
+    assert read(store, 'listening') == {'title': 'same'}
+    rows = store.conn.execute(RECEIPTS + " AND display_key GLOB 'prepared_listening:*'").fetchall()
+    assert len(rows) == 2
+    assert rows[0]['id'] != rows[1]['id'] and rows[0]['content_digest'] == rows[1]['content_digest']

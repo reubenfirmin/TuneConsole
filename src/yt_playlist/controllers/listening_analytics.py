@@ -109,7 +109,9 @@ class ListeningAnalytics:
                 check_cancellable_work()
                 integrity = self.files.describe(encoded)
                 prior = existing.get((surface, key))
-                if (prior is not None and (prior[1], prior[2]) == integrity
+                # A one-part publication needs its own receipt to keep the
+                # previous edition attached. Chunked editions can share parts.
+                if (len(publication.outputs) > 1 and prior is not None and (prior[1], prior[2]) == integrity
                         and self.exists_file(prior[0])):
                     durable.append((surface, key, *prior, times[surface, key]))
                     file_ids.append(None)

@@ -1,6 +1,7 @@
 """Run the selected Spotify import and retain its actual results."""
 from contextlib import contextmanager
 
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library import spotify_transfer_policy as policy
 from yt_playlist.repos.spotify_job_state import TOKEN
 
@@ -36,20 +37,24 @@ class TransferReports:
             return self.completed_report(job) if job else None
         return job if self.running else policy.recovered(job, self.now())
 
-    def recover(self):
-        """Startup coordinator turn; an admitted import keeps its own report."""
-        if not self.lock.acquire(blocking=False):
+    @finalizer
+    def _recover_active(self):
+        if self.running:
             return
-        try:
-            if self.running:
-                return
-            job = self.load()
-            if job and job.get('status') in policy.ACTIVE_STATUSES:
-                job = policy.recovered(job, self.now())
-                self.save(job)
+        job = self.settings.spotify_import_header()
+        if job and job['status'] in policy.ACTIVE_STATUSES:
+            job = policy.recovered(job, self.now())
+            self.settings.save_spotify_import_header(job)
+        return job
+
+    def recover(self):
+        """Check on a reader first; mark an interrupted job on the writer that admits Start."""
+        if self.running:
+            return
+        job = self.settings.spotify_import_header()
+        if not job or job['status'] not in policy.ACTIVE_STATUSES:
             return job
-        finally:
-            self.lock.release()
+        return self._recover_active()
 
     def delete(self):
         self.settings.delete_setting(policy.JOB_KEY)

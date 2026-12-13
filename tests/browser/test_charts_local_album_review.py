@@ -20,7 +20,7 @@ def test_local_only_album_chart_keeps_artwork_label_and_play_control(song_app, p
         'UPDATE albums SET thumbnail=? WHERE id=?',
         ('/static/road-trip-hero.png', local_album['id']))
     store.conn.commit()
-    source = store.tracks.repository.local_playback_sources()[0]
+    source = store.tracks.local_sources.local_playback_sources()[0]
     assert store.conn.execute(
         'SELECT 1 FROM album_tracks WHERE album_id=? AND entry_id=?',
         (local_album['id'], source['id'])).fetchone() is not None

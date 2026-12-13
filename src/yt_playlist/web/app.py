@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import logging
 import os
@@ -6,7 +5,6 @@ import re
 import signal
 import threading
 import time
-from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,9 +15,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.requests import ClientDisconnect
 from yt_playlist.web.fao_static import APP_SHELL_SCRIPTS, HOME_SHELL_SCRIPTS, STATIC_BUNDLES, ManagedStaticFiles
-from yt_playlist.web.app_shutdown import drain_application
+from yt_playlist.web.app_lifecycle import application_lifespan
 from yt_playlist.core import fao
-from yt_playlist.core.db_reads import MAX_BACKGROUND_READERS
 from fastapi.templating import Jinja2Templates
 
 from yt_playlist.web.icons import arrow_icon
@@ -28,7 +25,6 @@ from yt_playlist.core.bridge import Bridge
 from yt_playlist.composition import updatecheck
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
 from yt_playlist.core.storage_maintenance import RETIREMENT_MESSAGE, StorageMaintenance
-from yt_playlist.core.work_diagnostics import CpuDiagnostics
 from yt_playlist.library.local_music import LocalMusic
 from yt_playlist.composition.update_composition import acquire_shutdown
 from yt_playlist.rec.journeys import JOURNEY_LABELS
@@ -56,7 +52,6 @@ _UI_STARTUP_GRACE_S = 120.0
 _UI_CLOSE_GRACE_S = 30.0
 _UI_HEARTBEAT_TIMEOUT_S = 300.0
 BACKGROUND_WORK = True
-_DRAIN_TIMEOUT_S = 30.0
 
 
 class _UIPresence:
@@ -185,7 +180,6 @@ def create_app(store, client_provider, *, now_fn=time.time,
         template_digest.update(source.encode())
     background_work = BACKGROUND_WORK if background_work is None else background_work
     stop = threading.Event()
-    worker_lifecycle = threading.Lock()
 
     def preload_home():
         preload_home_templates(templates.env)
@@ -193,52 +187,9 @@ def create_app(store, client_provider, *, now_fn=time.time,
         for path in STATIC_BUNDLES:
             static_files.bundle(path)
 
-    @asynccontextmanager
-    async def lifespan(app):
-        logging.getLogger(__name__).info(
-            'Foreground reads unbounded: background_max=%d '
-            'radio_planning=detached live_radio_reader=checkpoint-only radio_rejoin=checkpoint',
-            MAX_BACKGROUND_READERS)
-        ctx.work.open()
-        if getattr(ctx, 'live_events', None) is not None:
-            ctx.live_events.open()
-            if hasattr(bridge, 'add_listener'):
-                bridge.add_listener(ctx.live_events.bridge_changed)
-        stop.clear()
-        ctx.work.coordinator.start()
-        store.choice_capture.wake()
-        threads = []
-        diagnostics = CpuDiagnostics(ctx.work)
-        try:
-            await asyncio.to_thread(preload_home)
-            app.state.local_music.schedule_identification()
-            if background_work:
-                diagnostics.start()
-                def start_background():
-                    with worker_lifecycle:
-                        if stop.is_set():
-                            return
-                        if bridge.connected:
-                            store.settings.set_setting('bridge_paired', '1')
-                            ctx.clear_all_auth_expired()
-                        if store.genres.catalog_needs_setup():
-                            genre_lib.configure(store)
-                        ctx.radio.prepare()
-                        ctx.rec_worker.start_ticker()
-                        ctx.enrich_worker.start_ticker()
-                ctx.work.start_worker(start_background, name='background startup')
-            ctx.background_jobs.start(full=background_work)
-            if idle_monitor is not None:
-                threads.append(threading.Thread(target=idle_monitor, args=(stop,), daemon=True))
-            for thread in threads:
-                thread.start()
-            yield
-        finally:
-            try:
-                await drain_application(ctx, stop, worker_lifecycle, diagnostics, threads,
-                                        timeout=_DRAIN_TIMEOUT_S)
-            finally:
-                app.state.local_music.stop_identification_retry()
+    def lifespan(app):
+        return application_lifespan(app.state.ctx, stop, preload_home=preload_home,
+                                    background_work=background_work, idle_monitor=idle_monitor)
 
     app = FastAPI(lifespan=lifespan)
     static_files = ManagedStaticFiles(directory=str(static_dir))
@@ -278,7 +229,7 @@ def create_app(store, client_provider, *, now_fn=time.time,
                     shell = hashlib.md5()
                     h.update(template_digest.digest())
                     for name, p, _ in entries:
-                        data = fao.read(p).bytes
+                        data = fao.read_asset(p).bytes
                         h.update(data)
                         if name in shell_files:
                             shell.update(name.encode())
@@ -566,14 +517,12 @@ def create_app(store, client_provider, *, now_fn=time.time,
     # BackgroundJobs registers sync with the sole coordinator. Connection state
     # controls whether its scheduled turn has useful work; it owns no daemon.
     app.state.ctx = ctx                                        # exposed for tests/introspection
-    from yt_playlist.core.accounts import catalog_client
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.accounts import account_access, catalog_client
     app.state.local_music = LocalMusic(store, ctx.work, stop.is_set, now=ctx.now_fn,
-        youtube=lambda: YouTubeMusicAccess.for_client(catalog_client(ctx.clients())))
+        youtube=lambda: account_access(catalog_client(ctx.clients())))
     ctx.local_music = app.state.local_music
-    from yt_playlist.composition.command_composition import custom_commands
-    ctx.custom_commands = custom_commands(ctx)
-    store.custom_commands = ctx.custom_commands
+    from yt_playlist.composition.command_composition import start_custom_commands
+    ctx.custom_commands = start_custom_commands(ctx)
     templates.env.globals['has_local_folders'] = app.state.local_music.has_folders
     include_commands(app, local_music_routes.build(ctx, app.state.local_music), ctx.work)
     include_commands(app, playlist_playback_routes.build(ctx), ctx.work)

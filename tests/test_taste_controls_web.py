@@ -20,7 +20,6 @@ from tests.home_fixture_support import returning_listener, without_metadata_prov
 @pytest.fixture
 def checkpoint_controls(monkeypatch, without_metadata_providers):
     from fastapi import APIRouter
-    from yt_playlist.rec import candidate_refresh
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import app_update, audio_vibes, taste
 
@@ -29,7 +28,6 @@ def checkpoint_controls(monkeypatch, without_metadata_providers):
     monkeypatch.setattr(webapp, 'build_all', lambda ctx: [
         module.build(ctx) for module in (app_update, audio_vibes, taste)])
     monkeypatch.setattr(webapp, 'build_bridge_route', lambda ctx: APIRouter())
-    monkeypatch.setattr(candidate_refresh, 'due', lambda *args: False)
 
 
 @pytest.fixture(scope='module')
@@ -69,7 +67,6 @@ def test_preference_binding_knob_is_on_the_page_and_round_trips(store):
     """The axis_weight_cap knob decides whether a stated genre preference tilts the ranking or
     replaces it, so it remains reachable and reversible in diagnostic controls."""
     from yt_playlist.rec import rec_params
-    from yt_playlist.rec.scoring import AXIS_WEIGHT_UNBOUNDED
     c = _client(store)
 
     html = c.get("/taste/panels/settings").text

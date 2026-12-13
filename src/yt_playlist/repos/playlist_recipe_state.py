@@ -3,8 +3,11 @@ import json
 import uuid
 
 from yt_playlist.core import collection_recovery, playlist_recipe_policy
+from yt_playlist.repos import collection_documents
 from yt_playlist.repos import append_work
+from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos import taste_axes
+from yt_playlist.repos.state_document_files import RECIPES
 
 PREFIXES = {'recipes': 'recipe', 'canvases': 'canvas'}
 REFERENCE = ('recovery_filename', 'recovery_digest', 'recovery_bytes')
@@ -23,16 +26,19 @@ def reserve_identity(conn, scope, prefix):
 
 
 def header(conn, scope, prefix):
-    fields = HEADER + (RECIPE_FIELDS if prefix == 'recipe' else ())
+    fields = HEADER + (playlist_recipe_policy.FIELDS if prefix == 'recipe' else ())
     columns = ','.join(f'{prefix}_{field} AS {field}' for field in fields)
-    return conn.execute(f'SELECT {columns} FROM playlist_scopes '
+    row = conn.execute(f'SELECT {columns} FROM playlist_scopes '
                         f'WHERE playlist_scopes.id=? AND {prefix}_revision IS NOT NULL', (scope,)).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), **({'facets': RECIPES.read(conn, f'facets:{scope}')} if prefix == 'recipe' else {})}
 
 
 def facets(conn, value, selections):
     rows = [(kind, position, taste_axes.identity(conn, axis, create=True), label)
             for kind, position, axis, label in selections]
-    return (*(value.get(field) for field in playlist_recipe_policy.FIELDS), json.dumps(rows))
+    return (*(value.get(field) for field in playlist_recipe_policy.FIELDS), rows)
 
 
 def current_facets(conn, facets):
@@ -43,16 +49,21 @@ def current_facets(conn, facets):
         FROM json_each(?) f LEFT JOIN taste_axes a ON a.id=f.value->>2
         LEFT JOIN genre_catalog g ON g.key=a.genre_key
         ORDER BY f.key
-    """, (facets,))]
+    """, (json.dumps(facets),))]
 
 
 def publish(conn, scope, prefix, identity, revision, created_at, reference, fields=()):
-    columns = HEADER[1:] + (RECIPE_FIELDS if prefix == 'recipe' else ())
+    before = collection_recovery_epoch.references(conn, 'playlist_scopes', 'id=?', (scope,))
+    columns = HEADER[1:] + (playlist_recipe_policy.FIELDS if prefix == 'recipe' else ())
     assignments = ','.join(f'{prefix}_{field}=?' for field in columns)
     updated = conn.execute(f'UPDATE playlist_scopes SET {assignments} WHERE id=? AND {prefix}_id=?',
-                           (revision, created_at, *reference, *fields, scope, identity))
+                           (revision, created_at, *reference, *(fields[:-1] if prefix == 'recipe' else fields), scope, identity))
     if not updated.rowcount:
         raise ValueError('Saved playlist identity changed during publication')
+    if prefix == 'recipe':
+        RECIPES.write(conn, f'facets:{scope}', fields[-1])
+    if before != collection_recovery_epoch.references(conn, 'playlist_scopes', 'id=?', (scope,)):
+        collection_recovery_epoch.changed(conn)
 
 
 def created_ats(conn, prefix):
@@ -64,7 +75,7 @@ def save(conn, scope, value, created_at):
     fields = facets(conn, value, playlist_recipe_policy.facets(value))
     identity = reserve_identity(conn, scope, 'recipe')
     recipe, append = append_work.prepare(value)
-    reference = collection_recovery.publish(conn, 'playlist-recipe', identity, recipe)
+    reference = collection_documents.publish(conn, 'playlist-recipe', identity, recipe)
     publish(conn, scope, 'recipe', identity, uuid.uuid4().hex, created_at, reference, fields)
     append_work.install(conn, scope, append)
 
@@ -85,7 +96,7 @@ def save_canvas(conn, scope, state, created_at):
     if state is not None and not isinstance(state, str):
         raise ValueError('A saved canvas requires its serialized text')
     identity = reserve_identity(conn, scope, 'canvas')
-    reference = collection_recovery.publish(conn, 'playlist-canvas', identity, state)
+    reference = collection_documents.publish(conn, 'playlist-canvas', identity, state)
     publish(conn, scope, 'canvas', identity, uuid.uuid4().hex, created_at, reference)
 
 

@@ -238,7 +238,8 @@ def test_provider_refresh_retains_durable_evidence_and_newer_state(store, newer_
                                        {'genre': genre, 'bpm': 120}, now=10, run_id=provider + '-old')
     store.tracks.set_track_genre(tid, 'My explicit choice')
     with store.conn:
-        store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",10,0]]' WHERE id=?", (recording,))
+        store.conn.execute('UPDATE recordings SET first_enriched_at=10,last_enriched_at=10 WHERE id=?', (recording,))
+        store.conn.execute('INSERT INTO recording_enrichment_runs VALUES (?,0,?,?,0)', (recording, 'fixture', 10))
     current = {'fingerprint': 'second', 'status': 'available'}
     repo._configure_providers({'a': current})
     frontier = repo.repository.configuration_inputs(['a'])['frontiers']['a']
@@ -254,7 +255,8 @@ def test_provider_refresh_retains_durable_evidence_and_newer_state(store, newer_
     def retained():
         return {**{table: list(map(tuple, store.conn.execute(f'SELECT * FROM {table} ORDER BY 1,2')))
                    for table in protected},
-                'choices': list(map(tuple, store.conn.execute('SELECT id,runtime_metadata_choices FROM track_sources ORDER BY id')))}
+                'choices': list(map(tuple, store.conn.execute(
+                    'SELECT * FROM source_metadata_choices ORDER BY entry_id,field')))}
 
     before = retained()
     states = repo.enrichment_provider_state(recording, include_previous=True)
@@ -288,7 +290,10 @@ def test_provider_refresh_rolls_back_operational_fields_state_jobs_and_frontier_
     current = {'fingerprint': 'second', 'status': 'available'}
     repo._configure_providers({'a': current})
     with store.conn:
-        store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",10,0]]' WHERE id=?", (subject['recording_id'],))
+        store.conn.execute('UPDATE recordings SET first_enriched_at=10,last_enriched_at=10 WHERE id=?',
+                           (subject['recording_id'],))
+        store.conn.execute('INSERT INTO recording_enrichment_runs VALUES (?,0,?,?,0)',
+                           (subject['recording_id'], 'fixture', 10))
         store.conn.execute("CREATE TRIGGER interrupt_refresh BEFORE UPDATE OF queued ON enrichment_provider_state "
                            "BEGIN SELECT RAISE(ABORT,'Controlled refresh interruption'); END")
     before = list(store.conn.iterdump())
@@ -308,7 +313,10 @@ def test_refresh_queues_old_answer_before_first_full_enrichment_without_erasing_
     repo = store.enrichment_state
     repo._configure_providers({'musicbrainz': {'fingerprint': 'first', 'status': 'available'}})
     repo.record_enrichment_attempt(subject['identity_key'], 'musicbrainz', {'genre': 'Jazz'}, now=10)
-    assert store.conn.execute('SELECT enrichment_run_history FROM recordings WHERE id=?', (recording,)).fetchone()[0] == '[]'
+    assert store.conn.execute('SELECT first_enriched_at FROM recordings WHERE id=?',
+                              (recording,)).fetchone()[0] is None
+    assert store.conn.execute('SELECT count(*) FROM recording_enrichment_runs WHERE recording_id=?',
+                              (recording,)).fetchone()[0] == 0
     assert store.tracks.get_track_enrichment(tid)[0] == 'Jazz'
 
     changed = {'fingerprint': 'second', 'status': 'available'}

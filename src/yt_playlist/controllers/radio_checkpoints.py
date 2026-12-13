@@ -1,4 +1,5 @@
 """Order Radio catalog admission, checkpoint files and SQL publication."""
+from copy import deepcopy
 import json
 import time
 
@@ -104,6 +105,29 @@ class RadioCheckpoints:
             file_id, reference = self._document(owner, state)
             return self.repository.publish(state, phase, revision, reference, rows,
                                            file_id=file_id, expected=expected, now=now, archive=archive)
+
+    @finalizer
+    def finish(self, episode, ending, *, at):
+        with self.guard(), self.files.retained():
+            header = self.repository.journal_header(episode)
+            if not header or header['selected']:
+                return False
+            state = self.files.read(self._reference(header), kind='radio-session', owner=episode)
+            events = (deepcopy(state['journal']) if isinstance(state.get('journal'), list)
+                      else radio_journal.historical(state))
+            if not radio_journal.finish(events, at=at, **ending):
+                return False
+            existing_end = state.get('ended_at', header['updated_at'])
+            end = at if existing_end is None else max(existing_end, at)
+            if state.get('archived'):
+                start = state.get('started_at')
+                plays, feedback = (self.repository.journal_observations(episode, start, end)
+                                   if start is not None else ([], []))
+                updated = dict(state, ended_at=end, journal=radio_journal.timeline(events, plays, feedback))
+            else:
+                updated = dict(state, ended_at=end, journal=events)
+            file_id, reference = self._document(episode, updated)
+            return self.repository.update_archived(episode, header['revision'], reference, end, file_id=file_id)
 
     @finalizer
     def remember_playlists(self, playlists, account=None):

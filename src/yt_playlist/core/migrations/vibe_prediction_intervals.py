@@ -17,6 +17,8 @@ def install(conn, _context):
 
 
 def validate(conn):
+    if conn.execute("SELECT 1 FROM schema_changes WHERE name='retire_vibe_intervals'").fetchone():
+        return
     columns = {row[1] for row in conn.execute('PRAGMA table_info(predictions)')}
     if 'interval90' not in columns:
         raise MigrationError('Vibe prediction score interval is missing')

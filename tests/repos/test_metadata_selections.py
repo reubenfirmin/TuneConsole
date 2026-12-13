@@ -4,7 +4,8 @@ import pytest
 
 from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.repos import catalog_writes as catalog
-from yt_playlist.providers.waterfall import TrackSink, run_waterfall
+from yt_playlist.providers.enrichment_attempts import TrackSink
+from yt_playlist.providers.waterfall import run_waterfall
 from tests.test_waterfall import FakeProv
 from tests.metadata_provenance_support import metadata_provenance
 

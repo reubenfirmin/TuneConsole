@@ -56,7 +56,7 @@ class ManagedStaticFiles(StaticFiles):
                            for stat in (path.stat() for path in paths))
         cached = self._bundles.get(path)
         if cached is None or cached[0] != identities:
-            content = separator.join(fao.read(path).bytes for path in paths)
+            content = separator.join(fao.read_asset(path).bytes for path in paths)
             cached = self._bundles[path] = identities, content, f'"{sha256(content).hexdigest()}"'
         return cached[1:]
 
@@ -70,13 +70,13 @@ class ManagedStaticFiles(StaticFiles):
             identity = (stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns)
             cached = self._stylesheet
             if cached is None or cached[0] != identity:
-                content = fao.read(full_path).bytes
+                content = fao.read_asset(full_path).bytes
                 cached = self._stylesheet = identity, content, f'"{sha256(content).hexdigest()}"'
             _, content, etag = cached
             result = Response(content if scope['method'] != 'HEAD' else b'', media_type='text/css', headers={
                 'etag': etag, 'cache-control': _cache_control(scope), 'content-length': str(len(content))})
         else:
-            result = response(fao.read(full_path))
+            result = response(fao.read_asset(full_path))
         result.status_code = status_code
         if self.is_not_modified(result.headers, Headers(scope=scope)):
             return NotModifiedResponse(result.headers)

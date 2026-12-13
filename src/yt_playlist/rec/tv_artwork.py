@@ -1,6 +1,6 @@
 """Bounded artist photography, prepared independently of TV playback."""
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.accounts import account_access
 from yt_playlist.providers import wikipedia
 from yt_playlist.util import net
 from yt_playlist.util.matching import search_squash
@@ -53,7 +53,7 @@ def prepare(store, client, names, now):
 def _search(client, name):
     try:
         check_cancellable_work()
-        return YouTubeMusicAccess.for_client(client).artist_artwork(name), False
+        return account_access(client).artist_artwork(name), False
     except (WorkClosing, WorkBudgetExceeded):
         raise
     except Exception:

@@ -212,7 +212,7 @@ def test_publish_membership_partial_append_does_not_conflict_on_user_playlist(st
     remote = MirrorClient()
     pid = store.playlists.create_device_playlist(
         'User Mix', [_video(store, 'u0'), _video(store, 'u1')], account_id=account, generated=False)
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     # Add two new tracks locally; publish_membership records kind='published'.
     state = store.playlists.device_playlist(pid)
     store.playlists.edit_device_playlist(pid, state['content_hash'], 'append',
@@ -220,12 +220,12 @@ def test_publish_membership_partial_append_does_not_conflict_on_user_playlist(st
     # Simulate extension having landed only u2 so far (partial one-way append).
     orig_ensure = remote.ensure_playlist_items
     remote.ensure_playlist_items = lambda identity, items, *, exact=False: remote.add_playlist_items(identity, ['u2'])
-    assert store.playlists.publish_membership(pid, {account: remote})
+    assert store.youtube.publish_membership(pid, {account: remote})
     remote.ensure_playlist_items = orig_ensure
     # Reconciling mid-append must NOT mark a false concurrent_edits conflict!
-    outcome = store.playlists.reconcile_mirror(pid, {account: remote})
+    outcome = store.youtube.reconcile_mirror(pid, {account: remote})
     assert outcome != 'conflict'
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     assert [t['videoId'] for t in remote.playlists['PL_MIRROR_1']['tracks']] == ['u0', 'u1', 'u2', 'u3']
 
 
@@ -234,12 +234,12 @@ def test_reconcile_mirror_skips_redundant_writes_and_ensure_when_baseline_unchan
     remote = MirrorClient()
     pid = store.playlists.create_device_playlist(
         'Gen Mix', [_video(store, 'g0'), _video(store, 'g1')], account_id=account, generated=True)
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     before_reqs = len(remote.requirements)
     confirm_calls = []
-    orig_confirm = store.playlists.repository.confirm_mirror
-    store.playlists.repository.confirm_mirror = lambda *a, **kw: (confirm_calls.append(a), orig_confirm(*a, **kw))[1]
-    assert store.playlists.reconcile_mirror(pid, {account: remote}) == 'confirmed'
+    orig_confirm = store.youtube.repository.confirm_mirror
+    store.youtube.repository.confirm_mirror = lambda *a, **kw: (confirm_calls.append(a), orig_confirm(*a, **kw))[1]
+    assert store.youtube.reconcile_mirror(pid, {account: remote}) == 'confirmed'
     assert len(remote.requirements) == before_reqs
     assert confirm_calls == []
 
@@ -249,10 +249,10 @@ def test_background_mirror_throttles_clean_playlist_sweep(store):
     remote = MirrorClient()
     pid = store.playlists.create_device_playlist(
         'Clean Only', [_video(store, 'c0')], account_id=account, generated=False)
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     calls = []
-    orig = store.playlists.reconcile_mirror
-    store.playlists.reconcile_mirror = lambda p, c, **kw: (calls.append(p), orig(p, c, **kw))[1]
+    orig = store.youtube.reconcile_mirror
+    store.youtube.reconcile_mirror = lambda p, c, **kw: (calls.append(p), orig(p, c, **kw))[1]
     work = Activity()
     try:
         ctx = SimpleNamespace(store=store, work=work, clients=lambda: {account: remote},
@@ -295,9 +295,9 @@ def test_on_air_play_does_not_schedule_duplicate_background_queue_job(store):
 def test_playlist_repo_reads_use_reader_and_indexed_provider_lookup(store):
     account = store.accounts.upsert_account('main', None, True)
     pid = store.playlists.create_device_playlist('Indexed', [_video(store, 'idx0')], account_id=account)
-    store.playlists.repository.set_mirror_attempt(pid, store.playlists.mirror_state(pid)['local_revision'],
+    store.youtube.repository.set_mirror_attempt(pid, store.youtube.mirror_state(pid)['local_revision'],
                                                   {'kind': 'create', 'marker': 'm1'})
-    assert store.playlists.repository.link_mirror(pid, account, 'PL_IDX', 'm1')
+    assert store.youtube.repository.link_mirror(pid, account, 'PL_IDX', 'm1')
     found = store.playlists.get_playlist_by_provider_id('PL_IDX')
     assert found is not None and found.id == pid
     # Pure reads must be decorated with snapshot_read/lookup_read (not @synchronized).

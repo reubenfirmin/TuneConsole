@@ -3,8 +3,7 @@ import logging
 from urllib.error import HTTPError
 from weakref import WeakKeyDictionary
 
-from yt_playlist.core.accounts import catalog_client
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.accounts import account_access, catalog_client
 from yt_playlist.integrations.base import Availability, IntegrationUnavailable
 from yt_playlist.providers import artist_identity
 
@@ -28,7 +27,7 @@ def _musicbrainz_cooldown(store, now):
 
 
 def run_one(store, now, clients):
-    youtube = YouTubeMusicAccess.for_client(catalog_client(clients))
+    youtube = account_access(catalog_client(clients))
     try:
         return _run_one(store, now, youtube)
     except (HTTPError, IntegrationUnavailable) as error:

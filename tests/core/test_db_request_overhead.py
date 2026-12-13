@@ -144,7 +144,7 @@ def test_local_display_metadata_caches_across_readers_batches_choices_and_skips_
 
     # Complete YouTube rows skip local_display_metadata altogether.
     called = []
-    monkeypatch.setattr(store.tracks.repository, 'local_display_metadata_by_recording',
+    monkeypatch.setattr(store.tracks.local_sources, 'local_display_metadata_by_recording',
                         lambda: called.append(True) or {})
     rows = [{'recording_id': 999, 'album': 'Album', 'year': '2024', 'thumbnail': 'https://img.example/a.jpg'}]
     assert store.tracks.recording_presentation(rows) == rows

@@ -19,7 +19,7 @@ def test_observation_application_does_not_schedule_recommendations(monkeypatch):
     ctx = SimpleNamespace(store=object(), work=work, rec_worker=UnexpectedWorker(),
                           logger=logging.getLogger(__name__))
 
-    def drain(store):
+    def drain(store, *, rating_confirmed):
         drained.append(store)
         return 8
 

@@ -38,7 +38,8 @@ def install(conn, _context):
     conn.executemany('UPDATE recordings SET enrichment_run_history=? WHERE id=?', updates)
     # Switch the view before dropping columns so dependent views and triggers
     # remain valid throughout SQLite's ALTER TABLE checks.
-    catalog = next(sql for sql in destination_schema.statements() if sql.startswith('CREATE VIEW catalog_tracks '))
+    current_view = conn.execute("SELECT sql FROM sqlite_schema WHERE type='view' AND name='catalog_tracks'").fetchone()[0]
+    catalog = current_view.replace('r.first_enriched_at,r.last_enriched_at', PROJECTION, 1)
     conn.execute('DROP VIEW catalog_tracks')
     conn.execute(catalog)
     conn.execute('ALTER TABLE recordings DROP COLUMN first_enriched_at')
@@ -46,6 +47,9 @@ def install(conn, _context):
 
 
 def validate(conn):
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_changes'").fetchone():
+        if conn.execute("SELECT 1 FROM schema_changes WHERE name='catalog_credits_and_relationships_cutover'").fetchone():
+            return
     sql = definitions(conn, ('recordings',)).get('recordings', '')
     if any(name in sql for name in ('first_enriched_at', 'last_enriched_at')):
         raise MigrationError('Duplicate enrichment date storage remains')

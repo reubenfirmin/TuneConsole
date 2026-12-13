@@ -107,7 +107,7 @@ def pending_audio_remeasurement(conn):
         WHERE fit.source='audio_measurement'
           AND EXISTS (SELECT 1 FROM sample_attributes s
                       WHERE s.recording_id=r.id AND s.file_status='ready')
-          AND r.content_pending_position IS NOT NULL
+          AND EXISTS (SELECT 1 FROM content_refresh_queue q WHERE q.identity_key=r.identity_key)
     ''')}
 
 

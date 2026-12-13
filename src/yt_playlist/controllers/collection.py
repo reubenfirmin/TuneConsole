@@ -96,10 +96,11 @@ class Collection:
         ids = [self._observe_saved_album(album) for album in albums if album.get('browse')]
         with self.repository.membership_transaction():
             self.repository.advance_album_revision(None)
-            self.repository.delete_album_memberships(None)
+            previous = self.repository.delete_album_memberships(None)
             self.repository.reset_saved_album_observations()
             for identity in ids:
                 self.repository.save_album_membership(identity, None)
+            self.repository.refresh_library(ids, previous)
         if self.first_sounds is not None:
             self.first_sounds(clock(None))
 
@@ -110,13 +111,16 @@ class Collection:
         prepared = {identity: [self._observe_saved_album(album) for album in snapshots[identity]] for identity in accepted}
         with self.repository.membership_transaction():
             accepted = policy.accepted_snapshots(prepared, self.repository.snapshot_inputs(prepared), expected_revisions)
+            previous, albums = set(), set()
             for identity in accepted:
-                self.repository.delete_album_memberships(identity)
+                previous.update(self.repository.delete_album_memberships(identity))
                 for album_id in prepared[identity]:
                     self.repository.save_album_membership(album_id, identity)
+                    albums.add(album_id)
                 self.repository.store_snapshot_observation(identity, at)
             if accepted and self.repository.all_active_albums_synced():
-                self.repository.delete_album_memberships(None)
+                previous.update(self.repository.delete_album_memberships(None))
+            self.repository.refresh_library(albums, previous)
         if self.first_sounds is not None:
             self.first_sounds(at)
         return set(accepted)
@@ -152,6 +156,7 @@ class Collection:
             if account_id is None:
                 self.repository.reset_saved_album_observations()
             self.repository.save_album_membership(identity, account_id)
+            self.repository.refresh_library((identity,))
         if self.first_sounds is not None:
             self.first_sounds(clock(None))
 

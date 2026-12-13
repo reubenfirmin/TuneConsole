@@ -1,0 +1,87 @@
+{# The surrounding Alpine scopes own loading, filters and the selected bin. #}
+{% macro time_axis(ticks='axis', standalone=true) -%}
+<div class="lp-time-axis{{ ' lp-standalone-axis' if standalone else '' }}"><template x-for="tick in {{ ticks }}" :key="tick.i"><span :style="{left:tick.x+'%'}" x-text="tick.label"></span></template></div>
+{%- endmacro %}
+
+{% macro spark_strip(height, label=none) -%}
+<svg viewBox="0 0 600 {{ height }}" preserveAspectRatio="none" {% if label %}role="img" :aria-label="{{ label }}"{% else %}aria-hidden="true"{% endif %}><path class="lp-spark-area" :d="row.area"/><path class="lp-spark-line" :d="row.path"/></svg>
+{%- endmacro %}
+
+{% macro listening_history() %}
+<div class="lp-history-head"><span x-text="overlay === 'genre' ? 'Genre' : 'Artist'"></span>{{ time_axis(standalone=false) }}<span x-text="result.measure === 'minutes' ? 'Minutes' : result.historyMetric === 'plays' ? 'Plays' : 'Entries'"></span></div>
+<div class="lp-histories" @mouseleave="active = null">
+  <template x-for="row in histories" :key="row.id">
+    <div class="lp-history-row" :style="{'--lp-color':row.color}">
+      <span class="lp-history-name" x-text="row.name" :title="row.name"></span>
+      <div class="lp-history-plot" tabindex="0" :aria-label="row.name + ', ' + count(row.count) + ' ' + (result.measure === 'minutes' ? 'minutes' : result.historyMetric === 'plays' ? 'plays' : 'history entries') + '. Use left and right keys for period values.'"
+           @mousemove="inspect($event)" @focus="selectPeriod(marks.length-1)" @keydown="inspectKey($event)">
+        {{ spark_strip(40) }}
+        <span class="lp-crosshair" x-show="active !== null" :style="{left:(marks.length === 1 ? 50 : active/(marks.length-1)*100)+'%'}"></span>
+        <span class="lp-point-value" x-show="active !== null" x-text="row.values[active] || 0" :style="{left:(marks.length === 1 ? 50 : Math.min(94,active/(marks.length-1)*100))+'%'}"></span>
+      </div>
+      <strong x-text="count(row.count)"></strong>
+    </div>
+  </template>
+</div>
+<p class="lp-caption" x-show="!histories.length">No artist or genre information for this selection.</p>
+<div class="lp-total-row"><span x-text="result.historyMetric === 'plays' ? 'All plays' : 'All history entries'"></span><div class="lp-total-plot" tabindex="0" :aria-label="'All ' + (result.historyMetric === 'plays' ? 'plays' : 'daily history entries') + ' over time.'" @mousemove="inspect($event)" @focus="selectPeriod(marks.length-1)" @keydown="inspectKey($event)">
+  <svg viewBox="0 0 600 170" preserveAspectRatio="none" aria-hidden="true" x-html="totalMarkup"></svg>
+</div><strong x-text="count(result.total[result.historyMetric])"></strong></div>
+<p class="lp-readout" aria-live="polite" x-text="detail"></p>
+{% endmacro %}
+
+{% macro discovery_history() %}
+<template x-for="curve in discovery" :key="curve.key">
+  <div class="lp-discovery-strip" :class="'lp-new-' + curve.key">
+    <div class="lp-strip-label"><span x-text="curve.name"></span></div>
+    <div class="lp-discovery-chart">
+      <div class="lp-discovery-scale" aria-hidden="true"><span class="lp-axis" x-text="count(curve.maximum)"></span><span class="lp-axis">0</span></div>
+      <svg viewBox="-3 0 606 100" preserveAspectRatio="none" tabindex="0" role="img"
+           :aria-label="curve.name + ' over time, from 0 to ' + count(curve.maximum) + ' per ' + result.discovery.period"
+           @mousemove="inspectDiscovery($event)" @mouseleave="leaveDiscovery($event)"
+           @focus="selectDiscovery(result.discovery.series.length - 1)" @blur="leaveDiscovery($event)"
+           @keydown="inspectDiscoveryKey($event)">
+        <path class="lp-reference" d="M0 13H600 M0 81H600"/>
+        <path class="lp-discovery-area" :d="curve.area"/>
+        <path class="lp-discovery-line" :d="curve.path"/>
+        <line class="lp-discovery-cursor" x-show="discoveryActive !== null" x-cloak
+              :x1="discoveryX" :x2="discoveryX" y1="13" y2="81"/>
+        <ellipse class="lp-discovery-dot" x-show="discoveryActive !== null &amp;&amp; curve.point.known" x-cloak
+                 :cx="discoveryX" :cy="curve.point.y" rx="1.8" ry="2.8"/>
+      </svg>
+    </div>
+  </div>
+</template>
+{{ time_axis('discoveryAxis') }}
+<p class="lp-discovery-readout" aria-live="polite" x-text="discoveryDetail"></p>
+<div class="lp-cohort" x-show="result.cohorts.introduced">
+  <div class="lp-return-heading"><h4>Repeat listens to Discovery songs</h4><span><strong x-text="count(result.cohorts.introduced)"></strong> songs first heard in the selected dates</span></div>
+  <div class="lp-return-age">Days since first listen <small>· totals by end of each range</small></div>
+  <div class="lp-return-grid" role="group" aria-label="Songs by repeat listens and days since first listen" :style="{'--lp-return-columns': returnColumns}" x-html="returnMarkup"></div>
+  <div class="lp-return-legend"><span>Fewer songs</span><i aria-hidden="true"></i><span>More songs</span></div>
+</div>
+{% endmacro %}
+
+{% macro rating_history() %}
+<div class="lp-feedback-grid">
+  <div x-show="result.total.rated">
+    <div class="lp-feedback-stat"><strong x-text="percent(result.total.liked,result.total.rated)"></strong><span>of plays with a known rating were songs you had already liked</span></div>
+    <svg class="lp-feedback-chart" viewBox="0 0 600 180" role="img" aria-label="Plays over time by rating captured at playback: already liked or not liked">
+      <path class="lp-reference" d="M0 158H600"/>
+      <g x-html="feedbackMarkup"></g>
+    </svg>
+    {{ time_axis() }}
+    <div class="lp-legend"><span><i class="lp-liked"></i>Already liked</span><span><i class="lp-known"></i>Not liked</span></div>
+    <p class="lp-caption" x-text="count(result.total.rated) + ' plays with a saved rating.'"></p>
+  </div>
+  <div class="lp-retained" x-show="result.total.hearts || result.total.skulls || result.total.clears">
+    <template x-for="row in feedbackHistories" :key="row.key">
+      <div class="lp-rating-row" :class="'lp-rating-' + row.key" x-show="row.total">
+        <div class="lp-strip-label"><span x-text="row.key === 'hearts' ? 'Hearts given' : 'Skulls given'"></span><strong x-text="count(row.total)"></strong></div>
+        {{ spark_strip(35, "row.key + ' given in the selected dates'") }}
+      </div>
+    </template>
+    <p class="lp-caption" x-text="'You removed a rating ' + count(result.total.clears) + ' times in these dates.'"></p>
+  </div>
+</div>
+{% endmacro %}

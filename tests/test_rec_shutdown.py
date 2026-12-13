@@ -14,7 +14,8 @@ import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
 from yt_playlist.core.db_context import RequestRead
-from yt_playlist.rec import embedding_training as embed, model_refresh, ppr
+from yt_playlist.composition import model_composition
+from yt_playlist.rec import embedding_training as embed, ppr
 from yt_playlist.rec.rec_worker import RecWorker
 
 
@@ -81,7 +82,8 @@ def test_quit_interrupts_rollup_sql_rolls_back_and_releases_waiting_request(
             else:
                 # First Ctrl-C closes admission before Uvicorn begins lifespan cleanup.
                 work.close_admission()
-            worker.join(3)
+            assert worker.work.wait(3)
+            worker.finish_shutdown()
             assert response.result(3) == {"saved": 1}
             assert work.wait(0) and not worker.busy
             assert not store.conn.in_transaction
@@ -92,24 +94,24 @@ def test_quit_interrupts_rollup_sql_rolls_back_and_releases_waiting_request(
             work.close_admission()
             worker.shutdown()
             store.conn.interrupt()
-            worker.join(5)
+            assert worker.work.wait(5)
+            worker.finish_shutdown()
 
 
 def test_cancelled_rebuild_does_not_continue_after_best_effort_stage(store, monkeypatch):
-    from yt_playlist.rec import model_refresh
+    from yt_playlist.controllers.model_preparation import ModelPreparation
     from yt_playlist.composition import mode_composition
 
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
         logger=logging.getLogger(__name__), now_fn=lambda: 1))
-    monkeypatch.setattr(model_refresh, "rebuild", lambda *args, **kwargs: {})
+    monkeypatch.setattr(ModelPreparation, "rebuild", lambda *args, **kwargs: {})
 
     def cancel(*args, **kwargs):
         work.close_admission()
         raise WorkClosing("stopped")
 
-    monkeypatch.setattr(mode_composition, "preparation", lambda owner, *, checkpoint=None:
-        SimpleNamespace(prepare=cancel))
+    monkeypatch.setattr(mode_composition, "scheduled", cancel)
 
     def unexpected(*args, **kwargs):
         pytest.fail("A cancelled rebuild started another stage")
@@ -171,7 +173,7 @@ def test_cancelled_embedding_keeps_saved_vectors(store, monkeypatch):
 
     monkeypatch.setattr(embed, "build_vectors_from_baskets", finish_after_quit)
     with pytest.raises(WorkClosing):
-        work.wrap("recommendation rebuild", model_refresh.rebuild, store, 8)()
+        work.wrap("recommendation rebuild", model_composition.preparation(store).rebuild, 8)()
     assert [key for key, _ in store.rec_model.get_rec_vectors()] == ["old"]
 
 
@@ -207,7 +209,7 @@ from yt_playlist.composition.store import Store
 from yt_playlist.core.update_lifecycle import PendingRestart
 from yt_playlist.core.work_diagnostics import CpuDiagnostics
 from yt_playlist.rec.rec_worker import RecWorker
-from yt_playlist.web.app_shutdown import drain_application
+from yt_playlist.web.app_lifecycle import drain_application
 
 logging.basicConfig(level=logging.INFO)
 faulthandler.dump_traceback_later(45, repeat=True)
@@ -221,7 +223,7 @@ logger = logging.getLogger(__name__)
 ctx = SimpleNamespace(store=store, work=work, now_fn=time.time, logger=logger,
     radio=SimpleNamespace(stop_workers=lambda: None), updater=None,
     pending_restart=PendingRestart(work, None, (), None, logger, None),
-    enrich_worker=SimpleNamespace(shutdown=lambda: None, join=lambda _timeout: None))
+    enrich_worker=SimpleNamespace(shutdown=lambda: None))
 worker = ctx.rec_worker = RecWorker(ctx, enabled=False)
 stop, worker_lifecycle = threading.Event(), threading.Lock()
 

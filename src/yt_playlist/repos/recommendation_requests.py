@@ -1,8 +1,6 @@
 """Typed Home demand and held listening windows, separate from prepared output."""
-import json
 
 from yt_playlist.repos import album_note_requests
-from yt_playlist.repos import worker_settings
 from yt_playlist.repos import evidence_maintenance
 from yt_playlist.repos.album_tuning_state import REFRESH
 from yt_playlist.repos.recommendation_work import finite
@@ -79,7 +77,7 @@ def write(conn, surface, value, at):
             else:
                 PREPARATION.write(conn, GENRE_RESET, {'updated_at': at})
     else:
-        worker_settings.save(conn, surface, json.dumps({**value, 'updated_at': at}))
+        PREPARATION.write(conn, surface, {**value, 'updated_at': at})
 
 
 def present(conn, surface):
@@ -88,8 +86,7 @@ def present(conn, surface):
     if surface in SURFACES and surface.startswith('choice_window:'):
         return evidence_maintenance.window(conn, surface.split(':')[1]) is not None
     if surface in SETTINGS:
-        return conn.execute("SELECT 1 FROM settings WHERE key=? AND json_type(value,'$.epoch')='integer'",
-                            (surface,)).fetchone() is not None
+        return type((PREPARATION.read(conn, surface) or {}).get('epoch')) is int
     raise ValueError('Unknown recommendation demand owner')
 
 
@@ -103,10 +100,9 @@ def read(conn, surface):
     if surface in SURFACES and surface.startswith('choice_window:'):
         return evidence_maintenance.window(conn, surface.split(':')[1])
     if surface in SETTINGS:
-        raw = worker_settings.read(conn, surface)
-        if raw is None:
+        value = PREPARATION.read(conn, surface)
+        if value is None:
             return None
-        value = json.loads(raw)
         value.pop('updated_at')
         return value
     raise ValueError('Unknown recommendation demand owner')

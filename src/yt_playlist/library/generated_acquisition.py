@@ -8,7 +8,7 @@ from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.library.playlist_backups import backup_playlist
 from yt_playlist.library.playlist_catalog import fetch_song_duration
-from yt_playlist.library.playlist_deletion import delete_backed_up, resume_gc_deletion
+from yt_playlist.controllers.youtube.playlist_deletion import delete_backed_up, resume_gc_deletion
 from yt_playlist.library import playlist_gc_retry
 from yt_playlist.library.playlist_policy import collection_targets, generated_memberships
 from yt_playlist.library.playlist_metadata import versioned_title
@@ -43,16 +43,16 @@ def _gc_protected(playlist, protected):
 
 
 def _collect_without_mirror(store, playlist, now, window, check_time, protected_playlists):
-    state = store.playlists.mirror_state(playlist.id)
+    state = store.youtube.mirror_state(playlist.id)
     if state is None or state['provider_playlist_id'] is not None or state['mirror_attempt']:
         return None
     backup = backup_playlist(store, playlist.id, now, None)
 
     @finalizer
     def publish():
-        with store.playlists.hold_mirror(playlist.id), atomic_write(store):
+        with store.youtube.hold_mirror(playlist.id), atomic_write(store):
             current = store.playlists.get_playlist(playlist.id)
-            fresh = store.playlists.mirror_state(playlist.id)
+            fresh = store.youtube.mirror_state(playlist.id)
             if (current is None or not _gc_eligible_now(store, current, check_time(), window)
                     or _gc_protected(current, protected_playlists()) or fresh is None
                     or fresh['provider_playlist_id'] is not None
@@ -260,7 +260,7 @@ def create_generated_playlist(store, title, tracks, client, now, account_id=None
     remote = None
     if client is not None and account_id is not None:
         try:
-            store.playlists.reconcile_mirror(local_id, {account_id: client})
+            store.youtube.reconcile_mirror(local_id, {account_id: client})
             remote = store.playlists.get_playlist(local_id).provider_playlist_id
         except Exception:
             # The authoritative playlist and durable attempt remain available

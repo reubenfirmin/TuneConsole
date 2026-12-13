@@ -32,7 +32,7 @@ def recipe_store(no_database):
                                  'psytrance': ('trance', 'psytrance'),
                                  'acid techno': ('techno', 'acid-techno'),
                                  'techno': ('techno', None)}},
-        musical_profiles={'by_keys': {}},
+        musical_profiles={'profile_pages': []},
     )
 
 

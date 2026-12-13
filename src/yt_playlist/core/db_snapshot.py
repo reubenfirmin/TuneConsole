@@ -55,7 +55,7 @@ class ReadSnapshot:
 
     def publish(self, target, *, defer_checkpoint=True, allow_stale_tables=frozenset(),
                 validate_inputs=False):
-        """Publish atomically, then checkpoint outside the serving lock for every projection.
+        """Publish atomically, then check the WAL threshold outside the serving lock.
 
         ``defer_checkpoint=False`` retains SQLite's inline policy for diagnostic comparisons.
         Iterative workers publish captured results by default (``validate_inputs=False``):
@@ -65,7 +65,7 @@ class ReadSnapshot:
         unchanged inputs opt into ``validate_inputs=True``.
         """
         timings = PublicationTimings()
-        checkpoint = False
+        checkpoint = 0
         published = False
         outcome = 'failed'
         if not self._reader_released:
@@ -78,7 +78,8 @@ class ReadSnapshot:
                 with deferred_autocheckpoint(self.source.conn,
                         defer_checkpoint and self.source._db_path is not None) as checkpoint:
                     result = self._publish_locked(target, timings, allow_stale_tables, validate_inputs)
-                checkpoint = checkpoint and self.source.conn.total_changes != changes
+                if self.source.conn.total_changes == changes:
+                    checkpoint = 0
             return result
 
         try:
@@ -94,8 +95,7 @@ class ReadSnapshot:
         finally:
             try:
                 if checkpoint and published:
-                    with timings.measure('checkpoint'):
-                        checkpoint_wal(self.source._db_path)
+                    checkpoint_wal(self.source._db_path, checkpoint, timings=timings)
             finally:
                 timings.report(outcome)
 
@@ -116,7 +116,7 @@ class ReadSnapshot:
         """
         timings = PublicationTimings()
         outcome = 'failed'
-        checkpoint = False
+        checkpoint = 0
         self.release_reader()
         def commit():
             nonlocal checkpoint, outcome
@@ -135,7 +135,8 @@ class ReadSnapshot:
                         with timings.measure('writes'):
                             target()
                     finally:
-                        checkpoint = checkpoint and self.source.conn.total_changes != changes
+                        if self.source.conn.total_changes == changes:
+                            checkpoint = 0
                 self.source.maintenance_diagnostics.record('published')
                 outcome = 'published'
                 return True
@@ -150,8 +151,7 @@ class ReadSnapshot:
         finally:
             try:
                 if checkpoint:
-                    with timings.measure('checkpoint'):
-                        checkpoint_wal(self.source._db_path)
+                    checkpoint_wal(self.source._db_path, checkpoint, timings=timings)
             finally:
                 timings.report(outcome)
 
@@ -237,6 +237,8 @@ def read_snapshot(source, make_reader, *, dependencies=None, memo=None,
                 generation = getattr(source, '_database_generation', 0)
                 if source._db_path is None:
                     source._copy_memory_to(reader)
+                elif read_transaction and hasattr(source, '_pin_reader'):
+                    source._pin_reader(reader.conn)
                 else:
                     establish_committed_view(reader.conn, pinned=read_transaction)
                 committed = not read_transaction and source._db_path is not None

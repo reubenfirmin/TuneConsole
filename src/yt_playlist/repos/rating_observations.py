@@ -4,6 +4,7 @@ from math import inf, nextafter
 from yt_playlist.core.rating_feedback import PRIORITY, Rating, _association_donor, _earliest, correction_feedback
 from yt_playlist.core.track_policy import combined_ratings
 from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.repos import feedback_writes
 
 
 def has_youtube_rating(conn, video_id):
@@ -93,7 +94,7 @@ def _write_device_rating(conn, row, reference, status, now, prior, *, source='ap
     return row['identity_key']
 
 
-def resolve_device_recording(conn, reference, new_recording):
+def resolve_device_recording(conn, reference, new_recording, *, notify=True):
     prior = conn.execute(
         'SELECT ir.recording_id,active.identity_key FROM item_ratings ir JOIN recordings r ON r.id=ir.recording_id '
         'JOIN recordings active ON active.id=COALESCE(r.redirect_recording_id,r.id) '
@@ -111,7 +112,7 @@ def resolve_device_recording(conn, reference, new_recording):
     if len(keys) == 2:
         states = combined_ratings(rating_rows(conn, keys))
         states.setdefault(old_key, Rating('INDIFFERENT', 0))
-        apply(conn, states, prior_feedback=provenance)
+        apply(conn, states, prior_feedback=provenance, notify=notify)
 
 
 def _preserve_guard(conn, key, prior_rows):
@@ -119,32 +120,28 @@ def _preserve_guard(conn, key, prior_rows):
     # it, or a destination feedback row already exists. Never re-arm learning.
     guard = _earliest([row for row in prior_rows if row['kind'] == 'like_grad'])
     if guard is not None:
-        conn.execute(
-            'INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at) '
-            "VALUES ('like_grad',?,'like_grad',?, '',NULL,?) "
-            'ON CONFLICT(surface,item_key,scope) DO UPDATE SET '
-            'created_at=excluded.created_at,reason=excluded.reason '
-            'WHERE rec_feedback.created_at IS NULL OR excluded.created_at<rec_feedback.created_at',
-            (key, guard['reason'], guard['created_at']))
+        return feedback_writes.write(conn, dict(surface='like_grad', item_key=key, kind='like_grad',
+            reason=guard['reason'], scope='', until=None, created_at=guard['created_at']),
+            update=('created_at', 'reason'), age='earlier')
+    return False
 
 
-def apply(conn, states, *, dislike_seconds=None, prior_feedback=None):
+def apply(conn, states, *, dislike_seconds=None, prior_feedback=None, notify=True):
     """Apply already-combined states and return newly inserted likes for graduation.
 
     Association corrections pass prior feedback by destination and no dislike duration: they
     relocate established feedback, preserving its age/expiry and graduation guard,
     rather than treating an identity correction as a new user action.
     """
-    new_likes = {}
+    new_likes, changed = {}, False
     for key, rating in states.items():
         if not key or rating.status not in PRIORITY:
             continue
         prior_rows = prior_feedback.get(key, ()) if prior_feedback else ()
         if dislike_seconds is None:
-            _preserve_guard(conn, key, prior_rows)
+            changed |= _preserve_guard(conn, key, prior_rows)
         kind = rating.status.lower()
-        conn.execute("DELETE FROM rec_feedback WHERE item_key=? AND kind IN ('like','dislike') "
-                     "AND kind<>?", (key, kind))
+        changed |= feedback_writes.delete(conn, "item_key=? AND kind IN ('like','dislike') AND kind<>?", (key, kind))
         if rating.status == 'INDIFFERENT':
             continue
         surface = 'like' if kind == 'like' else 'sync'
@@ -157,12 +154,11 @@ def apply(conn, states, *, dislike_seconds=None, prior_feedback=None):
                 # A verified merge keeps the earliest established same-polarity
                 # evidence and its original expiry instead of renewing suppression.
                 reason = rating.provenance if kind == 'like' else existing['reason']
-                conn.execute("UPDATE rec_feedback SET created_at=?,until=?,reason=? "
-                             "WHERE surface=? AND item_key=? AND scope=''",
-                             (donor['created_at'], donor['until'], reason, surface, key))
+                changed |= feedback_writes.patch(conn, dict(created_at=donor['created_at'], until=donor['until'], reason=reason),
+                    "surface=? AND item_key=? AND scope=''", (surface, key))
             if kind == 'like' and rating.provenance == 'action':
-                conn.execute("UPDATE rec_feedback SET reason='action' WHERE surface='like' "
-                             "AND item_key=? AND scope=''", (key,))
+                changed |= feedback_writes.patch(conn, {'reason': 'action'},
+                    "surface='like' AND item_key=? AND scope=''", (key,))
             continue
         if dislike_seconds is None and (not prior_rows or (kind == 'dislike' and donor is None)):
             # Unresolved/pending ratings have not produced model feedback yet. Let their
@@ -171,12 +167,12 @@ def apply(conn, states, *, dislike_seconds=None, prior_feedback=None):
         created_at = donor['created_at'] if donor else rating.observed_at
         until = (donor['until'] if donor else rating.observed_at + dislike_seconds
                  ) if kind == 'dislike' else None
-        conn.execute(
-            'INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at) '
-            "VALUES (?,?,?,?,'',?,?)",
-            (surface, key, kind, rating.provenance if kind == 'like' else None, until, created_at))
+        changed |= feedback_writes.write(conn, dict(surface=surface, item_key=key, kind=kind,
+            reason=rating.provenance if kind == 'like' else None, scope='', until=until, created_at=created_at))
         if kind == 'like':
             new_likes[key] = Rating('LIKE', created_at, rating.provenance)
+    if notify:
+        feedback_writes.publish(conn, changed)
     return new_likes
 
 

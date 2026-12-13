@@ -27,9 +27,9 @@ def test_generated_playlist_retains_acknowledged_occurrence_handles(store):
     result = create_generated_playlist(store, 'Gen', [
         {'video_id': 'original', 'title': 'Song', 'artist': 'Artist', 'duration': 200}],
         client, 1, account_id=identity)
-    assert settle_mirror(store.playlists, result['pid'], {identity: client}) == 'confirmed'
-    state = store.playlists.repository.mirror_state(result['pid'])
-    assert json.loads(state['mirror_baseline'])['items'][0]['handle'] == 'owned-original'
+    assert settle_mirror(store.youtube, result['pid'], {identity: client}) == 'confirmed'
+    state = store.youtube.mirror_state(result['pid'])
+    assert state['mirror_baseline']['items'][0]['handle'] == 'owned-original'
 
 
 @pytest.mark.parametrize("minutes,source,materialize", [

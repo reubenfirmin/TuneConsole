@@ -103,7 +103,7 @@ def test_empty_retry_skips_alternatives_file_and_conflicts_dedup_ignores_timesta
                             {'provider': 'discogs', 'value': 'Techno', 'at': 1002.0}], now=1003.0
     )
     conflict_count_1 = store.conn.execute(
-        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND owner_id->>0='conflicts'"
+        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND receipt_subkind='conflicts'"
     ).fetchone()[0]
     # Re-upsert with newer timestamps but identical (provider, value) candidates -> no new file!
     store.enrichment.upsert_conflict(
@@ -111,7 +111,7 @@ def test_empty_retry_skips_alternatives_file_and_conflicts_dedup_ignores_timesta
                             {'provider': 'discogs', 'value': 'Techno', 'at': 2002.0}], now=2003.0
     )
     conflict_count_2 = store.conn.execute(
-        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND owner_id->>0='conflicts'"
+        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND receipt_subkind='conflicts'"
     ).fetchone()[0]
     assert conflict_count_2 == conflict_count_1
 
@@ -197,7 +197,7 @@ def test_retention_indexes_and_blocked_collector_preserves_cursor_and_pending(fi
     assert 'ix_collection_file_writes_pending' in plan_pending
     plan_emb = ' '.join(
         r[3] for r in store.conn.execute(
-            "EXPLAIN QUERY PLAN SELECT 1 FROM recording_embedding_files WHERE publication=? AND file_id IS NULL LIMIT 1",
+            "EXPLAIN QUERY PLAN SELECT 1 FROM recording_embedding_files WHERE publication=? LIMIT 1",
             (b'0' * 32,),
         ).fetchall()
     )
@@ -220,8 +220,8 @@ def test_retention_indexes_and_blocked_collector_preserves_cursor_and_pending(fi
     rec_root.mkdir(parents=True, exist_ok=True)
     with store.conn.atomic():
         store.conn.execute(
-            "INSERT INTO collection_file_writes(kind, owner_id, content_digest, byte_size, file_status, selected) "
-            "VALUES ('listening-evidence', json_array('artifact', 'ev-blocked'), ?, 8, 'ready', 0)",
+            "INSERT INTO collection_file_writes(kind, receipt_subkind, owner_id, content_digest, byte_size, file_status, selected) "
+            "VALUES ('listening-evidence', 'artifact', 'ev-blocked', ?, 8, 'ready', 0)",
             ('a' * 64,),
         )
     managed.pending = False
@@ -230,8 +230,8 @@ def test_retention_indexes_and_blocked_collector_preserves_cursor_and_pending(fi
         assert managed.pending is True
     with store.conn.atomic():
         store.conn.execute(
-            "INSERT INTO collection_file_writes(kind, owner_id, content_digest, byte_size, file_status) "
-            "VALUES ('recommendation-output', json_array(90011, 'prepared_outputs', 'home', '0'), ?, 9, 'ready')",
+            "INSERT INTO collection_file_writes(kind, subject_id, receipt_subkind, owner_id, owner_revision, content_digest, byte_size, file_status) "
+            "VALUES ('recommendation-output', 90011, 'prepared_outputs', 'home', '0', ?, 9, 'ready')",
             ('b' * 64,),
         )
     managed.pending = False

@@ -8,7 +8,8 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.repository_mock_support import no_database, transient_repository_store
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.rec import home_cards, measurement, stored_home, mode_inputs as mode_surfaces
+from tests.recommendation_support import publish_bundles
+from yt_playlist.rec import home_cards, measurement, stored_home
 
 
 @pytest.fixture(scope='session')
@@ -45,13 +46,14 @@ def home_store(no_database):
     return transient_repository_store(
         values={'conn': connection},
         rec_ledger={'card_views': 0},
+        rec_model={'muted_artists': set()},
         rec_proposals={'group_checkpoint': None},
         taste_groups={'head_generation': None},
-        recommendations={'head': None, 'framing': None, 'home_genre_candidates': [],
+        recommendations={'pool': None, 'available': False, 'home_genre_candidates': [],
                          'complete_candidates': ({}, {})},
         rec_query={'artist_genre_years': {}, 'artist_genre_years_for': {}, 'track_genres_and_decades': ({}, {}),
                    'genre_play_distribution': {}, 'era_play_distribution': {}},
-        musical_profiles={'by_keys': {}},
+        musical_profiles={'profile_pages': []},
         modes={'log_impressions': None},
         discovery={'mark_offered': None},
     )
@@ -174,10 +176,7 @@ def test_catalog_excludes_only_displayed_wheelhouse_tracks(store, monkeypatch):
         title, artist = f"Song {i}", f"Artist {i}"
         seed_catalog_track(store, f'song {i}|artist {i}', title, artist, video_id=f'v{i}')
     shared = [{'key': f'song {i}|artist {i}'} for i in range(25)]
-    with store.read_snapshot() as snapshot:
-        assert mode_surfaces._publish_typed_bundles(store, snapshot,
-            {'all': {'wheelhouse': shared, 'explore': shared}, '_meta': {'unmodeled': True}},
-            [], {}, 999)
+    publish_bundles(store, {'all': {'wheelhouse': shared, 'explore': shared}}, 999)
 
     result = service(store).cards(home_cards.CardsRequest(1000))
     by_lane = {p["lane"]: p["tracks"] for p in result.protos}

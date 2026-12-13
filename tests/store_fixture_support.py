@@ -22,8 +22,7 @@ def install_file_receipts(conn):
     for sql in statements():
         if sql.startswith(('CREATE TABLE collection_file_writes ', 'CREATE TABLE "collection_file_writes" ',
                            'CREATE UNIQUE INDEX ix_collection_file_address ',
-                           'CREATE UNIQUE INDEX ix_collection_selected_', 'CREATE INDEX ix_collection_metadata_subject ',
-                           'CREATE TRIGGER collection_file_contract_')):
+                           'CREATE UNIQUE INDEX ix_collection_selected_', 'CREATE INDEX ix_collection_metadata_subject ')):
             conn.execute(sql)
 
 

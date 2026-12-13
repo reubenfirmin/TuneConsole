@@ -1,4 +1,5 @@
 """Inspect listening and measured effects together, without controlling the player."""
+import time
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,9 @@ from tests.test_listening_effects import _listening
 pytestmark = pytest.mark.browser
 
 
-def test_listening_cards_keep_the_music_visible_while_comparing_and_retry_quietly(store, page, request, monkeypatch):
+@pytest.mark.parametrize('automatic_timeout', [False, True], ids=['immediate', 'after-timeout'])
+def test_listening_cards_keep_the_music_visible_while_comparing_and_retry_quietly(
+        store, page, request, monkeypatch, automatic_timeout):
     from yt_playlist.web import app as webapp
 
     now, _ = _listening(store, grouped=True)
@@ -22,11 +25,13 @@ def test_listening_cards_keep_the_music_visible_while_comparing_and_retry_quietl
 
     monkeypatch.setattr(webapp, 'create_app', with_clock)
     live_app = request.getfixturevalue('live_app')
-    errors, pending, panel_requests = [], [], []
+    errors, comparisons, panel_requests = [], [], []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.on('request', lambda req: panel_requests.append(req.url)
             if '/taste/panels/learning' in req.url else None)
-    page.route('**/taste/viz/listening-effects', lambda route: pending.append(route))
+    endpoint = '**/taste/viz/listening-effects'
+    page.route(endpoint, lambda route: comparisons.append(route))
+    page.clock.install()
     page.set_viewport_size({'width': 1440, 'height': 1100})
     page.goto(live_app + '/taste#learning')
     cards = page.locator('.listening-window')
@@ -41,23 +46,38 @@ def test_listening_cards_keep_the_music_visible_while_comparing_and_retry_quietl
     expect(details).to_have_attribute('open', '')
     expect(details).to_contain_text('Song 0')
     expect(details).to_contain_text('Used to choose the music for mixes.')
-    assert len(pending) == 1
-    pending.pop().abort()
+    assert len(comparisons) == 1
+    # Control the automatic retry timer independently of the manual click.
+    page.clock.pause_at(time.time() + 60)
+    comparisons[0].abort()
     retry = page.get_by_role('button', name='Show recommendation changes', exact=True)
     expect(retry).to_be_visible()
+    if automatic_timeout:
+        # Shorten only the automatic request's real XHR timeout.
+        page.locator('#listening-comparison').evaluate('''panel =>
+            panel.addEventListener('htmx:configRequest', event => { event.detail.timeout = 300 }, {once: true})''')
+        with page.expect_request(endpoint):
+            page.clock.run_for(2100)
+        expect(retry).to_be_visible()
+        assert len(comparisons) == 2
     expect(page.locator('.listening-comparison-pending')).to_be_hidden()
     expect(current.locator('.listening-count')).to_contain_text('3')
-    retry.click()
+    before_click = len(comparisons)
+    with page.expect_request(endpoint) as manual:
+        retry.click()
+    page.clock.resume()
     page.wait_for_function('document.querySelector("#listening-comparison").dataset.failed === "false"')
     expect(retry).to_be_hidden()
     expect(page.locator('#listening-comparison')).to_have_class('listening-comparison htmx-request')
-    assert len(pending) == 1, [route.request.headers for route in pending]
-    with page.expect_response('**/taste/viz/listening-effects') as comparison:
-        pending.pop().continue_()
+    assert len(comparisons) == before_click + 1
+    assert comparisons[-1].request == manual.value
+    with page.expect_response(endpoint) as comparison:
+        comparisons[-1].continue_()
     assert comparison.value.status == 200, comparison.value.text()
     changes = page.get_by_role('article', name='Recommendation changes', exact=True)
     expect(changes.get_by_role('heading', name='Now', exact=True)).to_be_visible()
     expect(changes.locator('.listening-bar--after')).to_have_count(2)
+    assert len(comparisons) == before_click + 1
     expect(changes.locator('#listening-today-comparison')).to_contain_text('Now takes priority for mixes')
     expect(current.locator('.listening-effects')).to_have_count(0)
     expect(page.get_by_role('article', name='Today', exact=True)).to_contain_text("Today's songs are also in Now.")
@@ -80,7 +100,8 @@ def test_listening_cards_keep_the_music_visible_while_comparing_and_retry_quietl
             '(items) => items.map(item => [item.clientWidth, item.clientHeight])')
         assert boxes and all(width == pytest.approx(height, abs=1) and 30 <= width <= 50
                              for width, height in boxes)
-        page.locator('#listening-comparison').screenshot(path=str(output / f'listening-effects-{width}.png'))
+        suffix = '-after-timeout' if automatic_timeout else ''
+        page.locator('#listening-comparison').screenshot(path=str(output / f'listening-effects{suffix}-{width}.png'))
     assert errors == []
 
 

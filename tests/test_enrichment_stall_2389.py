@@ -16,7 +16,8 @@ from yt_playlist.providers import (
     acousticbrainz, discogs, enrichment, lastfm, musicbrainz, wikidata,
 )
 from yt_playlist.providers.base import EnrichmentResult
-from yt_playlist.providers.waterfall import SUSTAINED_OUTAGE_FAILURES, run_waterfall
+from yt_playlist.providers.enrichment_attempts import SUSTAINED_OUTAGE_FAILURES
+from yt_playlist.providers.waterfall import run_waterfall
 
 
 def _http_error(url, code, headers=None):
@@ -108,10 +109,12 @@ def test_lastfm_403_persists_auth_cooldown_unblocks_completions_and_recovers_on_
     assert iao.availability('api').ready(clock[0])
 
     # Whole-recording run history advanced for both tracks, while lastfm stays queued=1.
-    hist_r1 = json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0])
-    hist_r2 = json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r2,)).fetchone()[0])
+    hist_r1 = store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
+    hist_r2 = store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r2,)).fetchall()
     assert len(hist_r1) == 1 and len(hist_r2) == 1
     assert store.enrichment_state.enrichment_provider_jobs(r1) == ['lastfm']
     assert store.enrichment_state.enrichment_provider_jobs(r2) == ['lastfm']
@@ -139,10 +142,12 @@ def test_lastfm_403_persists_auth_cooldown_unblocks_completions_and_recovers_on_
     clock[0] = 1031.0
     w.drain_once(limit=2)
     assert len(lastfm_calls) == 2
-    assert json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0]) == hist_r1
-    assert json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r2,)).fetchone()[0]) == hist_r2
+    assert store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall() == hist_r1
+    assert store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r2,)).fetchall() == hist_r2
     assert w.drain_once(limit=2) == 0
 
     # Replacing the key clears lastfm:auth immediately and backfills only Last.fm (no extra Deezer calls).
@@ -272,8 +277,9 @@ def test_wikidata_defers_during_musicbrainz_cooldown_without_wasting_sparql_call
     assert wd_calls == []  # Wikidata did NOT burn a SPARQL call while MB is in cooldown.
     assert deezer.calls == [t1]
     # Whole-recording completion still recorded under sustained outage, with MB and Wikidata queued.
-    hist = json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0])
+    hist = store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
     assert len(hist) == 1
     assert set(store.enrichment_state.enrichment_provider_jobs(r1)) == {'musicbrainz', 'wikidata'}
     # No bogus wikidata:retry row was written.
@@ -309,7 +315,7 @@ def test_transient_outage_below_threshold_still_holds_whole_recording_completion
     assert w.drain_once(limit=2) == 0
     assert deezer.calls == [t1]
     assert store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0] == '[]'
+        'SELECT count(*) FROM recording_enrichment_runs WHERE recording_id=?', (r1,)).fetchone()[0] == 0
 
 
 def test_wikidata_with_mb_tags_only_does_not_spin_during_musicbrainz_cooldown(store, monkeypatch):

@@ -1,4 +1,4 @@
-"""Focused regression checks for #2225 (mtime/15m/unbounded drain) and #2226 (alternatives + receipt cleanup)."""
+"""Focused regression checks for #2225 (mtime and backlog drain) and #2226 (alternatives and receipts)."""
 from dataclasses import replace
 import json
 import os
@@ -54,8 +54,7 @@ def test_2225_embeddings_drain_full_backlog_with_mtime_grace(store):
     keys = [row[0] for row in store.conn.execute('SELECT identity_key FROM recordings ORDER BY id')]
     root = embedding_files.directory(store.conn)
 
-    # Create 40 superseded embedding chunks (> old 16-file cap), aged 20 minutes by mtime
-    # but with fresh ctime, proving mtime (not ctime) governs expiry and all drain in one call.
+    # Age 39 superseded chunks by mtime while keeping their ctime fresh.
     old_paths = []
     for step in range(40):
         vec = struct.pack('=ff', float(step) + 0.1, 0.25)
@@ -77,9 +76,14 @@ def test_2225_embeddings_drain_full_backlog_with_mtime_grace(store):
         assert store.retention.collect_embeddings(now) == 0
     assert all(path.exists() for path in old_paths)
 
-    # Drains all 39 expired chunks in one pass without capping at 16.
-    removed = store.retention.collect_embeddings(now)
-    assert removed == 39
+    # End the first turn after one slice, then let normal maintenance resume the scan.
+    removed = store.retention.embeddings.collect(now, slice_limit=64, max_seconds=0)
+    assert store.retention.embeddings_pending()
+    for _ in range(len(old_paths)):
+        removed += store.retention.collect_embeddings(now)
+        if not store.retention.embeddings_pending():
+            break
+    assert removed == len(old_paths)
     assert not store.retention.embeddings_pending()
     assert not any(path.exists() for path in old_paths)
     assert active.is_file()
@@ -184,7 +188,7 @@ def test_2226_alternatives_keep_only_most_recent_and_prune_superseded_receipts(s
     # Only the most recent answer is selected=1 immediately on complete().
     selected_rows = store.conn.execute(
         "SELECT file_address,selected FROM collection_file_writes "
-        "WHERE kind='runtime-metadata' AND owner_id->>0='alternatives' ORDER BY id"
+        "WHERE kind='runtime-metadata' AND receipt_subkind='alternatives' ORDER BY id"
     ).fetchall()
     assert len(selected_rows) == 3
     assert [row[1] for row in selected_rows] == [0, 0, 1]
@@ -209,7 +213,7 @@ def test_2226_alternatives_keep_only_most_recent_and_prune_superseded_receipts(s
     assert current_path.is_file()
     remaining = [tuple(row) for row in store.conn.execute(
         "SELECT file_address,selected FROM collection_file_writes "
-        "WHERE kind='runtime-metadata' AND owner_id->>0='alternatives'"
+        "WHERE kind='runtime-metadata' AND receipt_subkind='alternatives'"
     ).fetchall()]
     assert remaining == [(current_id, 1)]
     # Current provider answer remains readable.
@@ -232,8 +236,8 @@ def test_2226_collection_and_pending_receipts_cleanup(store):
             'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
             "VALUES ('profile','recording',?,100,'pending')", ('a' * 64,)).lastrowid
         dead_evidence_id = store.conn.execute(
-            'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status,selected) '
-            "VALUES ('listening-evidence',json_array('artifact','gone'),?,100,'ready',0)",
+            'INSERT INTO collection_file_writes(kind,receipt_subkind,owner_id,content_digest,byte_size,file_status,selected) '
+            "VALUES ('listening-evidence','artifact','gone',?,100,'ready',0)",
             ('b' * 64,)).lastrowid
 
     # Collection cleanup deletes the unowned file AND its collection_file_writes row.
@@ -271,7 +275,7 @@ def test_2226_busy_reader_lease_preserves_metadata_receipt_until_released(store)
                                     now=now - 1800, video_id='vid-busy', run_id='r2')
     old_id = store.conn.execute(
         "SELECT file_address FROM collection_file_writes "
-        "WHERE kind='runtime-metadata' AND owner_id->>0='alternatives' AND selected=0"
+        "WHERE kind='runtime-metadata' AND receipt_subkind='alternatives' AND selected=0"
     ).fetchone()[0]
     root = metadata_runtime_files.directory(store.conn)
     old_path = root / 'by-id' / f'{old_id % 256:02x}' / f'{old_id}.json'
@@ -301,18 +305,18 @@ def test_2226_detached_ready_recommendation_receipts_reclaimed_without_touching_
     with atomic_write(store):
         # 1. File-less detached ready recommendation-output receipt -> must be deleted cleanly.
         fileless_id = store.conn.execute(
-            'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
-            "VALUES ('recommendation-output',json_array(90001,'prepared_outputs','home','0'),?,100,'ready')",
+            'INSERT INTO collection_file_writes(kind,subject_id,receipt_subkind,owner_id,owner_revision,content_digest,byte_size,file_status) '
+            "VALUES ('recommendation-output',90001,'prepared_outputs','home','0',?,100,'ready')",
             ('c' * 64,)).lastrowid
         # 2. Detached ready receipt with a RECENT file (< 15 min) -> must survive.
         recent_id = store.conn.execute(
-            'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
-            "VALUES ('recommendation-output',json_array(90002,'prepared_outputs','home','1'),?,100,'ready')",
+            'INSERT INTO collection_file_writes(kind,subject_id,receipt_subkind,owner_id,owner_revision,content_digest,byte_size,file_status) '
+            "VALUES ('recommendation-output',90002,'prepared_outputs','home','1',?,100,'ready')",
             ('d' * 64,)).lastrowid
         # 3. Detached ready receipt with an EXPIRED file (> 15 min) under active FAO lease -> survives while leased.
         leased_id = store.conn.execute(
-            'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
-            "VALUES ('recommendation-output',json_array(90003,'prepared_outputs','home','2'),?,100,'ready')",
+            'INSERT INTO collection_file_writes(kind,subject_id,receipt_subkind,owner_id,owner_revision,content_digest,byte_size,file_status) '
+            "VALUES ('recommendation-output',90003,'prepared_outputs','home','2',?,100,'ready')",
             ('e' * 64,)).lastrowid
 
     recent_addr = store.conn.execute('SELECT file_address FROM collection_file_writes WHERE id=?', (recent_id,)).fetchone()[0]
@@ -392,13 +396,13 @@ def test_2260_managed_file_lifecycle_runs_under_background_worker_coordinator(st
 
     with atomic_write(store):
         ev_id = store.conn.execute(
-            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status,selected) "
-            "VALUES('listening-evidence',json_array('artifact','ev1'),?,8,'ready',0)",
+            "INSERT INTO collection_file_writes(kind,receipt_subkind,owner_id,content_digest,byte_size,file_status,selected) "
+            "VALUES('listening-evidence','artifact','ev1',?,8,'ready',0)",
             ('a' * 64,),
         ).lastrowid
         rec_id = store.conn.execute(
-            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) "
-            "VALUES('recommendation-output',json_array(90010,'prepared_outputs','home','0'),?,9,'ready')",
+            "INSERT INTO collection_file_writes(kind,subject_id,receipt_subkind,owner_id,owner_revision,content_digest,byte_size,file_status) "
+            "VALUES('recommendation-output',90010,'prepared_outputs','home','0',?,9,'ready')",
             ('b' * 64,),
         ).lastrowid
         pending_id = store.conn.execute(

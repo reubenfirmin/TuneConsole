@@ -10,8 +10,10 @@ def due(store):
 
 
 def source_step(store, now, *, batch=32, seconds=2):
-    store.musical_profiles.queue_stale(profiles.VERSION, batch)
     key = store.musical_profiles.pending()
+    if not key:
+        store.musical_profiles.queue_stale(profiles.VERSION, batch)
+        key = store.musical_profiles.pending()
     if not key:
         return False
     dependencies, observation_ids = store.musical_profiles.source_dependencies(key)

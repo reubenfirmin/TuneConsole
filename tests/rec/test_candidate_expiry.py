@@ -5,64 +5,22 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tests.candidate_timing_support import candidate_costs, candidate_prefix_costs
 from tests.genre_catalog_support import bound_catalog
-from tests.rec.test_model_refresh import native_model_input_sql, refresh_costs
 from tests.prepared_fixture_support import prepared_template
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema
-from tests.rec.test_candidate_refresh import candidate, no_fit
-from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
-from yt_playlist.composition import mode_composition
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import candidate_refresh, embedding_training as embed, mode_inputs, mode_inputs as mode_surfaces
+from yt_playlist.rec import recording_ranking, embedding_training as embed
 from yt_playlist.rec.rec_worker import RecWorker
 
 
-@pytest.fixture(scope='module')
-def expiry_rankers():
-    from yt_playlist.composition import surface_composition
-    from yt_playlist.rec import measurement, rec_params, surfaces, vibe_pools
+def candidate(store, key):
+    return next((row for row in store.recommendations.page('home', 'all', 'wheelhouse')
+                 if row['key'] == key), None)
 
-    # The subject is suppression expiry in Wheelhouse. Keep its real eligibility,
-    # policy capture and typed publication; other lanes/presets have independent
-    # ranking owners and need not be republished for every expiry transition.
-    # Every expiry transition and the idle maintenance loop below execute
-    # synchronously on private SQL. Handle admission and diagnostic clocks
-    # belong below this owner; real snapshots, guards and publications remain.
-    with pytest.MonkeyPatch.context() as patch, native_model_input_sql():
-        rank = surfaces.for_you
-        patch.setattr(surfaces, 'for_you',
-            lambda store, now, **kw: rank(store, now, limit=1, **{k: v for k, v in kw.items() if k != 'limit'}))
-        # Fitted scores are a lower-layer input. Their derivation from playlist
-        # taste, decayed weights and transient mood is owned by test_recommend,
-        # test_playlist_taste and test_mood. The real ranker reads SQL candidates,
-        # applies suppression and excludes removed/unavailable recordings.
-        patch.setattr(surface_composition, 'playlist_taste', lambda *a, **kw: object())
-        patch.setattr(surface_composition, 'score_candidates',
-            lambda store, pt, keys, vectors, index, now, **kw:
-                {key: float(i) for i, key in enumerate(keys)})
-        for name in ('explore_for_you', 'comfort_listening', 'cold_candidates'):
-            patch.setattr(surfaces, name, lambda *a, **kw: [])
-        patch.setattr(vibe_pools, 'prepare', lambda *a, **kw: None)
-        patch.setattr(measurement, 'maintain_storage', lambda *a, **kw: None)
-        # These checks never change result-shaping knobs. Their registry and
-        # persisted overrides are covered by test_rec_params/candidate_refresh.
-        defaults = {spec.name: int(spec.default) if spec.integer else spec.default
-                    for spec in rec_params.PARAMS}
-        patch.setattr(rec_params, 'get_param', lambda store, name: defaults[name])
-        calculate = mode_inputs._calculate_bundles
 
-        def wheelhouse(reader, now):
-            payload, _ = calculate(reader, now)
-            # Do not stage four unrelated empty surface pools on every clock
-            # transition. The selected pool and deadline
-            # settings still pass through the actual typed publisher.
-            return {'all': {'wheelhouse': payload['all']['wheelhouse']},
-                    '_meta': payload['_meta']}, None
-
-        patch.setattr(mode_inputs, '_calculate_bundles', wheelhouse)
-        yield
+def no_fit(*args, **kwargs):
+    pytest.fail('Feedback expiry must not refit models')
 
 
 @pytest.fixture(scope='module')
@@ -72,7 +30,7 @@ def candidate_expiry_schema():
 
 
 @pytest.fixture(scope='module')
-def candidate_library_template(candidate_expiry_schema, expiry_rankers):
+def candidate_library_template(candidate_expiry_schema):
     """Expiry needs ranked subjects and fitted vectors, not mode discovery.
 
     Keep three genres, overlapping playlists and real saved vectors/ranks. The
@@ -116,18 +74,11 @@ def store(candidate_library_template):
     # their genuine guards/files, instead of initializing and replacing an
     # empty consumer before restoring the same prepared inputs again.
     with candidate_library_template.open(':memory:') as consumer:
-        # These clock/feedback transitions are synchronous and uncontended.
-        # Read their committed results under the consumer's real lock rather
-        # than cloning the same in-memory SQL for each reporting assertion.
-        # refresh() still opens its actual guarded publication snapshots.
-        with consumer._lock:
-            yield consumer
+        yield consumer
 
 
 def refresh(store, now=2000):
-    # Feedback and expiry change ranking eligibility, not fitted inputs. These
-    # cases own real reranking/publication; model rebuilding has separate owners.
-    assert mode_composition.prepare_bundles(store, now) is not None
+    recording_ranking.run_batch(store, now)
 
 
 def snooze(store, key, until=3000.1, now=2100):
@@ -143,7 +94,7 @@ def test_candidate_expiry_inputs_publish_a_ranked_wheelhouse(candidate_library_t
         assert {key for key, _vector in source.rec_model.get_rec_vectors()} == {'expiry-0', 'expiry-1', 'expiry-2'}
         assert len(source.rec_query.library_keys()) == 3
         assert source.rec_model.suppressed_keys('for_you', 2000) == set()
-        assert source.recommendations.head('home') is not None
+        assert source.recommendations.available('home')
 
 
 def test_expiry_restores_candidate_without_source_edit_or_fitting(store, monkeypatch, candidate_library_template):
@@ -151,12 +102,11 @@ def test_expiry_restores_candidate_without_source_edit_or_fitting(store, monkeyp
     snooze(store, key)
     vectors = store.rec_model.get_rec_vectors()
     monkeypatch.setattr(embed, 'build_vectors_from_baskets', no_fit)
-    assert not candidate_refresh.due(store, 3000)
-    assert candidate_refresh.due(store, 3000.1)
+    refresh(store, 3000)
+    assert not candidate(store, key)
     refresh(store, 3000.1)
     assert candidate(store, key)
     assert store.rec_model.get_rec_vectors() == vectors
-    assert not candidate_refresh.due(store, 3000.1)
 
 
 @pytest.mark.parametrize('permanent', [False, True])
@@ -229,8 +179,6 @@ def test_expiry_survives_restart(tmp_path, monkeypatch, candidate_library_templa
         vectors = store.rec_model.get_rec_vectors()
         assert vectors == original_vectors
         snooze(store, key)
-        assert not candidate_refresh.due(store, 3000)
-        assert candidate_refresh.due(store, 3000.1)
         assert store.rec_model.get_rec_vectors() == vectors
     monkeypatch.setattr(embed, 'build_vectors_from_baskets', no_fit)
     store = Store(path)
@@ -242,7 +190,6 @@ def test_expiry_survives_restart(tmp_path, monkeypatch, candidate_library_templa
         store.init_schema()
         with store.read_view() as reader:
             assert reader.rec_model.get_rec_vectors() == vectors
-            assert candidate_refresh.due(reader, 3100)
         refresh(store, 3100)
         with store.read_view() as reader:
             assert candidate(reader, key)
@@ -256,13 +203,10 @@ def test_idle_worker_notices_expiry(store, monkeypatch, candidate_library_templa
     snooze(store, key)
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 3100,
         logger=logging.getLogger(__name__)))
-    monkeypatch.setattr(worker, '_prepare_mix_listening', lambda: None)
-    monkeypatch.setattr(worker, '_prepare_personal_scores', lambda: None)
-    # This check isolates suppression expiry from independent content preparation.
-    monkeypatch.setattr(worker.preparation, 'due', lambda now: False)
-    monkeypatch.setattr(worker.preparation, 'full_due', lambda now: False)
-    monkeypatch.setattr(MaintenanceCommands, 'groups_due', lambda *_args, **_kwargs: False)
-    triggers = []
-    monkeypatch.setattr(worker, '_schedule', lambda **kwargs: triggers.append(kwargs))
-    worker._groom()
-    assert len(triggers) == 1 and triggers[0]['bundles'] and not triggers[0]['full']
+    try:
+        worker._rank_recordings()
+        assert candidate(store, key)
+    finally:
+        worker.shutdown()
+        worker.work.coordinator.shutdown()
+        assert worker.work.coordinator.join(5)

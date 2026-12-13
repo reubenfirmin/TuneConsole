@@ -187,6 +187,7 @@ def test_2319_audio_vibes_diagnostic_asgi_client_disconnect_returns_499_without_
         'server': ('127.0.0.1', 80),
     }
 
+    caplog.clear()
     with caplog.at_level(logging.ERROR):
         asyncio.run(app(scope, receive, send))
 

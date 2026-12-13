@@ -175,8 +175,8 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     playlist_state = {'cluster_canvas', 'rec_recipes'}
     preparation_inputs = {'unresolved_preparation_inputs', 'write_unresolved_preparation_inputs'}
     assert playlist_state.isdisjoint(tables)
-    assert 'prepared_recording_inputs' in filter_members['recommendation_generations']
-    assert preparation_inputs.isdisjoint(filter_members['recommendation_generations'])
+    assert 'prepared_recording_inputs' in filter_members['recommendation_pools']
+    assert preparation_inputs.isdisjoint(filter_members['recommendation_pools'])
     entity_filter.select_option('accounts')
     assert {'accounts', 'account_albums', 'listening_observations'} <= filter_members['accounts']
     query.fill('listening_observations')
@@ -262,7 +262,13 @@ def test_schema_map_shows_compact_audio_annotation_storage(live_app, page):
         'audio_annotation_evaluations', 'audio_taxonomy_labels', 'audio_taxonomies',
         'acousticbrainz_vibe_inputs', 'acousticbrainz_vibe_estimates', 'audio_vibe_runs', 'vibe_measurements',
     })
-    assert 'acousticbrainz_estimates' in columns['recordings']
-    assert {'labels_json', 'archive_json', 'sample_1_id', 'sample_2_id', 'sample_3_id'} <= columns['audio_annotations']
-    assert 'acousticbrainz_classifiers' in columns['rec_musical_links']
+    assert {'acousticbrainz_cruise', 'acousticbrainz_release', 'acousticbrainz_relax',
+            'acousticbrainz_uplift', 'acousticbrainz_energize', 'acousticbrainz_concentrate'} <= columns['recordings']
+    assert 'acousticbrainz_estimates' not in columns['recordings']
+    assert {'sample_1_id', 'sample_2_id', 'sample_3_id'} <= columns['audio_annotations']
+    assert columns['audio_annotations'].isdisjoint({'labels_json', 'archive_json'})
+    assert {'classifier_danceability', 'classifier_mood_party', 'classifier_mood_aggressive',
+            'classifier_mood_happy', 'classifier_mood_sad', 'classifier_mood_relaxed',
+            'classifier_mood_acoustic', 'classifier_instrumental'} <= columns['rec_musical_links']
+    assert 'acousticbrainz_classifiers' not in columns['rec_musical_links']
     assert 'used_by_model' in columns['measurements']

@@ -125,14 +125,13 @@ class Actions:
         key = idempotency_key or 'action:' + uuid4().hex
         publication = self._publish('action-draft' if draft else 'action', identity,
                                    {'params': params_json, 'undo': undo_json} if draft else captured, new_owner=True)
-        header = dict(id=identity, idempotency_key=key)
         return dict(identity=identity, revision=revision, kind=kind, status=status, created_at=created_at,
             idempotency_key=key, intent_digest=digest, undo_of=undo_of,
             mode=params.get('mode') if kind == 'plan' and isinstance(params, dict) else None,
             publication=publication, reviewed=reviewed, signature=plan if draft else None,
-            progress=None if draft else self._prepare_progress(identity, progress, header, None))
+            progress=None if draft else self._prepare_progress(identity, progress, None))
 
-    def _prepare_progress(self, identity, prepared, header, now):
+    def _prepare_progress(self, identity, prepared, now):
         backups = self.repository.backups(identity)
         previous_backups = [dict(row) for row in backups]
         added_backups, steps = [], []
@@ -160,7 +159,7 @@ class Actions:
             evidence = self._publish('action-step', step, value, new_owner=prior is None)
             steps.append(dict(id=step, prior=prior, position=position, operation=operation, value=value,
                               target=target_key, backup=reference, publication=evidence,
-                              state=action_policy.step_state(header, operation, value)))
+                              state=action_policy.step_state(operation, value)))
         return dict(previous_backups=previous_backups, backups=added_backups, targets=targets, steps=steps, now=now)
 
     def update_action(self, action_id, status, executed_at, undo_json=None, *, params_json=None, expected_revision=None, target_claims=(), plan_json=None):
@@ -188,7 +187,7 @@ class Actions:
         progress = action_policy.progress(row['kind'], params, plan, undo, status)
         return dict(identity=action_id, status=status, executed_at=executed_at,
             previous_revision=row['revision'], revision=uuid4().hex, target_claims=tuple(target_claims),
-            progress=self._prepare_progress(action_id, progress, row, executed_at),
+            progress=self._prepare_progress(action_id, progress, executed_at),
             publication=self._publish('action', action_id, value))
 
     def update_draft(self, action_id, params_json):
@@ -298,6 +297,6 @@ class Actions:
             self.repository.release_deletion(claim)
 
     def save_deletion_progress(self, action_id, undo, now, claims):
-        from yt_playlist.library.playlist_deletion import deletion_status
+        from yt_playlist.controllers.youtube.playlist_deletion import deletion_status
         self.update_action(action_id, deletion_status(undo), now, undo_json=json.dumps(undo),
                            target_claims=tuple(claims.values()))

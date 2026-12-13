@@ -12,12 +12,43 @@ def resolve_recording(conn, recording_id):
     raise ValueError('Cyclic recording redirects')
 
 
+def delete_recording(conn, recording):
+    """Retire an unreferenced catalog owner inside the caller's transaction."""
+    from yt_playlist.repos import content_work, metadata_runtime_state, prepared_inputs, recommendation_invalidation
+    row = conn.execute('SELECT musical_profile_version,identity_key FROM recordings WHERE id=?', (recording,)).fetchone()
+    if row is None:
+        return False
+    from sqlite3 import IntegrityError
+    from yt_playlist.core.taste_settings import BASELINE, STATE_KEYS
+    from yt_playlist.repos.state_document_files import TASTE
+    if any(item['recording_id'] == recording for item in
+           (TASTE.read(conn, STATE_KEYS[BASELINE]) or {}).get('entries', [])):
+        raise IntegrityError('A saved taste comparison retains this recording')
+    group, evidence = prepared_inputs.retire(conn, (recording,), notify=False)
+    metadata_runtime_state.retire_conflicts(conn, recording=recording)
+    conn.execute("DELETE FROM discovery_impressions WHERE kind='track' AND subject_id=?", (recording,))
+    conn.execute('DELETE FROM recordings WHERE id=?', (recording,))
+    if row[1] is not None:
+        content_work.enqueue(conn, (row[1],))
+    prepared_inputs.publish_changes(conn, group=group or row[0] is not None, evidence=evidence)
+    recommendation_invalidation.queue_refresh(conn)
+    return True
+
+
 def redirect(conn, previous, target, source, evidence):
+    if source is None or evidence is None:
+        raise ValueError('A recording redirect requires its source and evidence')
     target = resolve_recording(conn, target)
     if target == previous:
         raise ValueError('Cyclic recording redirects')
-    conn.execute('UPDATE recordings SET redirect_recording_id=?,redirect_source=?,redirect_evidence=? WHERE id=?',
-                 (target, source, evidence, previous))
+    from yt_playlist.repos import prepared_inputs
+    prepared_inputs.retire(conn, (previous,))
+    conn.execute('DELETE FROM recording_embedding_files WHERE recording_id=? AND EXISTS '
+                 '(SELECT 1 FROM recordings WHERE id=? AND redirect_recording_id IS NULL)', (previous, previous))
+    from yt_playlist.repos.state_document_files import REDIRECTS
+    changed = conn.execute('UPDATE recordings SET redirect_recording_id=? WHERE id=?', (target, previous)).rowcount
+    if changed:
+        REDIRECTS.write(conn, f'recording:{previous}', {'source': source, 'evidence': evidence})
     conn.execute('UPDATE recordings SET redirect_recording_id=? WHERE redirect_recording_id=?', (target, previous))
 
 

@@ -30,7 +30,7 @@ def _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, cap
     # to the playlist under test instead of grooming the unrelated fixtures.
     with monkeypatch.context() as fault:
         fault.setattr(mirror, 'create_playlist', fail_create)
-        fault.setattr(store.playlists.repository, 'mirror_batch', lambda *_, **__: [playlist])
+        fault.setattr(store.youtube.repository, 'mirror_batch', lambda *_, **__: [playlist])
         ctx = case['app'].state.ctx
         # Scheduled turns log provider faults and leave their durable unknown
         # result for reconciliation. Calling a turn directly exposes its Future.
@@ -40,12 +40,12 @@ def _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, cap
     assert calls == ['create_playlist']
     assert mirror.creations == int(after) and mirror.writes == 0
     assert store.playlists.device_playlist(playlist)['entries']
-    assert store.playlists.playback_plan(playlist)['kind'] == 'local'
+    assert store.youtube.playback_plan(playlist)['kind'] == 'local'
     assert case['http'].get(f'/playlist/{playlist}').status_code == 200
     assert calls == ['create_playlist'] and mirror.creations == int(after)
     # A marked playlist can be adopted after a lost response. An unobserved
     # outcome remains pending; absence of a result does not authorize replay.
-    assert settle_mirror(store.playlists, playlist, case['clients']) == ('confirmed' if after else 'pending_create')
+    assert settle_mirror(store.youtube, playlist, case['clients']) == ('confirmed' if after else 'pending_create')
     assert mirror.creations == int(after)
     if after:
         assert len(mirror.playlists) == 1

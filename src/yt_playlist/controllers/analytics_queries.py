@@ -1,8 +1,6 @@
 """Complete analytics queries and commands, independent of HTTP and templates."""
 from yt_playlist.rec.ticker import periods as ticker_periods
 
-DIMENSIONS = ('genre', 'year', 'album', 'playlist', 'artist')
-
 
 class AnalyticsQueries:
     def __init__(self, *, reader, listening, artists, collection, provider,
@@ -61,17 +59,23 @@ class AnalyticsQueries:
                        reader.charts.playlist_labels() if dim == 'playlist' else
                        reader.charts.artist_labels() if dim == 'artist' else {})}
 
-    def rankings(self, days):
+    def rankings(self, dimension, days):
         now = self.now()
         with self.reader() as reader:
-            earliest, _ = reader.charts.history_bounds()
-            playlist_sessions = reader.charts.playlist_session_starts()
-            if playlist_sessions:
-                earliest = min(earliest, playlist_sessions[0][1]) if earliest is not None else playlist_sessions[0][1]
+            if dimension == 'song':
+                since = None if days is None else now - days * 86400.
+                return {'songs': reader.charts.top_tracks(100, since=since)}
+
+            sessions = reader.charts.playlist_session_starts() if dimension == 'playlist' else None
+            earliest = None
+            if days is None:
+                if dimension == 'playlist':
+                    earliest = sessions[0][1] if sessions else None
+                else:
+                    earliest, _ = reader.charts.history_bounds()
             periods, close_days, span_days = ticker_periods(earliest, now, days)
-            tickers = {dim: self.ticker(reader, dim, periods, playlist_sessions) for dim in DIMENSIONS}
-            songs = reader.charts.top_tracks(100, since=None if days is None else now - days * 86400.)
-        return {'tickers': tickers, 'songs': songs, 'close_days': close_days, 'span_days': span_days}
+            return {'dimension': dimension, 'ticker': self.ticker(reader, dimension, periods, sessions),
+                    'close_days': close_days, 'span_days': span_days}
 
     def artist(self, name, browse_id=None, artist_id=None):
         # Explicit IDs take precedence over stale display names. A bad ID must

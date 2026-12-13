@@ -1,5 +1,6 @@
 """Detached identities and codecs for runtime metadata documents."""
 import hashlib
+import json
 from pathlib import Path
 
 from .evidence_ledger import canonical
@@ -8,13 +9,41 @@ MAX_BYTES = 8 * 1024 * 1024
 KINDS = frozenset(('alternatives', 'native', 'choices', 'conflicts', 'history'))
 
 
-def owner_key(kind, owner):
+def unpack_owner(kind, owner):
+    """Return typed SQL coordinates (owner_id, owner_provider, owner_scope, subject_id)."""
     if kind not in KINDS or len(owner) != (2 if kind == 'alternatives' else 1):
         raise ValueError('Invalid metadata file owner')
     if any(not (type(value) is int and value > 0 or
                 kind == 'native' and isinstance(value, str) and value) for value in owner):
         raise ValueError('Invalid metadata file owner')
-    return canonical(list(owner)).decode()
+    if kind == 'alternatives':
+        return str(owner[1]), None, None, owner[0]
+    if kind == 'native':
+        raw = owner[0]
+        if type(raw) is int:
+            return str(raw), None, None, None
+        if raw.startswith('['):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            if (
+                isinstance(parsed, list)
+                and len(parsed) == 3
+                and all(isinstance(part, str) and part for part in parsed)
+            ):
+                return parsed[2], parsed[0], parsed[1], None
+        return raw, None, None, None
+    return str(owner[0]), None, None, owner[0]
+
+
+def owner_key(kind, owner):
+    oid, provider, scope, subject = unpack_owner(kind, owner)
+    if kind == 'alternatives':
+        return f'{subject}:{oid}'
+    if kind == 'native' and provider is not None:
+        return f'{len(provider)}:{provider}:{len(scope)}:{scope}:{oid}'
+    return oid
 
 
 def revision_key(revision):

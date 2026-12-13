@@ -98,6 +98,24 @@ def test_mbid_from_first_provider_is_visible_to_later_one(store):
     assert store.tracks.get_track_audio(t["id"])[0] == 128.0
 
 
+def test_new_musicbrainz_id_replaces_a_saved_wikidata_miss_in_the_same_pass(store):
+    track = _track(store)
+    subject = store.tracks.catalog_subject(track['id'])
+    store.enrichment_state.record_enrichment_attempt(subject['identity_key'], 'wikidata', {}, now=100)
+    prior = store.enrichment_state.enrichment_provider_state(subject['recording_id'])
+    assert prior['wikidata']['status'] == 'no_match'
+    recording = 'f732d6b0-a463-4a05-9893-f0c11442652c'
+    mb = FakeProv('musicbrainz', {track['title']: {'mb_recording_id': recording}})
+    wd = FakeProv('wikidata', {track['title']: {'year': '1995'}})
+
+    events = _run(store, [track], [mb, wd], _cfg(('musicbrainz', True), ('wikidata', True)),
+                  now_fn=lambda: 110, reuse_completed=True, include_artwork=False)
+
+    assert wd.calls == [track['title']]
+    assert store.tracks.get_track_enrichment(track['id'])[1] == '1995'
+    assert events[-1]['remaining'] == 0
+
+
 def test_numeric_within_tolerance_does_not_conflict(store):
     t = _track(store)
     dz = FakeProv("deezer", {"Hyperballad": {"bpm": 120.0}})

@@ -7,6 +7,7 @@ import sqlite3
 logger = logging.getLogger(__name__)
 JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 WAL_TRUNCATE_THRESHOLD_BYTES = 32 * 1024 * 1024
+WAL_AUTOCHECKPOINT_PAGES = WAL_TRUNCATE_THRESHOLD_BYTES // 4096
 
 
 def enable_foreign_keys(conn):
@@ -30,6 +31,8 @@ def enable_wal(conn):
         if conn.execute('PRAGMA synchronous').fetchone()[0] != 0:
             conn.execute('PRAGMA synchronous=NORMAL')
         conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
+        page_size = conn.execute('PRAGMA page_size').fetchone()[0] or 4096
+        set_wal_autocheckpoint(conn, max(1000, WAL_TRUNCATE_THRESHOLD_BYTES // page_size))
     return wal
 
 

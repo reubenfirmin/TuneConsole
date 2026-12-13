@@ -1,14 +1,13 @@
 """Frozen embeddings cross the capture contract and train without label leakage."""
 from copy import deepcopy
 import json
-import sqlite3
 
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
 from experiments.audio_lab_tools.training import robust_vibes, train_vibes as trainer
-from tests.test_audio_vibe_model import examples, excerpts
+from tests.test_audio_vibe_model import examples, excerpts, snapshot
 from tests.test_audio_vibes import legacy_sample, sample
 from yt_playlist.core import audio_embedding
 from yt_playlist.repos import sample_files
@@ -91,8 +90,7 @@ def test_partial_embeddings_join_independent_feedback_and_skip_newer_legacy_capt
     for value, now in ((older, 3), (measured, 4), (newer, 5)):
         store.audio_vibes.save_sample(value, now)
     database = tmp_path / 'embedding-snapshot.db'
-    with sqlite3.connect(database) as destination:
-        store.conn.backup(destination)
+    snapshot(store, database)
     before = database.read_bytes()
     standard, _ = trainer.examples_from_db(database)
     records, skipped = trainer.examples_from_db(database, require_embeddings=True)

@@ -6,6 +6,8 @@ Only explicit user additions create identities; provider labels never do.
 """
 from yt_playlist.util.genre_catalog import normalize
 
+_ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+
 
 def seed_catalog(conn):
     """Make verified identities available before preferences or metadata arrive."""
@@ -95,12 +97,67 @@ def axis_match_rows(conn, labels):
         'UNION SELECT w.label,a.genre_key FROM wanted w JOIN genre_alias a ON a.label_key=w.normalized '
         'UNION SELECT w.label,a.genre_key FROM wanted w JOIN aliases a ON a.label=w.label COLLATE NOCASE) '
         'SELECT m.label,c.key,c.family_key FROM matches m '
-        'JOIN genre_catalog d ON d.key=m.genre_key '
-        'JOIN genre_catalog c ON c.key=COALESCE(d.redirect_key,d.key)',
+        'CROSS JOIN genre_catalog d ON d.key=m.genre_key '
+        'CROSS JOIN genre_catalog c ON c.key=COALESCE(d.redirect_key,d.key)',
         [value for pair in labels for value in pair]).fetchall()
     matches = {label: {} for label, _ in labels}
     for label, key, family_key in rows:
         matches[label][key] = family_key
+    return matches
+
+
+def build_axis_index(catalog_rows, alias_rows):
+    """Index genre_catalog and genre_alias with exact SQLite COLLATE NOCASE and redirect rules."""
+    by_key = {}
+    redirects = {}
+    for key, name, family_key, redirect_key in catalog_rows:
+        by_key[key] = (name, family_key)
+        if redirect_key is not None:
+            redirects[key] = redirect_key
+    exact_key = {}
+    by_name = {}
+    by_alias_key = {}
+    by_alias_label = {}
+    for key, (name, _family) in by_key.items():
+        target = redirects.get(key, key)
+        target_info = by_key.get(target)
+        if target_info is None:
+            continue
+        entry = (target, target_info[1])
+        exact_key.setdefault(key, []).append(entry)
+        by_name.setdefault(name.translate(_ASCII_LOWER), []).append(entry)
+    for label_key, label, genre_key in alias_rows:
+        target = redirects.get(genre_key, genre_key)
+        target_info = by_key.get(target)
+        if target_info is None:
+            continue
+        entry = (target, target_info[1])
+        by_alias_key.setdefault(label_key, []).append(entry)
+        by_alias_label.setdefault(label.translate(_ASCII_LOWER), []).append(entry)
+    return (
+        {k: tuple(dict.fromkeys(v)) for k, v in exact_key.items()},
+        {k: tuple(dict.fromkeys(v)) for k, v in by_name.items()},
+        {k: tuple(dict.fromkeys(v)) for k, v in by_alias_key.items()},
+        {k: tuple(dict.fromkeys(v)) for k, v in by_alias_label.items()},
+    )
+
+
+def lookup_axis_matches(index, labels):
+    if not labels:
+        return {}
+    exact_key, by_name, by_alias_key, by_alias_label = index
+    matches = {}
+    for label, normalized in labels:
+        folded = label.translate(_ASCII_LOWER)
+        choices = matches.setdefault(label, {})
+        for target, family_key in exact_key.get(label, ()):
+            choices[target] = family_key
+        for target, family_key in by_name.get(folded, ()):
+            choices[target] = family_key
+        for target, family_key in by_alias_key.get(normalized, ()):
+            choices[target] = family_key
+        for target, family_key in by_alias_label.get(folded, ()):
+            choices[target] = family_key
     return matches
 
 

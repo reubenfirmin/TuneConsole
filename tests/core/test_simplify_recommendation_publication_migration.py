@@ -1,11 +1,10 @@
 """Verify Change 298 migration (simplify_recommendation_publication) on populated C297 databases."""
 import sqlite3
 
-from yt_playlist.core import recommendation_pools as pools
+from tests import publication_support as pools
 from yt_playlist.core.migrations import current, regular, schema_bootstrap, simplify_recommendation_publication
 from yt_playlist.core.migrations.runner import Context
 from yt_playlist.composition.store import Store
-from yt_playlist.repos import recommendation_publication as publication
 
 
 def _build_c297_db(path):
@@ -31,7 +30,7 @@ def _build_c297_db(path):
     return conn
 
 
-def test_c298_migrates_populated_generations_converts_ready_and_replaces_pool_uniqueness(tmp_path):
+def test_c298_migrates_populated_generations_converts_ready_and_replaces_pool_uniqueness(tmp_path, monkeypatch):
     db_path = tmp_path / 'pre_298.db'
     conn = _build_c297_db(db_path)
     try:
@@ -89,14 +88,15 @@ def test_c298_migrates_populated_generations_converts_ready_and_replaces_pool_un
     # Open through Store -> runs regular.migrate() for C298 + current.validate().
     store = Store(db_path)
     try:
-        store.init_schema()
-        assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
+        with monkeypatch.context() as at_298:
+            at_298.setattr(regular, 'CHANGES', regular.CHANGES[:298])
+            store.init_schema()
+        assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == 298
         assert store.conn.execute(
             'SELECT name FROM schema_changes WHERE version=298').fetchone()[0] == simplify_recommendation_publication.NAME
-        current.validate(store.conn)
 
         # Published generation survived intact; 'ready' was normalized to 'building'.
-        assert store.recommendations.head('home')['id'] == pub_gen
+        assert store.conn.execute("SELECT generation_id FROM recommendation_generation_surfaces WHERE selected=1").fetchone()[0] == pub_gen
         assert store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?', (ready_gen,)).fetchone()[0] == 'building'
         assert store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?', (inc_gen,)).fetchone()[0] == 'building'
 
@@ -116,10 +116,8 @@ def test_c298_migrates_populated_generations_converts_ready_and_replaces_pool_un
             ).fetchone()[0]
             assert dup != inc_pool
 
-        # Cleanup immediately reclaims both abandoned building generations and unreferenced incomplete pools.
-        while store.recommendations.cleanup():
-            pass
-        assert store.conn.execute('SELECT count(*) FROM recommendation_generations').fetchone()[0] == 1
+        store.init_schema()
+        assert store.recommendations.available('home')
         assert store.conn.execute('SELECT count(*) FROM recommendation_pools').fetchone()[0] == 1
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
     finally:

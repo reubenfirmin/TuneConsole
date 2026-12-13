@@ -196,19 +196,29 @@ def test_cancellation_while_receiving_retires_socket_and_joins_transport_tasks()
 
 
 @pytest.mark.usefixtures('no_database')
-def test_observation_waiting_for_provider_reply_does_not_block_socket_pump(monkeypatch):
+def test_slow_history_and_radio_do_not_block_player_updates_or_replies(monkeypatch):
     from yt_playlist.core.activity import activity_for
     from yt_playlist.library import live_plays
     from yt_playlist.web.routes import bridge as routes
     received = []
+    writing, ending, release = threading.Event(), threading.Event(), threading.Event()
+
+    def ended(**event):
+        ending.set()
+        assert release.wait(10)
 
     async def scenario():
         bridge = Bridge()
-        ctx = SimpleNamespace(bridge=bridge, store=object(), radio=None)
+        clock = [100]
+        ctx = SimpleNamespace(bridge=bridge, store=object(), now_fn=lambda: clock[0],
+                              radio=SimpleNamespace(handle_playback_ended=ended))
         monkeypatch.setattr(routes, '_record_connection', lambda ctx: None)
 
         def observe(ctx, body, now):
-            received.append(body['videoId'])
+            if body['videoId'] == 'first-video':
+                writing.set()
+                assert release.wait(10)
+            received.append((body['videoId'], now))
 
         monkeypatch.setattr(live_plays, 'handle_play_event', observe)
         endpoint = next(route.endpoint for route in build(ctx).routes if route.path == '/bridge/ws')
@@ -222,17 +232,78 @@ def test_observation_waiting_for_provider_reply_does_not_block_socket_pump(monke
         task = asyncio.create_task(endpoint(socket))
         try:
             await asyncio.wait_for(socket.waiting.wait(), 1)
+            await deliver(socket, dict(type='play', videoId='first-video', title='First', brandKnown=True))
+            assert await asyncio.to_thread(writing.wait, 2)
+            await deliver(socket, dict(type='playback_ended', videoId='first-video', outputEnded=True))
+            assert await asyncio.to_thread(ending.wait, 2)
+            clock[0] = 200
             await deliver(socket, dict(type='play', videoId='exact-video', title='Song', brandKnown=True))
+            clock[0] = 300
+            assert bridge.now_playing['video_id'] == 'exact-video'
             reply = await asyncio.to_thread(bridge.execute, 'GET', '/provider-read', None, 1)
-            assert received == ['exact-video']
+            assert received == []
             assert reply == (200, 'confirmed')
             assert bridge.connected
         finally:
+            release.set()
             socket.incoming.put_nowait(None)
             await asyncio.wait_for(task, 2)
             work = activity_for(ctx)
             work.coordinator.shutdown()
             assert work.coordinator.join(5)
+        assert received == [('first-video', 100), ('exact-video', 200)]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.usefixtures('no_database')
+def test_replacement_keeps_admitted_history_in_order_across_a_failed_write(monkeypatch, caplog):
+    from yt_playlist.core.activity import activity_for
+    from yt_playlist.library import live_plays
+    from yt_playlist.web.routes import bridge as routes
+
+    writing, release = threading.Event(), threading.Event()
+    saved = []
+
+    def observe(ctx, body, now):
+        video = body['videoId']
+        if video == 'first':
+            writing.set()
+            assert release.wait(10)
+        if video == 'broken':
+            raise OSError('failed test write')
+        saved.append(video)
+
+    monkeypatch.setattr(routes, '_record_connection', lambda ctx: None)
+    monkeypatch.setattr(live_plays, 'handle_play_event', observe)
+
+    async def scenario():
+        ctx = SimpleNamespace(bridge=Bridge(), store=object())
+        endpoint = next(route.endpoint for route in build(ctx).routes if route.path == '/bridge/ws')
+        first, first_task = await connect(endpoint)
+        sockets = [(first, first_task)]
+        try:
+            await deliver(first, dict(type='play', videoId='first'))
+            assert await asyncio.to_thread(writing.wait, 2)
+            await deliver(first, dict(type='play', videoId='broken'))
+            second, second_task = await connect(endpoint)
+            sockets.append((second, second_task))
+            first.incoming.put_nowait(None)
+            await asyncio.wait_for(first_task, 2)
+            await deliver(second, dict(type='play', videoId='last'))
+            assert ctx.bridge.now_playing['video_id'] == 'last'
+            assert saved == []
+        finally:
+            release.set()
+            for socket, task in sockets:
+                if not task.done():
+                    socket.incoming.put_nowait(None)
+                await asyncio.wait_for(task, 2)
+            coordinator = activity_for(ctx).coordinator
+            coordinator.shutdown()
+            assert coordinator.join(5)
+        assert saved == ['first', 'last']
+        assert 'failed test write' in caplog.text
 
     asyncio.run(scenario())
 

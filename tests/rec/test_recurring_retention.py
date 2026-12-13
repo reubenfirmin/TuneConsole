@@ -70,6 +70,25 @@ def test_background_cleanup_retains_report_and_expired_findings(report, entry):
     assert MaintenanceCommands(store, lambda: expired, None).choices_due()
 
 
+def test_history_corrections_revisit_saved_plays(report):
+    store, now, _ = report
+    account = store.accounts.upsert_account('Listener', None, True)
+    seed_catalog_track(store, 'song', 'Song', 'Artist', video_id='song', duration_s=180)
+    store.history.record_play_event(account, 'song', 'song', now - 100, source_timezone='UTC')
+    recurring_choice_composition.prepare(store, now)
+    direct = recurring_choices.publication(store)['document']
+    assert direct['listening']['direct'] == 1
+    with store.conn.atomic():
+        store.conn.execute("UPDATE play_events SET is_generated=1 WHERE video_id='song'")
+    assert recurring_choices.listening_changed(store, direct, now)
+    recurring_choice_composition.prepare(store, now)
+    corrected = recurring_choices.publication(store)['document']
+    assert corrected['listening']['direct'] == 0
+    with store.conn.atomic():
+        store.conn.execute("DELETE FROM play_events WHERE video_id='song'")
+    assert recurring_choices.listening_changed(store, corrected, now)
+
+
 @pytest.mark.parametrize('arrival', ['choice', 'steering', 'completion', 'listen', 'grooming'])
 def test_worker_saves_completed_replay_before_incorporating_arrivals(report, monkeypatch, arrival):
     store, before, previous = report

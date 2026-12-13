@@ -225,12 +225,12 @@ def liked_landscape(rows, *, family_labels):
     """
     families, groups = {}, {}
     total = 0
-    for family, group_id, definition, count in rows:
+    for family, group_id, group_name, count in rows:
         total += count
         if family:
             families[family] = families.get(family, 0) + count
-        if group_id is not None and definition:
-            group = groups.setdefault(group_id, {'name': json.loads(definition)['name'], 'count': 0})
+        if group_id is not None and group_name:
+            group = groups.setdefault(group_id, {'name': group_name, 'count': 0})
             group['count'] += count
     known = sum(families.values())
     mapped = sum(group['count'] for group in groups.values())

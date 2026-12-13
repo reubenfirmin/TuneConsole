@@ -7,7 +7,7 @@ import pytest
 
 from tests.store_fixture_support import file_consumer_store  # noqa: F401
 from yt_playlist.composition.store import Store
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.controllers.library_synchronization import _sync_history
 from yt_playlist.library.album_catalog import remember_album

@@ -1,4 +1,5 @@
-"""Opt-in actual-library verification for #2224 / #2231 / #2372 / #2373 / #2374."""
+"""Opt-in actual-library verification of storage and file retention."""
+from contextlib import closing
 from pathlib import Path
 import time
 
@@ -7,6 +8,8 @@ import pytest
 from yt_playlist.composition.store import Store
 from yt_playlist.core import sqlite_lifecycle
 from yt_playlist.core.migrations import schema_definition
+from yt_playlist.repos.state_document_files import COMMANDS
+from tests.library_image.fixtures import managed_database
 from tests.schema.actual_library import copy_readonly_library
 
 
@@ -36,7 +39,7 @@ def test_actual_library_upgrade_retention_and_wal_truncate(request, tmp_path, mo
              ('ix_collection_file_writes_pending',)),
             ("SELECT file_address FROM collection_file_writes WHERE kind='runtime-metadata' AND selected=0 AND file_status='ready' ORDER BY file_address LIMIT 10",
              ('ix_collection_file_writes_unselected_ready', 'ix_collection_file_address')),
-            ("SELECT id,file_address FROM collection_file_writes WHERE kind='recommendation-output' AND file_status='ready' AND chunk_id IS NULL AND display_key IS NULL AND file_address>0 ORDER BY file_address LIMIT 10",
+            ("SELECT id,file_address FROM collection_file_writes WHERE kind='recommendation-output' AND file_status='ready' AND display_key IS NULL AND file_address>0 ORDER BY file_address LIMIT 10",
              ('ix_collection_file_writes_detached_rec', 'ix_collection_file_address')),
         ):
             plan = ' '.join(r[3] for r in store.conn.execute('EXPLAIN QUERY PLAN ' + sql).fetchall())
@@ -62,3 +65,27 @@ def test_actual_library_upgrade_retention_and_wal_truncate(request, tmp_path, mo
         if hasattr(store, 'retention'):
             store.retention.close()
         store.conn.close()
+
+
+def test_saved_commands_survive_reader_cleanup_and_restart():
+    path = managed_database()
+    if path is None:
+        pytest.skip('Requires a private actual-library snapshot')
+
+    now = time.time()
+    store = Store(path)
+    with closing(store.conn):
+        store.init_schema()
+        with closing(store.retention), store.read_view(pinned=True) as reader:
+            saved = COMMANDS.read(reader.conn, 'definitions')
+            if not saved:
+                pytest.skip('No stored commands in this snapshot')
+            store.retention.maintain_managed_files(now)
+            assert COMMANDS.read(reader.conn, 'definitions') == saved
+
+    restarted = Store(path)
+    with closing(restarted.conn):
+        restarted.init_schema()
+        with closing(restarted.retention):
+            restarted.retention.maintain_managed_files(now + 7200)
+            assert COMMANDS.read(restarted.conn, 'definitions') == saved

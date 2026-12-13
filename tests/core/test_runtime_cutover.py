@@ -6,9 +6,11 @@ import sqlite3
 
 import pytest
 
+from yt_playlist.composition.store import Store
 from yt_playlist.core.migrations import migrate, regular, runtime_cutover, schema_bootstrap
 from yt_playlist.repos import album_catalog, content_preparation_state, recommendation_requests
-from yt_playlist.repos.state_document_files import PREPARATION
+from yt_playlist.repos.album_descriptions import AlbumDescriptionsRepo
+from yt_playlist.repos.state_document_files import PREPARATION, PROVIDERS
 
 
 def test_preparation_and_paid_results_survive_installed_upgrade(tmp_path, monkeypatch):
@@ -44,12 +46,19 @@ def test_preparation_and_paid_results_survive_installed_upgrade(tmp_path, monkey
         assert recommendation_requests.read(conn, 'home_genre_request') == {
             'epoch': 4, 'include_genres': ['jazz'], 'held_by_vibe': True}
         assert PREPARATION.read(conn, 'home_genre_request')['updated_at'] == 2
-        assert [tuple(row) for row in conn.execute('SELECT album_id,resolution_status,outcome_json '
-            'FROM album_description_requests ORDER BY id')] == [
-                (album, 'resolved', json.dumps(ready)), (None, 'legacy_unresolved', json.dumps(ready))]
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("UPDATE album_description_requests SET request_key='modified' WHERE request_key='only'")
-        conn.rollback()
+        assert [(row[1], row[2], PROVIDERS.read(conn, f'description:{row[0]}')) for row in conn.execute(
+            'SELECT id,album_id,resolution_status FROM album_description_requests ORDER BY id')] == [
+                (album, 'resolved', ready), (None, 'legacy_unresolved', ready)]
+        identity = conn.execute("SELECT id FROM album_description_requests WHERE request_key='only'").fetchone()[0]
+        retained = Store.open_current(str(tmp_path / 'state.db'))
+        try:
+            repo = AlbumDescriptionsRepo(retained)
+            with pytest.raises(ValueError, match='cannot be replaced'), repo.transaction():
+                repo.expire_request(identity, 'pending', False, 11.)
+            assert repo.request(identity)['request_key'] == 'only'
+            assert repo.request(identity)['outcome_json'] == json.dumps(ready)
+        finally:
+            retained.conn.close()
         with pytest.raises(ValueError, match='four scalar settings'):
             content_preparation_state.put(conn, {'rec_preparation_full': json.dumps(checkpoint)})
         with pytest.raises(ValueError, match='genre demand'):

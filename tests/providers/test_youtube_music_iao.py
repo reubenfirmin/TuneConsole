@@ -14,9 +14,9 @@ from ytmusicapi.exceptions import YTMusicGatedError, YTMusicServerError
 from yt_playlist.core.activity import WorkClosing, cancellable_work
 from yt_playlist.core.bridge import BridgeError, BridgeReply
 from yt_playlist.integrations.youtube_music_session import BridgeSession
-from yt_playlist.integrations.identities import build_client
+from yt_playlist.controllers.youtube.accounts import build_client
 from yt_playlist.integrations import youtube_music as yt
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError
 from yt_playlist.rec import onboarding
 
@@ -258,7 +258,7 @@ def test_failed_mutation_is_never_replayed_or_reported_as_signed_out(failure):
 
 
 def test_domain_can_reconcile_an_ambiguous_write_with_a_safe_readback():
-    from yt_playlist.library.playlist_mutation import confirm_playlist_write
+    from yt_playlist.controllers.youtube.playlist_mutation import confirm_playlist_write
     browser = Browser()
     iao, _ = access(browser)
     calls = []

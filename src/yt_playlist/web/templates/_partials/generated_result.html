@@ -22,23 +22,23 @@
   {% if track_length_limited %}
   <div class="gen-foot"><a href="/">Find another set</a><a href="/taste#settings/features">Change track-length limit</a></div>
   {% endif %}
-  {# Close the loading window we opened on click, otherwise it spins forever on a failure (e.g. no
-     YouTube Music tab open to run the request). #}
-  <script>(function () {
-    genComplete({{ launch_id|default('')|tojson }}, {{ save_uncertain|default(false)|tojson }});
-  })();</script>
+  {% if launch_id %}
+  <script>genComplete({{ launch_id|tojson }}, {{ save_uncertain|default(false)|tojson }});</script>
+  {% endif %}
 </section>
 {% else %}
 {# Fetch consumers read this receipt without inserting a success screen. #}
 <span hidden data-generated-playlist="{{ pid }}"></span>
 <script>(function () {
+  {% if launch_id %}
   function complete() {
     window.removeEventListener('pagehide', complete);
     window.removeEventListener('app-page-changed', complete);
-    genComplete({{ launch_id|default('')|tojson }}, false);
+    genComplete({{ launch_id|tojson }}, false);
   }
   window.addEventListener('pagehide', complete, {once: true});
   window.addEventListener('app-page-changed', complete, {once: true});
+  {% endif %}
   {# Dispatch saved playback while native publication proceeds independently. #}
   {% if playback_url %}window.tcPlay({{ playback_url|tojson }}){% else %}window.tcPlayPlaylist({{ pid|tojson }}){% endif %}
     .catch(error => console.debug('Playlist playback deferred', error))

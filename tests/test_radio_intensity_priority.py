@@ -42,6 +42,8 @@ def intensity_controller(store, intensity_inputs, monkeypatch):
             [(i, i, t['video_id'], t['title'], t['artist'], 'youtube') for i, t in enumerate(tracks, 1)])
         store.conn.executemany("UPDATE track_sources SET library_origin='observed',library_added_at=1 WHERE id=? AND library_origin IS NULL",
             [(i,) for i in range(1, len(tracks) + 1)])
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, range(1, len(tracks) + 1))
     with radio_controller(monkeypatch, store, tracks) as state:
         entries = {t['video_id']: i for i, t in enumerate(tracks, 1)}
 
@@ -123,7 +125,7 @@ def test_on_air_previews_nearby_and_distant_destinations(intensity_inputs, reque
     groups = {'1': ['2', '3', '4', '5'], '2': ['6'], '4': ['7'], '7': ['8'], '8': ['9']}
     monkeypatch.setattr(c, '_neighbours', lambda group: groups.get(group, []))
     targets = []
-    stream_pool = c.stream_pool
+    stream_pool = c.streams.stream_pool
 
     def sample(group, history, excluded, **kwargs):
         tracks = stream_pool(group, history, excluded, **kwargs)
@@ -131,7 +133,7 @@ def test_on_air_previews_nearby_and_distant_destinations(intensity_inputs, reque
             targets.append((group, tracks[0]['key']))
         return tracks
 
-    monkeypatch.setattr(c, 'stream_pool', sample)
+    monkeypatch.setattr(c.streams, 'stream_pool', sample)
     history = [intensity_inputs.pools['1'][0]]
     directions = RadioDirections(c, history[0])
     directions.update(history, [], 0, force=True, depth=depth)
@@ -161,14 +163,14 @@ def test_disconnected_stream_guides_diverge_before_the_last_song(
     for group, value in [('2', .5), ('3', .3), ('4', .1), ('5', .9), ('7', .5), ('8', .5)]:
         c.modes[group]['medians'] = {'danceability': value}
     if thin_destination:
-        stream_pool = c.stream_pool
+        stream_pool = c.streams.stream_pool
 
         def only_held_out_at_destination(group, history, excluded, **kwargs):
             if group == '6' and kwargs.get('limit') != 1:
                 return []
             return stream_pool(group, history, excluded, **kwargs)
 
-        monkeypatch.setattr(c, 'stream_pool', only_held_out_at_destination)
+        monkeypatch.setattr(c.streams, 'stream_pool', only_held_out_at_destination)
     history = [intensity_inputs.pools['1'][0]]
     directions = RadioDirections(c, history[0])
     guided = {}

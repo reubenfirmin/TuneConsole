@@ -44,7 +44,7 @@ def _apply(store, row):
                                    inline_analytics=True, attribute=False)
 
 
-def _attribute(store, row, result):
+def _attribute(store, row, result, *, rating_confirmed):
     """Worker attribution may read/write files; only its SQL publishers finalize."""
     from yt_playlist.controllers.playback_observations import player_projection
     from yt_playlist.composition.choice_composition import playback
@@ -69,6 +69,10 @@ def _attribute(store, row, result):
         playback(store, synchronous=True).record(body, now, account_id=account)
     elif row['kind'] == 'player':
         event = player_projection(body)
+        # The player can announce a change before its rating transaction commits.
+        # Readers can now see the confirmed recording rating, even if attribution waits.
+        if event['rating'] is not None and rating_confirmed is not None:
+            rating_confirmed()
         if event['video'] and (event['exit'] or (result and event['rating'] == 'LIKE')):
             event_id = store.player_events.event_for_capture(account, now, row['capture_id'])
             if event_id is not None:
@@ -80,15 +84,14 @@ def _attribute(store, row, result):
                 else:
                     choices.observe_like(account, playlist, event['video'], event_id,
                                          event['payload'].get('requestedAt'), now)
-    from yt_playlist.library import command_hooks
     if row['kind'] == 'live':
-        command_hooks.playback_started(store, video_id=body.get('videoId'), at=now,
+        store.command_hooks.playback_started(video_id=body.get('videoId'), at=now,
                                        account_id=account, body=body)
     elif row['kind'] == 'player':
         if event['kind'] in {'state', 'tick'}:
-            command_hooks.playback_state(store, video_id=event['video'], at=now, account_id=account, body=body)
+            store.command_hooks.playback_state(video_id=event['video'], at=now, account_id=account, body=body)
         elif event['exit']:
-            command_hooks.playback_exit(store, video_id=event['video'], at=now, account_id=account,
+            store.command_hooks.playback_exit(video_id=event['video'], at=now, account_id=account,
                 body=body, kind=event['kind'], position=event['position'], duration=event['duration'])
 
 
@@ -162,7 +165,7 @@ def apply_frontend(store, *, limit=8, names=None):
         return completed
 
 
-def drain(store, *, limit=8):
+def drain(store, *, limit=8, rating_confirmed=None):
     """Process retained jobs on a worker; short writes use the sole SQL writer."""
     repository = store.playback_feedback
     names = repository.queue.file.names()
@@ -184,7 +187,7 @@ def drain(store, *, limit=8):
                 result = repository.apply_observation(row, _prepare, _apply)
                 if result is None or store.activity_paused:
                     break
-                _attribute(store, row, result)
+                _attribute(store, row, result, rating_confirmed=rating_confirmed)
             elif not _quick_update(row):
                 from yt_playlist.library.observation_projection import apply
                 apply(store, row)

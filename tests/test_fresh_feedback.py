@@ -3,7 +3,7 @@ control on its cold items (which carry a key); the other proto cards are unaffec
 import numpy as np
 import pytest
 
-from yt_playlist.rec import home_cards, mode_inputs as ms
+from yt_playlist.rec import home_cards, mode_rules as ms
 from tests.conftest import FakeClient
 from tests.home_fixture_support import (
     home_control_routes, home_routes_only, publish_cards, service, without_metadata_providers,

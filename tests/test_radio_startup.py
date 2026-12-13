@@ -51,8 +51,8 @@ def test_newer_direct_play_survives_saved_queue_maintenance(poc):
     direct = {'type': 'navigate', 'url': 'https://music.youtube.com/watch?v=newer'}
     assert c.ctx.bridge.send_control(direct, intent=c.ctx.bridge.begin_playback_intent())
     before = len(frames)
-    c.session.queue_command = None  # A changed desired projection still lacks playback ownership.
-    c.work.coordinator.submit(lambda: c._sync_recording_queue(c.session)).result(10)
+    c.session.delivery.last_request = None  # A changed desired projection still lacks playback ownership.
+    c.work.coordinator.submit(lambda: c.playback.sync(c._delivery(c.session))).result(10)
     assert frames[before:] == [] and saved(c)['entries'] == queue
 
 
@@ -133,6 +133,6 @@ def test_incomplete_or_different_provider_snapshot_cannot_replace_the_app_queue(
     assert c.persistence.load()['tracks'] == c.session.tracks
     assert not any(frame['type'] == 'navigate' for frame in frames)
     monkeypatch.setattr(remote, 'get_playlist', read)
-    c.work.coordinator.submit(lambda: c._sync_recording_queue(c.session)).result(10)
+    c.work.coordinator.submit(lambda: c.playback.sync(c._delivery(c.session))).result(10)
     assert saved(c)['entries'] == rows
     assert not c.ctx.store.history.play_events_since(0)

@@ -1,5 +1,5 @@
 """Current single genre selections, with explicit unresolved source labels."""
-from yt_playlist.repos import genre_identity
+from yt_playlist.repos import catalog_metadata, genre_identity
 from yt_playlist.repos.genre_contract import OWNERS, expression
 
 
@@ -19,9 +19,14 @@ def write(conn, table, subject, label):
 
 def _write(conn, table, subject, key, unresolved):
     column = OWNERS[table]
-    conn.execute(f'UPDATE {table} SET genre_key=?,unresolved_genre=? WHERE {column}=? '
+    changed = conn.execute(f'UPDATE {table} SET genre_key=?,unresolved_genre=? WHERE {column}=? '
                  'AND (genre_key IS NOT ? OR unresolved_genre IS NOT ?)',
-                 (key, unresolved, subject, key, unresolved))
+                 (key, unresolved, subject, key, unresolved)).rowcount
+    if changed and table == 'recordings':
+        catalog_metadata.refresh_recordings(conn, (subject,))
+        from yt_playlist.repos import content_work, recommendation_invalidation
+        content_work.for_recording(conn, subject)
+        recommendation_invalidation.queue_refresh(conn)
 
 
 def write_prepared(conn, table, subject, label, key):

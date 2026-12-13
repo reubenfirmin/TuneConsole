@@ -1,24 +1,21 @@
 """Current TV artist image results and pending requests."""
-import json
 from uuid import uuid4
 
-from yt_playlist.repos import artist_keys, worker_settings
-from yt_playlist.core.sql import in_placeholders
+from yt_playlist.repos import artist_keys
+from yt_playlist.repos.state_document_files import TV
 
 
 KEY = 'tv_artwork'
 RESULTS = 'tv_artist_artwork'
 REQUESTS = 'tv_artist_artwork_requests'
-COLUMN = "tv_artwork TEXT CHECK(tv_artwork IS NULL OR json_type(tv_artwork) IS 'object')"
 
 
 def load(conn):
-    raw = worker_settings.read(conn, KEY)
-    return json.loads(raw) if raw is not None else {'results': {}, 'requests': {}, 'revisions': {}}
+    return TV.read(conn, 'artwork') or {'results': {}, 'requests': {}, 'revisions': {}, 'artist_values': {}}
 
 
 def save(conn, state):
-    worker_settings.save(conn, KEY, json.dumps(state))
+    TV.write(conn, 'artwork', state)
 
 
 def revision(conn, key):
@@ -32,22 +29,20 @@ def read(conn, surface):
     if 'published_at' not in state:
         return None
     results = state['results']
-    ids = {row['artist_id'] for row in results.values()} - {None}
-    marks = in_placeholders(ids)
-    stored = {identity: json.loads(raw) for identity, raw in conn.execute(
-        f'SELECT id,tv_artwork FROM artists WHERE id IN ({marks}) AND tv_artwork IS NOT NULL', tuple(ids))}
-    return {key: row['value'] if row['artist_id'] is None else stored[row['artist_id']][key]
+    stored = state['artist_values']
+    return {key: row['value'] if row['artist_id'] is None else stored[str(row['artist_id'])][key]
             for key, row in results.items()}
 
 
-def _set_artist_value(conn, identity, key, value):
-    row = conn.execute('SELECT tv_artwork FROM artists WHERE id=?', (identity,)).fetchone()
-    values = json.loads(row[0]) if row and row[0] is not None else {}
+def _set_artist_value(state, identity, key, value):
+    artists = state['artist_values']
+    values = artists.setdefault(str(identity), {})
     if value is None:
         values.pop(key, None)
     else:
         values[key] = value
-    conn.execute('UPDATE artists SET tv_artwork=? WHERE id=?', (json.dumps(values) if values else None, identity))
+    if not values:
+        artists.pop(str(identity), None)
 
 
 def add_result(conn, state, key, artist, value):
@@ -55,7 +50,7 @@ def add_result(conn, state, key, artist, value):
     if artist is None:
         result['value'] = value
     else:
-        _set_artist_value(conn, artist, key, value)
+        _set_artist_value(state, artist, key, value)
     state['results'][key] = result
 
 
@@ -64,7 +59,7 @@ def _remove(conn, state, section, key):
     if row is None:
         return
     if section == 'results' and row['artist_id'] is not None:
-        _set_artist_value(conn, row['artist_id'], key, None)
+        _set_artist_value(state, row['artist_id'], key, None)
     if key in state['results'] or key in state['requests']:
         state['revisions'][key] = uuid4().hex
     else:

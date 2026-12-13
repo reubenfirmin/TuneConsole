@@ -4,12 +4,16 @@ An edge is a traversable likeness proposal, not a vote to rewrite a listener's
 taste group. Placement needs independent sound-backed neighbors in one current
 group and must improve on the best supported link to the current group.
 """
+from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 import random
 import statistics
 
-from yt_playlist.rec import group_similarity
+from yt_playlist.core.activity import check_stopping
+from yt_playlist.core.worker_coordinator import checkpoint
+from yt_playlist.rec import group_assignment, group_balance, group_fission, group_graph, group_neighbors, group_similarity
 from yt_playlist.rec.group_similarity import LikenessScore
 
 MOVE_MARGIN = .03
@@ -180,3 +184,195 @@ def select_placement(rows, source, current_group, neighbors, group_sizes, member
                                            -item[1].destination_fit,
                                            -item[0].destination_strength,
                                            str(item[0].group)))
+
+
+@dataclass(frozen=True)
+class GroomingInputs:
+    """One snapshot of membership and the evidence available to this pass."""
+    evidence: list
+    library: dict
+    memberships: dict
+    states: Callable
+    neighbors: Callable
+    sizes: dict
+    pending: set
+    neighbors_many: Callable | None = None
+
+
+class _Neighborhood:
+    """Read each saved neighborhood and compute each nomination once per pass."""
+
+    def __init__(self, inputs, index, fingerprints):
+        self.inputs, self.index, self.fingerprints = inputs, index, fingerprints
+        self.ids = [inputs.library[key][0] for key in index.keys]
+        self.positions = {rid: place for place, rid in enumerate(self.ids)}
+        self.edges, self.previous, self.votes, self.explored = {}, {}, {}, {}
+        self.saved = self._saved_links()
+
+    def prefetch(self, places):
+        if self.inputs.neighbors_many is None:
+            return
+        missing = [self.ids[i] for i in places if self.ids[i] not in self.edges]
+        if missing:
+            self.edges.update(self.inputs.neighbors_many(missing))
+
+    def _links(self, source):
+        rid = self.ids[source]
+        if rid not in self.edges:
+            self.edges[rid] = self.inputs.neighbors(rid)
+        for other, score, support in self.edges[rid]:
+            if other in self.positions:
+                yield self.positions[other], score, support
+
+    def _saved_links(self):
+        # Pending replacement audio may use saved links for first membership.
+        unassigned = [i for i, key in enumerate(self.index.keys)
+                      if self.ids[i] in self.inputs.pending and self.inputs.memberships.get(key) is None]
+        self.prefetch(unassigned)
+        saved = {}
+        for place in unassigned:
+            links = {other: LikenessScore(value, support, ('saved_neighbor',))
+                     for other, value, support in self._links(place) if support > 0}
+            if links:
+                saved[place] = links
+        return saved
+
+    def incident(self, source):
+        if source not in self.previous:
+            self.previous[source] = [other for other, _, _ in self._links(source)]
+        return self.previous[source]
+
+    def nominate(self, source):
+        if source in self.saved:
+            return self.saved[source]
+        if source not in self.votes:
+            state = self.inputs.states(self.ids[source])
+            digest = self.fingerprints[self.index.keys[source]]
+            cursor = state[2] if state is not None and state[1] == digest else 0
+            explored = {}
+            votes, _inspected = group_neighbors.local_edges(
+                self.index, source, self.incident(source), self.inputs.memberships, {source: cursor}, explored)
+            self.votes[source] = {i: value for i, value in votes.items() if self.ids[i] not in self.inputs.pending}
+            self.explored[source] = {i: value for i, value in explored.items() if self.ids[i] not in self.inputs.pending}
+        return self.votes[source]
+
+    def crossing_candidates(self, source):
+        self.nominate(source)
+        return self.explored[source]
+
+
+def plan_batch(inputs, *, after, cycle, now, batch=group_graph.GROOM_BATCH, existing_names=(),
+               metadata=None, diagnostics=None):
+    """Propose a complete, publishable sweep without writing storage."""
+    library, memberships, states = inputs.library, inputs.memberships, inputs.states
+    sizes, pending = inputs.sizes, inputs.pending
+    index = group_neighbors.NeighborIndex(inputs.evidence)
+    fingerprints = group_graph._fingerprints(inputs.evidence)
+    positions = {key: place for place, key in enumerate(index.keys)}
+    neighbors = _Neighborhood(inputs, index, fingerprints)
+    selected, large, small, progress = group_balance.select_batch(
+        inputs, index.keys, fingerprints, neighbors.saved, after=after, cycle=cycle, now=now, batch=batch)
+    neighbors.prefetch(selected)
+    # Pending replacement audio contributes to size pressure but cannot replace saved links.
+    members = defaultdict(list)
+    for place, key in enumerate(index.keys):
+        if (group := memberships.get(key)) is not None and library[key][0] not in pending:
+            members[group].append(place)
+    diagnostics = diagnostics if diagnostics is not None else defaultdict(int)
+    score = group_similarity.likeness_pair
+
+    initial, formations = group_assignment.plan(
+        index.rows, selected, memberships, neighbors.nominate, sizes=sizes,
+        metadata=metadata, existing_names=existing_names, scorer=score)
+    edges, updates, moves = [], [], []
+    fissions = [(None, cohort, description, None) for cohort, description in formations]
+    claimed = {positions[key] for cohort, _description in formations for key in cohort}
+    joined = {}
+    available = set(selected)
+    for group in dict.fromkeys(memberships.get(index.keys[source]) for source in small):
+        checkpoint()
+        diagnostics['join_attempts'] += 1
+        destination = group_balance.join(
+            index.rows, group, members, sizes, neighbors.crossing_candidates, score,
+            available=available, occupied=claimed)
+        if destination is not None:
+            diagnostics['joined_groups'] += 1
+            for place in members[group]:
+                joined[place] = destination
+            claimed.update(members[group])
+            claimed.update(members[destination])
+    splits = 0
+    names = set(existing_names)
+    names.update(description['name'] for _cohort, description in formations)
+    for source in large:
+        check_stopping()
+        checkpoint()
+        old_group = memberships[index.keys[source]]
+        if splits >= 2:
+            break
+        if claimed.intersection(members[old_group]):
+            continue
+        diagnostics['split_attempts'] += 1
+        proposal = group_fission.propose(index.rows, source, old_group, members,
+                                         occupied=claimed, scorer=score)
+        if proposal is None:
+            continue
+        diagnostics['supported_splits'] += 1
+        description = group_fission.description(
+            index.rows, proposal, metadata=metadata, existing_names=names)
+        if description is None:
+            diagnostics['unnamed_splits'] += 1
+            continue
+        names.add(description['name'])
+        cohort = tuple(index.keys[place] for place in proposal.positions)
+        fissions.append((old_group, cohort, description, proposal))
+        splits += 1
+        # Both halves belong to this balance step. Do not split the old full
+        # cohort again or make simultaneous individual moves from either half.
+        claimed.update(members[old_group])
+    for source in selected:
+        check_stopping()
+        checkpoint()
+        key = index.keys[source]
+        recording_id = library[key][0]
+        state = states(recording_id)
+        old_group, old_digest, old_cursor = state if state is not None else (None, None, 0)
+        digest = fingerprints[key]
+        cursor = old_cursor if old_digest == digest else 0
+        if recording_id in pending:
+            if source in initial:
+                destination = initial[source]
+                moves.append((key, None, destination, None))
+                updates.append((recording_id, old_group, destination, old_digest, old_cursor))
+            continue
+        chosen = {other: score for other, score in neighbors.nominate(source).items()
+                  if library[index.keys[other]][0] not in pending}
+        # An edge remains traversable while either endpoint nominates it.
+        for other in neighbors.incident(source):
+            if (library[index.keys[other]][0] not in pending
+                    and other not in chosen and source in neighbors.nominate(other)):
+                chosen[other] = neighbors.nominate(other)[source]
+        rows = tuple(group_graph._edge_row(key, index.keys[other], round(score.score * 1000),
+                                          round(score.support * 1000), library, fingerprints, now)
+                     for other, score in chosen.items())
+        edges.append((recording_id, rows))
+        destination = old_group
+        if source in joined:
+            destination = joined[source]
+            moves.append((key, old_group, destination, 'small-group-consolidation'))
+        elif source in initial:
+            destination = initial[source]
+            moves.append((key, None, destination, None))
+        elif source not in claimed and old_group is not None and recording_id not in pending and not any(
+                library[index.keys[other]][0] in pending for other in chosen):
+            observed = [NeighborEvidence(memberships.get(index.keys[other]), index.rows[other].artist, vote)
+                        for other, vote in chosen.items()]
+            selected_move = select_placement(index.rows, source, memberships.get(key), observed,
+                                             sizes, members, chosen, cursor=cursor, scorer=score)
+            if selected_move is not None:
+                destination = selected_move[0].group
+                moves.append((key, old_group, destination, selected_move[1]))
+                claimed.add(source)
+        updates.append((recording_id, old_group, destination, digest, cursor + 1))
+
+    return edges, updates, progress, moves, fissions

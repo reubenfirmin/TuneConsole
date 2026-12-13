@@ -12,7 +12,7 @@ const ownership = {
         account_albums album_artists album_item_observations album_occurrence_sources
         album_provider_ids album_track_occurrences album_tracklists album_tracks saved_album_memberships
     `,
-    album_description_requests: '',
+    album_description_requests: 'paid_description_access',
     artists: `
         album_artists artist_aliases
         artist_credit_observations artist_credit_replays
@@ -24,7 +24,7 @@ const ownership = {
     choice_learning_publications: '',
     discovery_origins: `
         artists discovered_albums discovered_artists discovered_tracks
-        discovery_artist_sources
+        discovery_artist_sources discovery_impressions
         discovery_origin_tokens discovery_sources recordings
     `,
     genre_catalog: `
@@ -37,12 +37,12 @@ const ownership = {
         measurement_samples sample_attributes
     `,
     metadata_conflicts: `
-        collection_file_writes enrichment_provider_config enrichment_provider_state
-        enrichment_conflict item_field_sources metadata_runtime_state
+        collection_file_writes enrichment_provider_config enrichment_provider_outcomes
+        enrichment_provider_state enrichment_conflict item_field_sources metadata_runtime_state
         recording_field_sources current_runtime_choices
     `,
     mix_choice_menus: `
-        choice_context_projections mix_choice_descriptors
+        choice_context_projections mix_choice_descriptors mix_choice_descriptor_genres
     `,
     play_events: `
         artist_listening_summary eligible_listening_evidence listening_activity
@@ -74,7 +74,7 @@ const ownership = {
         rec_model_forecasts rec_model_previous_vectors
     `,
     rec_served_impressions: `
-        rec_feedback rec_response_events
+        rec_feedback rec_response_events recommendation_exposure_counts
     `,
     recordings: `
         catalog_tracks collection_file_writes item_recording_associations rec_musical_links
@@ -82,15 +82,10 @@ const ownership = {
         recording_embedding_files recording_identifiers
         recording_vibes
     `,
-    recommendation_generations: `
+    recommendation_pools: `
         prepared_recording_inputs
-        rec_content_pending rec_vibe_pending
-        recommendation_build_pools
-        recommendation_candidates recommendation_generation_refs
-        recommendation_generation_surfaces recommendation_pools
-        recommendation_report_parts
-        recommendation_report_publications recommendation_surface_pools
-        resolved_recommendation_candidates
+        content_refresh_queue rec_vibe_pending
+        recommendation_candidates resolved_recommendation_candidates
     `,
     road_trip_recipes: '',
     schema_changes: '',
@@ -105,7 +100,7 @@ const ownership = {
         group_members recording_neighbor_edges
     `,
     track_sources: `
-        entry_artists item_ratings
+        entry_artists item_ratings track_source_artwork_releases
         collection_file_writes rec_musical_sources unresolved_items
     `,
     tv_launches: `
@@ -140,7 +135,7 @@ export const entityDescriptions = new Map(Object.entries({
     rec_model_selection_runs: "Runs that compare different ways of making recommendations and record how each one performed.",
     rec_served_impressions: "Recommendations TuneConsole actually showed, including what was offered, where it appeared, and when.",
     recordings: "The songs TuneConsole recognizes as distinct recordings. Several YouTube videos can point to the same recording, while a live version or cover can have its own.",
-    recommendation_generations: "Batches of recommended songs and albums prepared together so the app can use a complete set of suggestions.",
+    recommendation_pools: "Current song rankings for Home, Fresh, Vibes and On Air.",
     recording_neighbor_edges: "Sparse weighted links between similar recordings, including weak links that help On Air cross group boundaries.",
     road_trip_recipes: "Saved Road Trip plans, including the choices that tell TuneConsole what kind of playlist to make.",
     schema_changes: "Which changes to the database structure have already run, so TuneConsole knows what still needs to happen after an upgrade.",

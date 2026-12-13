@@ -48,6 +48,39 @@ def test_tv_refill_is_queued_while_other_recommendation_work_is_active(scheduled
     assert not targets  # the existing worker owns execution
 
 
+def test_worker_checks_the_opening_videos_before_publishing_the_pool(scheduled, monkeypatch):
+    from PIL import Image
+    from tests.test_tv import Videos, row
+    from tests.test_tv_visual import frame, sheet, storyboard
+    from yt_playlist.rec import tv_artwork, tv_visual
+
+    worker, targets = scheduled
+    store = worker.ctx.store
+    seeds = [{'key': f'key-{i}', 'title': f'Prepared {i}', 'artist': 'Artist', 'group': 'liked'}
+             for i in range(3)]
+    monkeypatch.setattr(tv, 'seed_tracks', lambda *_: seeds)
+    monkeypatch.setattr(tv_artwork, 'prepare', lambda *args: False)
+    client = Videos([row(i, title=f'Prepared {i} Visualizer') for i in range(3)])
+    client.get_video_storyboard = lambda vid: {} if vid == 'visual00002' else storyboard(vid)
+    worker.ctx.client_provider = lambda: {1: client}
+    downloads = []
+
+    def preview(url, deadline):
+        downloads.append(url)
+        return sheet() if 'visual00000' in url else sheet(frame().transpose(Image.Transpose.FLIP_LEFT_RIGHT))
+
+    monkeypatch.setattr(tv_visual, '_read_image', preview)
+    worker._poll_tv()
+    targets.pop()()
+
+    assert len(downloads) == 2
+    assert [tv_visual.cached(store, f'visual{i:05}', 2000)['verdict'] for i in range(3)] == [
+        'static', 'moving', 'unknown']
+    assert [item['video_id'] for item in tv.cached(store)['items']] == ['visual00001', 'visual00002']
+    assert [item['video_id'] for item in tv.queue(store, 2000)] == ['visual00001', 'visual00002']
+    assert not worker.jobs.retry[Job.TV].dirty
+
+
 def test_tv_failure_keeps_pool_and_does_not_block_other_jobs(scheduled, monkeypatch):
     worker, targets = scheduled
     calls = []
@@ -80,7 +113,7 @@ def test_exhausted_searches_retry_deeper_candidates_without_waiting_for_cache_ex
     offsets = []
     def seeds(store, at, offset=0):
         # Read the same published candidate head as the real TV seed selector.
-        store.recommendations.head('home')
+        store.recommendations.pool('home', 'all', 'wheelhouse')
         offsets.append(offset)
         return candidates[:3] if not offset else candidates[3:]
     monkeypatch.setattr(tv, 'seed_tracks', seeds)

@@ -7,10 +7,8 @@ import numpy as np
 import pytest
 
 from yt_playlist.composition.store import Store
-from yt_playlist.composition import mode_composition
 from yt_playlist.composition import listening_composition as layers
-from yt_playlist.rec import mode_inputs
-from yt_playlist.rec import content_model, embedding_vectors as vectors, ppr, rec_params, surfaces, mode_inputs as mode_surfaces
+from yt_playlist.rec import content_model, embedding_vectors as vectors, surfaces
 from tests import model_support
 
 
@@ -148,41 +146,6 @@ def _seed_remappable_space(store):
             json.dumps(new_model), "rev", "new", generation)
 
     return entries, keys, remap
-
-
-def test_bundles_keep_ppr_in_candidate_generation_during_pool_rebuild(store, monkeypatch):
-    from tests.group_support import publish_keyed
-
-    _entries, keys, remap = _seed_remappable_space(store)
-    leaves = publish_keyed(store, [('Folk', [keys[0], keys[2]], .1), ('Techno', [keys[1]], .9)])
-    assert leaves[keys[0]] != leaves[keys[1]]
-    original = store.rec_model.content_generation()['generation']
-
-    def rebuild_while_ranking(*args, **kwargs):
-        remap()
-        return []
-
-    monkeypatch.setattr(surfaces, "for_you", rebuild_while_ranking)
-    for name in ("explore_for_you", "comfort_listening", "cold_candidates"):
-        monkeypatch.setattr(surfaces, name, lambda *args, **kwargs: [])
-    monkeypatch.setattr(ppr, "build_transition", lambda _store: (
-        keys, np.eye(len(keys)), {key: i for i, key in enumerate(keys)}))
-
-    calculated = []
-    calculate = mode_inputs._calculate_bundles
-
-    def capture(*args):
-        result = calculate(*args)
-        calculated.append(result[0])
-        return result
-
-    monkeypatch.setattr(mode_inputs, "_calculate_bundles", capture)
-    assert mode_composition.prepare_bundles(store, 100_000) is not None
-    assert store.recommendations.head('home') is not None
-    payload = calculated[0]
-    assert payload["_radio"]["generation"] == original
-    assert payload["_ppr"][leaves[keys[0]]][0] == keys[0]
-    assert payload["_ppr"][leaves[keys[1]]][0] == keys[1]
 
 
 def test_catalog_scores_keep_generation_when_rebuild_follows_taste_read(store, monkeypatch):

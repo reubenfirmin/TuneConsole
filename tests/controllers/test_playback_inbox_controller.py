@@ -6,6 +6,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao
+from yt_playlist.core.migrations.playback_action_formats import upgrade_inbox
 from yt_playlist.composition.playback_inbox_composition import inbox_for_database
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -119,12 +120,14 @@ def test_upgrade_removes_duplicate_envelopes_without_losing_events(tmp_path, mon
     row['body'].update(opportunity=row['body']['data']['record'],
                        context=row['body']['data']['context'], artifacts=['model'], references=[])
     queue.file._publish(row)
-    fao.delete(queue.file.version)
     with monkeypatch.context() as patch:
         patch.setattr(type(queue.file), '_publish', lambda *args: (_ for _ in ()).throw(OSError('interrupted')))
+        untouched = inbox_for_database(database, 'interrupted')
+        assert untouched.next() == row
         with pytest.raises(OSError, match='interrupted'):
-            inbox_for_database(database, 'interrupted')
+            upgrade_inbox(untouched.file)
     assert queue.next()['capture_id'] == capture
+    upgrade_inbox(queue.file)
     reopened = inbox_for_database(database, 'reopened')
     saved = reopened.next()
     assert saved == {**row, 'body': {'data': row['body']['data']}}

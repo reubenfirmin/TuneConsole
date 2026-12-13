@@ -14,7 +14,7 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.composition import taste_reading_composition
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import embedding_training as training, model_refresh, model_selection, rec_worker
+from yt_playlist.rec import embedding_training as training, model_selection, rec_worker
 from yt_playlist.web.app import create_app
 
 
@@ -90,8 +90,10 @@ def test_startup_keeps_taste_requests_available_until_worker_repair_finishes(nat
         finally:
             finished.set()
 
-    from yt_playlist.composition import mode_composition
-    monkeypatch.setattr(model_refresh, 'rebuild', completed_fit)
+    from types import SimpleNamespace
+    from yt_playlist.composition import mode_composition, model_composition
+    monkeypatch.setattr(model_composition, 'preparation', lambda owner:
+        SimpleNamespace(rebuild=lambda now, **options: completed_fit(owner, now, **options)))
     monkeypatch.setattr(mode_composition, 'scheduled', completed_candidates)
     monkeypatch.setattr(model_selection, 'maintain', lambda *args, **kwargs: None)
     monkeypatch.setattr(training, 'build_vectors_from_baskets', forbidden)

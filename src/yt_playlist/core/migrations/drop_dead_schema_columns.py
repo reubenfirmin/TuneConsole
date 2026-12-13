@@ -200,10 +200,12 @@ def validate(conn):
     head = conn.execute(
         "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name='vibe_accuracy_head'"
     ).fetchone()
-    if head is None or 'joint_outcome' in head[0]:
+    removed = conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_vibe_accuracy_triggers'").fetchone()
+    if (head is None and not removed) or (head is not None and 'joint_outcome' in head[0]):
         raise MigrationError('vibe_accuracy_head still references joint_outcome')
     ident = conn.execute(
         "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name='action_identity'"
     ).fetchone()
-    if ident is None or 'parent_action_id' in ident[0]:
+    removed = conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_action_recovery_guards'").fetchone()
+    if (ident is None and not removed) or (ident is not None and 'parent_action_id' in ident[0]):
         raise MigrationError('action_identity still references parent_action_id')

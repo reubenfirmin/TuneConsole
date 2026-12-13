@@ -64,8 +64,8 @@ def test_capture_freezes_menu_and_observations_before_worker_writes(capture, mon
     options[0]['score'] = 999
     context['layers']['now']['events'] = 999
     details['source'].append('changed')
-    with ThreadPoolExecutor(1) as thread:
-        thread.submit(flush, store, worker).result(5)
+    # The coordinator already dispatches this command to its writer and waits for completion.
+    flush(store, worker)
     assert calls and all(ident != threading.get_ident() for ident in calls)
     assert not store.playback_feedback.pending()
     offer = choices.opportunity(store, oid)

@@ -1,7 +1,7 @@
 """Unlabeled geometry must not smuggle answers or evaluation songs into fitting."""
 from copy import deepcopy
 import json
-import sqlite3
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -109,19 +109,19 @@ def test_outer_song_features_and_answers_cannot_change_graph_or_fitted_model(mon
     assert original[0]['training']['manifold']['unlabeled_songs'] == 6
 
 
-def test_collection_reads_legacy_partial_unlabeled_captures_without_database_writes(store, tmp_path):
+def test_collection_reads_legacy_partial_unlabeled_captures_without_database_writes(store):
     for index in range(6):
         samples = excerpts(f'capture-{index}')
         for sample in samples[:3 if index < 4 else 1]:
             store.audio_vibes.save_sample(sample, index + 1.)
         if index < 4:
             store.audio_vibes.save_feedback(samples[0]['run_id'], [], ['cruise'], heuristic.TAXONOMY_VERSION, None, index + 2.)
-    database = tmp_path / 'snapshot.db'
-    with sqlite3.connect(database) as destination:
-        store.conn.backup(destination)
-    before = database.read_bytes()
+    # The private store owns both the database and its annotation files.
+    database = Path(store._db_path)
+    wal = Path(f'{database}-wal')
+    before = database.read_bytes(), wal.read_bytes() if wal.exists() else b''
     snapshot = semi.collect(database)
-    assert database.read_bytes() == before
+    assert (database.read_bytes(), wal.read_bytes() if wal.exists() else b'') == before
     assert len(snapshot['examples']) == 4
     assert len(snapshot['unlabeled']) == 2
     for row in snapshot['unlabeled']:

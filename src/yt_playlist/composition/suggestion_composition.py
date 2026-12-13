@@ -1,6 +1,6 @@
 """Bind existing recommendation and evidence owners to suggestion commands."""
 from yt_playlist.controllers.suggestions import Suggestions, SuggestionFeedback
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import catalog_client
 from yt_playlist.core.activity import WorkBudgetExceeded, work_budget
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.library import artist_neighbors, listening_window

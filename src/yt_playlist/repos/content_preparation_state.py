@@ -20,6 +20,13 @@ def get(conn, key, default=None):
     return read(conn, CHECKPOINTS[key], default)
 
 
+def fitted_revision(conn):
+    """A reassignment can remove the newest row from both fitted corpora."""
+    basis = json.loads(get(conn, 'rec_preparation_basis') or '{}')
+    full = PREPARATION.read(conn, CHECKPOINTS['rec_preparation_full']) or {}
+    return max(basis.get('serial', 0), full.get('content', 0))
+
+
 def _nonnegative(value):
     return value is None or type(value) is int and 0 <= value < 2 ** 63
 

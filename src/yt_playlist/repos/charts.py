@@ -79,15 +79,10 @@ def _playlist_playback_ctes(*, observations_filter='', playlist_filter=''):
             UNION
             SELECT account_id,at,playlist_ytm_id,NULL FROM player_events
             WHERE video_id IS NOT NULL
-            AND CASE WHEN json_valid(payload) THEN
-                COALESCE(json_extract(payload,'$.muted'),0)=0
-                AND COALESCE(json_extract(payload,'$.tabMuted'),0)=0
-                AND COALESCE(json_extract(payload,'$.paused'),0)=0
-                AND COALESCE(json_extract(payload,'$.volume'),1)>0
-                ELSE 1 END
+            AND COALESCE(muted,0)=0 AND COALESCE(tab_muted,0)=0
+                AND COALESCE(paused,0)=0 AND COALESCE(volume,1)>0
             AND ((kind='tick' AND position>0) OR
-                 (kind='state' AND CASE WHEN json_valid(payload)
-                     THEN json_extract(payload,'$.state') END='playing'))
+                 (kind='state' AND playback_state='playing'))
         ), normalized_contexts AS (
             SELECT account_id,at,membership_ref_id,CASE
                 WHEN context LIKE 'RDAMPL%' THEN substr(context,7)

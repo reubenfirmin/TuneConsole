@@ -22,6 +22,8 @@ def test_startup_genres_read_committed_identity_while_writer_is_busy(installed, 
                            "family_source='custom' WHERE key='synth pop'")
     key = identity_key('Owned genre', 'Artist')
     track = {'key': key, 'video_id': 'genre-concurrency', 'genre': 'Renamed Synth'}
+    from tests.recommendation_support import publish_bundles
+    publish_bundles(store, {'all': {'wheelhouse': [track]}})
     original = genre_identity.axis_match_rows
     reads, metadata_reads, statements = [], [], []
     locked, release = threading.Event(), threading.Event()
@@ -79,8 +81,7 @@ def test_startup_genres_read_committed_identity_while_writer_is_busy(installed, 
                 assert home_themes.matching_genres(store, [track], include=['jazz']) == [track]
                 assert home_themes.matching_genres(store, [track], avoid=['jazz']) == []
             else:
-                options = home_themes.genre_options(store, bundles={'all': {'wheelhouse': [track]}},
-                                                    genre_plays={'Renamed Synth': 3})
+                options = home_themes.genre_options(store, genre_plays={'Renamed Synth': 3})
                 assert options == [{'family': 'jazz', 'label': 'renamed synth'}]
         finally:
             release.set()
@@ -104,8 +105,6 @@ def test_startup_genres_reuse_an_owned_uncommitted_transaction(installed):
             store.conn.execute("UPDATE genre_catalog SET family_key='jazz' WHERE key='synth pop'")
             assert transient.facets_for(store, [key])['genre:jazz'] == [key]
             assert home_themes.matching_genres(store, [{'key': key}], include=['jazz'])
-            assert home_themes.genre_options(store, bundles={'all': {'wheelhouse': [{'key': key}]}},
-                                            genre_plays={}) == [{'family': 'jazz', 'label': 'synth-pop'}]
             assert home_themes.genre_options(store, genre_plays={}) == [{'family': 'jazz', 'label': 'synth-pop'}]
             assert store.conn.in_transaction
         finally:

@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 
 from tests.genre_catalog_support import bound_catalog
+from tests.core.predecessor_catalog import seed_entry
 from yt_playlist.core.migrations import regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 
@@ -16,7 +17,7 @@ def test_installed_upgrade_preserves_provider_state_and_applied_history(tmp_path
         with monkeypatch.context() as previous:
             previous.setattr(regular, 'CHANGES', regular.CHANGES[:271])
             store.init_schema()
-        entry = store.tracks.upsert_track('saved', 'Song', 'Artist')
+        entry = seed_entry(conn, 'saved', 'Song', 'Artist')
         recording = store.tracks.catalog_subject(entry)['recording_id']
         with conn.atomic():
             conn.execute('INSERT INTO enrichment_provider_state '

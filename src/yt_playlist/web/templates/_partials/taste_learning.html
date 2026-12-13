@@ -1,3 +1,4 @@
+{% from "charts/series.html" import learning_trend %}
 {% import "_partials/taste_learning_card.html" as lc %}
 {% import "_partials/taste_learning_event.html" as event_view %}
 {% import "_partials/taste_listening_effects.html" as listening_view %}
@@ -41,13 +42,7 @@
           {% elif source.key == 'like' %}likes with a recorded date
           {% else %}in this period{% endif %}</span>
         </div>
-        {% set peak = source.trend|max %}
-        <svg class="learning-trend" viewBox="0 0 300 100" preserveAspectRatio="none" role="img"
-             aria-label="{{ source.title }} influence from {{ '%g'|format(learning.horizon) }} days ago to today; {{ '%.3g'|format(source.trend[-1]) }} remains today">
-          <line x1="0" y1="92" x2="300" y2="92"/>
-          <polyline points="{% for value in source.trend %}{{ '%.2f'|format(300 * loop.index0 / (source.trend|length - 1)) }},{{ '%.2f'|format(92 - 78 * value / peak if peak else 92) }} {% endfor %}"/>
-        </svg>
-        <div class="learning-trend-axis"><span>{{ '%g'|format(learning.horizon) }} days ago</span><span>Today</span></div>
+        {{ learning_trend(source, learning.horizon) }}
         <p class="learning-half-life">Half the influence after {{ '%g'|format(source.half_days) }} {{ 'day' if source.half_days == 1 else 'days' }}</p>
         <div class="learning-context">{% if source.remaining is not none %}{{ '%.0f'|format(source.remaining * 100) }}% of original influence remains{% elif source.count %}No effect on recommendations{% else %}No activity in this period{% endif %}</div>
       </article>

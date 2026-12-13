@@ -39,20 +39,26 @@ class RecordingPreparation:
         tracks = values.recording_values(rows, inputs, source_inputs, axes,
                                          predictor() if any(value['samples'] for value in inputs.values()) else None,
                                          matches=matches, model=model)
-        albums = self.predictions.joint_albums(keys)
         usable = {key for key, payload, _version, _digest in musical if payload is not None and tracks[key]}
         recording_ids = {key: value['recording'] for key, value in inputs.items()}
         score_started = time.monotonic()
+        credits = {key: tracks[key]['artist'] for key in usable}
         pooled = {}
+        needed = {}
         for vibe in (*home_vibe.PRESETS, *INTENSITY_CHANNELS):
-            eligible = [key for key in usable
-                        if not tracks[key]['evidence'] or vibe not in tracks[key]['evidence']['fits']]
+            eligible = {key: artists for key, artists in credits.items()
+                        if not tracks[key]['evidence'] or vibe not in tracks[key]['evidence']['fits']}
             pooled[vibe] = {}
-            if not eligible:
-                continue
-            index = self.evidence(vibe)
+            if eligible:
+                needed[vibe] = eligible
+        artists = {artist for group in needed.values() for ids in group.values() for artist in ids}
+        indexes = self.evidence(needed, artists) if needed else {}
+        covered_artists = {artist for index in indexes.values() for artist in index.by_artist}
+        album_keys = [key for key, creds in credits.items() if covered_artists.intersection(creds)]
+        albums = self.predictions.joint_albums(album_keys) if album_keys else {}
+        for vibe, eligible in needed.items():
             pooled[vibe] = values.heuristic_values(
-                index, eligible, recording_ids, tracks, albums)
+                indexes[vibe], eligible, recording_ids, tracks, albums)
             yield
         updated, resolved = values.resolved_values(musical, tracks, pooled)
         log.debug('Vibe recording batch recordings=%d input_seconds=%.6f score_seconds=%.6f measured=%d predictions=%d',

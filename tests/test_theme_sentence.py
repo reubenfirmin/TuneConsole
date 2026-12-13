@@ -20,7 +20,7 @@ def description_store(no_database):
         rec_query={'artist_genre_years_for': {}, 'genre_play_distribution': {},
                    'era_play_distribution': {}, 'track_last_played': {}, 'play_counts': {}},
         rec_ledger={'card_views': 0},
-        musical_profiles={'by_keys': {}},
+        musical_profiles={'profile_pages': []},
         genres={'feature_axes': {'Techno': ('techno', None), 'House': ('house', None),
                                  'Indie Rock': ('rock-indie', None), 'Jazz': ('jazz', None),
                                  'Soul': ('soul-funk', None), 'Trance': ('trance', None),

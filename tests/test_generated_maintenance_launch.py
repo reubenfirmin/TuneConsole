@@ -73,7 +73,7 @@ def test_mix_launch_waits_for_writable_local_owner(store, htmx):
     assert [row['video_id'] for row in store.charts.playlist_tracks_detail(local.id)] == ['song']
     assert local.provider_playlist_id is None
     assert provider.created == []
-    assert settle_mirror(store.playlists, local.id, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.youtube, local.id, {account: provider}) == 'confirmed'
     mirrored = store.playlists.get_playlist(local.id)
     assert mirrored.provider_playlist_id == provider.created[0][0]
     assert len(provider.created) == 1

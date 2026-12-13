@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import logging
-import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -18,7 +17,7 @@ from yt_playlist.repos import schema_inspection
 from yt_playlist.composition import mode_composition
 from yt_playlist.core.activity import Activity
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import home_cards, home_prepared, home_themes, mode_inputs, taste_analysis, mode_inputs as mode_surfaces
+from yt_playlist.rec import home_prepared, home_themes, recording_ranking, taste_analysis
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
 
@@ -145,19 +144,18 @@ def test_explicit_metadata_choice_during_build_allows_captured_candidate_heads_t
     store = metadata_import
     entries = sorted(store.tracks.track_ids_for_videos([f'import-{i}' for i in range(4)]).values())
     assert len(entries) == 4
-    assert mode_composition.prepare_bundles(store, 1000)
-    before = {surface: store.recommendations.head(surface)['id'] for surface in ('home', 'fresh')}
-    calculate = mode_inputs._calculate_bundles
+    mode_composition.scheduled(store, 1000)
+    calculate = recording_ranking._placements
 
-    def choose_during_calculation(reader, now):
-        result = calculate(reader, now)
+    def choose_during_calculation(reader, subjects, cached, now, cuts):
+        result = calculate(reader, subjects, cached, now, cuts)
         with store.conn:
             catalog.choose_field(store.conn, entries[0], 'genre', 'House', 'user', now=now)
         return result
 
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', choose_during_calculation)
-    assert mode_composition.prepare_bundles(store, 1001) is not None
-    assert {surface: store.recommendations.head(surface)['id'] for surface in ('home', 'fresh')} != before
+    monkeypatch.setattr(recording_ranking, '_placements', choose_during_calculation)
+    mode_composition.scheduled(store, 1001)
+    assert store.conn.execute("SELECT count(*) FROM recommendation_candidates WHERE evaluated_at=1001").fetchone()[0]
     assert store.tracks.track_detail('import-0')['genre'] == 'House'
 
 @pytest.mark.parametrize('method,path', [
@@ -311,19 +309,21 @@ def test_ui_remains_available_during_library_summary_sql_and_shutdown_interrupts
                                        now_fn=lambda: 1000))
     def interact():
         with store.read_view() as reader:
-            return reader.recommendations.head('home')
+            return reader.recommendations.pool('home', 'all', 'wheelhouse')
     try:
         worker.projections.request('library_taste')
         assert started.wait(5)
         with ThreadPoolExecutor(1) as pool:
             assert pool.submit(interact).result(2) is None
         worker.shutdown()
-        worker.join(3)
+        assert worker.work.wait(3)
+        worker.finish_shutdown()
     finally:
         worker.shutdown()
         work.close_admission()
         try:
-            worker.join(5)
+            assert worker.work.wait(5)
+            worker.finish_shutdown()
         finally:
             work.coordinator.shutdown()
             assert work.coordinator.join(5)

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from yt_playlist.web.app import create_app
 from yt_playlist.integrations.acoustid import AcoustIDIAO, FingerprintMatch
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.library import listening_evidence, local_identification, local_music
+from yt_playlist.library import listening_evidence, local_identification, local_audio_files, local_music
 from yt_playlist.core.migrations import local_source_cutover
 from yt_playlist.core.migrations.runner import Context
 from yt_playlist.providers import acoustid, musicbrainz
@@ -76,7 +76,7 @@ def acoustic_matches(store, monkeypatch, by_audio):
 def test_clusters_playback_tries_verified_video_when_preferred_local_file_disappears(store, tmp_path, monkeypatch):
     audio = tmp_path / 'dual.mp3'
     audio.write_bytes(b'dual recording')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': 'Dual', 'length': 180000, 'artist-credit': [{'name': 'Artist'}],
     })
@@ -91,7 +91,7 @@ def test_clusters_playback_tries_verified_video_when_preferred_local_file_disapp
         assert client.post('/setup/local-music', data={'folder': str(tmp_path)}).status_code == 200
         wait_for_identification(app)
         media_id, = app.state.local_music.snapshot['files']
-        local_source, = store.tracks.repository.local_playback_sources()
+        local_source, = store.tracks.local_sources.local_playback_sources()
         assert local_source['recording_id'] == recording
         store.conn.execute('UPDATE track_sources SET playback_preferred=1 WHERE id=?', (local_source['id'],))
         store.conn.commit()
@@ -110,6 +110,8 @@ def test_clusters_playback_tries_verified_video_when_preferred_local_file_disapp
 
 def install_old_local_registry(store, snapshot):
     """Recreate the old registry shape and exercise the cutover transaction."""
+    from tests.test_local_source_storage import _restore_local_album_guards
+    _restore_local_album_guards(store)
     for name in (*local_source_cutover.source_locators.GUARDS,
                  *local_source_cutover.source_locators.ALBUM_GUARDS):
         sql = store.conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (name,)).fetchone()[0]
@@ -121,7 +123,14 @@ def install_old_local_registry(store, snapshot):
     store.conn.execute('BEGIN IMMEDIATE')
     local_source_cutover.install(store.conn, Context(14))
     local_source_cutover.validate(store.conn)
+    from yt_playlist.core.migrations import local_state_files
+    local_state_files.install(store.conn, None)
+    for name in local_source_cutover.source_locators.ALBUM_GUARDS:
+        store.conn.execute(f'DROP TRIGGER {name}')
+    from yt_playlist.core.migrations import local_source_files
+    local_source_files.install(store.conn, None)
     store.conn.commit()
+    store.init_schema()
 
 
 def test_home_does_not_request_an_extra_mix_for_registered_local_music(store, tmp_path, monkeypatch):
@@ -155,11 +164,11 @@ def test_home_does_not_request_an_extra_mix_for_registered_local_music(store, tm
 def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
     (tmp_path / 'dual.mp3').write_bytes(b'dual')
     (tmp_path / 'local.mp3').write_bytes(b'local')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     # These fixture bytes are not an MP3. Supply their decoded-audio identity so
     # renaming the file exercises source recovery without depending on ffmpeg
     # accepting invalid audio.
-    monkeypatch.setattr(local_music, 'audio_digest', lambda root, row, _: (root / row['file']).read_bytes().hex())
+    monkeypatch.setattr(local_audio_files, 'audio_digest', lambda root, row, _: (root / row['file']).read_bytes().hex())
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda ref, **_: {
         'id': ref, 'title': 'Dual' if ref == RECORDING else 'Local only',
         'length': 180000, 'artist-credit': [{'name': 'Artist'}],
@@ -182,9 +191,9 @@ def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
         client.post('/setup/local-music', data={'folder': str(tmp_path)})
         wait_for_scan(app)
         wait_for_identification(app)
-        for row in store.tracks.repository.local_playback_sources():
+        for row in store.tracks.local_sources.local_playback_sources():
             store.tracks.set_track_genre(row['id'], 'Techno')
-        files = {row['identity_key']: row for row in store.tracks.repository.local_playback_sources()}
+        files = {row['identity_key']: row for row in store.tracks.local_sources.local_playback_sources()}
         dual_file = next(row for row in files.values() if row['recording_id'] == recording)
         local_file = next(row for row in files.values() if row['recording_id'] != recording)
         dual_key = store.tracks.track_detail('remote-exact')['identity_key']
@@ -286,7 +295,7 @@ def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
 def test_saving_acoustid_key_identifies_existing_files_in_background(store, tmp_path, monkeypatch):
     monkeypatch.delenv('ACOUSTID_USER_KEY', raising=False)
     (tmp_path / 'untagged.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180, 'recording_tag': None})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180, 'recording_tag': None})
     monkeypatch.setattr(local_identification, 'fingerprint', lambda audio, demuxer: 'fixture-fingerprint')
     sent = []
 
@@ -372,7 +381,7 @@ def test_setup_scan_reports_progress_and_publishes_only_after_completion(store, 
         assert finish.wait(10)
         return {'title': 'Identified mix', 'artist': 'Example artist', 'duration': 180}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', read_tags)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', read_tags)
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         setup = client.get('/setup').text
@@ -421,8 +430,8 @@ def test_folder_check_scans_new_browser_audio_in_every_folder_and_queues_matchin
             assert release_probe.wait(10)
         return {'title': Path(row['file']).stem, 'artist': 'Local artist', 'duration': 180}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', read_tags)
-    monkeypatch.setattr(local_music, 'audio_digest', lambda root, row, decoder: row['file'])
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', read_tags)
+    monkeypatch.setattr(local_audio_files, 'audio_digest', lambda root, row, decoder: row['file'])
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         for folder in folders:
@@ -478,10 +487,10 @@ def test_folder_check_recovers_an_empty_registered_folder_after_it_returns(store
 
 
 def test_new_file_scan_keeps_unchanged_audio_verification(store, tmp_path, monkeypatch):
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda root, row, probe: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda root, row, probe: {
         'title': row['file'], 'duration': 180,
     })
-    monkeypatch.setattr(local_music, 'audio_digest', lambda root, row, decoder: row['file'])
+    monkeypatch.setattr(local_audio_files, 'audio_digest', lambda root, row, decoder: row['file'])
     (tmp_path / 'existing.mp3').write_bytes(b'existing')
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
@@ -529,7 +538,7 @@ def test_rescanning_same_folder_during_active_scan_redirects_while_other_folders
         assert finish.wait(10)
         return {'title': 'Song', 'duration': 180}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', held_tags)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', held_tags)
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         started = client.post('/setup/local-music', data={'folder': str(first)}, follow_redirects=False)
@@ -587,7 +596,7 @@ def test_interrupted_rescan_keeps_published_sources_until_successful_retry(store
                 raise PermissionError(row['file'])
         return {'title': row['file'], 'duration': 180}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', read_tags)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', read_tags)
     app = create_app(store, dict, background_work=False)
     headers = {'HX-Request': 'true'}
     with TestClient(app, base_url='http://localhost', headers=headers) as client:
@@ -646,7 +655,7 @@ def test_restart_resumes_probing_an_incomplete_scan(store, tmp_path, monkeypatch
             raise PermissionError(row['file'])
         return {'title': row['file'], 'artist': 'Artist', 'duration': 180}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', read_tags)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', read_tags)
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         client.post('/setup/local-music', data={'folder': str(tmp_path)})
@@ -672,7 +681,7 @@ def test_restart_resumes_probing_an_incomplete_scan(store, tmp_path, monkeypatch
 ])
 def test_conflicting_or_weak_fingerprint_evidence_stays_unidentified(store, tmp_path, monkeypatch, tag, results, label):
     (tmp_path / 'track.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {
         'title': 'Recording', 'artist': 'Artist', 'duration': 180, 'recording_tag': tag,
     })
     monkeypatch.setattr(acoustid, 'configured', lambda _: True)
@@ -701,7 +710,7 @@ def test_conflicting_or_weak_fingerprint_evidence_stays_unidentified(store, tmp_
 @pytest.mark.parametrize('named', [True, False])
 def test_local_identification_details_leave_ambiguous_files_unidentified_across_restart(store, tmp_path, monkeypatch, named):
     (tmp_path / 'track.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {})
     acoustic_calls = []
 
@@ -748,7 +757,7 @@ def test_local_identification_details_leave_ambiguous_files_unidentified_across_
 
 def test_candidate_details_retry_after_restart_without_identifying_or_refingerprinting(store, tmp_path, monkeypatch):
     (tmp_path / 'track.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {})
     acoustic_calls, metadata_calls = [], []
     now = 1000
@@ -814,7 +823,7 @@ def test_candidate_cover_retry_deadline_and_visible_choices_survive_restart(stor
     from yt_playlist.providers import coverart
 
     (tmp_path / 'track.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {})
     clock = [1000]
     acoustic_calls, metadata_calls, cover_calls = [], [], []
@@ -876,7 +885,7 @@ def test_candidate_cover_retry_deadline_and_visible_choices_survive_restart(stor
 @pytest.mark.parametrize('missing', ['both', 'title', 'artist'])
 def test_recording_review_cannot_confirm_a_candidate_without_identifying_details(store, tmp_path, monkeypatch, missing):
     (tmp_path / 'track.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {})
     monkeypatch.setattr(acoustid, 'lookup', lambda *_, **__: [FingerprintMatch(
         RECORDING, WORK, .94, 'Named recording' if missing == 'artist' else '',
@@ -904,7 +913,7 @@ def test_recording_review_cannot_confirm_a_candidate_without_identifying_details
 
 def test_untagged_file_artist_conflict_requires_a_deliberate_confirmation(store, tmp_path, monkeypatch):
     (tmp_path / 'Sia - Chandelier.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 216})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 216})
     acoustic_matches(store, monkeypatch, {b'fixture audio': RECORDING})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': 'Chandelier', 'length': 216000,
@@ -950,7 +959,7 @@ def test_flatpak_revoked_folder_access_has_specific_recovery_without_losing_trac
     root = tmp_path / "Music 'n' mixes"
     root.mkdir()
     (root / 'song.mp3').write_bytes(b'fixture audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'title': 'Song', 'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'title': 'Song', 'duration': 180})
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         client.post('/setup/local-music', data={'folder': str(root)})
@@ -1002,7 +1011,7 @@ def test_registering_and_removing_folders_preserves_identified_sources(store, tm
         probed.append(root)
         return {'title': root.name, 'artist': 'Artist', 'duration': 120, 'recording_tag': None}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', read_tags)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', read_tags)
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': first_root.name if reference == RECORDING else second_root.name,
         'length': 120000, 'artist-credit': [{'name': 'Artist'}],
@@ -1017,7 +1026,7 @@ def test_registering_and_removing_folders_preserves_identified_sources(store, tm
             wait_for_scan(app)
             wait_for_identification(app)
         first_id, second_id = local.catalog['tracks']
-        local_sources = store.tracks.repository.local_playback_sources
+        local_sources = store.tracks.local_sources.local_playback_sources
         before = {row['local_id']: row for row in local_sources()}
         snapshot = local.snapshot
         decision = snapshot['files'][first_id]['identification']
@@ -1142,7 +1151,7 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
     audio.write_bytes(b'0123456789')
     unknown = music / 'unknown.mp3'
     unknown.write_bytes(b'9876543210')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda root, row, probe: (
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda root, row, probe: (
         {'duration': 180, 'title': 'Identified mix', 'artist': 'Example artist', 'recording_tag': RECORDING}
         if Path(row['file']).name == audio.name else {
             'duration': 180, 'title': 'Unidentified remix'}))
@@ -1189,7 +1198,7 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
         assert client.post('/library/local/identify').status_code == 404
         media_id = next(identity for identity, row in app.state.local_music.snapshot['files'].items()
                         if row['file'] == 'fixture.mp3')
-        sources = {row['local_id']: row for row in store.tracks.repository.local_playback_sources()}
+        sources = {row['local_id']: row for row in store.tracks.local_sources.local_playback_sources()}
         unverified, = sources.keys() - {media_id}
         assert sources[media_id]['recording_id'] == exact and sources[media_id]['video_id'] is None
         assert store.conn.execute('SELECT mb_year FROM track_sources WHERE local_id=?',
@@ -1297,7 +1306,7 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
         assert 'Exact mix on YouTube' in artist_page
         album_page = client.get(track['albumHref']).text
         assert 'album-track-table' in album_page
-        recording = next(row['recording_id'] for row in store.tracks.repository.local_playback_sources()
+        recording = next(row['recording_id'] for row in store.tracks.local_sources.local_playback_sources()
                          if row['local_id'] == media_id)
         assert f'/track/recording/{recording}' in album_page
         assert 'trackDetails(' in album_page and '/album/create-playlist' in album_page
@@ -1361,7 +1370,7 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
         media_id = next(identity for identity, row in restarted.state.local_music.snapshot['files'].items()
                         if row['file'] == 'unknown.mp3')
         assert restarted.state.local_music.identity_review(media_id)['match']['recording_id'] == OTHER_RECORDING
-        matched_source = next(row for row in store.tracks.repository.local_playback_sources()
+        matched_source = next(row for row in store.tracks.local_sources.local_playback_sources()
                               if row['local_id'] == media_id)
         assert matched_source['recording_id'] == version_recording
         matched_title = store.tracks.track_detail('radio-edit')['title']
@@ -1409,7 +1418,7 @@ def test_identification_publishes_finished_tracks_and_resumes_after_cooldown(sto
     second = tmp_path / 'second.mp3'
     first.write_bytes(b'first')
     second.write_bytes(b'second')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {b'first': RECORDING, b'second': OTHER_RECORDING})
     now = 10000
     calls = []
@@ -1454,7 +1463,7 @@ def test_identification_publishes_finished_tracks_and_resumes_after_cooldown(sto
 def test_first_musicbrainz_outage_keeps_acoustid_discovery_and_review_working(store, tmp_path, monkeypatch):
     for name in ('first', 'ambiguous', 'third'):
         (tmp_path / f'{name}.mp3').write_bytes(name.encode())
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {})
     acoustic_calls = []
     musicbrainz_calls = []
@@ -1538,7 +1547,7 @@ def test_identification_recovers_automatically_after_a_long_outage(store, tmp_pa
     # Advance real timer deadlines quickly; still exercise the actual timer and
     # background worker rather than asking a user action to restart identification.
     monkeypatch.setattr(local_music, 'LOOKUP_RETRY_SECONDS', .02)
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {b'fixture': RECORDING})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': 'Recovered', 'length': 180000, 'artist-credit': [{'name': 'Artist'}],
@@ -1571,7 +1580,7 @@ def test_identification_recovers_automatically_after_a_long_outage(store, tmp_pa
 @pytest.mark.parametrize('provider', ['acoustid', 'musicbrainz'])
 def test_identification_retry_deadlines_survive_repeated_outages_and_restart(store, tmp_path, monkeypatch, provider):
     (tmp_path / 'track.mp3').write_bytes(b'fixture')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {b'fixture': RECORDING})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': 'Recovered', 'length': 180000, 'artist-credit': [{'name': 'Artist'}],
@@ -1631,7 +1640,7 @@ def test_identification_retry_deadlines_survive_repeated_outages_and_restart(sto
 @pytest.mark.parametrize('provider', ['acoustid', 'musicbrainz'])
 def test_identification_recovers_an_installed_exhausted_retry_checkpoint(store, tmp_path, monkeypatch, provider):
     (tmp_path / 'track.mp3').write_bytes(b'fixture')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     acoustic_matches(store, monkeypatch, {b'fixture': RECORDING})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': 'Recovered', 'length': 180000, 'artist-credit': [{'name': 'Artist'}],
@@ -1769,7 +1778,10 @@ def test_local_tracks_search_sort_pagination_and_metadata_use_the_registered_inv
             assert client.post(endpoint, json=edit, headers={'Origin': 'https://other.test'}).status_code == 403
             assert client.post(endpoint, json=edit).status_code == 200
             saved = client.get(endpoint, params={'local_id': identity}).json()['metadata']
-            assert {field: saved[field] for field in data} == data
+            assert {field: saved[field] for field in data} == data, {
+                'published': app.state.local_music.snapshot['files'][identity],
+                'stored': store.tracks.load_local_music(20)['files'][identity],
+            }
             assert saved['orig_album'] == 'Release'
             assert ids(client.get('/library/local', params={'q': data['title']}).text) == [identity]
         assert app.state.local_music.catalog['tracks']['local-202']['entry']['title'] == 'Renamed local-202'
@@ -1784,7 +1796,7 @@ def test_local_tracks_search_sort_pagination_and_metadata_use_the_registered_inv
 @pytest.mark.parametrize('already_shared', [False, True])
 def test_video_review_moves_only_the_explicitly_verified_source(store, tmp_path, monkeypatch, already_shared):
     (tmp_path / 'studio.wav').write_bytes(b'studio fixture')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': 'Song', 'length': 180000, 'artist-credit': [{'name': 'Artist'}],
     })
@@ -1865,7 +1877,7 @@ def test_video_review_moves_only_the_explicitly_verified_source(store, tmp_path,
 
 def test_video_recording_correction_preserves_pins_and_listening_across_restart(store, tmp_path, monkeypatch):
     (tmp_path / 'studio.wav').write_bytes(b'studio audio')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': 'Studio recording', 'length': 180000, 'artist-credit': [{'name': 'Artist'}],
         'relations': [{'type-id': musicbrainz.PERFORMANCE_RELATION, 'direction': 'forward',
@@ -2062,7 +2074,7 @@ def test_restart_upgrades_manual_matches_and_retains_negative_decisions(store, t
     monkeypatch.setattr(musicbrainz, 'recording_reference_and_work', unavailable)
     with TestClient(app, base_url='http://localhost') as client:
         wait_for_identification(app)
-        assert {row['local_id'] for row in store.tracks.repository.local_playback_sources()} == set(files)
+        assert {row['local_id'] for row in store.tracks.local_sources.local_playback_sources()} == set(files)
         persisted = store.tracks.load_local_music(100)
         assert set(persisted).isdisjoint({'folder', 'identification_remaining', 'identification_confirmations'})
         assert list(persisted['folders']) == [str(tmp_path)]
@@ -2312,7 +2324,7 @@ def test_rescan_preserves_identity_across_move_and_tag_rewrite(store, tmp_path, 
 def test_identification_cannot_attach_a_recording_to_a_replaced_file(store, tmp_path, monkeypatch):
     audio = tmp_path / 'track.mp3'
     audio.write_bytes(b'original')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 180, 'recording_tag': None})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180, 'recording_tag': None})
 
     def recording(reference, **_):
         audio.write_bytes(b'different audio while the verification is running')

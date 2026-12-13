@@ -55,8 +55,10 @@ def install(conn, _context):
         conn.execute(f'PRAGMA legacy_alter_table={legacy}')
     for name, statement in attached.items():
         if name in OWNER_TRIGGERS:
-            statement = dest[name].replace(playlist_mirror_storage.OWNER_GUARD,
-                                           playlist_mirror_storage.OLD_OWNER_GUARD, 1)
+            from . import remove_domain_integrity_guards
+            base_sql = dest.get(name) or remove_domain_integrity_guards.PREDECESSOR_TRIGGERS[name]
+            statement = base_sql.replace(playlist_mirror_storage.OWNER_GUARD,
+                                         playlist_mirror_storage.OLD_OWNER_GUARD, 1)
         conn.execute(statement)
     # This uniqueness constraint belongs to the C233 layout. The current
     # destination has removed it, so it cannot be sourced from that schema.

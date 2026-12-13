@@ -491,7 +491,7 @@ def test_report_tracks_confirmed_background_transfer_without_replaying_writes(
     assert job['report']['tracks_unmatched'] == len(titles)
     assert 'Lagged' in web.get('/import/spotify-library/unimported.csv').text
     playlist, = store.playlists.get_playlists()
-    assert settle_mirror(store.playlists, playlist.id, {iid: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist.id, {iid: remote}) == 'confirmed'
     writes = list(remote.created), list(remote.added)
     # A new application reads the saved attempt and the ordinary worker's proof.
     reopened = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
@@ -517,3 +517,26 @@ def test_interrupted_import_keeps_input_without_reupload(store, spotify_clients)
     assert web.post("/import/spotify-library/start", data={
         "selection_token": token, "identity_id": iid, "playlist_index": "0"}).status_code == 200
     assert _wait_for_library_job(web)["status"] == "done"
+
+
+def test_spotify_library_selection_uses_singular_track_for_one_song_playlist(store, spotify_clients):
+    iid = store.accounts.upsert_account("main", None, True)
+    store.settings.save_spotify_import_job({
+        "status": "running",
+        "account_id": iid,
+        "source": {
+            "playlists": [
+                {"name": "Skip choice", "tracks": [{"title": "Solo", "artist": "Artist", "album": "", "uri": ""}]},
+                {"name": "Two choice", "tracks": [
+                    {"title": "One", "artist": "Artist", "album": "", "uri": ""},
+                    {"title": "Two", "artist": "Artist", "album": "", "uri": ""},
+                ]},
+            ],
+            "albums": [],
+        },
+    })
+    web = spotify_clients(create_app(store, lambda: {iid: FakeClient()}, background_work=False))
+    page = web.get("/setup?tab=import&source=spotify-library")
+    assert "Skip choice · 1 track</label>" in page.text
+    assert "1 tracks" not in page.text
+    assert "Two choice · 2 tracks</label>" in page.text

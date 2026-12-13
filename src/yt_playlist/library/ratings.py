@@ -8,6 +8,7 @@ from yt_playlist.library import rating_projection
 from yt_playlist.library.rating_projection import record_confirmed, reconcile_recordings
 from yt_playlist.library.rating_writes import ordered
 from yt_playlist.util.retry import with_retry
+from yt_playlist.controllers.youtube.ratings import confirm_rating
 
 
 STATUSES = {"LIKE", "DISLIKE", "INDIFFERENT"}
@@ -97,9 +98,7 @@ def set_rating(store, account_id, video_id, status, client, now, *, after_confir
         # YouTube confirms, the independent inbox accepts feedback during
         # recommendation cleanup as well as ordinary playback.
         retained = main_item_rating(store, account_id, video_id)
-        result = with_retry(lambda: client.rate_song(video_id, status))
-        if isinstance(result, dict) and result.get("status", "STATUS_SUCCEEDED") != "STATUS_SUCCEEDED":
-            raise ActionInputError('rating_rejected')
+        confirm_rating(client, video_id, status, retry=with_retry)
         # Capture the exact confirmed result before acknowledging it. This
         # independent inbox never waits for maintenance's serving connection.
         errors = []

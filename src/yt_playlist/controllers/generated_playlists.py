@@ -3,7 +3,7 @@ from contextlib import nullcontext
 import logging
 
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 from yt_playlist.util.navigation import playlist_url
 
 

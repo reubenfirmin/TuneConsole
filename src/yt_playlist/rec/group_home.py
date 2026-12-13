@@ -19,23 +19,21 @@ def inputs(store, now, preparation=None):
 
 
 def _flat_inputs(store, now, head, vibe_rank, preparation):
-    publication = store.recommendations.head('home')
-    if publication is None:
+    if not store.recommendations.available('home'):
         return None
-    generation = publication['id']
     context = {'schema': 1, 'musical_groups': [
         {key: group.get(key) for key in ('group_id', 'name', 'size')}
         for group in head['groups']]}
-    preview = {**head, 'context': context, 'recommendation_generations': [generation]}
+    preview = {**head, 'context': context}
     recent = {} if vibe_rank.preset else (preparation or {}).get('recent_group_leans')
     allocation = group_learning.mix_allocation(store, head, now, recent=recent)
     return {'preview': preview, 'uses_preview': False, 'preview_manifest': False,
-            'recommendation_generation': generation, 'allocation': allocation,
+            'allocation': allocation,
             'context': {**context, 'at': now, 'group_allocation': allocation,
                         'group_choice_policy': group_learning.POLICY,
                         'group_choice_parameters': group_learning.choice_bandit.parameters(store)},
             'by_version': {group['group_id']: group for group in head['groups']},
-            'meta': mode_rules.bundle_metadata(store, generation=generation),
+            'meta': mode_rules.bundle_metadata(store),
             'vibe_rank': vibe_rank}
 
 
@@ -61,7 +59,7 @@ def current_context(store, data, now, *, steered):
 def assemble(store, now, epoch, data, *, include=(), avoid=(), mix_candidates=None, version_policy=None):
     """Spend each current group's allocation once, borrowing a ready neighbor when needed."""
     from yt_playlist.rec import stored_groups
-    with stored_groups.selection(store, data['recommendation_generation'], now) as selected:
+    with stored_groups.selection(store, now) as selected:
         boundary = selected.reader.vibe_predictions.match_boundary(selected.preset) if selected.preset else None
         return _assemble(store, epoch, data, include, avoid, selected, mix_candidates, version_policy,
                          boundary=boundary)
@@ -84,7 +82,7 @@ def _assemble(store, epoch, data, include, avoid, selected, mix_candidates, vers
     meta = data['meta']
     lanes = library_lanes(store, meta)
     vibe = data['vibe_rank']
-    rng = random.Random(f"{data['recommendation_generation']}:{epoch}:{filter_key}:{vibe.preset}")
+    rng = random.Random(f"{epoch}:{filter_key}:{vibe.preset}")
     defer_temporal = (selected.preset or mix_candidates is not None) and lanes[-2:] == ['comfort', 'temporal']
     initial_lanes = lanes[:-1] if defer_temporal else lanes
     ranks, memberships = selected.load_lanes(initial_lanes, mix_candidates, data.get('memberships'))

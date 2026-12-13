@@ -1,8 +1,6 @@
 """Prepared-region upgrades and metadata enrichment during playback."""
-from contextlib import closing
 from types import SimpleNamespace
 from tests.enrichment_support import seed_enrichment
-import sqlite3
 import threading
 
 import pytest
@@ -80,21 +78,17 @@ def test_heartbeat_preparation_waits_until_maintenance_finishes(poc, monkeypatch
 
 
 @pytest.mark.parametrize('reader_first', [False, True])
-def test_prepared_reader_retires_its_lease_before_database_close(file_backed_store, reader_first):
+def test_prepared_reader_needs_no_lease_before_database_close(file_backed_store, reader_first):
     from yt_playlist.core import file_paths
     from yt_playlist.rec.stored_radio import PreparedRadio
 
     store = file_backed_store
     baseline_callbacks = len(store.conn._before_close_callbacks)
-    generation = publish_bundles(store, {'all': {}}, now=1000)
+    publish_bundles(store, {'all': {}}, now=1000)
     reader = PreparedRadio(store, 1001)
-    assert reader.generation == generation and reader._lifetime.alive
+    assert not store.recommendations.available('home')
     pending = file_paths.root_for_database(store._db_path, store._evidence_key, 'recommendations') / '.pending'
-    assert len(list(pending.glob('*.lock'))) == 1
-    from yt_playlist.repos import recommendation_custody
-    assert store.conn.execute(
-        f"SELECT count(*) FROM {recommendation_custody.ROOTS} AND root.value->>0='pending'"
-    ).fetchone()[0] == 1
+    assert not list(pending.glob('*.lock'))
     if reader_first:
         reader.close()
         assert len(store.conn._before_close_callbacks) == baseline_callbacks
@@ -105,12 +99,6 @@ def test_prepared_reader_retires_its_lease_before_database_close(file_backed_sto
     # harmless after SQLite has closed, rather than attempting another write.
     reader.close()
     reader.close()
-    assert not reader._lifetime.alive
-    # Inspect the persisted rows before any startup repair can clean up leases.
-    with closing(sqlite3.connect(store._db_path)) as reopened:
-        assert not reopened.execute(
-            f"SELECT 1 FROM {recommendation_custody.ROOTS} AND root.value->>0='pending'"
-        ).fetchone()
 
 
 def prepare_radio_track_groups(controller, pool, monkeypatch):
@@ -118,7 +106,7 @@ def prepare_radio_track_groups(controller, pool, monkeypatch):
     from tests.group_support import publish_keyed
     from yt_playlist.rec.radio_candidates import RadioCandidates
     from tests.model_support import build_content_model
-    from yt_playlist.core.bundle_plan import ITEM_FIELDS
+    from yt_playlist.repos import recording_library
 
     store = controller.ctx.store
     ids = store.tracks.track_ids_for_videos([t["video_id"] for t in pool])
@@ -127,11 +115,28 @@ def prepare_radio_track_groups(controller, pool, monkeypatch):
     for index, track in enumerate(pool):
         seed_enrichment(store, ids[track["video_id"]], genres[index // 8], "2001")
     build_content_model(store)
-    publish_keyed(store, [
+    groups = [
         (genre, [track['key'] for track in pool[index * 8:(index + 1) * 8]], .1 + index * .25)
-        for index, genre in enumerate(genres)], now=1234)
+        for index, genre in enumerate(genres)]
+
+    def publish_radio_groups():
+        # Playback is live. Check and publish the same Library on its writer.
+        with store._lock:
+            keys = [key for _, members, _ in groups for key in members]
+            assert len(set(keys)) == len(keys) == 32, keys
+            library = dict(store.conn.execute(recording_library.RECORDINGS_SQL))
+            missing = set(keys) - set(library.values())
+            assert not missing, missing
+            assigned = [(rid, library[rid], group) for rid, group in store.conn.execute(
+                'SELECT recording_id,group_id FROM group_members WHERE group_id IS NOT NULL')
+                if rid in library]
+            assert not assigned, assigned
+            members = publish_keyed(store, groups, now=1234)
+            assert members.keys() == set(keys)
+
+    controller.work.command(publish_radio_groups)
     for index, genre in enumerate(genres):
-        tracks.extend({**{key: value for key, value in track.items() if key in ITEM_FIELDS},
+        tracks.extend({**dict(track),
                        'genre': genre, 'year': '2001'} for track in pool[index * 8:(index + 1) * 8])
     publish_bundles(store, {'all': {'wheelhouse': tracks},
                             '_radio': {'members': {'all': [track['key'] for track in tracks]}}}, 1234)
@@ -195,6 +200,7 @@ def test_explicit_selected_source_survives_late_prepared_pool_upgrade(poc, monke
     maintain(c)
     assert s.candidates is not original
     assert s.directions.active == 2
+    assert s.directions.slots[2]['id'] == branch['id']
     assert [track['key'] for track in s.directions.slots[2]['tracks']] == selected
     assert [entry['identity_key'] for entry in saved(c)['entries']] == saved_ids
     assert s.position == 1 and c.ctx.bridge.now_playing is None
@@ -225,8 +231,7 @@ def test_shared_publication_keeps_fallback_without_rebuilding_candidates(poc, mo
     prepare_radio_track_groups(c, pool, monkeypatch)
     store = c.ctx.store
     grouped = store._fixture_bundle_payload
-    from yt_playlist.core.bundle_plan import ITEM_FIELDS
-    partial = [{key: value for key, value in track.items() if key in ITEM_FIELDS} for track in pool[:8]]
+    partial = [dict(track) for track in pool[:8]]
     publish_bundles(store, {'all': {'wheelhouse': partial}}, 1235)
     production = radio_session.RadioCandidates
     builds = []

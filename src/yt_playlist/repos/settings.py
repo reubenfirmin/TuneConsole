@@ -2,15 +2,19 @@
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos import collection_file_writes, recommendation_file_writes
-from yt_playlist.repos import content_preparation_state, experiment_decision_state, ranking_checkpoints, recommendation_setting_outputs
+from yt_playlist.repos import content_preparation_state, experiment_decision_state, recommendation_setting_outputs
 from yt_playlist.repos import (
-    spotify_job_state,
+    spotify_job_state, spotify_records,
     sync_state,
     workflow_settings,
 )
 from yt_playlist.repos import album_tuning_state
 from yt_playlist.repos import taste_control_state
 from yt_playlist.repos import model_selection_heads
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos import worker_documents
+from yt_playlist.repos import local_document_state
+from yt_playlist.repos.worker_settings import require_plain_setting_key
 
 
 class SettingsRepo(Repo):
@@ -50,6 +54,8 @@ class SettingsRepo(Repo):
     def replace_keys(self, keys, values):
         """Replace a captured set of ordinary taste parameter rows."""
         with self.conn.atomic():
+            for key in values:
+                require_plain_setting_key(key)
             self.conn.executemany('DELETE FROM settings WHERE key=?', [(key,) for key in keys])
             self.conn.executemany('INSERT INTO settings(key,value) VALUES (?,?)', values.items())
 
@@ -93,7 +99,7 @@ class SettingsRepo(Repo):
             for key, (value, reference) in controls.items():
                 taste_control_state.register(self.conn, key, value, reference)
             values = {key: value for key, value in values.items() if key not in selected}
-        for owner in (album_tuning_state,model_selection_heads,ranking_checkpoints,experiment_decision_state):
+        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
             selected = {key:value for key,value in values.items() if key in owner.KEYS}
             if selected:
                 owner.put(self.conn,selected)
@@ -107,6 +113,9 @@ class SettingsRepo(Repo):
             sync_state.set_stamp(self.conn, key, values[key])
         if stamps:
             values = {key: value for key, value in values.items() if key not in stamps}
+        documents = {key: value for key, value in values.items() if key in worker_documents.KEYS}
+        worker_documents.put(self.conn, documents)
+        values = {key: value for key, value in values.items() if key not in documents}
         return values
 
     @lookup_read
@@ -123,6 +132,8 @@ class SettingsRepo(Repo):
         """Save related settings together, so workers cannot observe half a form."""
         with self.conn.atomic():
             values = self._publish_owned(values, outputs, import_job, controls, workflow_records, file_writes)
+            for key in values:
+                require_plain_setting_key(key)
             self.conn.executemany('INSERT INTO settings(key,value) VALUES (?,?) '
                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                 [(key, value or '') for key, value in values.items()])
@@ -132,6 +143,8 @@ class SettingsRepo(Repo):
         """Persist supplied serialized settings in this repository's write."""
         with self.conn.atomic(join=True):
             values = self._publish_owned(values, outputs, import_job, controls, workflow_records, file_writes)
+            for key in values:
+                require_plain_setting_key(key)
             self.conn.executemany('INSERT INTO settings(key,value) VALUES (?,?) '
                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value',
                 values.items())
@@ -150,7 +163,7 @@ class SettingsRepo(Repo):
             result = {}
             plain = []
             for key in names:
-                for owner in (album_tuning_state, model_selection_heads, ranking_checkpoints, experiment_decision_state):
+                for owner in (album_tuning_state, model_selection_heads, experiment_decision_state, local_document_state):
                     if key in owner.KEYS:
                         result[key] = owner.get(self.conn, key, None)
                         break
@@ -159,6 +172,8 @@ class SettingsRepo(Repo):
                         result[key] = content_preparation_state.get(self.conn, key, None)
                     elif key in sync_state.STAMPS:
                         result[key] = sync_state.stamp(self.conn, key, None)
+                    elif key in worker_documents.KEYS:
+                        result[key] = worker_documents.get(self.conn, key)
                     else:
                         plain.append(key)
             if plain:
@@ -170,7 +185,9 @@ class SettingsRepo(Repo):
             return result
 
     def _get_setting(self, key, default):
-        for owner in (album_tuning_state,model_selection_heads,ranking_checkpoints,experiment_decision_state):
+        if key in worker_documents.KEYS:
+            return worker_documents.get(self.conn, key, default)
+        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
             if key in owner.KEYS:
                 return owner.get(self.conn,key,default)
         if key in content_preparation_state.KEYS:
@@ -182,7 +199,11 @@ class SettingsRepo(Repo):
 
     @synchronized
     def set_setting(self, key, value) -> None:
-        for owner in (album_tuning_state,model_selection_heads,ranking_checkpoints,experiment_decision_state):
+        if key in worker_documents.KEYS:
+            with self.conn.atomic(join=True):
+                worker_documents.put(self.conn, {key: value})
+            return
+        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
             if key in owner.KEYS:
                 with self.conn:
                     if not self.conn.in_transaction:
@@ -196,9 +217,10 @@ class SettingsRepo(Repo):
                 content_preparation_state.put(self.conn,{key:value})
             return
         if key in sync_state.STAMPS:
-            with self.conn:
+            with self.conn.atomic(join=True):
                 sync_state.set_stamp(self.conn,key,value)
             return
+        require_plain_setting_key(key)
         self.conn.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) "
                           "DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
                           (key, value or ""))
@@ -206,7 +228,11 @@ class SettingsRepo(Repo):
 
     @synchronized
     def delete_setting(self, key) -> None:
-        for owner in (album_tuning_state,model_selection_heads,ranking_checkpoints,experiment_decision_state):
+        if key in worker_documents.KEYS:
+            with self.conn.atomic(join=True):
+                worker_documents.put(self.conn, {key: None})
+            return
+        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
             if key in owner.KEYS:
                 with self.conn:
                     if not self.conn.in_transaction:
@@ -218,11 +244,21 @@ class SettingsRepo(Repo):
                 content_preparation_state.put(self.conn,{key:None})
             return
         if key in sync_state.STAMPS:
-            with self.conn:
+            with self.conn.atomic(join=True):
                 sync_state.set_stamp(self.conn,key,None)
             return
-        self.conn.execute("DELETE FROM settings WHERE key=?", (key,))
-        self.conn.commit()
+        with collection_recovery_epoch.changing(self.conn, 'settings', 'key=?', (key,)):
+            self.conn.execute("DELETE FROM settings WHERE key=?", (key,))
+
+    @synchronized
+    def update_spotify_import_header(self, prepared):
+        """Keep the existing export and report files when only the status changes."""
+        with self.conn.atomic():
+            row = spotify_job_state.current(self.conn)
+            if row is None or row['revision'] != prepared['value'].get(spotify_job_state.TOKEN):
+                raise ValueError('Spotify import job was replaced or updated')
+            reference = tuple(row[key] for key in spotify_records.REFERENCE)
+            return spotify_job_state.register(self.conn, prepared, reference)
 
     @synchronized
     def save_spotify_import_job(self, prepared, reference):

@@ -1,10 +1,9 @@
 """Fixed work-state contracts for daily model selection and TV preparation."""
 import json
-import math
 import re
 
 from yt_playlist.repos import worker_settings
-from yt_playlist.core.db_revisions import setting_reads
+from yt_playlist.repos.state_document_files import WORKERS
 from yt_playlist.core.recommendation_content import finite
 
 SURFACES = ('daily_model_schedule', 'tv_preparation')
@@ -59,8 +58,7 @@ def write(conn, surface, value, built_at):
 def present(conn, surface):
     if surface not in SURFACES:
         raise ValueError('Unknown recommendation work owner')
-    with setting_reads(conn, (surface,)):
-        return conn.execute('SELECT 1 FROM settings WHERE key=?', (surface,)).fetchone() is not None
+    return WORKERS.reference(conn, surface) is not None
 
 
 def read(conn, surface):

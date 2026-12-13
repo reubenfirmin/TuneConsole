@@ -1,7 +1,8 @@
 """Remove the playlist-wide version override while retaining every saved occurrence."""
 import uuid
 
-from .. import collection_recovery
+from yt_playlist.repos import collection_documents
+from .collection_file_layout import read_old
 from ..schema_contract import MigrationError
 
 
@@ -39,11 +40,11 @@ def _retire_documents(conn, table, kind, identity, revision, reference, conditio
     columns = ','.join((identity, *reference))
     for row in conn.execute(f'SELECT {columns} FROM {table} WHERE {condition}').fetchall():
         owner, filename, digest, size = row
-        state = collection_recovery.read(filename, digest, size, kind=kind, owner=owner)
+        state = read_old(filename, digest, size, kind=kind, owner=owner)
         cleaned = _without_override(state)
         if cleaned == state:
             continue
-        updated = collection_recovery.publish(conn, kind, owner, cleaned)
+        updated = collection_documents.publish(conn, kind, owner, cleaned)
         assignments = ','.join(f'{column}=?' for column in (*reference, revision))
         conn.execute(f'UPDATE {table} SET {assignments} WHERE {identity}=?',
                      (*updated, uuid.uuid4().hex, owner))
@@ -68,6 +69,6 @@ def validate(conn):
         columns = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
         if COLUMN in columns:
             raise MigrationError(f'{table} retains the retired playlist version option')
-    if conn.execute("SELECT 1 FROM playlists WHERE edit_undo IS NOT NULL "
+    if 'edit_undo' in {row[1] for row in conn.execute('PRAGMA table_info(playlists)')} and conn.execute("SELECT 1 FROM playlists WHERE edit_undo IS NOT NULL "
                     "AND json_type(edit_undo,'$.allow_multiple') IS NOT NULL LIMIT 1").fetchone():
         raise MigrationError('Playlist undo retains the retired version option')

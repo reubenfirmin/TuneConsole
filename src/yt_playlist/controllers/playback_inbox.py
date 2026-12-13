@@ -1,7 +1,6 @@
 """Capture, inspect and acknowledge the ordered playback queue."""
 from contextlib import contextmanager
 from copy import deepcopy
-import logging
 import threading
 import uuid
 
@@ -9,7 +8,6 @@ from yt_playlist.core import fao
 from yt_playlist.core.playback_inbox import PlaybackFeedbackPending
 from yt_playlist.core.playback_inbox_file import validate_capture
 
-log = logging.getLogger(__name__)
 PLAYER_RATING_SCAN_LIMIT = 64
 
 
@@ -26,7 +24,6 @@ class PlaybackInbox:
         self._offer_lock = threading.Lock()
         self._offer_files = {}
         self._file_offers = {}
-        self.wake = lambda: None
 
     def capture(self, kind, identity, body, now):
         return self.capture_record(kind, identity, body, now)['capture_id']
@@ -41,12 +38,6 @@ class PlaybackInbox:
             self.file.append(row)
             if kind == 'choice_offer':
                 self._index_offer(row)
-        try:
-            self.wake()
-        except RuntimeError:
-            # Publication succeeded. Shutdown can close worker admission before
-            # the wakeup; the durable record will be applied after restart.
-            log.debug('Observation retained for the next worker start', exc_info=True)
         return row
 
     def record(self, kind, data, now, *, deduplicate=False, validate=None, already_saved=None):

@@ -33,7 +33,7 @@ def _client(store, provider):
 
 @pytest.fixture(autouse=True)
 def _close_generated_clients(monkeypatch, store):
-    from yt_playlist.web.app_shutdown import drain_application
+    from yt_playlist.web.app_lifecycle import drain_application
     original = _client
     clients = []
 
@@ -56,7 +56,7 @@ def _close_generated_clients(monkeypatch, store):
 def _mirror_on_worker(client, store, playlist, clients):
     def run():
         for _ in range(10):
-            result = store.playlists.reconcile_mirror(playlist, clients)
+            result = store.youtube.reconcile_mirror(playlist, clients)
             if result == 'confirmed':
                 return result
         return result
@@ -189,7 +189,7 @@ def test_mix_card_saves_complete_order_before_rejected_native_create(store, monk
     assert response.headers['X-Mix-Playback'] == '1'
     assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
     with pytest.raises(OSError, match='account unavailable'):
-        client.app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+        client.app.state.ctx.work.start_worker(store.youtube.reconcile_mirror,
             args=(saved.id, {account: provider})).result(5)
     monkeypatch.setattr(provider, 'create_playlist',
                         lambda title, description: FakeClient.create_playlist(provider, title, description))
@@ -217,14 +217,14 @@ def test_mix_launch_returns_order_before_full_youtube_readback_without_second_wr
     provider._catalog.update(remote_catalog(tracks))
     client = _client(store, lambda: {account: provider})
     outcomes = []
-    reconcile = store.playlists.reconcile_mirror
+    reconcile = store.youtube.reconcile_mirror
 
     def tracked_reconcile(*args, **kwargs):
         outcome = reconcile(*args, **kwargs)
         outcomes.append((outcome, kwargs.get('observe_only', False)))
         return outcome
 
-    monkeypatch.setattr(store.playlists, 'reconcile_mirror', tracked_reconcile)
+    monkeypatch.setattr(store.youtube, 'reconcile_mirror', tracked_reconcile)
 
     response = client.post('/home/generate', data={
         'name': 'Delayed mix', 'tracks': json.dumps(tracks), 'mix_card': '1',
@@ -307,7 +307,7 @@ def test_mix_receipt_is_independent_of_delayed_native_indexing(store):
     saved, = store.playlists.get_playlists()
     assert response.status_code == 200
     assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
-    assert client.app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+    assert client.app.state.ctx.work.start_worker(store.youtube.reconcile_mirror,
         args=(saved.id, {account: provider})).result(5) == 'pending_create'
     assert store.playlists.get_playlist(saved.id).provider_playlist_id == provider.created[0][0]
     assert provider.added == []
@@ -350,7 +350,7 @@ def test_mix_launch_keeps_saved_order_while_native_mirror_is_unconfirmed(store):
     saved, = store.playlists.get_playlists()
     assert response.headers['X-Mix-Playback'] == '1'
     assert [entry['videoId'] for entry in response.json()['entries']] == ['v1', 'v2']
-    assert client.app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+    assert client.app.state.ctx.work.start_worker(store.youtube.reconcile_mirror,
         args=(saved.id, {account: provider})).result(5) == 'pending_update'
     saved = store.playlists.get_playlist(saved.id)
     assert provider.added == [(saved.provider_playlist_id, ['v1', 'v2'])]
@@ -371,14 +371,15 @@ def test_generate_result_play_and_redirect(store):
     tracks = json.dumps([{"video_id": "v1", "title": "S1", "artist": "A", "album": "", "thumbnail": ""}])
     fc._catalog.update(remote_catalog(json.loads(tracks)))
 
-    r = c.post("/home/generate", data={"name": "Mix - June 21 2026", "tracks": tracks})
+    r = c.post("/home/generate", data={"name": "Mix - June 21 2026", "tracks": tracks,
+                                       "launch_id": "mix-window"})
 
     assert r.status_code == 200
     assert 'data-generated-playlist=' in r.text
     assert 'gen-done' not in r.text and 'status-label--success' not in r.text
     assert 'Generated</strong> group' not in r.text
     assert 'window.location.assign("/playlist/' in r.text      # this tab goes to the playlist page
-    assert "genComplete(" in r.text                          # close the request's loading window
+    assert 'genComplete("mix-window", false)' in r.text
     assert r.text.count('window.tcPlayPlaylist(') == 1       # this response owns the single launch
 
 
@@ -455,7 +456,11 @@ def test_generate_resolves_current_videos_in_selection_order(store):
                                     {"model": "mode", "lane": "fresh", "mode_id": 1}])
 def test_fresh_creation_starts_enrichment_and_page_rejoins(store, monkeypatch, recipe):
     from yt_playlist.providers import musicbrainz
+    from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
     from tests.conftest import only_provider
+
+    # The stubbed response still goes through the provider's availability check.
+    monkeypatch.setattr(musicbrainz, '_iao', MusicBrainzIAO())
 
     iid = store.accounts.upsert_account("main", None, True)
     store.genres.set_genres(["Rock"])
@@ -682,18 +687,18 @@ def test_create_generated_playlist_stores_recipe_and_versions(store):
 
 
 def test_generated_selection_without_account_remains_complete_and_mirrors_on_return(store):
-    from yt_playlist.composition.generated_composition import commands
+    from yt_playlist.composition.generated_composition import generated_playlists
     from tests.conftest import _track
 
     selected = [{'video_id': 'offline', 'title': 'Offline', 'artist': 'Artist', 'duration': 200}]
-    result = commands(store, 1).create('Saved offline', selected)
+    result = generated_playlists(store, lambda: 1).create('Saved offline', selected)
     playlist = result['pid']
     assert result['new_ytm'] is None
-    assert [row['video_id'] for row in store.playlists.repository.mirror_state(playlist)['entries']] == ['offline']
+    assert [row['video_id'] for row in store.youtube.mirror_state(playlist)['entries']] == ['offline']
 
     account = store.accounts.upsert_account('main', None, True)
     client = FakeClient(catalog={'offline': _track('offline', 'Offline', 'Artist', set_video_id='owned-offline')})
-    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist, {account: client}) == 'confirmed'
     assert [row['videoId'] for row in client._tracks['PL_NEW_0']] == ['offline']
 
 
@@ -707,7 +712,7 @@ def test_create_and_record_logs_the_save_action_only_when_something_was_added(st
     fc._catalog.update(remote_catalog(tracks))
     calls = []
     monkeypatch.setattr(measurement, "record_action", lambda *a, **k: calls.append((a, k)))
-    result = generated_composition.commands(store, 1.0).create("Shared command", tracks, client=fc,
+    result = generated_composition.generated_playlists(store, lambda: 1.0).create("Shared command", tracks, client=fc,
         account_id=iid, recipe={"model": "road_trip"})
     assert result["added"] == 1
     assert len(calls) == 1

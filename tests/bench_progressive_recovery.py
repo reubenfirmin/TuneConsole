@@ -19,17 +19,18 @@ from unittest.mock import patch
 import pytest
 
 from tests.bench_svd_background import _saved_library_source
-from tests.library_image.fixtures import benchmark_library
+from tests.library_image.fixtures import benchmark_library, report_file
 from yt_playlist.repos import embeddings, embedding_files
 from yt_playlist.repos import content_work
 from yt_playlist.core.db_diagnostics import PublicationTimings
-from yt_playlist.core.db_revisions import Revisions
+from yt_playlist.core.db_revisions import Revisions, column_group_reads
 from yt_playlist.core.numerics import limit_native_threads
 from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import content_model, musical_preparation, progressive, vibe_preparation
+from yt_playlist.rec import content_character, content_model, musical_preparation, progressive, vibe_preparation
 from yt_playlist.repos.musical_profiles import MusicalProfilesRepo
 from yt_playlist.repos.prepared_content import PreparedContentRepo
+from yt_playlist.repos.rec_model import RecModelRepo
 from yt_playlist.controllers.rec_model import RecommendationModel
 from yt_playlist.repos.vibe_predictions import VibePredictionsRepo
 from yt_playlist.controllers.vibe_predictions import VibePredictions
@@ -74,17 +75,25 @@ def _capture_costs(costs):
         (Store, '_make_reader', 'reader.open'),
         (Revisions, 'capture', 'snapshot.revisions'),
         (progressive.Preparation, 'repair', 'capture.repair'),
-        (PreparedContentRepo, 'capture', 'capture.content_sql'),
+        (PreparedContentRepo, 'capture_facts', 'capture.content_sql'),
         (MusicalProfilesRepo, 'recording_facts', 'capture.musical_inputs_sql'),
         (musical_preparation, 'source_step', 'capture.source_step'),
         (musical_preparation, 'recordings', 'capture.musical_profiles'),
         (vibe_preparation, 'step', 'capture.vibe_fanout'),
-        (vibe_preparation, 'recordings', 'capture.vibe_profiles'),
         (VibePredictions, 'prepare_publication', 'capture.vibe_plan'),
         (RecommendationModel, 'prepare_training_deltas', 'capture.embedding_plan'),
         (progressive, '_delta', 'capture.vector_delta'),
     )
+    # Preparation drains this generator in one turn. Time the work through
+    # completion, including the value returned to the caller.
+    original = vibe_preparation.recording_steps
+
+    def timed_steps(*args, **kwargs):
+        with costs.measure('capture.vibe_profiles'):
+            return (yield from original(*args, **kwargs))
+
     with ExitStack() as stack:
+        stack.enter_context(patch.object(vibe_preparation, 'recording_steps', timed_steps))
         for owner, name, label in targets:
             stack.enter_context(patch.object(owner, name, costs.wrap(getattr(owner, name), label)))
         yield
@@ -147,6 +156,13 @@ def _capture(preparation, scenario, now, report, costs):
 def test_actual_library_basis_recovery(tmp_path, scenario, request):
     path = tmp_path / 'library.db'
     path, backup = benchmark_library(_saved_library_source(), path)
+    upgrade_started = time.monotonic()
+    upgraded = Store(path)
+    try:
+        upgraded.init_schema()
+    finally:
+        upgraded.conn.close()
+    backup['upgrade_s'] = time.monotonic() - upgrade_started
     (tmp_path / 'backup.json').write_text(json.dumps({'scenario': scenario, **backup}, indent=2) + '\n')
     try:
         child = subprocess.run([sys.executable, '-m', 'tests.bench_progressive_recovery', str(path), scenario],
@@ -159,13 +175,13 @@ def test_actual_library_basis_recovery(tmp_path, scenario, request):
     (tmp_path / 'stderr.log').write_text(child.stderr)
     # Pytest removes successful fixture roots. Keep the measured report in
     # JUnit too, so acceptance evidence does not depend on a polling copier.
-    report = tmp_path / 'recovery.json'
+    report = report_file(path.with_name('recovery.json'))
     if report.exists():
         request.node.user_properties.append(('actual_library_report', report.read_text()))
     request.node.user_properties.append(('private_library_backup', json.dumps(backup)))
-    print(json.dumps({'backup': backup, 'report': str(tmp_path / 'recovery.json')}), flush=True)
+    print(json.dumps({'backup': backup, 'report': str(report)}), flush=True)
     assert child.returncode == 0, f'{child.stdout}\n{child.stderr}'
-    print((tmp_path / 'recovery.json').read_text(), flush=True)
+    print(report.read_text(), flush=True)
 
 
 def _rss():
@@ -185,26 +201,30 @@ def _verify_vectors(store):
         axes = reader.genres.feature_axes(
             features['genre'] for _key, payload, _digest in corpus
             for features in (payload['library'], payload['discovered']) if features is not None)
+        with column_group_reads(reader, 'recordings', 'content_profile'):
+            character = content_character.load(reader, (key for key, _, _ in corpus))
     content, audio = {}, {}
     for key, payload, _digest in corpus:
         features = payload['library']
         if features is not None:
             if features['genre'] or features['year']:
                 content[key] = features['genre'], features['year']
-            if features['audio']:
-                audio[key] = features['audio']
-    model = content_model.build_content_model(content, audio, genre_axes=axes)
+            if features['audio'] or character[key][0]:
+                audio[key] = content_character.audio(features['audio'], character[key][0])
+    model = content_model.build_content_model(content, audio, genre_axes=axes, policy=content_character.VERSION)
     expected = {'library': [], 'discovered': []}
     for key, payload, _digest in corpus:
         for pool in expected:
             features = payload[pool]
             if features is not None:
-                vector = content_model.encode_content(model, features['genre'], features['year'], features['audio'],
+                inputs = content_character.audio(features['audio'], character[key][0])
+                vector = content_model.encode_content(model, features['genre'], features['year'], inputs,
                                                       genre_axes=axes)
                 if vector is not None:
                     expected[pool].append((key, vector.tobytes()))
     generation = store.rec_model.content_generation()
-    assert json.loads(generation['model']) == model
+    # Persisted character columns encode tuples as JSON arrays.
+    assert json.loads(generation['model']) == json.loads(json.dumps(model))
     for pool in expected:
         assert generation[pool] == expected[pool], pool
     return {pool: len(rows) for pool, rows in expected.items()}
@@ -212,12 +232,15 @@ def _verify_vectors(store):
 
 def _measure(path, scenario):
     limit_native_threads()
+    init_started = time.monotonic()
     store = Store(path)
     store.init_schema()
-    report = {'scenario': scenario, 'python': sys.version, 'caps': vars(progressive.Budget()),
-              'controlled_changes': [], 'modules': {}}
-    for module in (content_model, progressive, musical_preparation, vibe_preparation,
-                   embeddings, embedding_files, sys.modules[RecModelRepo.__module__],
+    init_schema_s = time.monotonic() - init_started
+    report = {'scenario': scenario, 'python': sys.version, 'init_schema_s': init_schema_s,
+              'caps': vars(progressive.Budget()), 'controlled_changes': [], 'modules': {}}
+    for module in (content_character, content_model, progressive, musical_preparation, vibe_preparation,
+                   embeddings, embedding_files, sys.modules[RecommendationModel.__module__],
+                   sys.modules[RecModelRepo.__module__],
                    sys.modules[PreparedContentRepo.__module__],
                    sys.modules[MusicalProfilesRepo.__module__], sys.modules[Revisions.__module__],
                    sys.modules[VibePredictionsRepo.__module__],
@@ -335,7 +358,7 @@ def _measure(path, scenario):
             observer.join(5)
         PublicationTimings.report = original_report
         report['after'] = progressive.Preparation(store).status()
-        Path(path).with_name('recovery.json').write_text(json.dumps(report, indent=2) + '\n')
+        report_file(Path(path).with_name('recovery.json')).write_text(json.dumps(report, indent=2) + '\n')
         store.conn.close()
 
 

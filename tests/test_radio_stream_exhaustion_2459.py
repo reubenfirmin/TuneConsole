@@ -17,27 +17,20 @@ from tests.test_radio_direction_jobs import session as direction_session
 from tests.test_radio_prepared_projection import catalog_track, publish_bundles
 
 
-def _generation_ids(store):
-    return [row[0] for row in store.conn.execute(
-        'SELECT id FROM recommendation_generations ORDER BY id').fetchall()]
 
-
-def test_2459_worker_built_radio_session_retains_generation_across_rebuild_and_retention(store):
+def test_2459_worker_built_radio_session_follows_rebuild_and_retention(store):
     t1 = catalog_track(store, 'vid-2459-a')[0]
     t2 = catalog_track(store, 'vid-2459-b')[0]
     bundles = {'all': {'wheelhouse': [t1, t2]}, '_radio': {'members': {'all': [t1['key'], t2['key']]}}}
-    g1 = publish_bundles(store, bundles, 1000)
+    publish_bundles(store, bundles, 1000)
     coord = WorkerCoordinator(store)
     plan = None
     try:
         restored = RestoredCandidates(store, lambda: 1000.0, {}, radio_candidates.RadioCandidates, initial_queue=True)
         model = coord.call(restored.planning_model, name='radio_stream_replacement', priority=BACKGROUND)
-        assert model.prepared.generation == g1
+        assert model.prepared.tracks('radio', None, 'membership', allowed=lambda t: True)
         pending_dir = file_paths.root_for_database(store._db_path, store._evidence_key, 'recommendations') / '.pending'
-        assert len(list(pending_dir.glob('*.lock'))) == 1
-        roots = store.conn.execute(
-            'SELECT evidence_roots FROM recommendation_generations WHERE id=?', (g1,)).fetchone()[0]
-        assert 'pending' in roots
+        assert not list(pending_dir.glob('*.lock'))
 
         # Apply 15% Chill tuning on a worker thread and release the original RestoredCandidates wrapper.
         plan = coord.call(lambda: restored.for_tuning({'comfort': 0.5, 'theme': 0.5, 'energy': 0.15}),
@@ -45,15 +38,18 @@ def test_2459_worker_built_radio_session_retains_generation_across_rebuild_and_r
         del restored, model
         gc.collect()
 
-        # Publish a new generation and run both managed-file cleanup and derived-history retirement.
-        g2 = publish_bundles(store, bundles, 2000)
-        assert g2 != g1
+        # Replace one track. Subsequent reads must see the new membership.
+        t3 = catalog_track(store, 'vid-2459-c')[0]
+        publish_bundles(store, {'all': {'wheelhouse': [t2, t3]},
+                               '_radio': {'members': {'all': [t2['key'], t3['key']]}}}, 2000)
         coord.call(lambda: store.retention.maintain_managed_files(2001), name='retention_files', priority=BACKGROUND)
         coord.call(lambda: group_roots.maintain_retention(store), name='retention_roots', priority=BACKGROUND)
 
-        # Active session's generation and lock file must both survive rebuild + retention.
-        assert _generation_ids(store) == [g1, g2]
-        assert len(list(pending_dir.glob('*.lock'))) == 1
+        songs = plan.prepared.tracks('radio', None, 'membership', allowed=lambda t: True)
+        assert {t['key'] for t in songs} == {t2['key'], t3['key']}
+        pool = store.recommendations.pool('radio', 'all', 'membership')
+        assert {t['serving_context']['recommendation_pool_id'] for t in songs} == {pool['id']}
+        assert not list(pending_dir.glob('*.lock'))
 
         # Refreshing exclusions multiple times inside one planning_read on a worker must hit the cache once.
         calls = []
@@ -74,11 +70,10 @@ def test_2459_worker_built_radio_session_retains_generation_across_rebuild_and_r
         coord.call(check_planning_read, name='radio_preview_refill', priority=BACKGROUND)
         assert len(calls) == 1
 
-        # Closing the session releases its pending root through the writer queue so cleanup can retire g1.
         coord.call(plan.close, name='radio_stop', priority=BACKGROUND)
         plan = None
         coord.call(lambda: group_roots.maintain_retention(store), name='retention_after_close', priority=BACKGROUND)
-        assert _generation_ids(store) == [g2]
+        assert store.recommendations.pool('radio', 'all', 'membership') == pool
         assert not list(pending_dir.glob('*.lock'))
     finally:
         if plan is not None:

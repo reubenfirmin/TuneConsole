@@ -2,7 +2,7 @@
 import logging
 import uuid
 
-from yt_playlist.core.accounts import client_for
+from yt_playlist.controllers.youtube.accounts import client_for
 from yt_playlist.library.action_claim import claim_action
 from yt_playlist.library.playlist_policy import generated_memberships
 from yt_playlist.rec import measurement, tv
@@ -39,7 +39,7 @@ def _recover(store, client, account_id, state, now):
     if remote:
         # Older stopped launches could have a YouTube prefix but no complete
         # local queue. Adopt that identity and fill the missing source slots.
-        existing_id = store.playlists.recover_provider_first_playlist(
+        existing_id = store.youtube.recover_provider_first_playlist(
             client, account_id, remote, state['title'], now)
         local_id = store.playlists.save_import_selection(
             state['title'], [(slot, {**item, 'videoId': item['video_id']})
@@ -62,7 +62,7 @@ def _recover(store, client, account_id, state, now):
     if state['state'] == 'complete':
         return local_id, state['stream'], state['items']
     try:
-        outcome = store.playlists.reconcile_mirror(local_id, {account_id: client})
+        outcome = store.youtube.reconcile_mirror(local_id, {account_id: client})
     except Exception:
         log.debug('TV playlist mirror pending: %s', state['request_id'], exc_info=True)
         raise PendingTV() from None
@@ -71,7 +71,7 @@ def _recover(store, client, account_id, state, now):
         # Newly created YouTube playlists can briefly 404 before indexing.
         # Hand membership off one-way to the extension without stalling launch.
         try:
-            if not store.playlists.publish_membership(local_id, {account_id: client}):
+            if not store.youtube.publish_membership(local_id, {account_id: client}):
                 raise PendingTV()
         except PendingTV:
             raise

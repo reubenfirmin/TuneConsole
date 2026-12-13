@@ -52,7 +52,7 @@ def test_dislike_dispatches_account_bound_next_without_a_capability_report(file_
             assert store.tracks.item_rating(account, 'song')['status'] == 'DISLIKE'
             if paused:
                 assert commands == [] and remote.rated == []
-        ctx._schedule_journal('rating delivery', ctx._deliver_ratings)
+        ctx.background_jobs.wake('rating delivery')
         eventually(lambda: playback_feedback.inbox(store).pending() == 0)
         assert remote.rated == [('song', 'DISLIKE')]
         assert commands == [{'type': 'next', 'videoId': 'song',
@@ -193,7 +193,7 @@ def test_dislike_intent_and_skip_exemption_survive_provider_failure(file_backed_
             assert store.player_events.recent_skips_with_ts(0) == []
             rejected[0] = False
             providers[account] = provider
-            ctx._schedule_journal('rating delivery', ctx._deliver_ratings)
+            ctx.background_jobs.wake('rating delivery')
             eventually(lambda: not list(store.choice_capture.file.rows(kind='recording_rating')))
             eventually(lambda: len(frames) == 1)
             assert frames[0] == {'type': 'next', 'videoId': 'song',

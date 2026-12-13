@@ -39,10 +39,13 @@ def samples_by_id(conn):
 def remap_file_references(conn, columns, paths, samples):
     conn.create_function('replay_copied_path', 1, paths.get, deterministic=True)
     for table, column in columns:
+        if (table, column) == ('sample_attributes', 'filename'):
+            continue
         table, column = _identifier(table), _identifier(column)
         conn.execute(f'UPDATE {table} SET {column}=replay_copied_path({column}) '
                      f'WHERE replay_copied_path({column}) IS NOT NULL')
-    conn.executemany('UPDATE sample_attributes SET filename=? WHERE id=?', samples)
+    from yt_playlist.repos import sample_identity
+    sample_identity.remap_files(conn, samples)
 
 
 def recording_metadata(conn):
@@ -111,14 +114,19 @@ def relocate_payload_references(conn, rows):
 
 
 def clear_derived_preparation(conn):
+    from yt_playlist.repos import prepared_inputs
+    ids = [row[0] for row in conn.execute('SELECT recording_id FROM prepared_recording_inputs WHERE recording_id IS NOT NULL')]
+    prepared_inputs.retire(conn, ids)
     tables = ('recording_vibes', 'rec_vibe_pending', 'rec_musical_profiles',
               'rec_musical_source_profiles', 'rec_musical_pending', 'prepared_recording_inputs',
               'unresolved_preparation_inputs', 'rec_content_pending')
     deleted = {table: conn.execute(f'DELETE FROM {table}').rowcount for table in tables}
+    deleted['prepared_recording_inputs'] += len(ids)
     deleted['content_embeddings'] = conn.execute(
         "DELETE FROM recording_embeddings WHERE space IN ('content_library','content_discovery')").rowcount
-    conn.execute('INSERT INTO rec_musical_pending(source_key,revision) '
-                 'SELECT source_key,revision FROM rec_musical_sources ORDER BY source_key')
+    conn.execute('UPDATE rec_musical_sources SET musical_profile_version=NULL,musical_profile_digest=NULL,'
+                 'musical_profile_prepared_at=NULL,musical_profile_publication=NULL,musical_profile_size=NULL,'
+                 'musical_profile_file_id=NULL,pending_position=id,pending_cursor=0,last_queue_position=id')
     return deleted
 
 

@@ -203,7 +203,7 @@ def test_original_surviving_failed_forward_delete_is_reused_without_duplicate(st
     def failed_delete(pid):
         raise TimeoutError("Forward deletion reply lost")
 
-    from yt_playlist.library.playlist_deletion import run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
 
     monkeypatch.setattr(client, "delete_playlist", failed_delete)
     executor.apply_result(store, {iid: client}, [src, keep], ["a"], keep, 2)

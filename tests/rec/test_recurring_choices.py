@@ -582,7 +582,7 @@ def test_listening_contexts_shift_multiple_directions_with_half_weight_and_one_c
     document = {'watermark': 'fixtures', 'generation': 'groups-1', 'timezone': 'UTC',
                 'context_policy': CONTEXT_POLICY, 'at': now, 'expires_at': now + learning.DAY,
                 'audio_version': musical_character.VERSION, 'taxonomy_version': genre_catalog.REVISION,
-                'listening_inputs': [0] * 8, 'listening': listening, 'mix_facets': {},
+                'listening_inputs': [0] * 9, 'listening': listening, 'mix_facets': {},
                 'vibe_selections': {'choices': 0, 'days': 0, 'developing': []},
                 'live_checks': {key: learning.live_check([]) for key in
                                 ('mix_card', 'radio_seed', 'radio_switch', 'home_vibe')},

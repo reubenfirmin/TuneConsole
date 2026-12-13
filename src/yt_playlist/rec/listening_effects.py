@@ -1,7 +1,7 @@
 """Explain isolated listening adjustments without fitting a second recommendation model."""
 import math
 
-from yt_playlist.rec import group_learning, scoring
+from yt_playlist.rec import group_learning, score_weights
 
 
 def _positions(scores):
@@ -23,12 +23,12 @@ def rank_effects(keys, components, multipliers, allowed, *, cap):
     ranking input, before a feature adds variety, availability and sequencing.
     """
     combined = {key: float(components['combined'][i]) for i, key in enumerate(keys)}
-    final = scoring.axis_adjusted_scores(combined, multipliers, cap)
+    final = score_weights.axis_adjusted_scores(combined, multipliers, cap)
     current = _positions({key: score for key, score in final.items() if key in allowed})
     effects = {}
     for window in ('now', 'session'):
         without = {key: combined[key] - float(components[window][i]) for i, key in enumerate(keys)}
-        before = scoring.axis_adjusted_scores(without, multipliers, cap)
+        before = score_weights.axis_adjusted_scores(without, multipliers, cap)
         positions = _positions({key: score for key, score in before.items() if key in current})
         moved = [key for key in current if current[key] != positions[key]]
         raised = sorted((key for key in moved if current[key] < positions[key]),

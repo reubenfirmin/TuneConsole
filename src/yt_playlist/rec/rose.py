@@ -1,11 +1,35 @@
 """Pure SVG geometry for the Taste-model rose (coxcomb) charts. No web/store imports.
 
 A rose draws one equal-width petal per category around a circle; the petal's outer radius encodes
-its value. `rose_geometry` is the unsigned (distribution) form; `rose_geometry_signed` is the
+its value. `rose_geometry` is the unsigned (distribution) form; `rose_geometry_deviation` is the
 diverging form for signed transient leans - 0 sits on a neutral ring, + grows outward, - pulls in.
 Geometry is emitted as SVG path strings in a viewBox centred on (0,0); the template wraps them.
 """
 import math
+
+
+def preference_geometry(rows, *, petals):
+    """Draw one ordered card. Saved, Recent and Combined share the same distance from 1."""
+    if not rows:
+        return []
+    layers = {'perm': 'lasting', 'tran': 'transient_mult', 'eff': 'effective'}
+    deviations = {name: [row[key] - 1.0 for row in rows] for name, key in layers.items()}
+    # Keep small tilts small. Only expand beyond ±15% to fit a larger deviation.
+    scale = max(0.15, max(abs(value) for values in deviations.values() for value in values))
+    result = [dict(row) for row in rows]
+    if petals:
+        for row, petal in zip(result, rose_geometry(row["share"] for row in rows)):
+            row["petal"] = petal
+    for name, values in deviations.items():
+        marks = rose_geometry_deviation(values, scale=scale) if petals else _signed_fractions(values, scale)
+        key = f"petal_{name}" if petals else f"frac_{name}"
+        for row, mark in zip(result, marks):
+            row[key] = mark
+    return result
+
+
+def _signed_fractions(values, scale):
+    return [max(-1.0, min(1.0, (v / scale) if scale else 0.0)) for v in values]
 
 
 def _arc_path(inner, outer, a0, a1) -> str:
@@ -56,7 +80,7 @@ def rose_geometry_deviation(values, *, scale, radius=100.0, inner=18.0, neutral=
     values = list(values)
     if not values:
         return []
-    fracs = [max(-1.0, min(1.0, (v / scale) if scale else 0.0)) for v in values]
+    fracs = _signed_fractions(values, scale)
     petals = _petals(values, gap_deg, start_deg, fracs)
     span = radius - inner
     neutral_r = inner + neutral * span

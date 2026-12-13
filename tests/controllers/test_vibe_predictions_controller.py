@@ -36,6 +36,7 @@ def predictions():
     service.genres.feature_axes.return_value = {'techno': ('electronic', 'techno')}
     service.provenance.describe.return_value = [], []
     service.provenance.stage_reserved.return_value = [], []
+    service.provenance.target_artists.return_value = {9: [4]}
     service.repository.publication_facts.return_value = facts()
     return service
 
@@ -43,11 +44,11 @@ def predictions():
 def facts():
     return {'ids': {'song': 3}, 'next_measurement': 7, 'next_prediction': 10,
             'previous': {}, 'measurements': {}, 'originals': {1: ('relax', 1), 2: ('relax', 2)},
-            'artists': {4}, 'provenance': {}}
+            'artists': {4}, 'provenance': {}, 'provenance_files': []}
 
 
 def track():
-    return {'evidence': None, 'artist': '[4]', 'genre': 'techno'}
+    return {'evidence': None, 'artist': [4], 'genre': 'techno'}
 
 
 def fit(**changes):
@@ -56,8 +57,8 @@ def fit(**changes):
 
 def previous(pid=9):
     return dict(recording_id=3, vibe='relax', score=.8, support=.6, source='artist', measurement_id=None,
-                prediction_id=pid, artist_key='[4]', subgenre_key='techno',
-                recordings=None, variance=None, interval90=None)
+                prediction_id=pid, subgenre_key='techno',
+                recordings=None, variance=None)
 
 
 def test_prediction_admission_and_file_preparation_use_detached_sql_facts(predictions):
@@ -115,11 +116,11 @@ def test_failed_history_commit_preserves_cursor_and_skips_file_collection(predic
 def test_file_collection_checks_detached_sql_owners_before_pruning(predictions):
     from yt_playlist.core.file_collection import ORPHAN_GRACE_SECONDS
 
-    predictions.provenance.garbage.side_effect = lambda **kw: nullcontext(iter([('path', 'content', 41, None)]))
-    predictions.repository.provenance_owners.return_value = True, None
+    predictions.provenance.garbage.side_effect = lambda **kw: nullcontext(iter([('path', 'content', 41)]))
+    predictions.repository.provenance_referenced.return_value = True
     assert predictions.collect_provenance(50, 2) == 1
-    predictions.repository.provenance_owners.assert_called_once_with(41, None)
-    predictions.provenance.prune.assert_called_once_with('path', 'content', file_id=41, ready=True, owned=None,
+    predictions.repository.provenance_referenced.assert_called_once_with(41)
+    predictions.provenance.prune.assert_called_once_with('path', 'content', ready=True,
                                                         before=50 - ORPHAN_GRACE_SECONDS)
 
 
@@ -143,7 +144,7 @@ def test_unknown_conditioning_fails_before_file_preparation(predictions, change)
     predictions.provenance.describe.assert_not_called()
 
 
-def test_identical_prediction_reuses_calculation_without_reading_provenance_files(predictions):
+def test_identical_prediction_reuses_calculation_with_saved_target_credits(predictions):
     saved = predictions.repository.publication_facts.return_value
     saved['previous'] = {3: {'relax': previous()}}
     saved['provenance'] = {9: (hashlib.sha256(canonical([1, 2])).digest(), 'ready', None)}
@@ -202,17 +203,18 @@ def test_broken_sample_run_falls_back_to_the_next_complete_playback(predictions)
     value = predictions.inputs(['song'], usable_samples=lambda rows: rows)['song']
     assert value['samples'] == [{'id': '0'}, {'id': '1'}, {'id': '2'}]
     assert value['metadata']['genre'] == 'Techno'
-    assert value['artist'] == '[4]'
+    assert value['artist'] == [4]
     assert not value['needs_fresh_audio']
 
 
-def test_cohort_statistics_accumulate_weighted_originals_across_pages(predictions):
-    rows = [(i, str(i), i, 'relax', .8, .5) for i in range(1, 129)]
-    predictions.repository.cohort_rows.side_effect = [rows, [(129, '129', 129, 'relax', .2, 1.)]]
-    value = predictions.groups(['cohort'])['cohort']
-    assert value['stats']['relax'] == pytest.approx([129, 65, 51.4, 41.0])
-    assert len(value['inputs']['relax']) == 129
-    assert predictions.repository.cohort_rows.call_args_list[1].args == ('cohort', (128, 'relax'), 128)
+def test_changed_target_credits_create_history_even_with_identical_score_and_inputs(predictions):
+    saved = predictions.repository.publication_facts.return_value
+    saved['previous'] = {3: {'relax': previous()}}
+    saved['provenance'] = {9: (hashlib.sha256(canonical([1, 2])).digest(), 'ready', None)}
+    predictions.provenance.target_artists.return_value = {9: [5]}
+    plan = predictions.prepare_publication({'song': track()}, {'song': {'relax': fit()}}, [], 20)
+    assert plan.predictions == [(10, 3, 'relax', .8, .6, None, 'artist', 20)]
+    assert plan.provenance == [(10, {1, 2}, [4])]
 
 
 @pytest.mark.parametrize('channel', [None, 'relax', INTENSITY_ENERGIZE])

@@ -19,7 +19,7 @@ def commands(store):
         with spotify.access(store):
             return spotify.track_metadata(uri)
     return SpotifyLibrary(accounts=store.accounts, collection=store.collection,
-        playlists=store.playlists, settings=store.settings,
+        playlists=store.playlists, youtube=store.youtube, settings=store.settings,
         matcher=store.tracks.recording_matcher,
         source_metadata=source_metadata,
         retain_sources=store.history.retain_spotify_sources,
@@ -62,11 +62,11 @@ def current_report(store, job):
         receipt = transfers.get(playlist_fingerprint(source)) or {}
         selected = [video for video in receipt.get('source_video_ids', ()) if video]
         local_id = receipt.get('local_playlist_id')
-        state = store.playlists.repository.mirror_state(local_id) if local_id else None
+        state = store.youtube.mirror_state(local_id) if local_id else None
         if (not selected or not state or state['account_id'] != job['account_id']
                 or not state['provider_playlist_id'] or state['mirror_attempt'] or not state['mirror_baseline']):
             continue
-        baseline = json.loads(state['mirror_baseline'])
+        baseline = state['mirror_baseline']
         if (baseline.get('local_revision') != state['local_revision']
                 or [row['video_id'] for row in baseline['items']] != selected):
             continue

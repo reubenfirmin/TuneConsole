@@ -15,7 +15,7 @@ from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.library.spotify_library import import_spotify_library
 from yt_playlist.library.executor import add_tracks_to_playlist
 from yt_playlist.library.generated_acquisition import create_generated_playlist
-from yt_playlist.rec import discover, graduation, scorecard, scoring, surfaces
+from yt_playlist.rec import discover, graduation, scorecard, taste_context, surfaces
 
 DAY = 86400
 
@@ -197,7 +197,7 @@ def test_86_boosting_cold_genre_does_not_lower_its_rank(db, monkeypatch):
                                    genre, None, "source", 100)
         db.tracks.set_track_genre(db.tracks.track_ids_for_videos([key[0]])[key[0]], genre)
     monkeypatch.setattr(discover.ContentProjection, "fit", classmethod(lambda cls, store, **kwargs: Projection()))
-    monkeypatch.setattr(surfaces, "playlist_taste", lambda store, *, now: scoring.PlaylistTaste(
+    monkeypatch.setattr(surfaces, "playlist_taste", lambda store, *, now: taste_context.PlaylistTaste(
         ["context"], np.array([[1., 0.]]), np.array([1.])))
     before = [t.key for t in surfaces.cold_candidates(db, 100)]
     assert before == ["one|a", "two|b"]

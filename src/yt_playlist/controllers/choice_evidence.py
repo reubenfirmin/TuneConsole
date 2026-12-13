@@ -8,9 +8,8 @@ from yt_playlist.controllers.choice_context import ChoiceContexts
 
 
 class ChoiceEvidence:
-    def __init__(self, ledger, *, publish_mix, retain):
+    def __init__(self, ledger, *, publish_mix):
         self.ledger, self.publish_mix = ledger, publish_mix
-        self.retain = retain
 
     def issue(self, record, context, *, reuse=False):
         identity = record['id']
@@ -50,7 +49,6 @@ class ChoiceEvidence:
                     opportunity_id, kind, record['option_id']):
                 raise ValueError('Response ID was reused for another action')
             return False
-        self.retain('response', record['id'], {'artifact': offer['context']}, now)
         saved = self.ledger.put('response', record['id'], record)
         return saved
 

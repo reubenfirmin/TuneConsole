@@ -18,7 +18,7 @@ def test_mixed_source_cases_keep_real_identities_and_report_controlled_fallback(
             result = recording(identity)
             track_sources.create(store.conn, result, None, None, identity, 'Artist', local={
                 'local_id': identity, 'local_root': str(tmp_path), 'local_path': str(path),
-                'local_revision': '[1,2,3,4]', 'local_details': '{}', 'local_present': 1})
+                'local_file': {'revision': [1, 2, 3, 4], 'details': {}}, 'local_present': 1})
             return result
 
         local_only = local('actual-local')

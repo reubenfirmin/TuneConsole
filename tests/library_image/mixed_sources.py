@@ -3,7 +3,7 @@
 from pathlib import Path
 from uuid import uuid4
 
-from yt_playlist.repos import track_sources
+from yt_playlist.repos import track_sources, local_document_state
 
 
 def controlled_dual_source(store, local_recording):
@@ -23,7 +23,8 @@ def controlled_dual_source(store, local_recording):
             INSERT INTO recordings(identity_key,title,artist) VALUES (?,?,?)
         ''', (identity, original['title'], original['artist'])).lastrowid
         local = {name: original[name] for name in (
-            'local_root', 'local_path', 'local_revision', 'local_details', 'local_present')}
+            'local_root', 'local_path', 'local_present')}
+        local['local_file'] = local_document_state.file_facts(store.conn, original)['local_file']
         track_sources.create(store.conn, recording, None, None, original['title'], original['artist'],
                              local={**local, 'local_id': identity})
         track_sources.create(store.conn, recording, identity, None, original['title'], original['artist'])

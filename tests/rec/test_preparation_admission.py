@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.test_mode_refresh_worker import scheduled
-from yt_playlist.rec import candidate_refresh, rec_worker
+from yt_playlist.rec import rec_worker
 from yt_playlist.composition import mode_composition
 from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
 from yt_playlist.rec.worker_queue import Job
@@ -28,7 +28,7 @@ def test_ticker_admits_content_beside_pool_retries(scheduled, monkeypatch, retry
     for name in ('groups_due', 'choices_due', 'tv_due'):
         monkeypatch.setattr(MaintenanceCommands, name, lambda *_args, **_kwargs: False)
 
-    def pools(*args):
+    def pools(*args, **kwargs):
         calls.append(('pools', clock[0]))
         if pool_outcome == 'policy-capacity':
             from yt_playlist.core.policy_config import PolicyCapacityFull
@@ -37,8 +37,7 @@ def test_ticker_admits_content_beside_pool_retries(scheduled, monkeypatch, retry
             raise RuntimeError('pool unavailable')
         return {'built_at': worker.ctx.now_fn()} if pool_outcome == 'success' else None
 
-    monkeypatch.setattr(mode_composition, 'preparation', lambda owner, *, checkpoint=None:
-                        SimpleNamespace(prepare=pools))
+    monkeypatch.setattr(mode_composition, 'scheduled', pools)
     worker.jobs.retry[Job.BUNDLES].dirty = retry_pending
     for _ in range(6):
         worker._groom()
@@ -49,8 +48,11 @@ def test_ticker_admits_content_beside_pool_retries(scheduled, monkeypatch, retry
     ratings = [at for kind, at in calls if kind == 'ratings']
     pools = [at for kind, at in calls if kind == 'pools']
     assert len(content) == 6 and ratings == content
-    assert len(pools) >= 2
-    assert all(b - a >= candidate_refresh.CHECK_INTERVAL_S for a, b in zip(pools, pools[1:]))
+    if not retry_pending or pool_outcome == 'success':
+        assert len(pools) == int(retry_pending)
+    else:
+        assert len(pools) >= 2
+    assert all(b - a >= 5 for a, b in zip(pools, pools[1:]))
     assert not worker._running and not worker.jobs
 
 

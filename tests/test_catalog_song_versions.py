@@ -115,7 +115,7 @@ def test_unchanged_grooming_preserves_history_but_real_source_change_refreshes_i
     assert {row['version_group_id'] for row in refreshed} == {row['version_group_id'] for row in initial}
     assert grouped(store, first, second)
     for row in refreshed:
-        evidence = json.loads(row['evidence'])
+        evidence = recording_relationships.relationship_evidence(store.conn, row['recording_id'], row['id'])
         assert next(source for source in evidence['sources'] if source['video_id'] == 'version')['duration_s'] == 201
     assert worker_settings.read(store.conn, recording_relationships.REVISION) != revision
     assert not store.tracks.groom_catalog_batch(now + 2 * catalog_grooming.REVISIT_SECONDS)
@@ -287,14 +287,15 @@ def test_provider_release_updates_refresh_evidence_without_merging_versions(stor
         store.conn.execute("UPDATE track_sources SET album='New release' WHERE video_id='version'")
     sweep(store, 100 + catalog_grooming.REVISIT_SECONDS)
     assert grouped(store, first, second)
-    evidence, = store.conn.execute('''
-        SELECT l.evidence FROM recording_relationships l
+    rel_id, = store.conn.execute('''
+        SELECT l.id FROM recording_relationships l
         LEFT JOIN recording_relationships next ON next.previous_id=l.id
         WHERE l.recording_id=? AND l.source='youtube_album_track'
           AND l.status='accepted' AND next.id IS NULL
     ''', (first['recording_id'],)).fetchone()
+    evidence = recording_relationships.relationship_evidence(store.conn, first['recording_id'], rel_id)
     assert any(source['video_id'] == 'version' and source['album'] == 'New release'
-               for source in json.loads(evidence)['sources'])
+               for source in evidence['sources'])
 
 
 def current_youtube_members(store):

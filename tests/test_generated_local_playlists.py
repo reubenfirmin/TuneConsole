@@ -35,7 +35,8 @@ def local_case(store, tmp_path, monkeypatch):
     store.tracks.publish_local_music(snapshot(tmp_path), 10)
     app = create_app(store, dict, now_fn=lambda: NOW, background_work=False)
     api = MusicAPI(MusicAPIRepo(store), profiles=store.musical_profiles,
-                   tracks=store.tracks, playlists=store.playlists.repository, music=app.state.local_music)
+                   tracks=store.tracks, playlists=store.playlists.repository, music=app.state.local_music,
+                   predictions=store.vibe_predictions)
     source = store.conn.execute("SELECT recording_id FROM track_sources WHERE local_id='local-file-0'").fetchone()
     try:
         yield SimpleNamespace(app=app, api=api, recording=source['recording_id'])
@@ -165,7 +166,7 @@ def test_local_listen_protects_only_its_playlist_through_the_shared_routes(store
         pid = recording_playlists.save_generated(store, local_case.api, 'Played mix',
             [{'recording_id': local_case.recording, 'video_id': 'exact-upload'}], account_id=account, now=1)
         provider = MirrorClient()
-        assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     else:
         pid = save_generated(store, local_case, 'Played mix', account)
     unplayed = save_generated(store, local_case, 'Same songs, never played', account)
@@ -217,7 +218,7 @@ def test_youtube_playlist_listen_survives_cleanup_after_playback_stops(store, lo
     unplayed = save_generated(store, local_case, 'Same song, never played', owner)
     provider = MirrorClient() if ownership == 'mirrored' else None
     if provider:
-        assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     else:
         assert store.playlists.get_playlist(pid).provider_playlist_id is None
     scope = store.playlists.get_playlist(pid).playlist_scope_id
@@ -296,9 +297,10 @@ def test_local_cleanup_rechecks_changes_and_requires_a_complete_backup(store, lo
 
     monkeypatch.setattr(generated_acquisition, 'backup_playlist', capture)
     if change == 'pending-mirror':
-        with store.conn:
-            store.conn.execute('UPDATE playlists SET mirror_attempt=? WHERE id=?',
-                               (json.dumps({'kind': 'create', 'marker': 'pending'}), pid))
+        state = store.youtube.mirror_state(pid)
+        assert store.youtube.repository.set_mirror_attempt(
+            pid, state['local_revision'], {'kind': 'create', 'marker': 'pending'}
+        )
     assert generated_acquisition.gc_generated_playlists(store, {}, NOW, protected_playlists=lambda: protected) == []
     assert store.playlists.get_playlist(pid) is not None
 
@@ -349,7 +351,7 @@ def test_local_playlist_listen_survives_a_later_account_and_mirror(store, local_
         assert playback_feedback.drain(store)
     account = store.accounts.upsert_account('Main', None, True)
     provider = MirrorClient()
-    assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     assert store.charts.get_playlist_playback_stats() == {pid: (NOW, 1)}
     assert generated_acquisition.gc_generated_playlists(store, {account: provider}, NOW + 1) == []
     assert store.playlists.get_playlist(pid) is not None and provider.playlists

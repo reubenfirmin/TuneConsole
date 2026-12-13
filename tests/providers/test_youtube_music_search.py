@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core import recording_matching
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_sdk import BridgeClient, STUB_AUTH
 from yt_playlist.library import local_identification_fallback
 from yt_playlist.util.music_catalog import song

@@ -15,10 +15,12 @@ from experiments.audio_lab_tools.training import train_vibes as trainer
 from tests.test_audio_vibes import legacy_sample, sample
 from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core import features
+from yt_playlist.core import file_paths
 from yt_playlist.providers.base import MetadataObservation
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as heuristic
 from yt_playlist.repos import audio_vibe_metadata, metadata_runtime_files
+from yt_playlist.repos.state_document_files import ANNOTATIONS
 from yt_playlist.web.app import create_app
 
 
@@ -26,6 +28,13 @@ def excerpts(video='observed_song'):
     first = legacy_sample()
     return [{**legacy_sample(run_id=first['run_id'], point=point), 'video_id': video}
             for point in ('thirty', 'middle', 'two_thirds')]
+
+
+def snapshot(store, database):
+    with closing(sqlite3.connect(database)) as destination:
+        store.conn.backup(destination)
+    shutil.copytree(ANNOTATIONS.directory(store.conn),
+                    file_paths.root_for_database(database, None, ANNOTATIONS.domain))
 
 
 def artifact(samples, intercept=12.):
@@ -101,8 +110,7 @@ def test_readonly_loader_joins_early_answer_without_changing_snapshot_and_dedupl
         store.audio_vibes.save_feedback(samples[0]['run_id'], [s['id'] for s in samples[:answered_count]],
                                         labels, heuristic.TAXONOMY_VERSION, None, now)
     path = tmp_path / 'snapshot.db'
-    with closing(sqlite3.connect(path)) as destination:
-        store.conn.backup(destination)
+    snapshot(store, path)
     before = path.read_bytes()
     records, skipped = trainer.examples_from_db(path)
     assert path.read_bytes() == before
@@ -139,8 +147,7 @@ def test_track_feedback_joins_samples_from_independent_playbacks(store, tmp_path
         leave_feedback()
     frozen = store.audio_vibes.feedback(answer['run_id'])
     database = tmp_path / 'track-join.db'
-    with closing(sqlite3.connect(database)) as destination:
-        store.conn.backup(destination)
+    snapshot(store, database)
     before = database.read_bytes()
     rows, skipped = trainer.examples_from_db(database)
     assert skipped == {}
@@ -175,8 +182,7 @@ def test_replay_replaces_old_measurements_without_requiring_another_answer(store
     unrelated['video_id'] = 'another-track-with-the-same-title'
     store.audio_vibes.save_sample(unrelated, 11)
     database = tmp_path / 'replay.db'
-    with closing(sqlite3.connect(database)) as destination:
-        store.conn.backup(destination)
+    snapshot(store, database)
     rows, skipped = trainer.examples_from_db(database)
     assert skipped == {} and len(rows) == 1
     row = rows[0]
@@ -199,8 +205,7 @@ def test_latest_track_answer_wins_even_when_its_playback_has_no_samples(store, t
     store.audio_vibes.save_playback(latest['run_id'], latest['video_id'], 'Song', 'Artist', 3)
     store.audio_vibes.save_feedback(latest['run_id'], [], latest_labels, heuristic.TAXONOMY_VERSION, None, 4)
     database = tmp_path / 'latest-answer.db'
-    with closing(sqlite3.connect(database)) as destination:
-        store.conn.backup(destination)
+    snapshot(store, database)
     rows, skipped = trainer.examples_from_db(database)
     assert skipped['earlier_answer_for_same_song'] == 1
     if latest_labels:
@@ -326,8 +331,7 @@ def test_cli_trains_while_pytest_holds_the_shared_machine_lock(store, tmp_path):
         store.audio_vibes.save_feedback(samples[0]['run_id'], [row['id'] for row in samples], [label],
                                         heuristic.TAXONOMY_VERSION, None, index + 1)
     database = tmp_path / 'training.db'
-    with closing(sqlite3.connect(database)) as destination:
-        store.conn.backup(destination)
+    snapshot(store, database)
     before = database.read_bytes()
     output, report = tmp_path / 'model.json', tmp_path / 'report.json'
     # Pytest owns the shared machine lock for this entire test. The CLI must
@@ -412,8 +416,7 @@ def test_exact_catalog_metadata_joins_readonly_training_and_runtime_and_freezes_
     store.audio_vibes.save_feedback(samples[0]['run_id'], [s['id'] for s in samples], ['energize'],
                                     heuristic.TAXONOMY_VERSION, None, 3)
     database = tmp_path / 'snapshot.db'
-    with closing(sqlite3.connect(database)) as destination:
-        store.conn.backup(destination)
+    snapshot(store, database)
     shutil.copytree(metadata_runtime_files.directory(store.conn),
                     metadata_runtime_files.root_for_database(database, None))
     before = database.read_bytes()

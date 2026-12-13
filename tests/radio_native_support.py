@@ -4,8 +4,7 @@ import json
 from types import SimpleNamespace
 
 
-from yt_playlist.core import collection_recovery
-from yt_playlist.repos import playlist_scopes, radio_storage
+from yt_playlist.repos import collection_documents, playlist_scopes, radio_storage
 
 
 def _publish_installed_native(store, state, *, expected=None):
@@ -13,7 +12,7 @@ def _publish_installed_native(store, state, *, expected=None):
     owner = state['episode_id']
     revision = expected[1] + 1 if expected else 1
     with store.conn.atomic():
-        reference = collection_recovery.publish(store.conn, 'radio-session', owner, state)
+        reference = collection_documents.publish(store.conn, 'radio-session', owner, state)
         scope = playlist_scopes.ensure(store.conn, state['playlist'])
         radio_storage.write_checkpoint(store.conn, owner, state['identity'], scope,
             state['phase'], revision, reference, 100., observed=owner if expected else None)
@@ -57,7 +56,14 @@ def _saved_native(store, *, ordinary=False, missing_local=False):
             'revision': 7, 'menu_id': 'saved-menu', 'feedback': {}, 'decay': {'2': 9}},
         'pending': deepcopy(tracks[0]), 'pending_sent': True,
         'pending_result': {'status': 'unknown'}, 'pending_started_at': 101}
-    assert store.radio_checkpoints.reserve_launch('saved-launch', state['episode_id'])
+    if 'launch_id' in {row[1] for row in store.conn.execute('PRAGMA table_info(radio_sessions)')}:
+        assert store.radio_checkpoints.reserve_launch('saved-launch', state['episode_id'])
+    else:
+        with store.conn.atomic():
+            store.conn.execute(
+                "INSERT INTO radio_sessions(id,status,launch_ids) VALUES (?,'reserved',?)",
+                (state['episode_id'], json.dumps(['saved-launch'])),
+            )
     _publish_installed_native(store, state)
     return state, local_id
 

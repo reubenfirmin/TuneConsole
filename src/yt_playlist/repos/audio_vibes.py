@@ -64,6 +64,7 @@ class AudioVibesRepo(Repo):
                 "VALUES (?,?,?,?,?,?,?,?,'pending')",
                 (sample['id'], rid, sample['video_id'], sample['run_id'], sample['point'],
                  reference['filename'], now, reference['content_digest']))
+            sample_identity.changed(self.conn, (rid,))
 
     @synchronized
     def complete_sample(self, sample_id, reference):
@@ -75,6 +76,7 @@ class AudioVibesRepo(Repo):
                 raise ValueError('The reserved sample changed before completion')
             if row['file_status'] == 'pending':
                 self.conn.execute("UPDATE sample_attributes SET file_status='ready' WHERE id=?", (sample_id,))
+                sample_identity.changed(self.conn, (row['recording_id'],))
 
     @synchronized
     def annotation(self, run_id, *, kind, taxonomy_version):
@@ -95,7 +97,7 @@ class AudioVibesRepo(Repo):
     def annotation_heads(self, run_id):
         rows = self.conn.execute('SELECT a.* FROM audio_annotations a WHERE a.run_key=? AND ' +
             audio_annotations.HEAD + ' ORDER BY a.kind,a.created_at,a.taxonomy_version', (run_id,))
-        return [audio_annotations.decode(rows, row) for row in rows]
+        return [audio_annotations.decode(self.conn, rows, row) for row in rows]
 
     @synchronized
     def annotation_counts(self, run_id):

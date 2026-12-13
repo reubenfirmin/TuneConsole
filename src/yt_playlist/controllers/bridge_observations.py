@@ -1,16 +1,19 @@
 """Schedule local observations without stopping the transport's response pump."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from threading import Lock
 
 
 class BridgeObservations:
-    def __init__(self, work, *, observe, connected, logger):
+    def __init__(self, work, *, observe, connected, logger, selection):
         self.work, self.observe = work, observe
+        self.selection = selection
         self.connected, self.logger = connected, logger
         self._pending, self._lock = set(), Lock()
+        self._history = None
 
-    def _submit(self, target, *args):
-        future = self.work.submit(target, *args)
+    def _submit(self, executor, target, *args):
+        future = executor.submit(target, *args)
         with self._lock:
             self._pending.add(future)
         def finished(result):
@@ -34,16 +37,21 @@ class BridgeObservations:
                 pass  # The completion callback owns diagnostics.
 
     def connection(self):
-        return self._submit(self.connected)
+        return self._submit(self.work, self.connected)
 
     def retire(self):
         """Finish admitted observations without changing application playback."""
+        if self._history is not None:
+            self._history.shutdown()
+            self._history = None
         self.drain()
 
     def receive(self, kind, body, now):
-        # Publish before returning to the socket pump. Persistence is scheduled
-        # by the journal; reception never queues behind a running worker.
-        # Player observations are listening evidence and presentation only.
-        # Preparation and playlist commands belong to explicit actions and
-        # independent workers, never to this receive path.
-        return self.observe(kind, deepcopy(body), now)
+        report = deepcopy(body)
+        if kind == 'live':
+            report['_selection'] = self.selection()
+        # One writer preserves wire order even when a socket replaces another.
+        # The socket lifecycle excludes new frames during final retirement.
+        if self._history is None:
+            self._history = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bridge-history')
+        return self._submit(self._history, self.observe, kind, report, now)

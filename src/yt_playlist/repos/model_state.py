@@ -3,7 +3,8 @@ import json
 from dataclasses import dataclass
 from enum import Enum
 
-from yt_playlist.core.db_revisions import setting_reads
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos.state_document_files import MODEL_STATE
 
 
 KEYS = {'recording': 'recording_model_state', 'artist': 'artist_model_state'}
@@ -67,10 +68,7 @@ def artist(conn) -> ArtistModelState:
 
 
 def _read(conn, kind):
-    key = KEYS[kind]
-    with setting_reads(conn, (key,)):
-        row = conn.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
-    return json.loads(row[0]) if row else {}
+    return MODEL_STATE.read(conn, KEYS[kind]) or {}
 
 
 def _reference(state):
@@ -85,8 +83,11 @@ def references(conn):
 
 
 def relocate(conn, kind, filename):
-    conn.execute("UPDATE settings SET value=json_set(value, '$.recovery_filename', ?) WHERE key=?",
-                 (filename, KEYS[kind]))
+    state = _read(conn, kind)
+    if state.get('recovery_filename') != filename:
+        state['recovery_filename'] = filename
+        MODEL_STATE.write(conn, KEYS[kind], state)
+        collection_recovery_epoch.changed(conn)
 
 
 def _updated(current, update):
@@ -103,9 +104,10 @@ def save_artist(conn, update: ArtistModelUpdate, reference: Reference | None | M
 
 def _save(conn, kind, updates, reference):
     state = _read(conn, kind)
+    before = _reference(state)
     state.update({field: _updated(state.get(field), value) for field, value in updates.items() if field != 'encoder'})
     state.update(zip(REFERENCE_FIELDS, _updated(_reference(state), reference) or (None, None, None)))
     state['revision'] = state.get('revision', 0) + 1
-    conn.execute(
-        'INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-        (KEYS[kind], json.dumps(state, allow_nan=False)))
+    MODEL_STATE.write(conn, KEYS[kind], state)
+    if before != _reference(state):
+        collection_recovery_epoch.changed(conn)

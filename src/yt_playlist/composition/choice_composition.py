@@ -20,9 +20,7 @@ def resolve_context(store, context):
 
 def evidence(store):
     from yt_playlist.controllers.choice_evidence import ChoiceEvidence
-    from yt_playlist.rec import group_roots
-    return ChoiceEvidence(store.rec_ledger.evidence(), publish_mix=store.rec_ledger.publish_mix_menu,
-        retain=lambda *args: group_roots.retain(store, *args))
+    return ChoiceEvidence(store.rec_ledger.evidence(), publish_mix=store.rec_ledger.publish_mix_menu)
 
 
 def playback(store, *, synchronous=False, in_projection=False):
@@ -98,7 +96,7 @@ def responses(store):
     from yt_playlist.rec import group_roots
     return ChoiceResponses(store.rec_ledger.evidence(), capture=store.choice_capture,
         paused=lambda: store.activity_paused, admission=lambda **kw: group_roots.admission(store, **kw),
-        pending=lambda *args: group_roots.pending(store, *args), persist=evidence(store).respond)
+        persist=evidence(store).respond)
 
 
 def reports(store):
@@ -158,4 +156,5 @@ def storage(store):
         phase=lambda value: setattr(store, '_evidence_phase', value),
         progress=lambda value: setattr(store, '_evidence_progress', value),
         retention_days=lambda: rec_params.get_param(store, 'choice_retention_d'),
-        diagnostic_days=choice_retention.DIAGNOSTIC_DAYS, diagnostic_fraction=choice_retention.DIAGNOSTIC_FRACTION)
+        diagnostic_days=choice_retention.DIAGNOSTIC_DAYS, diagnostic_fraction=choice_retention.DIAGNOSTIC_FRACTION,
+        admission=lambda: group_roots.admission(store))

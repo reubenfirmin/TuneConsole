@@ -4,7 +4,7 @@ Mirrors collaborative track training at the artist level; the vocabulary uses ca
 Names are resolved only at display and provider boundaries. Collaborative vectors reduce the track
 model's baskets to distinct-artist sets and use the same sparse PPMI and truncated SVD.
 Content vectors and provider evidence contribute to the shared artist ranking.
-The background model_refresh lifecycle owns fitting and coherent publication.
+The background model preparation controller coordinates fitting and publication.
 """
 from dataclasses import dataclass
 import heapq

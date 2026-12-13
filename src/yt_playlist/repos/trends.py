@@ -122,8 +122,21 @@ class TrendsRepo(Repo):
 
     @synchronized
     def first_play_map(self, kind) -> dict:
-        rows = self.conn.execute(
-            "SELECT id_key, first_day FROM trend_first_play WHERE kind = ?", (kind,)).fetchall()
+        from yt_playlist.core.migrations.optimize_listening_and_playback_queries import (
+            ARTIST_FIRST_PLAY_BRANCH_SQL,
+            TRACK_FIRST_PLAY_BRANCH_SQL,
+        )
+
+        if kind == 'track':
+            sql = TRACK_FIRST_PLAY_BRANCH_SQL
+            params = ()
+        elif kind == 'artist':
+            sql = ARTIST_FIRST_PLAY_BRANCH_SQL
+            params = ()
+        else:
+            sql = 'SELECT id_key, first_day FROM trend_first_play WHERE kind = ?'
+            params = (kind,)
+        rows = self.conn.execute(sql, params).fetchall()
         return {r["id_key"]: r["first_day"] for r in rows}
 
     @synchronized

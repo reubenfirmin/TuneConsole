@@ -19,8 +19,9 @@ from yt_playlist.composition import pool_composition
 from yt_playlist.composition import mode_composition
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.library import generated_acquisition as playlist_generated
-from yt_playlist.rec import content_model, embedding_training as training, embedding_vectors as embed, fresh_pool, home_cards, home_prepared, model_refresh, recipes, surfaces, taste_analysis, vibe_pools, mode_inputs as mode_surfaces
-from yt_playlist.rec.scoring import PlaylistTaste
+from yt_playlist.composition import model_composition
+from yt_playlist.rec import content_model, embedding_training as training, embedding_vectors as embed, fresh_pool, home_cards, home_prepared, recipes, surfaces, taste_analysis
+from yt_playlist.rec.taste_context import PlaylistTaste
 from yt_playlist.util.matching import identity_key
 
 
@@ -49,9 +50,7 @@ def store(tmp_path, enrichment_schema, monkeypatch):
 
 
 def _pool(store, surface, mode, lane):
-    head = store.recommendations.head(surface)
-    assert head is not None
-    slot = (surface, head['id'], mode, lane)
+    slot = (surface, mode, lane)
     candidates, _ = store.recommendations.complete_candidates([slot])
     return candidates.get(slot, [])
 
@@ -77,7 +76,7 @@ def test_fresh_waits_for_metadata_then_generates_a_playlist_without_a_model(stor
     seed_publication_subjects(store, tracks, discoveries=keys, now=100)
 
     # Discovery alone supplies no ranking evidence. Keep the tracks queued for enrichment.
-    mode_composition.prepare_bundles(store, 200)
+    mode_composition.scheduled(store, 200)
     assert fresh_pool.pick(store, 200) == []
     pending = store.discovery.get_discovered_tracks()
     assert {r["identity_key"] for r in pending} == set(keys)
@@ -130,6 +129,8 @@ def _build_enrichment_inputs(store, signal):
                 store.conn.executemany('UPDATE recordings SET bpm=?,danceability=? WHERE id=?',
                     [(fields['audio']['bpm'], fields['audio']['danceability'], tid)
                      for tid in tids])
+                from yt_playlist.repos import catalog_metadata
+                catalog_metadata.refresh_recordings(store.conn, tids)
         # Preserve both original ten-track clusters for the real
         # eight-dimensional collaborative fit.
         pid = store.playlists.upsert_playlist(iid, group, group, len(items), group, 1)
@@ -137,7 +138,7 @@ def _build_enrichment_inputs(store, signal):
         complete_entries(store, tids, 200)
         groups.append(sorted(store.playlists.get_playlist_track_keys(pid)))
     store.settings.set_setting("rec_dim", "8")
-    assert model_refresh.rebuild(store, 200) is not None
+    assert model_composition.preparation(store).rebuild(200) is not None
     _, vectors, idx = embed.load_vectors(store)
     preferred = vectors[[idx[k] for k in groups[0]]].mean(0)
     preferred /= np.linalg.norm(preferred)
@@ -155,9 +156,15 @@ def _build_enrichment_inputs(store, signal):
     seed_publication_subjects(store, discoveries, discoveries=[item['key'] for item in discoveries], now=100)
     if b['audio']:
         with store.conn:
-            store.conn.executemany('UPDATE recordings SET bpm=?,danceability=? WHERE identity_key=?',
-                [(b['audio']['bpm'], b['audio']['danceability'], item['key'])
-                 for item in discoveries])
+            disc_rids = [
+                store.conn.execute(
+                    'UPDATE recordings SET bpm=?,danceability=? WHERE identity_key=? RETURNING id',
+                    (b['audio']['bpm'], b['audio']['danceability'], item['key']),
+                ).fetchone()[0]
+                for item in discoveries
+            ]
+            from yt_playlist.repos import catalog_metadata
+            catalog_metadata.refresh_recordings(store.conn, disc_rids)
     complete_discovered(store, reference, 200)
     return SimpleNamespace(account=iid, preferred=a, reference=reference, changed=changed,
                            discoveries=discoveries, model=store.rec_model.recording_encoder(),
@@ -168,11 +175,10 @@ def _build_enrichment_inputs(store, signal):
 def unrelated_recommendation_inputs(monkeypatch):
     for name in ('for_you', 'explore_for_you', 'comfort_listening'):
         monkeypatch.setattr(surfaces, name, lambda *args, **kwargs: [])
-    monkeypatch.setattr(vibe_pools, 'prepare', lambda *args, **kwargs: None)
 
 
 def _forbid_retraining(monkeypatch):
-    from yt_playlist.composition import mode_composition, pool_composition
+    from yt_playlist.composition import pool_composition
 
     def forbidden(*args, **kwargs):
         raise AssertionError('An enrichment update must reuse saved models and rankings')
@@ -180,7 +186,6 @@ def _forbid_retraining(monkeypatch):
     monkeypatch.setattr(training, 'build_vectors_from_baskets', forbidden)
     monkeypatch.setattr(content_model, 'build_library_content', forbidden)
     monkeypatch.setattr(pool_composition, 'prepare_fresh', forbidden)
-    monkeypatch.setattr(mode_composition, 'scheduled', forbidden)
 
 
 @pytest.mark.parametrize('signal', ['genre', 'year', 'audio'])
@@ -237,8 +242,8 @@ def test_enrichment_updates_fresh_ranks_and_generated_playlist(store, monkeypatc
     changed, reference = inputs.changed, inputs.reference
     # Enrichment only notifies the worker. The background pass reuses the library
     # encoder and original ranker before publishing the updated discovery pools.
-    assert model_refresh.rebuild(store, 500) is not None
-    assert mode_composition.prepare_bundles(store, 500) is not None
+    assert model_composition.preparation(store).rebuild(500) is not None
+    assert mode_composition.scheduled(store, 500) is not None
     assert store.rec_model.recording_encoder() == inputs.model
     ranked = _pool(store, 'home', 'all', 'fresh')
     assert {t['key'] for t in ranked} == set(changed + reference)

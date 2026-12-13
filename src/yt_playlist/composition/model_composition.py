@@ -1,6 +1,6 @@
 """Capture coherent model facts and bind the model-preparation publication owners."""
 from yt_playlist.controllers.model_preparation import ModelPreparation
-from yt_playlist.rec import artist_model, embedding_training, embedding_vectors, model_calculations as model_refresh
+from yt_playlist.rec import artist_model, embedding_training, embedding_vectors, model_calculations
 
 
 def capture(reader):
@@ -18,7 +18,7 @@ def capture(reader):
             profiles[artist] = profile
         elif not profiles[artist]['families']:
             profiles[artist].update(families=profile['families'], subs=profile['subs'])
-    return model_refresh.PreparationInputs(
+    return model_calculations.PreparationInputs(
         method=settings.get_setting('rec_embed_method') or 'svd',
         dim=int(settings.get_setting('rec_dim') or embedding_training.DIM),
         baskets=embedding_training.canonical_baskets(baskets),
@@ -54,7 +54,7 @@ def preparation(store):
         snapshot=store.read_snapshot,
         refresh=store.rec_refresh,
         model=store.rec_model,
-        prepare=lambda reader, now, **options: model_refresh.calculate(capture(reader), now, **options),
+        prepare=lambda reader, now, **options: model_calculations.calculate(capture(reader), now, **options),
         capture_destination=lambda reader, tables, **kw: _destination_state(reader, tables, **kw),
         current_destination=lambda tables, **kw: _destination_state(store, tables, **kw),
         record_deferred=lambda reasons: store.maintenance_diagnostics.record('deferred', reasons=reasons),

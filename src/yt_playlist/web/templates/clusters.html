@@ -17,7 +17,7 @@
      choose starting songs and find similar music to build a playlist.</p>
 </div>
 {% else %}
-<div class="cluster-page" x-data='clusterCanvas({{ genre_family_labels|tojson }})' @cluster-saved.window="reset()">
+<div class="cluster-page" x-data='clusterCanvas({{ genre_family_labels|tojson }})' @cluster-saved="reset()">
 
   {# Bottom-right canvas switcher: appears once there is more than one saved canvas (e.g. after an
      "Explore in your catalog" deep-link opens a new one). Click a chip to switch; reset clears the
@@ -138,23 +138,23 @@
     <div class="cluster-actions" x-ref="actions" x-show="hovered != null" x-cloak
          @mouseenter="_overOverlay = true; clearTimeout(_hoverT)"
          @mouseleave="_overOverlay = false; hovered = null">
-      <template x-if="hoveredNode()">
+      <template x-for="node in [hoveredNode()].filter(Boolean)" :key="node.id">
         <div class="ca-row">
-          <a class="cn-btn" x-show="hoveredNode().recordingId || hoveredNode().vid"
-             :href="trackUrl({recording_id: hoveredNode().recordingId, video_id: hoveredNode().vid, title: hoveredNode().label, artist: hoveredNode().sub})" title="Track details">Details</a>
-          <button type="button" class="cn-btn play" x-show="(hoveredNode().recordingId || hoveredNode().vid) && hoveredNode().state !== 'pruned'"
-                  @click="play(hoveredNode())" title="Play">▶</button>
-          <button type="button" class="cn-btn boost" x-show="hoveredNode().kind === 'track' && hoveredNode().state !== 'pruned'"
-                  :class="{ on: isBoosted(hoveredNode()) }" @click="toggleBoost(hoveredNode())"
+          <a class="cn-btn" x-show="node.recordingId || node.vid"
+             :href="trackUrl({recording_id: node.recordingId, video_id: node.vid, title: node.label, artist: node.sub})" title="Track details">Details</a>
+          <button type="button" class="cn-btn play" x-show="(node.recordingId || node.vid) && node.state !== 'pruned'"
+                  @click="play(node)" title="Play">▶</button>
+          <button type="button" class="cn-btn boost" x-show="node.kind === 'track' && node.state !== 'pruned'"
+                  :class="{ on: isBoosted(node) }" @click="toggleBoost(node)"
                   title="Find more songs like this">🔥</button>
-          <button type="button" class="cn-btn grow" x-show="hoveredNode().state !== 'pruned'"
-                  @click="grow(hovered)" :disabled="exhaustedIds.includes(hovered)"
-                  :title="exhaustedIds.includes(hovered) ? 'No more songs match these genres' : 'Find similar songs around this track'">＋</button>
-          <button type="button" class="cn-btn prune" x-show="hoveredNode().kind === 'track'"
-                  :class="{ on: hoveredNode().state === 'pruned' }" @click="prune(hovered)"
-                  :title="hoveredNode().state === 'pruned' ? 'Restore this track' : 'Remove this song and suggest fewer similar songs'">
-            <span x-show="hoveredNode().state === 'pruned'">{{ cluster_arrow('restore') }}</span>
-            <span x-show="hoveredNode().state !== 'pruned'">✕</span>
+          <button type="button" class="cn-btn grow" x-show="node.state !== 'pruned'"
+                  @click="grow(node.id)" :disabled="exhaustedIds.includes(node.id)"
+                  :title="exhaustedIds.includes(node.id) ? 'No more songs match these genres' : 'Find similar songs around this track'">＋</button>
+          <button type="button" class="cn-btn prune" x-show="node.kind === 'track'"
+                  :class="{ on: node.state === 'pruned' }" @click="prune(node.id)"
+                  :title="node.state === 'pruned' ? 'Restore this track' : 'Remove this song and suggest fewer similar songs'">
+            <span x-show="node.state === 'pruned'">{{ cluster_arrow('restore') }}</span>
+            <span x-show="node.state !== 'pruned'">✕</span>
           </button>
         </div>
       </template>
@@ -188,6 +188,9 @@
   </div>
 
   <form class="cluster-savebar" hx-post="/clusters/save" hx-target="#cluster-save-result"
+        @htmx:before-request.camel="pendingSave = $event.detail.xhr"
+        @htmx:before-on-load.camel="if (pendingSave !== $event.detail.xhr) $event.preventDefault()"
+        @htmx:after-request.camel="pendingSave = null"
         hx-swap="innerHTML" hx-disabled-elt="find .cta" x-show="nodes.length" x-cloak>
     <!-- save the whole cluster, or just the trunk you grew -->
     <div class="cluster-mode">
@@ -231,9 +234,9 @@
       <span class="cta-txt">Save playlist</span>
       <span class="cta-spin" aria-hidden="true"></span>
     </button>
+    <div id="cluster-save-result"></div>
   </form>
   <p class="section-note" x-show="versionNotice" x-text="versionNotice"></p>
-  <div id="cluster-save-result"></div>
 </div>
 {% endif %}
 {% endblock %}

@@ -78,9 +78,52 @@ def record_prepared(conn, delivery_id, prepared, *, source_run_id=None):
     return result
 
 
+def _legacy_save_evidence(conn, scope, identity, field, observation_id, source, selected_at):
+    owner = 'recordings' if scope == 'recording' else 'track_sources'
+    path = '$.' + field
+    status = 'evidenced' if observation_id is not None else 'legacy_unresolved'
+    return conn.execute(
+        f'''UPDATE {owner} SET metadata_selections=json_set(metadata_selections,?,json_array(?,?,?,
+        json(CASE WHEN ? IS NOT NULL THEN printf('%!.26g',?) END),metadata_selections->>?)) WHERE id=?
+        AND ((metadata_selections->>?) IS NOT ? OR (metadata_selections->>?) IS NOT ?
+             OR (metadata_selections->>?) IS NOT ?)''',
+        (path, observation_id, status, source, selected_at, selected_at, path + '[4]', identity,
+         path + '[0]', observation_id, path + '[1]', status, path + '[2]', source),
+    ).rowcount == 1
+
+
+def _legacy_append_history(conn, entry, recording, field, source, operation, value, at, *, genre_key=None):
+    import json
+    from yt_playlist.repos import worker_settings
+    serial_key = 'metadata_history_high_water'
+    identity = int(worker_settings.read(conn, serial_key, '0')) + 1
+    worker_settings.save(conn, serial_key, str(identity))
+    encoded_val = int(value) if isinstance(value, bool) else (
+        {'hex': value.hex().upper()} if isinstance(value, bytes) else value
+    )
+    event = [identity, entry, field, source, operation, encoded_val, genre_key, at]
+    if operation == 'select':
+        raw = conn.execute('SELECT metadata_provider_history FROM recordings WHERE id=?', (recording,)).fetchone()[0]
+        events = [ev for ev in json.loads(raw) if not (ev[1] == entry and ev[2] == field)]
+        events.append(event)
+        conn.execute(
+            'UPDATE recordings SET metadata_provider_history=? WHERE id=?',
+            (json.dumps(events, allow_nan=False, separators=(',', ':')), recording),
+        )
+        return
+    conn.execute(
+        'UPDATE track_sources SET metadata_corrected_fields=json_patch(metadata_corrected_fields,json_object(?,1)) '
+        'WHERE id=? AND (metadata_corrected_fields->>?) IS NULL',
+        (field, entry, field),
+    )
+    conn.execute(
+        "UPDATE recordings SET metadata_corrections=json_insert(metadata_corrections,'$[#]',json(?)) WHERE id=?",
+        (json.dumps(event, allow_nan=False, separators=(',', ':')), recording),
+    )
+
+
 def select(conn, entry_id, field, observation_id, *, now=None):
     """Change a typed base value and its exact lineage together."""
-    from yt_playlist.repos import catalog_metadata
     expected_scope, now = values.scope(field), _clock(now)
     with _atomic(conn):
         subject = conn.execute('SELECT recording_id,video_id FROM track_sources WHERE id=?', (entry_id,)).fetchone()
@@ -104,9 +147,12 @@ def select(conn, entry_id, field, observation_id, *, now=None):
             scope, identity = 'entry', entry_id
             from yt_playlist.repos import track_sources
             track_sources.write_field(conn, entry_id, field, value)
-        if metadata_selections.save_evidence(conn, scope, identity, field, observation_id, None, now):
-            catalog_metadata.audit(conn, entry_id, subject['recording_id'], field, row['provider'] or 'legacy_unknown',
-                                   'select', value, now, genre_key=row['genre_key'])
+        if _legacy_save_evidence(conn, scope, identity, field, observation_id, None, now):
+            _legacy_append_history(
+                conn, entry_id, subject['recording_id'], field,
+                row['provider'] or 'legacy_unknown', 'select', value, now,
+                genre_key=row['genre_key'],
+            )
 
 
 def choose(conn, entry_id, field, value=None, *, withdraw=False, source='user', now=None, expected_recording_id=None):
@@ -130,7 +176,17 @@ def choose(conn, entry_id, field, value=None, *, withdraw=False, source='user', 
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'user',?)", (entry_id, *tuple(subject), scope, field, prepared.kind,
              prepared.text, prepared.number, prepared.genre_key, prepared.unit, prepared.resolution_reason, now, source)).lastrowid
         metadata_choice_selections.select(conn, entry_id, field, observation)
-        recording_metadata.audit_choice(conn, entry_id, subject['recording_id'], field, source, prepared, now)
+        if prepared.kind != 'withdrawn':
+            operation = 'resolve' if source == 'conflict_resolution' else 'edit'
+            chosen_val = prepared.number if prepared.number is not None else prepared.text
+            _legacy_append_history(
+                conn, entry_id, subject['recording_id'], field, source, operation, chosen_val, now,
+                genre_key=prepared.genre_key,
+            )
+        else:
+            _legacy_append_history(
+                conn, entry_id, subject['recording_id'], field, source, 'reset', None, now,
+            )
     return observation
 
 

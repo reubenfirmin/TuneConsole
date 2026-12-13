@@ -386,7 +386,9 @@ pytest_time_limit.SessionLimit.start_timer = parent_gated_timer
 def pytest_sessionstart(session):
     yield
     if not hasattr(session.config, 'workerinput'):
-        Path('coordinator.json').write_text(json.dumps({'pid': os.getpid()}))
+        pending = Path('coordinator.pending')
+        pending.write_text(json.dumps({'pid': os.getpid()}))
+        pending.replace('coordinator.json')
         deadline = time.monotonic() + 15
         while not Path('collect').exists():
             assert time.monotonic() < deadline
@@ -405,7 +407,9 @@ def owner(tmp_path):
     with sqlite3.connect(database) as connection:
         connection.execute('CREATE TABLE retained(value)')
     name = Path(__file__).stem
-    Path(name + '.started.json').write_text(json.dumps({'workspace': str(tmp_path)}))
+    pending = Path(name + '.started.pending')
+    pending.write_text(json.dumps({'workspace': str(tmp_path)}))
+    pending.replace(name + '.started.json')
     try:
         yield database
     finally:

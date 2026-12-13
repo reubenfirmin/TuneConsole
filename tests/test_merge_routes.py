@@ -41,7 +41,7 @@ def test_merge_apply_route(route_store, monkeypatch, tmp_path, return_to, label)
         assert query["sort"] == ["name"]
     assert store.playlists.get_playlist(b) is None
     assert client.deleted == []
-    from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import queued_playlist_deletions, run_playlist_delete
     pending = queued_playlist_deletions(store)
     assert len(pending) == 1
     run_playlist_delete(store, pending[0], {iid: client}, 2.0)

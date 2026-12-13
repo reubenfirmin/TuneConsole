@@ -12,7 +12,7 @@ from yt_playlist.composition import recurring_choice_composition
 from yt_playlist.controllers.custom_commands import CustomCommands
 from yt_playlist.core.command_log import CommandLog
 from yt_playlist.core.migrations import state_document_storage as upgrade
-from yt_playlist.rec import recurring_choices, permanent_taste
+from yt_playlist.rec import mix_tuning, rec_params, recurring_choices, permanent_taste
 from yt_playlist.repos import choice_learning_publications, library_taste_summary, mix_choices
 from yt_playlist.repos.commands import CommandsRepo
 from yt_playlist.repos.state_document_files import COMMANDS, CONTEXTS, HISTORY, HOME, LISTENER, PATTERNS
@@ -38,12 +38,22 @@ def test_installed_state_documents_upgrade_refresh_and_restart(tmp_path):
         for key, old in saved.items():
             if key in upgrade.LISTENER_KEYS:
                 expected = {**old, 'payload': json.loads(old['payload'])}
+                data = expected['payload']
+                for state in (data, data.get('current', {})):
+                    inputs = state.get('inputs')
+                    if isinstance(inputs, list) and len(inputs) == 8:
+                        del inputs[1]
+                        cutoff = state.get('through', state.get('until'))
+                        if isinstance(inputs[1], list) and len(inputs[1]) == 4 and cutoff is not None:
+                            inputs[1].extend(store.history.taste_play_signature(cutoff)[4:])
                 assert LISTENER.read(store.conn, LISTENER.names[upgrade.LISTENER_KEYS.index(key)]) == expected
                 assert store.rec_proposals.get_proposals(key) == expected['payload']
             elif key == 'library_taste_summary':
                 assert library_taste_summary.read(store.conn) == json.loads(old['payload'])
             elif key == 'choice_learned:recurring_now':
                 old['document'].pop('schema', None)
+                if 'listening_inputs' in old['document']:
+                    old['document']['listening_inputs'][:2] = [0] * 7
                 assert PATTERNS.read(store.conn, 'current') == old
                 assert recurring_choices.publication(store) == old
             elif key.startswith('choice_context:'):
@@ -88,12 +98,22 @@ def test_installed_state_documents_upgrade_refresh_and_restart(tmp_path):
         worker.delete(key)
         assert worker.list() == original
         listener = {name: LISTENER.read(store.conn, name) for name in LISTENER.names}
+        with mix_tuning.adjusting(store, now):
+            rec_params.set_param(store, 'breadth_bias', .5)
+        with mix_tuning.adjusting_vibe(store, now):
+            store.settings.set_setting('home_mix_vibe', 'relax')
+        upgrade.validate_home_sessions(store.conn)
+        remaining = mix_tuning.remaining(store, now)
+        assert remaining > 0
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
     finally:
         store.conn.close()
     reopened = Store(path)
     try:
         reopened.init_schema()
+        assert reopened.settings.get_setting('home_mix_vibe') == 'relax'
+        assert rec_params.get_param(reopened, 'breadth_bias') == .5
+        assert mix_tuning.remaining(reopened, now) == remaining
         assert recurring_choices.publication(reopened) == refreshed
         assert library_taste_summary.read(reopened.conn) == summary
         assert reopened.rec_proposals.get_proposals('home_shown') == window

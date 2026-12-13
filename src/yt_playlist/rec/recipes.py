@@ -6,7 +6,7 @@ from collections import Counter
 from copy import deepcopy
 from yt_playlist.util.version_policy import VersionPolicy
 
-from yt_playlist.rec import arc_energy, journeys, musical_character, rec_params, scoring, transient
+from yt_playlist.rec import arc_energy, journeys, musical_character, rec_params, score_weights, transient
 from yt_playlist.rec.ordering import _field
 from yt_playlist.rec.taste_analysis import era_distribution, taste_breadth
 
@@ -214,9 +214,9 @@ def roll_recipe(store, model, seed=None, now=None, avoid=None, dists=None, leans
         leans = {}
     if leans == {}:
         preferences = store.memoized_read(('recipe-facet-preferences', now),
-            lambda: scoring.facet_preferences(store, now, recent={}))
+            lambda: score_weights.facet_preferences(store, now, recent={}))
     else:
-        preferences = scoring.facet_preferences(store, now, recent=leans)
+        preferences = score_weights.facet_preferences(store, now, recent=leans)
 
     if dists is None:
         if ordering_only:

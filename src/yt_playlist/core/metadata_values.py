@@ -17,6 +17,7 @@ ITEM_FIELDS = (
     'popularity', 'gain', 'label',
 )
 CANONICAL_FIELDS = ('title', 'artist', *RECORDING_FIELDS)
+SOURCE_COLUMNS = tuple('effective_' + field for field in ITEM_FIELDS if field not in ('title', 'artist'))
 
 # Append new names to preserve persisted field codes. Code 3 is reserved for
 # historical energy receipts.
@@ -25,6 +26,32 @@ RUNTIME_FIELDS = ('genre', 'bpm', 'energy', 'danceability', 'mb_recording_id', '
                   'orig_title', 'orig_artist', 'album', 'duration_s', 'available', 'video_type', 'artist_browse_id',
                   'album_browse_id', 'thumbnail', 'mb_year', 'loudness', 'dynamic_complexity', 'popularity', 'gain', 'label')
 RUNTIME_CODES = {name: index + 1 for index, name in enumerate(RUNTIME_FIELDS) if name != 'energy'}
+CORRECTED_FIELD_BITS = {
+    **{name: 1 << (index + 1) for index, name in enumerate(RUNTIME_FIELDS)},
+    'mix_context': 1 << 30,
+}
+MAX_CORRECTED_FIELDS_MASK = (1 << 31) - 2
+
+
+def corrected_field_bit(field):
+    bit = CORRECTED_FIELD_BITS.get(field)
+    if bit is None:
+        raise ValueError(f'Unsupported corrected metadata field: {field}')
+    return bit
+
+
+def has_corrected_field(mask, *fields):
+    bits = 0
+    for field in fields:
+        bits |= CORRECTED_FIELD_BITS.get(field, 0)
+    return bool((mask or 0) & bits)
+
+
+def corrected_field_names(mask):
+    active = mask or 0
+    if not active:
+        return frozenset()
+    return frozenset(name for name, bit in CORRECTED_FIELD_BITS.items() if active & bit)
 
 PROBABILITIES = ('danceability', 'mood_happy', 'mood_sad', 'mood_relaxed', 'mood_acoustic', 'instrumental')
 INTEGER_FIELDS = ('duration_s', 'available', 'popularity')

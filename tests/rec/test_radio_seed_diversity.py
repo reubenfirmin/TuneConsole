@@ -15,7 +15,8 @@ def _clustered_pool():
     ]
 
 
-def test_prepared_seed_offer_uses_broad_artist_alternatives():
+def test_prepared_seed_offer_uses_broad_artist_alternatives(monkeypatch):
+    monkeypatch.setattr("yt_playlist.rec.radio_ranking.choose", lambda model, eligible, *args, **kwargs: eligible[0])
     rows = _clustered_pool()
     candidate = SimpleNamespace(
         pools={'group': rows}, rng=random.Random(0), group_allocation={},
@@ -23,7 +24,7 @@ def test_prepared_seed_offer_uses_broad_artist_alternatives():
         _load_taxonomy=lambda: None, refresh_exclusions=lambda: None,
         recurring_now=lambda *_: (None, None),
         _initial_track_group_pool=lambda _: rows,
-        _allowed=lambda _: True, _choose=lambda eligible, *_args, **_kwargs: eligible[0],
+        _allowed=lambda _: True,
         read_store=SimpleNamespace(radio_catalog=SimpleNamespace(
             seed_listening_counts=lambda *_args, **_kwargs: {rows[0]['key']: 2})),
     )

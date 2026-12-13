@@ -5,23 +5,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.rec import (
-    model_refresh, model_selection, rec_worker,
-)
-from yt_playlist.composition import mode_composition
+from yt_playlist.rec import model_selection, rec_worker
+from yt_playlist.composition import mode_composition, model_composition
 
 
 @pytest.mark.parametrize("module,method,warning", [
-    (model_refresh, "rebuild", None),
+    (model_composition, "preparation", None),
     (model_selection, "maintain", "automatic model comparison failed"),
-    (mode_composition, "preparation", "rec bundle preparation failed"),
+    (mode_composition, "scheduled", "rec bundle preparation failed"),
 ], ids=["models", "model-selection", "mode-bundles"])
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
 def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, module, method, warning, fail):
-    monkeypatch.setattr(model_refresh, "rebuild", lambda *args, **kwargs: {})
+    monkeypatch.setattr(model_composition, "preparation", lambda owner:
+        SimpleNamespace(rebuild=lambda now, **options: {}))
     monkeypatch.setattr(model_selection, "maintain", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mode_composition, "preparation", lambda owner, *, checkpoint=None:
-        SimpleNamespace(prepare=lambda now: {}))
+    monkeypatch.setattr(mode_composition, "scheduled", lambda *args, **kwargs: False)
     calls = []
 
     def materialize(actual_store, now, **kwargs):
@@ -31,9 +29,9 @@ def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, mo
             raise RuntimeError("injected materialization failure")
         return {}
 
-    if module is mode_composition:
-        monkeypatch.setattr(module, method, lambda owner, *, checkpoint=None:
-            SimpleNamespace(prepare=lambda now: materialize(owner, now)))
+    if module is model_composition:
+        monkeypatch.setattr(module, method, lambda owner:
+            SimpleNamespace(rebuild=lambda now, **options: materialize(owner, now, **options)))
     else:
         monkeypatch.setattr(module, method, materialize)
     ctx = SimpleNamespace(store=store, now_fn=lambda: 1234.0, logger=logging.getLogger("test.rebuild"))
@@ -48,14 +46,14 @@ def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, mo
     monkeypatch.setattr(worker, '_prepare_groups', prepare_groups)
     try:
         with caplog.at_level(logging.WARNING, logger=ctx.logger.name):
-            if fail and module is model_refresh:
+            if fail and module is model_composition:
                 with pytest.raises(RuntimeError, match="injected materialization failure"):
                     worker.rebuild()
             else:
                 worker.rebuild()
         # Successful bundles hand off shadow grouping after the direct rebuild.
         # It owns Activity while queued/running, without showing a model spinner.
-        handoff = not (fail and module in (model_refresh, mode_composition))
+        handoff = not (fail and module in (model_composition, mode_composition))
         if handoff:
             assert groups_started.wait(5)
             assert not worker.busy
@@ -67,7 +65,8 @@ def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, mo
     finally:
         release_groups.set()
         worker.shutdown()
-        worker.join(5)
+        assert worker.work.wait(5)
+        worker.finish_shutdown()
 
     assert calls == [(store, 1234.0)]
     assert not worker.busy and not worker.work.active

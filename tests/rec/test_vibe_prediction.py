@@ -1,5 +1,6 @@
 """Vibe preparation serves sampled scores and artist evidence without a fit cycle."""
 from dataclasses import replace
+import json
 import time
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.composition import vibe_provenance
 from yt_playlist.repos import schema_inspection
+from yt_playlist.repos import acousticbrainz_projection
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.composition.store import Store
@@ -134,36 +136,13 @@ def fits(store, key):
 
 
 def prediction_row(store, key, vibe='relax'):
-    return store.conn.execute('SELECT p.id,p.model_generation,p.interval90 FROM predictions p '
+    return store.conn.execute('SELECT p.id,p.model_generation FROM predictions p '
         'JOIN recording_vibes v ON v.prediction_id=p.id '
         'JOIN recordings r ON r.id=v.recording_id WHERE r.identity_key=? AND v.vibe=?',
         (key, vibe)).fetchone()
 
 
-def label_saved_score(store, key):
-    """Populate the optional fields as they arrive from an older installation."""
-    conn = store.conn
-    with conn.atomic():
-        label = conn.execute('INSERT INTO vibe_versions(value) VALUES (?)', ('old-' + key,)).lastrowid
-        row = conn.execute("SELECT v.* FROM recording_vibes v JOIN recordings r ON r.id=v.recording_id "
-                           "WHERE r.identity_key=? AND v.vibe='relax'", (key,)).fetchone()
-        mid = row['measurement_id']
-        if mid is not None:
-            copied = conn.execute('INSERT INTO measurements(recording_id,vibe,score,support,source,'
-                'model_version_id,input_digest,measured_at) '
-                'SELECT recording_id,vibe,score,support,source,?,input_digest,measured_at '
-                'FROM measurements WHERE id=?', (label, mid)).lastrowid
-            conn.execute('INSERT INTO measurement_samples SELECT ?,sample_id FROM measurement_samples '
-                         'WHERE measurement_id=?', (copied, mid))
-            mid = copied
-        if row['prediction_id'] is not None:
-            conn.execute('UPDATE predictions SET policy_version_id=? WHERE id=?', (label, row['prediction_id']))
-        conn.execute('UPDATE recording_vibes SET inputs_version_id=?,measurement_id=? '
-                     'WHERE recording_id=? AND vibe=?', (label, mid, row['recording_id'], 'relax'))
-    return mid, row['prediction_id']
-
-
-def test_groomer_recalculates_labeled_scores_and_reuses_unchanged_originals(
+def test_groomer_reuses_unchanged_originals_and_predictions(
         uncontended_prediction_store, monkeypatch):
     from yt_playlist.rec import vibe_recording_rules
 
@@ -172,8 +151,7 @@ def test_groomer_recalculates_labeled_scores_and_reuses_unchanged_originals(
     _tid, target = catalog_track(store, 'target')
     capture(store, 'original')
     drain(store).close()
-    mid, _ = label_saved_score(store, original)
-    _, pid = label_saved_score(store, target)
+    pid = prediction_row(store, target)[0]
     before = dict(store.vibe_predictions.fit_scores([original, target], 'relax'))
     count = store.conn.execute('SELECT count(*) FROM measurements').fetchone()[0]
     calls, measured = [], vibe_recording_rules.measured
@@ -184,83 +162,20 @@ def test_groomer_recalculates_labeled_scores_and_reuses_unchanged_originals(
 
     monkeypatch.setattr(vibe_recording_rules, 'measured', observed)
     store._next_vibe_groom_at = float('inf')
+    assert not vibe_preparation.due(store)
+    store.vibe_predictions.queue(['*'])
     assert vibe_preparation.due(store)
     drain(store, batch=1).close()
     assert any(calls)
     assert store.vibe_predictions.fit_scores([original, target], 'relax') == before
     assert store.conn.execute('SELECT count(*) FROM measurements').fetchone()[0] == count
-    assert store.conn.execute('SELECT model_version_id FROM measurements WHERE id=?', (mid,)).fetchone()[0] is None
-    assert store.conn.execute('SELECT policy_version_id FROM predictions WHERE id=?', (pid,)).fetchone()[0] is None
-    assert not store.conn.execute('SELECT 1 FROM recording_vibes WHERE inputs_version_id IS NOT NULL').fetchone()
-    assert not store.conn.execute('SELECT 1 FROM vibe_versions').fetchone()
-
-
-def test_missing_audio_keeps_labeled_score_while_later_recording_progresses(
-        uncontended_prediction_store, monkeypatch):
-    from pathlib import Path
-
-    store = uncontended_prediction_store
-    _tid, early = catalog_track(store, 'a-unavailable', artist='Artist A')
-    _tid, later = catalog_track(store, 'z-available', artist='Artist Z')
-    capture(store, 'a-unavailable')
-    capture(store, 'z-available')
-    drain(store).close()
-    early_mid, _ = label_saved_score(store, early)
-    later_mid, _ = label_saved_score(store, later)
-    before = store.vibe_predictions.fit_scores([early], 'relax')[early]
-    missing = [(Path(path), Path(path).read_bytes()) for path, in store.conn.execute(
-        'SELECT s.filename FROM sample_attributes s JOIN measurement_samples m ON m.sample_id=s.id '
-        'WHERE m.measurement_id=?', (early_mid,))]
-    for path, _raw in missing:
-        path.unlink()
-    store._next_vibe_groom_at = float('inf')
-    worker = Preparation(store, budget=replace(Budget(), batch=1))
-    try:
-        for _turn in range(80):
-            worker.capture(1000)
-            if store.conn.execute('SELECT model_version_id FROM measurements WHERE id=?',
-                                   (later_mid,)).fetchone()[0] is None:
-                break
-        else:
-            pytest.fail('Unavailable early recording blocked later score cleanup')
-        assert store.vibe_predictions.fit_scores([early], 'relax')[early] == before
-        assert store.conn.execute('SELECT model_version_id FROM measurements WHERE id=?', (early_mid,)).fetchone()[0]
-    finally:
-        worker.close()
-        for path, raw in missing:
-            path.write_bytes(raw)
-    drain(store, batch=1).close()
-    assert store.conn.execute('SELECT model_version_id FROM measurements WHERE id=?', (early_mid,)).fetchone()[0] is None
-
-
-def test_label_queue_uses_shared_population_and_preserves_existing_work(uncontended_prediction_store):
-    from yt_playlist.repos import content_work
-
-    store = uncontended_prediction_store
-    _tid, saved = catalog_track(store, 'saved')
-    capture(store, 'saved')
-    drain(store).close()
-    label_saved_score(store, saved)
-    with store.conn.atomic():
-        outside = store.conn.execute("INSERT INTO recordings(identity_key,title,artist,acousticbrainz_estimates) "
-            "VALUES ('outside','Outside','Artist','{\"relax\":[0.7,\"retired\"]}')").lastrowid
-        content_work.acknowledge(store.conn, content_work.pending(store.conn, 32))
-    assert store.vibe_predictions.labeled(32) == [saved]
-    assert store.vibe_predictions.reprocess_labeled(1)
-    first = content_work.pending(store.conn, 32)
-    assert first and first[0][0] == saved
-    assert store.vibe_predictions.labeled(32) == []
-    assert not store.vibe_predictions.reprocess_labeled(1)
-    assert content_work.pending(store.conn, 32) == first
-    assert not store.conn.execute('SELECT has_saved_source OR has_eligible_listen OR in_collection_album '
-                                  'OR discovery_entry_id IS NOT NULL FROM recordings WHERE id=?', (outside,)).fetchone()[0]
+    assert prediction_row(store, target)[0] == pid
+    assert not vibe_preparation.due(store)
 
 
 @pytest.mark.parametrize('via_rescore', [False, True])
-def test_provider_labels_are_read_numerically_and_removed_by_reprocessing(
+def test_provider_scores_are_unchanged_by_reprocessing(
         uncontended_prediction_store, via_rescore):
-    import json
-
     from tests.musical_support import record_acousticbrainz
     from yt_playlist.rec import acousticbrainz_vibes, acousticbrainz_vibe_preparation
 
@@ -270,19 +185,17 @@ def test_provider_labels_are_read_numerically_and_removed_by_reprocessing(
     drain(store).close()
     recording = store.tracks.catalog_subject(entry)['recording_id']
     before = store.vibe_predictions.fit_scores([target], 'relax')[target]
-    with store.conn.atomic():
-        estimates = json.loads(store.conn.execute('SELECT acousticbrainz_estimates FROM recordings '
-                                                   'WHERE id=?', (recording,)).fetchone()[0])
-        store.conn.execute('UPDATE recordings SET acousticbrainz_estimates=? WHERE id=?',
-                           (json.dumps({vibe: [score, 'old-provider'] for vibe, score in estimates.items()}), recording))
-    assert store.vibe_predictions.fit_scores([target], 'relax')[target] == before
+    estimates = acousticbrainz_projection.values(store.conn.execute(
+        'SELECT * FROM recordings WHERE id=?', (recording,)).fetchone())
+    assert all(isinstance(score, (int, float)) for score in estimates.values())
     if via_rescore:
         store.vibe_predictions.queue(['*acousticbrainz'])
         assert acousticbrainz_vibe_preparation.rescore(store, 32)
     else:
+        store.vibe_predictions.queue(['*'])
         drain(store, batch=1).close()
-    assert json.loads(store.conn.execute('SELECT acousticbrainz_estimates FROM recordings '
-                                         'WHERE id=?', (recording,)).fetchone()[0]) == estimates
+    assert acousticbrainz_projection.values(store.conn.execute(
+        'SELECT * FROM recordings WHERE id=?', (recording,)).fetchone()) == estimates
     assert store.vibe_predictions.fit_scores([target], 'relax')[target] == before
 
 
@@ -312,8 +225,8 @@ def test_direct_audio_and_artist_estimates_have_exact_lineage(uncontended_predic
             assert not store.vibe_predictions.fit_scores([key], 'relax')
         else:
             assert fit['source'] == source and fit['recordings'] == 1
-            pid, generation, interval = prediction_row(store, key)
-            assert generation is None and interval is None
+            pid, generation = prediction_row(store, key)
+            assert generation is None
             lineage = vibe_provenance.read(store.conn, pid)
             assert len(lineage['inputs']) == 1 and lineage['artists']
     compact = musical_character.load(store, [measured, other_style])
@@ -369,8 +282,8 @@ def test_artist_prediction_replaces_acousticbrainz_fallback_then_yields_to_audio
     assert len(lineage['inputs']) == 1
     assert predicted['score'] == store.conn.execute(
         'SELECT score FROM predictions WHERE id=?', (prediction,)).fetchone()[0]
-    saved_fallback = json.loads(store.conn.execute(
-        'SELECT acousticbrainz_estimates FROM recordings WHERE id=?', (recording,)).fetchone()[0])
+    saved_fallback = acousticbrainz_projection.values(store.conn.execute(
+        'SELECT * FROM recordings WHERE id=?', (recording,)).fetchone())
     assert saved_fallback['relax'] == fallback['score']
     assert store.vibe_predictions.fit_scores([target], 'relax')[target] == predicted['score']
 
@@ -394,7 +307,6 @@ def test_upgrade_reprojection_replaces_estimates_and_preserves_measurements(
     previous_id = prediction_row(store, target)[0]
     original_inputs = vibe_provenance.read(store.conn, previous_id)['inputs']
     measurements = list(map(tuple, store.conn.execute('SELECT * FROM measurements ORDER BY id')))
-    assert not store.conn.execute('SELECT 1 FROM vibe_versions').fetchone()
 
     # Simulate updated heuristic code without changing evidence or saving a
     # policy version. The real preparation worker must publish its new result.
@@ -417,7 +329,6 @@ def test_upgrade_reprojection_replaces_estimates_and_preserves_measurements(
     assert store.conn.execute('SELECT score FROM predictions WHERE id=?',
                               (previous_id,)).fetchone()[0] == before
     assert list(map(tuple, store.conn.execute('SELECT * FROM measurements ORDER BY id'))) == measurements
-    assert not store.conn.execute('SELECT 1 FROM vibe_versions').fetchone()
     assert not vibe_preparation.due(store)
 
 
@@ -483,11 +394,82 @@ def test_removing_last_audio_sample_retracts_artist_estimate(prediction_store):
     capture(store, 'one')
     drain(store).close()
     assert fits(store, target)['relax']['source'] == 'artist_genre'
-    with store.conn:
-        store.conn.execute('DELETE FROM sample_attributes')
+    from yt_playlist.repos import sample_identity
+    with store.conn.atomic():
+        retired = [row[0] for row in store.conn.execute('DELETE FROM sample_attributes RETURNING recording_id')]
+        sample_identity.changed(store.conn, retired)
     drain(store).close()
     assert 'relax' not in fits(store, target)
     assert store.conn.execute('SELECT 1 FROM measurements').fetchone()
+
+
+def test_corrected_donor_credits_refresh_former_and_current_artist_targets(uncontended_prediction_store):
+    from yt_playlist.core.artist_credits import Credit, Member
+
+    store = uncontended_prediction_store
+    donor, donor_key = catalog_track(store, 'donor', artist='Artist A')
+    _old_entry, old_target = catalog_track(store, 'old-target', artist='Artist A')
+    new_entry, new_target = catalog_track(store, 'new-target', artist='Artist B')
+    current = store.artists.track_credits(new_entry)[0]['artist_id']
+    capture(store, 'donor')
+    drain(store).close()
+    assert fits(store, old_target)['relax']['recordings'] == 1
+    assert 'relax' not in fits(store, new_target)
+    measurement = store.conn.execute('SELECT measurement_id FROM recording_vibes v JOIN recordings r '
+        "ON r.id=v.recording_id WHERE r.identity_key=? AND v.vibe='relax'", (donor_key,)).fetchone()[0]
+    store.artists.repository.store_credit(donor, Credit('Artist B', (Member(current, 'Artist B'),)), 'fixture', 2000.)
+    drain(store, batch=1).close()
+    assert 'relax' not in fits(store, old_target)
+    assert fits(store, new_target)['relax']['recordings'] == 1
+    assert store.conn.execute('SELECT measurement_id FROM recording_vibes v JOIN recordings r '
+        "ON r.id=v.recording_id WHERE r.identity_key=? AND v.vibe='relax'", (donor_key,)).fetchone()[0] == measurement
+    assert vibe_provenance.read(store.conn, prediction_row(store, new_target)[0])['artists'] == [current]
+
+
+def test_vibe_batch_shares_measurements_and_albums_without_combining_scores(prediction_store, monkeypatch):
+    from yt_playlist.core.activity import WorkBudgetExceeded
+    from yt_playlist.rec import vibe_heuristic
+
+    store = prediction_store
+    for name, calm in [('one', True), ('two', False)]:
+        catalog_track(store, name)
+        capture(store, name, calm=calm)
+    drain(store).close()
+    predictions = store.vibe_predictions
+    vibes = ('relax', 'release')
+    artists = {row[0] for row in store.conn.execute('SELECT DISTINCT artist_id FROM entry_artists')}
+    separate = {vibe: predictions.joint_inputs([vibe], 2, artists)[vibe] for vibe in vibes}
+    assert all(len(rows) == 2 for rows in separate.values())
+    assert separate['relax'][0]['score'] != separate['release'][0]['score']
+    with pytest.raises(WorkBudgetExceeded):
+        predictions.joint_inputs(vibes, 1, artists)
+
+    repo = predictions.repository
+    reads, albums = [], []
+    training_rows, album_facts = repo.joint_training_rows, repo.album_facts
+
+    def read_scores(requested, limit, credits):
+        reads.append(tuple(requested))
+        return training_rows(requested, limit, credits)
+
+    def read_albums(recordings):
+        albums.append(sorted(recordings))
+        return album_facts(recordings)
+
+    monkeypatch.setattr(repo, 'joint_training_rows', read_scores)
+    monkeypatch.setattr(repo, 'album_facts', read_albums)
+    with store.conn:
+        store.conn.execute('UPDATE rec_vibe_pending SET evidence_revision=evidence_revision+1 WHERE position=0')
+    indexes = vibe_heuristic.evidence_indexes(store, vibes, artists)
+    assert reads == [vibes]
+    assert albums == [[row['recording'] for row in separate['relax']]]
+    for vibe, rows in separate.items():
+        expected = vibe_heuristic.EvidenceIndex(rows).predict(artists, rows[0]['genre'])
+        assert expected and indexes[vibe].predict(artists, rows[0]['genre']) == expected
+    vibe_heuristic.evidence_indexes(store, ('relax', 'energize'), artists)
+    assert reads == [vibes, ('energize',)]
+    unrelated = vibe_heuristic.evidence_indexes(store, vibes, {-1})
+    assert not unrelated['relax'].by_artist
 
 
 def test_artist_evidence_index_is_reused_until_source_revision_changes(uncontended_prediction_store):
@@ -497,9 +479,39 @@ def test_artist_evidence_index_is_reused_until_source_revision_changes(uncontend
     capture(store, 'one')
     drain(store).close()
     with store.read_snapshot() as captured:
-        first = vibe_heuristic.evidence_index(captured.store, 'relax')
-        assert vibe_heuristic.evidence_index(captured.store, 'relax') is first
+        first = vibe_heuristic.evidence_indexes(captured.store, ['relax'], {1})['relax']
+        assert vibe_heuristic.evidence_indexes(captured.store, ['relax', 'release'], {1})['relax'] is first
     with store.conn:
         store.conn.execute('UPDATE rec_vibe_pending SET evidence_revision=evidence_revision+1 WHERE position=0')
     with store.read_snapshot() as captured:
-        assert vibe_heuristic.evidence_index(captured.store, 'relax') is not first
+        assert vibe_heuristic.evidence_indexes(captured.store, ['relax'], {1})['relax'] is not first
+
+
+def test_artist_evidence_index_queries_only_uncached_artists_across_batches(uncontended_prediction_store, monkeypatch):
+    from yt_playlist.rec import vibe_heuristic
+    store = uncontended_prediction_store
+    catalog_track(store, 'one', artist='First Artist')
+    catalog_track(store, 'two', artist='Second Artist')
+    capture(store, 'one')
+    capture(store, 'two', calm=False)
+    drain(store).close()
+    artist_ids = [row[0] for row in store.conn.execute('SELECT id FROM artists ORDER BY id')]
+    assert len(artist_ids) >= 2
+    first_artist, second_artist = artist_ids[0], artist_ids[1]
+    queried_artists = []
+    original = store.vibe_predictions.repository.joint_training_rows
+
+    def record_queries(vibes, limit, credits):
+        queried_artists.append(set(credits))
+        return original(vibes, limit, credits)
+
+    monkeypatch.setattr(store.vibe_predictions.repository, 'joint_training_rows', record_queries)
+    with store.conn:
+        store.conn.execute('UPDATE rec_vibe_pending SET evidence_revision=evidence_revision+1 WHERE position=0')
+    vibe_heuristic.evidence_indexes(store, ('relax',), {first_artist})
+    combined = vibe_heuristic.evidence_indexes(store, ('relax',), {first_artist, second_artist})['relax']
+    vibe_heuristic.evidence_indexes(store, ('relax',), {second_artist})
+    assert queried_artists == [{first_artist}, {second_artist}]
+    fresh = vibe_heuristic.EvidenceIndex(
+        store.vibe_predictions.joint_inputs(['relax'], vibe_heuristic.MAX_ROWS, {first_artist, second_artist})['relax'])
+    assert combined.predict([second_artist], 'ambient') == fresh.predict([second_artist], 'ambient')

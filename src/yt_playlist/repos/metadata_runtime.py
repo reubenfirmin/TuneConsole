@@ -85,7 +85,7 @@ def selection_view(scope, *, relation='recording_metadata_selections'):
     name = 'recording_field_sources' if scope == 'recording' else 'item_field_sources'
     subject = scope + '_id'
     if relation == metadata_selections.VIEW:
-        relation = '(' + metadata_selections.projection(scope) + ')'
+        relation = metadata_selections.TABLE
     return (f'CREATE VIEW {name} AS SELECT s.{subject},s.field,p.provider AS source,NULL AS selected_at '
             f'FROM {relation} s JOIN enrichment_provider_config p '
             f'ON p.metadata_provider_id=s.runtime_provider_id WHERE s.{subject} IS NOT NULL')
@@ -171,10 +171,9 @@ def selected_source(conn, entry, field):
     return row[0] if row else None
 
 
-def select(conn, entry, field, value, source, *, now=None, prepared=None, evidence=None):
+def select(conn, entry, field, value, source, *, now=None, prepared=None, evidence=None, notify=True):
     from yt_playlist.core import metadata_values
-    from yt_playlist.repos import genre_classifications
-    from yt_playlist.repos import catalog_metadata
+    from yt_playlist.repos import catalog_metadata, genre_classifications, metadata_history
     if field not in CODES:
         raise ValueError('Unknown metadata field')
     if prepared is None:
@@ -186,14 +185,22 @@ def select(conn, entry, field, value, source, *, now=None, prepared=None, eviden
         if field == 'genre':
             genre_classifications.write_evidence(conn, 'recordings', recording, prepared)
         else:
-            conn.execute(f'UPDATE recordings SET {field}=? WHERE id=? AND {field} IS NOT ?', (value, recording, value))
+            changed = conn.execute(f'UPDATE recordings SET {field}=? WHERE id=? AND {field} IS NOT ?',
+                                   (value, recording, value)).rowcount
+            if changed:
+                catalog_metadata.refresh_recordings(conn, (recording,))
+            from yt_playlist.repos.recommendation_invalidation import RECORDING_INPUTS
+            if changed and field in RECORDING_INPUTS:
+                content_work.for_recording(conn, recording)
+                if notify:
+                    queue_refresh(conn)
     else:
         scope, identity = 'entry', entry
         from yt_playlist.repos import track_sources
-        track_sources.write_field(conn, entry, field, value)
+        track_sources.write_field(conn, entry, field, value, notify=notify)
     metadata_selections.save_runtime(conn, scope, identity, field, provider_id(conn, source))
-    catalog_metadata.audit(conn, entry, recording, field, source, 'select', value,
-                           time.time() if now is None else now, genre_key=prepared.genre_key, evidence=evidence)
+    metadata_history.append(conn, entry, recording, field, source, 'select', value,
+                            time.time() if now is None else now, genre_key=prepared.genre_key, evidence=evidence)
 
 
 def choose(conn, entry, field, value=None, *, withdraw=False, source='user', now=None, expected_recording_id=None,
@@ -289,10 +296,19 @@ def conflict(conn, entry, field):
 
 
 def store_conflict(conn, entry, recording, field, scope, identity, status, revision, at):
+    import sqlite3
+    target_entry = None if scope == 'recording' else entry
+    target_recording = recording if scope == 'recording' else None
+    existing = conn.execute(
+        'SELECT entry_id,recording_id,field_scope,field FROM metadata_conflicts WHERE runtime_id=?',
+        (identity,),
+    ).fetchone()
+    if existing is not None and tuple(existing) != (target_entry, target_recording, scope, field):
+        raise sqlite3.IntegrityError('Metadata conflict subject is immutable')
     conn.execute('INSERT INTO metadata_conflicts(entry_id,recording_id,field_scope,field,status,updated_at,runtime_id,'
                  'runtime_revision) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(runtime_id) DO UPDATE SET status=excluded.status,'
                  'runtime_revision=excluded.runtime_revision,updated_at=excluded.updated_at',
-                 (None if scope == 'recording' else entry, recording if scope == 'recording' else None,
+                 (target_entry, target_recording,
                   scope, field, CONFLICT_STATUS[status], at, identity, revision))
 
 

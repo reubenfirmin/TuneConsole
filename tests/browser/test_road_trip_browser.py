@@ -145,6 +145,13 @@ def test_progress_preserves_queued_and_uncommitted_edits_then_resumes(
     page.locator('.rt-saved-routes summary').click()
     page.locator('.rt-gen-btn').click()
     expect(page.locator('.rt-draft.is-building')).to_be_visible()
+    expect(page.locator('.rt-step')).to_have_count(3)
+    expect(page.locator('.rt-step[open]')).to_have_count(0)
+    expect(page.locator('.rt-draft-head .rt-status')).to_have_text('Building')
+    expect(page.locator('.rt-list .rt-row').first).to_be_in_viewport(ratio=1)
+    for selector in ('.rt-draft-head', '.rt-building', '.rt-queue-toolbar'):
+        expect(page.locator(selector)).to_be_in_viewport(ratio=1)
+    assert page.locator('.rt-control-deck').bounding_box()['y'] < page.locator('.rt-draft-head').bounding_box()['y']
     form = page.locator('.rt-form').element_handle()
 
     def request_progress():
@@ -221,9 +228,39 @@ def test_progress_preserves_queued_and_uncommitted_edits_then_resumes(
         assert recipe['familiarity_pct'] == 80
     else:
         assert recipe['name'] == 'An unfinished new name'
+    # A progress refresh must leave the listener at the controls they reopened.
+    page.locator('.rt-step summary').filter(has_text='Passenger music').click()
+    page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
     fresh_poll, fresh_response = request_progress()
     finish_progress(fresh_poll, fresh_response)
     assert not page.evaluate('form => form.isConnected', saved_form)
+    expect(page.locator('.rt-step[open] summary')).to_contain_text('Passenger music')
+    assert page.evaluate('window.scrollY') == 0
+
+
+def test_immediate_build_reveals_songs_but_failed_rebuild_keeps_editor(live_road_trip_app, page, monkeypatch):
+    from yt_playlist.controllers.road_trip_commands import RoadTripCommands
+
+    base_url, store = live_road_trip_app
+    # A library-only build can already be complete in the first response.
+    monkeypatch.setattr(RoadTripCommands, 'client', lambda self: None)
+    store.road_trip.save_road_trip_recipe(None, 'Short trip', 100, [], [], 20, 1000)
+    page.goto(f'{base_url}/road_trip')
+    page.locator('.rt-saved-routes summary').click()
+    page.locator('.rt-gen-btn').click()
+    expect(page.locator('.rt-draft-head .rt-status')).to_have_text('Ready')
+    expect(page.locator('.rt-step[open]')).to_have_count(0)
+    expect(page.locator('.rt-row').first).to_be_in_viewport(ratio=1)
+
+    # A failed build can return the previous draft alongside the error.
+    monkeypatch.setattr(RoadTripCommands, 'build', lambda self, recipe_id: {'error': 'No tracks found.'})
+    page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
+    page.locator('.rt-step summary').filter(has_text='Your music').click()
+    page.locator('.rt-saved-routes summary').click()
+    page.locator('.rt-gen-btn').click()
+    expect(page.locator('#road-trip-body > .rt-error')).to_be_in_viewport()
+    expect(page.locator('.rt-step[open] summary')).to_contain_text('Your music')
+    expect(page.locator('.rt-draft-head .rt-status')).to_have_text('Ready')
 
 
 def test_build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypatch, request):
@@ -263,7 +300,8 @@ def _build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypat
     assert store.road_trip.list_road_trip_recipes()[0]["last_playlist_id"] is None
     rid = store.road_trip.list_road_trip_recipes()[0]["id"]
     seed = store.road_trip.get_road_trip_draft(rid)['seed']
-    expect(page.locator(".rt-axes .fp-slider").first).to_be_visible()
+    expect(page.locator(".rt-step[open]")).to_have_count(0)
+    expect(page.locator(".rt-axes .fp-slider").first).to_be_attached()
 
     # Draft songs open the same global menu as library tracks, while Swap remains immediate.
     road_trip_journey('open draft song actions')
@@ -387,9 +425,9 @@ def _build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypat
     songs = store.playlists.get_playlist_tracks_with_meta(playlist.id)
     assert [row[1] for row in songs] == expected_videos
     account, client = store._road_trip_test_mirror
-    assert settle_mirror(store.playlists, playlist.id, {account: client}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist.id, {account: client}) == 'confirmed'
     last_ytm = store.playlists.get_playlist(playlist.id).provider_playlist_id
-    assert store.playlists.repository.mirror_state(playlist.id)['device_generated'] == 1
+    assert store.youtube.mirror_state(playlist.id)['device_generated'] == 1
     assert len(client.created) == 1 and client.created[0][:2] == (last_ytm, 'Road Trip: Beach Run #1')
     assert [video for pid, videos in client.added if pid == last_ytm for video in videos] in (
         expected_videos, expected_videos[1:])

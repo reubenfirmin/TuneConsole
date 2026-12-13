@@ -12,32 +12,32 @@ class AlbumNotesRepo(Repo):
 
     @lookup_read
     def outputs_present(self):
-        return self.conn.execute('SELECT 1 FROM album_provider_ids WHERE note_json IS NOT NULL LIMIT 1').fetchone() is not None
+        return self.conn.execute('SELECT 1 FROM album_provider_ids WHERE note_output_order IS NOT NULL LIMIT 1').fetchone() is not None
 
     @synchronized
     def replace_outputs(self, prepared):
         with self.conn.atomic(join=True):
-            self.conn.execute('UPDATE album_provider_ids SET note_json=NULL WHERE note_json IS NOT NULL')
+            album_note_outputs.clear(self.conn, list(album_note_outputs.read(self.conn)))
             for browse, raw in prepared:
                 album_note_outputs.store(self.conn, browse, raw)
 
     @synchronized
     def publish_output(self, browse, raw, *, expected_request=None):
         with self.conn.atomic():
-            self.conn.execute('UPDATE album_provider_ids SET note_json=note_json WHERE 0')
+            self.conn.execute('UPDATE album_provider_ids SET note_output_order=note_output_order WHERE 0')
             if expected_request is not None and not album_note_requests.matches(self.conn, browse, expected_request):
                 return False
             album_note_outputs.store(self.conn, browse, raw)
-            self.conn.execute('UPDATE album_provider_ids SET note_json=NULL WHERE provider=\'youtube\' '
-                'AND provider_id IN (SELECT provider_id FROM album_provider_ids WHERE note_json IS NOT NULL '
-                'ORDER BY note_output_order DESC LIMIT -1 OFFSET ?)', (album_note_outputs.MAX_NOTES,))
+            album_note_outputs.clear(self.conn, [row[0] for row in self.conn.execute(
+                "SELECT provider_id FROM album_provider_ids WHERE provider='youtube' AND note_output_order IS NOT NULL "
+                'ORDER BY note_output_order DESC LIMIT -1 OFFSET ?', (album_note_outputs.MAX_NOTES,))])
             album_note_requests.complete(self.conn, browse, expected_request)
             return True
 
     @contextmanager
     def transaction(self):
         with self._lock, self.conn.atomic(join=True):
-            self.conn.execute('UPDATE album_provider_ids SET note_json=note_json WHERE 0')
+            self.conn.execute('UPDATE album_provider_ids SET note_output_order=note_output_order WHERE 0')
             yield
 
     @snapshot_read

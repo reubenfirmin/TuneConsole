@@ -193,7 +193,7 @@ def test_cleanup_keeps_active_radio_before_first_listen_and_radio_continues(rout
     wait_for_preparation(controller)
     session = controller.session
     assert session.local_id not in ctx.store.charts.get_playlist_playback_stats()
-    mirror = ctx.store.playlists.mirror_state(session.local_id)
+    mirror = ctx.store.youtube.mirror_state(session.local_id)
     assert controller.collection_protected_playlist() == mirror['provider_playlist_id']
     account = ctx.store.accounts.get_master_account().id
     idle_id, idle_playlist, _ = _seed_generated_at(ctx.store, account, ctx.now_fn() - 8 * 86400, n=2)

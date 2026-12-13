@@ -1,0 +1,28 @@
+{% from "_partials/ticker.html" import ticker_chart %}
+{% import "charts/bars.html" as bars %}
+{% from "_partials/song_menu_button.html" import song_menu %}
+{% from '_partials/thumbnails.html' import track_thumbnail %}
+<div class="card card--data chart-panel" data-chart-panel="{{ initial_view }}" :hidden="view !== '{{ initial_view }}'" x-cloak>
+  {% if initial_view == 'songs' %}
+    {% if songs %}{% set smax = songs[0].plays %}
+    <table class="chart">
+      <thead><tr><th class="rank">#</th><th class="col-thumb"></th><th>Song</th><th>Artist</th><th class="barhead">Listening days</th><th class="num">Days heard</th><th class="col-action"></th></tr></thead>
+      <tbody>
+      {% for s in songs %}
+        <tr>
+          <td class="rank">{{ loop.index }}</td>
+          <td>{{ track_thumbnail(s.thumbnail, s.title, recording_id=s.recording_id, video_id=s.video_id) }}</td>
+          <td>{% if s.video_id %}<a class="ptitle" href="{{ track_url(s) }}">{{ s.title }}</a>{% else %}{{ s.title }}{% endif %}</td>
+          <td>{% from '_partials/artist_links.html' import artist_credit with context %}{{ artist_credit(s) }}</td>
+          <td class="barcell">{{ bars.ranked_bar(s.plays, smax, 'ticker-candle top-song-candle', 'tk-bar', precision=1) }}</td>
+          <td class="num mono">{{ s.plays }}</td>
+          <td class="rowmenu">{{ song_menu(s) }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="empty flush">No play history yet. Sync a few times to build it up.</p>{% endif %}
+  {% else %}
+    {{ ticker_chart(chart, dimension, show_percentage=false) }}
+  {% endif %}
+</div>

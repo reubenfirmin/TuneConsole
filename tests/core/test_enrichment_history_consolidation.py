@@ -5,7 +5,11 @@ import sqlite3
 import pytest
 
 from yt_playlist.core import destination_schema
-from yt_playlist.core.migrations import enrichment_history_consolidation as migration
+from yt_playlist.core.migrations import (
+    catalog_credits_and_relationships_cutover,
+    catalog_metadata_storage_cutover,
+    enrichment_history_consolidation as migration,
+)
 
 
 @pytest.fixture
@@ -13,7 +17,10 @@ def installed(tmp_path):
     with sqlite3.connect(tmp_path / 'installed.db') as conn:
         conn.execute('PRAGMA foreign_keys=ON')
         conn.execute('BEGIN')
-        for sql in destination_schema.statements():
+        statements = catalog_credits_and_relationships_cutover.predecessor(
+            catalog_metadata_storage_cutover.predecessor(destination_schema.statements())
+        )
+        for sql in statements:
             name = next((name for name in ('recordings', 'catalog_tracks')
                          if sql.startswith(f'CREATE TABLE {name} ') or sql.startswith(f'CREATE VIEW {name} ')), None)
             conn.execute(migration.predecessor_sql(name, sql))

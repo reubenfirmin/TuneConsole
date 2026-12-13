@@ -11,6 +11,7 @@ from yt_playlist.rec import home_prepared
 @pytest.mark.parametrize('expires', ['never', 'before_publication', 'after_checkpoint'])
 def test_discovery_acknowledges_only_durable_publication(file_backed_store, monkeypatch, expires):
     store = file_backed_store
+    store.conn.execute('PRAGMA wal_autocheckpoint=1')
     checkpoints = []
     real_checkpoint = db_snapshot.checkpoint_wal
     real_albums = home_prepared.discover.pick_discovered_albums
@@ -22,10 +23,11 @@ def test_discovery_acknowledges_only_durable_publication(file_backed_store, monk
         monkeypatch.setattr(activity, 'time', SimpleNamespace(
             monotonic=lambda: real_clock() + home_prepared.SUMMARY_BUDGET_S + 1))
 
-    def checkpoint(path):
+    def checkpoint(path, pages, *, timings):
         assert not store.conn.in_transaction and not store._lock.held_by_current_thread
+        assert pages == 1
         checkpoints.append(path)
-        result = real_checkpoint(path)
+        result = real_checkpoint(path, pages, timings=timings)
         if expires == 'after_checkpoint':
             expire()
         return result

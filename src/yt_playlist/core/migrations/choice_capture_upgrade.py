@@ -1,5 +1,6 @@
 """Convert prepared album data and unprocessed observations at the cutover."""
 from yt_playlist.core import album_choice_capture as albums, mix_choice_policy
+from .playback_action_formats import upgrade_inbox
 
 
 def capture(store, freeze_context):
@@ -15,8 +16,6 @@ def capture(store, freeze_context):
             | {'album_pool': identity, 'context': context}, payload['built_at'])
 
     def convert(row):
-        if row['kind'] != 'choice_offer':
-            return row
         data = row['body']['data']
         record, context = data['record'], data['context']
         if record['format'] == 'mixes' and record.get('recurring'):
@@ -37,5 +36,9 @@ def capture(store, freeze_context):
 
     # Each file is atomically replaced. If a later file fails, the migration
     # remains unapplied and these already-converted records are safe to repeat.
-    store.choice_capture.file.upgrade_records(convert)
+    inbox = store.choice_capture.file
+    upgrade_inbox(inbox)
+    with inbox.admission():
+        for row in inbox.rows(kind='choice_offer', ordered=True):
+            inbox._publish(convert(row))
     return True

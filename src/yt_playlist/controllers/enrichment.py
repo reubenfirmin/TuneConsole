@@ -1,5 +1,5 @@
 """Transport-neutral enrichment queries and commands shared by resources."""
-from yt_playlist.providers import waterfall
+from yt_playlist.providers import enrichment, waterfall
 from yt_playlist.core import enrichment_conflict_policy as policy
 from yt_playlist.core import enrichment_selection_policy as selections
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
@@ -8,6 +8,72 @@ from yt_playlist.core.metadata_values import scope
 from yt_playlist.core.metadata_file_contract import describe
 from yt_playlist.repos.metadata_observations import SubjectChanged
 from yt_playlist.util import genre_catalog
+
+
+def record_progress(logger, job, event):
+    job.events.append(event)
+    if event.get("warning") or event.get("deferred") or event.get("type") == "err":
+        logger.warning("Enrichment job %s: %s", job.id, event.get("text"))
+
+
+def start_or_rejoin_enrichment(jobs, store, logger, start_worker, *, playlist_id=None, album_browse=None,
+                              album_entries=None):
+    """A complete Enrichment command for a playlist or album target: reserve or
+    rejoin its deduplicated job, then run the waterfall over its tracks.
+
+    Owns job creation/dedup itself (via `jobs.create_or_rejoin_playlist`/
+    `create_or_rejoin_album`) rather than leaving it to the caller. Exactly one
+    of `playlist_id`/`album_browse` is given; `jobs`/`store`/`logger`/
+    `start_worker` are explicit capabilities, never a whole `ctx`.
+    """
+    if (playlist_id is None) == (album_browse is None):
+        raise ValueError("Give exactly one of playlist_id or album_browse")
+    if album_browse is not None and album_entries is None:
+        raise ValueError("Album enrichment requires its displayed entries")
+    if playlist_id is not None:
+        job, created = jobs.create_or_rejoin_playlist(playlist_id)
+        load_tracks = lambda: store.tracks.tracks_for_waterfall(playlist_id)
+    else:
+        job, created = jobs.create_or_rejoin_album(album_browse)
+        def load_tracks():
+            return store.tracks.entries_for_waterfall(album_entries(album_browse))
+    return start_enrichment_job(store, logger, start_worker, job, created, load_tracks)
+
+
+def start_enrichment_job(store, logger, start_worker, job, created, load_tracks, *, on_progress=None):
+    """Admit the waterfall over `load_tracks()` to the coordinator, recording progress/errors/
+    completion on `job`, if `job` was freshly created (not rejoined). Shared by playlist, album
+    and single-track enrichment starts; `start_or_rejoin_enrichment` is the complete command for
+    the playlist/album case, which also owns job creation/dedup. A single-track lookup has no
+    dedup to speak of, so it still creates its own job and calls this directly. `load_tracks` is a
+    zero-arg callable so a rejoin (not created) never queries for a track list nothing will use."""
+    if not created:
+        return job
+    progress = on_progress or (lambda event: record_progress(logger, job, event))
+
+    def run():
+        try:
+            waterfall.run_waterfall(store, load_tracks(), enrichment.load_config(store), progress)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Enrichment job %s failed", job.id)
+            detail = str(e) or type(e).__name__
+            job.error = detail
+            job.events.append({"type": "err", "text": f"enrichment failed: {detail}"})
+        finally:
+            job.done = True
+
+        return job
+
+    try:
+        # This capability must be Activity.start_worker, never a thread factory.
+        # Provider and track boundaries hand urgent commands back to that same
+        # coordinator; a requested lookup does not acquire a private writer.
+        start_worker(run)
+    except BaseException as exc:
+        job.error = str(exc) or type(exc).__name__
+        job.done = True
+        raise
+    return job
 
 
 def worker_state(*, enabled, activity, busy, retries, remaining):
@@ -105,7 +171,7 @@ class EnrichmentCommands:
             return None
         job = self.jobs.create()
         job.source = 'genre-lookup'
-        return waterfall.start_enrichment_job(store, self.logger, self.start_worker,
+        return start_enrichment_job(store, self.logger, self.start_worker,
                                               job, True, lambda: [track])
 
 

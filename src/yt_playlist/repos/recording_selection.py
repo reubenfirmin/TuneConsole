@@ -49,6 +49,25 @@ def _refresh(recordings):
     ) WHERE id IN ({recordings});'''
 
 
+def refresh(conn, recordings):
+    """Publish settled source facts only when the chosen values changed."""
+    from yt_playlist.core.sql import chunked, in_placeholders
+    fields = ','.join(COLUMNS)
+    desired = 'f.effective_album,f.effective_duration_s,f.effective_mb_year,f.has_playable_source'
+    for page in chunked(sorted(set(recordings) - {None})):
+        conn.execute(f'''WITH facts AS MATERIALIZED (
+            SELECT r.id,s.effective_album,s.effective_duration_s,s.effective_mb_year,
+                   s.id IS NOT NULL AS has_playable_source
+            FROM recordings r LEFT JOIN track_sources s ON s.id=(
+                SELECT s.id FROM track_sources s WHERE s.recording_id=r.id AND {PLAYABLE_SOURCE}
+                ORDER BY {SOURCE_PREFERENCE} LIMIT 1)
+            WHERE r.id IN ({in_placeholders(page)})
+        ) UPDATE recordings SET ({fields})=({desired}) FROM facts f
+            WHERE recordings.id=f.id AND
+            (recordings.effective_album,recordings.effective_duration_s,
+             recordings.effective_mb_year,recordings.has_playable_source) IS NOT ({desired})''', page)
+
+
 def ready(conn):
     return read(conn, READY) == '1'
 

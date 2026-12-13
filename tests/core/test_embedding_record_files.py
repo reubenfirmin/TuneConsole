@@ -1,4 +1,4 @@
-"""Embedding packs preserve exact bytes and validate both stored path formats."""
+"""Embedding packs preserve exact bytes and are addressed by content digest."""
 from dataclasses import replace
 import struct
 import time
@@ -8,7 +8,6 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao
 from yt_playlist.repos import embedding_files
-from yt_playlist.core.embedding_paths import record_path
 
 pytestmark = pytest.mark.usefixtures('no_database')
 VECTOR = struct.pack('=ff', -.0, 1e-30)
@@ -38,13 +37,12 @@ def test_invalid_bytes_do_not_publish_and_corrupt_packs_fail_integrity_checks(tm
         files.read_many('artist', [(subject, None, dimensions, digest, position)])
 
 
-def test_selected_numeric_packs_remain_readable(tmp_path):
+def test_reader_rejects_numeric_pack_references(tmp_path):
     files = embedding_files.EmbeddingFiles(tmp_path)
     head, = files.write('recording', 2, [(1, VECTOR, 10, 1)])
     digest = head[2]
-    raw = fao.read(tmp_path / embedding_files.relative('recording', digest)).bytes
-    fao.write(tmp_path / record_path('recording', 257), raw)
-    assert files.read_many('recording', [(1, None, 2, (digest, 257), 0)]) == [(1, VECTOR)]
+    with pytest.raises(ValueError, match='Invalid embedding publication'):
+        files.read_many('recording', [(1, None, 2, (digest, 257), 0)])
 
 
 def test_collection_honors_readers_and_abandoned_file_age(tmp_path):

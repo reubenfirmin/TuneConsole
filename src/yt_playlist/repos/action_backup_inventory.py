@@ -1,18 +1,11 @@
 """Ordered playlist backup references owned by an action."""
 import json
-
-
-COLUMN = 'backup_inventory'
-DECLARATION = f"{COLUMN} TEXT NOT NULL DEFAULT '[]' CHECK(json_type({COLUMN}) IS 'array')"
-
-
-def decode(action, encoded):
-    return [dict(item, action_id=action) for item in json.loads(encoded)]
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos.state_document_files import ACTION_BACKUPS
 
 
 def records(conn, action):
-    row = conn.execute(f'SELECT {COLUMN} FROM actions WHERE id=?', (action,)).fetchone()
-    return decode(action, row[0]) if row else []
+    return [dict(item, action_id=action) for item in ACTION_BACKUPS.read(conn, f'action:{action}') or []]
 
 
 def append(conn, action, position, reference, retained):
@@ -29,8 +22,10 @@ def append(conn, action, position, reference, retained):
         raise ValueError('Action already owns this backup position or filename')
     items.append(dict(action_id=action, position=position, filename=filename,
                       retained_filename=retained, digest=digest, bytes=size, availability=availability))
-    if not conn.execute(f'UPDATE actions SET {COLUMN}=? WHERE id=?', (encode(items), action)).rowcount:
+    if not conn.execute('SELECT 1 FROM actions WHERE id=?', (action,)).fetchone():
         raise ValueError('Action backup requires an existing action')
+    ACTION_BACKUPS.write(conn, f'action:{action}', json.loads(encode(items)))
+    collection_recovery_epoch.changed(conn)
 
 
 def encode(items):
@@ -39,9 +34,15 @@ def encode(items):
 
 
 def relocate(conn, action, position, filename):
-    item = conn.execute(f"""SELECT j.key FROM actions a, json_each(a.{COLUMN}) j
-        WHERE a.id=? AND j.value->>'position'=?""", (action, position)).fetchone()
+    items = records(conn, action)
+    item = next((item for item in items if item['position'] == position), None)
     if item is None:
         raise ValueError('Missing retained action backup')
-    conn.execute(f'UPDATE actions SET {COLUMN}=json_set({COLUMN},?,?) WHERE id=?',
-                 (f'$[{item[0]}].retained_filename', filename, action))
+    if item['retained_filename'] != filename:
+        item['retained_filename'] = filename
+        ACTION_BACKUPS.write(conn, f'action:{action}', json.loads(encode(items)))
+        collection_recovery_epoch.changed(conn)
+
+
+def clear(conn, action):
+    ACTION_BACKUPS.clear(conn, f'action:{action}')

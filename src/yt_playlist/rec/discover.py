@@ -7,13 +7,12 @@ per-playlist taste, so it only surfaces if it fits contexts the user actually pl
 playlist can't drag in off-taste artists. Each result explains itself: which of your artists bridged
 it, and which of your playlists it fits. Runs in the background worker; Last.fm results cached 14d.
 """
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import account_access, catalog_client
 from yt_playlist.core.activity import check_stopping, WorkClosing
 
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.rec import rec_params
 from yt_playlist.rec.content_projection import ContentProjection as ContentProjection
-from yt_playlist.rec.scoring import (
+from yt_playlist.rec.score_weights import (
     discovery_album_facet_weights,
     discovery_facet_weight,
     discovery_facet_weight as _scoring_discovery_facet_weight,
@@ -36,7 +35,7 @@ def repair_artist_images(ctx, artist_ids, now):
     bridge = getattr(ctx, 'bridge', None)
     if bridge is not None and not bridge.connected:
         return
-    client = YouTubeMusicAccess.for_client(catalog_client(ctx.client_provider()))
+    client = account_access(catalog_client(ctx.client_provider()))
     if client is None:
         return
     for artist in ctx.store.discovery.artist_images_due(artist_ids, now):

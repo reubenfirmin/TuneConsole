@@ -85,7 +85,7 @@ def test_on_air_match_cannot_insert_unrelated_audio_and_retains_real_retired_occ
     with store.conn:
         store.conn.execute('UPDATE playlist_scopes SET provider_playlist_id=? WHERE id=?',
                            ('PL-native', playlist.playlist_scope_id))
-    playback = RecordingRadioPlayback(store, Mock(), Mock(), lambda: 20, Mock())
+    playback = RecordingRadioPlayback(store, Mock(), lambda: 20)
     playback.entries = lambda s, **kwargs: [dict(playlistId=playlist.id, occurrenceId=occurrence,
         recordingId=recording, source='youtube', videoId='saved', title='The Song', artist='Artist')]
     session = NS(local_id=playlist.id, position=0, edits=NS(recent_states=[]))
@@ -114,7 +114,7 @@ def test_on_air_rotation_uses_the_saved_slot_without_reading_actual_output(store
     session = NS(local_id=playlist.id, position=-1, furthest=-1, tracks=[saved],
         directions=NS(slots=[]), heard=[], starts={}, transition=0,
         selected_occurrence_id=None)
-    playback = RecordingRadioPlayback(store, Mock(), Mock(), lambda: 20, Mock())
+    playback = RecordingRadioPlayback(store, Mock(), lambda: 20)
     assert playback.rotate(session, occurrence) == 0
     heard = history_tracks(session.tracks, session.heard, session.position, session.furthest)
     assert len(heard) == 1 and heard[0]['radio_position'] == 0
@@ -153,7 +153,7 @@ def test_same_app_slot_rotates_once_independently_of_provider_audio(store, monke
         app.state.ctx.bridge.now_playing = observed
         app.state.ctx.bridge.now_playing_seen_at = time.monotonic()
         schedule = Mock()
-        monkeypatch.setattr(radio, '_schedule_recording_directions', schedule)
+        monkeypatch.setattr(radio.queue, 'prepare', schedule)
         assert radio.rotate_recording(episode, occurrence) == {'ok': True, 'changed': True}
         radio.work.command(lambda: None)
         schedule.assert_called_once_with(session)
@@ -255,8 +255,8 @@ def test_ordinary_controls_dispatch_guarded_desired_state_without_acknowledgemen
         resumable_player=None, send_control=Mock(return_value=True),
         request_control=Mock(side_effect=AssertionError('ordinary controls cannot await a reply')))
     commands = command(player)
-    result = asyncio.run(commands.seek('actual', 42) if action == 'seek' else
-        commands.toggle(action, videoId='actual'))
+    result = asyncio.run(commands.controls.seek('actual', 42) if action == 'seek' else
+        commands.controls.toggle(action, videoId='actual'))
     assert result == {'ok': True}
     frame = player.send_control.call_args.args[0]
     assert frame == dict(type='playpause', action='pause' if action == 'toggle' else action,
@@ -273,9 +273,9 @@ def test_explicit_controls_dispatch_without_actual_output_confirmation(action, s
                 send_control=Mock(return_value=True),
                 request_control=Mock(side_effect=AssertionError('no completion wait')))
     commands = command(player)
-    result = asyncio.run(commands.seek('requested', 42) if action == 'seek' else
-        commands.skip('requested', brand_id='requested-account') if action == 'next' else
-        commands.toggle(action, videoId='requested', playlist='requested-playlist', queue_index=2))
+    result = asyncio.run(commands.controls.seek('requested', 42) if action == 'seek' else
+        commands.controls.skip('requested', brand_id='requested-account') if action == 'next' else
+        commands.controls.toggle(action, videoId='requested', playlist='requested-playlist', queue_index=2))
     assert result == {'ok': True}
     expected = dict(type='next' if action == 'next' else 'playpause', videoId='requested')
     if action == 'next':
@@ -292,8 +292,8 @@ def test_explicit_controls_dispatch_without_actual_output_confirmation(action, s
 def test_plain_toggle_requires_a_desired_state_and_seek_rejects_nonfinite_position():
     player = NS(connected=True, now_playing={'video_id': 'new'}, resumable_player=None, send_control=Mock())
     commands = command(player)
-    assert asyncio.run(commands.toggle('toggle', videoId='old'))['ok'] is False
-    assert asyncio.run(commands.seek('new', float('nan')))['ok'] is False
+    assert asyncio.run(commands.controls.toggle('toggle', videoId='old'))['ok'] is False
+    assert asyncio.run(commands.controls.seek('new', float('nan')))['ok'] is False
     player.send_control.assert_not_called()
 
 
@@ -341,9 +341,7 @@ def test_radio_observed_entry_matches_alternate_youtube_source_and_vl_prefix(sto
                                               'recordingId': recording_id, 'occurrenceId': occ,
                                               'playlistId': pid},
         ),
-        None,
         lambda: 100.0,
-        lambda s: None,
     )
     session = Session(NS(tuning={}), 'Radio', local_id=playlist.id)
     observed = playback.observed_entry(

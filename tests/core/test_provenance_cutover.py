@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from yt_playlist.composition.store import Store
 from yt_playlist.core.migrations import MigrationError, migrate, regular, schema_bootstrap
 from yt_playlist.repos import radio_provenance, served_facts
 from yt_playlist.repos.served_files import ServedFiles
@@ -42,5 +43,9 @@ def test_interrupted_provenance_conversion_retries_without_losing_diagnostics(tm
         assert served_facts.diagnostic(conn, row) == trace
         assert radio_provenance.ids(conn) == ['LM', 'one']
         assert not conn.execute("SELECT 1 FROM settings WHERE key='radio_unresolved_playlist_ids'").fetchone()
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("UPDATE rec_served_impressions SET video_id='different'")
+        before = dict(row)
+    store = Store.open_current(tmp_path / 'state.db')
+    with closing(store.conn) as conn:
+        store.rec_ledger.record_served_impressions('request', 'home',
+            [{'identity_key': 'different', 'video_id': 'different', 'rank': 0, 'score': .9}], 200)
+        assert dict(conn.execute('SELECT * FROM rec_served_impressions').fetchone()) == before

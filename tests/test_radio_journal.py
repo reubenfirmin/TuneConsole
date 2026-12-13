@@ -161,3 +161,159 @@ def test_local_rating_and_immediate_replacement(queue_radio):
     assert rating['recording'] == played['recording'] == recording and rating['status'] == 'LIKE'
     assert played['exit'] == 'interrupted' and played['audible_s'] == .1
     assert events[-1]['kind'] == 'replay' and events[-1]['recording'] == recording
+
+
+def _device_playlist(store, title, tracks):
+    members = []
+    for track in tracks:
+        detail = store.tracks.track_detail(track['video_id'])
+        members.append((detail['id'], detail['recording_id'], None, None, None))
+    return store.playlists.create_device_playlist(title, members)
+
+
+def test_replaced_playlist_episode_retains_final_interrupted_play(queue_radio):
+    h = queue_radio
+    first_playlist = _device_playlist(h.store, 'First set', h.pool[:4])
+    second_playlist = _device_playlist(h.store, 'Second set', h.pool[4:8])
+
+    first = h.client.post('/radio/start', json={
+        'playlist_id': first_playlist, 'launch_id': 'playlist-launch-1'}).json()
+    assert first['ok'], first
+    assert h.radio.work.wait(10)
+    first_episode = first['episode_id']
+    first_started = h.radio.session.started_at
+
+    _rotate(h, 0)
+    assert h.radio.work.wait(10)
+    first_occ = _slot(h, 0)['occurrence_id']
+    second_occ = _slot(h, 1)['occurrence_id']
+    skipped = {'occurrence_id': first_occ,
+               'exit': {'reason': 'skip', 'capture': 'cap-9', 'started': first_started, 'audible': .954}}
+    assert h.client.post('/radio/rotate', json={**_slot(h, 1), 'previous': skipped}).json()['ok']
+    assert h.radio.work.wait(10)
+    second_track_started = h.radio.session.starts[h.radio.session.tracks[1]['key']]
+
+    # Playlist-based On Air launch creates and persists episode 2 before the
+    # player leaves episode 1 and reports episode 1's interrupted audio exit.
+    second = h.client.post('/radio/start', json={
+        'playlist_id': second_playlist, 'launch_id': 'playlist-launch-2'}).json()
+    assert second['ok'] and second['episode_id'] != first_episode
+    assert h.radio.work.wait(10)
+
+    stop_payload = {
+        'episode_id': first_episode,
+        'occurrence_id': second_occ,
+        'exit': {
+            'reason': 'interrupted',
+            'capture': 'cap-10',
+            'started': second_track_started,
+            'audible': 1.26,
+        },
+    }
+    stopped = h.client.post('/radio/stop', json=stop_payload).json()
+    assert stopped['ok'] and stopped['active'] and stopped['episode_id'] == second['episode_id']
+    # A duplicate retry must not overwrite the recorded interruption.
+    duplicate = h.client.post('/radio/stop', json={
+        **stop_payload, 'exit': {**stop_payload['exit'], 'reason': 'skip', 'audible': .1},
+    }).json()
+    assert duplicate['ok'] and duplicate['episode_id'] == second['episode_id']
+    assert h.radio.work.wait(5)
+
+    assert h.radio.session.episode_id == second['episode_id']
+    archived = h.store.radio_checkpoints.journal(first_episode)
+    assert archived['archived'] and not archived['partial']
+    plays = [event for event in archived['journal'] if event['kind'] == 'play']
+    assert [(play['occurrence'], play['exit'], play['audible_s'], play.get('capture')) for play in plays] == [
+        (first_occ, 'skip', .954, 'cap-9'),
+        (second_occ, 'interrupted', 1.26, 'cap-10'),
+    ]
+
+
+def test_archived_episode_replaces_threshold_play_duration_and_collects_superseded_archive(file_backed_store):
+    store = file_backed_store
+    source = store.tracks.upsert_track('song-a', 'Title A', 'Artist A')
+    rid = store.tracks.recording_for_source('song-a')
+    playlist = store.playlists.create_device_playlist('On Air', [(source, rid, None, None, None)], generated=True)
+    track = store.radio_catalog.details(['song-a'])['song-a']
+    events = []
+    radio_journal.slot(events, track, 31, 100, group='electronic')
+    state = dict(version=2, phase='playing', episode_id='first', identity=None, started_at=99,
+                 app_owned=True, local_id=playlist, tracks=[track], heard=[track], journal=events)
+    checkpoints = store.radio_checkpoints
+    token = checkpoints.save(json.dumps(state), expected=None)
+
+    # Simulate the 30s local listening-threshold write recorded before replacement.
+    capture_id = '11111111-2222-3333-4444-555555555555'
+    reference_id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    store.conn.execute("""
+        INSERT INTO play_events(account_id, raw_identity_key, recording_id, video_id, played_at,
+            audible_s, membership_ref_id, local_entry_id, local_capture_id,
+            local_recording_reference, local_timezone)
+        VALUES (NULL, ?, ?, NULL, 131, 30.0, ?, ?, ?, ?, 'UTC')
+    """, (track['key'], rid, playlist, source, capture_id, reference_id))
+    store.conn.commit()
+
+    second_state = dict(state, episode_id='second', journal=[], heard=[])
+    checkpoints.save(json.dumps(second_state), expected=token)
+    first_archive = Path(checkpoints.repository.journal_header('first')['recovery_filename'])
+    before_stop = checkpoints.journal('first')
+    assert before_stop['journal'][0]['exit'] == 'unknown' and before_stop['journal'][0]['audible_s'] == 30.0
+
+    ending = dict(occurrence=31, reason='interrupted', started=101.0, audible=47.8, capture=capture_id)
+    assert checkpoints.finish('first', ending, at=149.5)
+    assert not checkpoints.finish('first', dict(ending, reason='skip', audible=5.0), at=150.0)
+    updated_archive = Path(checkpoints.repository.journal_header('first')['recovery_filename'])
+    assert updated_archive != first_archive
+
+    for path in (first_archive, updated_archive):
+        expire_file(path)
+    collect_collections(store.conn)
+    assert updated_archive.exists() and not first_archive.exists()
+
+    reopened = Store(store._db_path)
+    try:
+        reopened.init_schema()
+        saved = reopened.radio_checkpoints.journal('first')
+        assert saved['archived'] and saved['ended_at'] >= 149.5
+        play, = saved['journal']
+        assert play['kind'] == 'play' and play['at'] == 101.0
+        assert play['exit'] == 'interrupted' and play['audible_s'] == 47.8 and play['ended_at'] == 149.5
+        assert 'timing' not in play
+    finally:
+        reopened.conn.close()
+
+
+def test_unjoined_saved_episode_records_stop_ending_during_inflight_launch(queue_radio):
+    from yt_playlist.web.radio_state import LaunchAdmission
+
+    h = queue_radio
+    _start(h)
+    _rotate(h, 0)
+    _settled(h, position=0)
+    assert h.radio.work.wait(5)
+    s = h.radio.session
+    episode = s.episode_id
+    occ = _slot(h, 0)['occurrence_id']
+    started_at = s.starts[s.tracks[0]['key']]
+
+    # Simulate a fresh process before join() with a replacement launch admitted.
+    h.radio.stop_workers()
+    h.radio.session = None
+    inflight = LaunchAdmission('pending-replacement', requested_at=started_at + 5)
+    h.radio.launch_requests[inflight.cancelled] = inflight
+    try:
+        response = h.client.post('/radio/stop', json={
+            'episode_id': episode,
+            'occurrence_id': occ,
+            'exit': {'reason': 'interrupted', 'capture': 'cap-unjoined', 'started': started_at, 'audible': 2.5},
+        }).json()
+        assert response['ok'] and response['starting']
+        assert not inflight.cancelled.is_set()
+        assert h.radio.work.wait(5)
+    finally:
+        h.radio.launch_requests.pop(inflight.cancelled, None)
+
+    saved = h.store.radio_checkpoints.journal(episode)
+    plays = [event for event in saved['journal'] if event['kind'] == 'play']
+    assert len(plays) == 1
+    assert plays[0]['occurrence'] == occ and plays[0]['exit'] == 'interrupted' and plays[0]['audible_s'] == 2.5

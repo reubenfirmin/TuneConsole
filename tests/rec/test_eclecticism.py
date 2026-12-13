@@ -1,6 +1,5 @@
 """Contrast musical range, concentration, missing details and continued listening."""
 from datetime import datetime, UTC
-import json
 
 import pytest
 
@@ -24,9 +23,10 @@ def play(index=1, *, key='song', at=NOW-1000, audible=None, generated=False, **e
             'track_duration': 120., 'live': True, 'generated': generated, **extra}
 
 
-def event(kind, at, position=None, **payload):
+def event(kind, at, position=None, *, state=None, volume=None, paused=None):
     return {'account_id': 1, 'video_id': 'video', 'playlist_ytm_id': 'queue',
-            'kind': kind, 'at': at, 'position': position, 'payload': json.dumps(payload)}
+            'kind': kind, 'at': at, 'position': position,
+            'playback_state': state, 'volume': volume, 'paused': paused}
 
 
 def test_normalized_spread_responds_to_balance_and_same_genre_sound():

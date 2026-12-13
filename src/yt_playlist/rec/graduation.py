@@ -2,7 +2,7 @@
 
 Permanent-weight nudges are gated by the registered theme_threshold.
 """
-from yt_playlist.rec import mix_tuning, rec_params, scoring, transient
+from yt_playlist.rec import mix_tuning, rec_params, score_weights, transient
 from yt_playlist.rec.graduation_rules import graduation_factor, mood_contributions, migrated_lean, utc_day as _utc_day
 
 
@@ -34,7 +34,7 @@ def feedback_axis(store, explicit_axis, reason, item):
         return f"artist:{a}" if a else None
     if reason == "mainstream":
         pop = dao.track_popularity([item]).get(item)
-        band = scoring._pop_band(pop, rec_params.get_param(store, "pop_mainstream_min"))
+        band = score_weights._pop_band(pop, rec_params.get_param(store, "pop_mainstream_min"))
         return f"pop:{band}" if band else None
     return None
 

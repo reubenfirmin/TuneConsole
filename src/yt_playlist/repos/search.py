@@ -1,4 +1,5 @@
 """Bounded library search facts, without sampling or display construction."""
+from yt_playlist.repos import recording_versions
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.catalog_query import EXPLICIT_TRACKS_SQL, library_tracks_sql, playable_tracks_sql
 from yt_playlist.repos.recording_library import library_playback_sources_sql
@@ -39,8 +40,19 @@ class SearchRepo(Repo):
             f'SELECT t.* FROM ({library_tracks_sql()}) t WHERE EXISTS (SELECT 1 FROM {self.entry_artists_table} ta '
             'WHERE ta.entry_id=t.id AND ta.artist_id=?)')
         return [dict(row) for row in self.conn.execute(
-            'SELECT title, artist, recording_id, identity_key key, video_id vid, thumbnail thumb '
+            'SELECT title, artist, duration_s, recording_id, identity_key key, video_id vid, thumbnail thumb '
             f'FROM ({eligible}) LIMIT ?', (artist_id, limit))]
+
+    @synchronized
+    def search_version_memberships(self, recordings):
+        """Resolve Versions only for recordings with matching search descriptions."""
+        groups = [row[0] for row in self.conn.execute(f'''
+            WITH {recording_versions.target_recordings_cte(len(recordings))}
+            SELECT DISTINCT l.version_group_id FROM target_recordings tr
+            CROSS JOIN recording_relationships l ON l.recording_id=tr.id
+            WHERE {recording_versions.ACCEPTED_GROUP}
+        ''', recordings + recordings)]
+        return recording_versions.group_memberships(self.conn, only_groups=groups)[0]
 
     @synchronized
     def artist_albums(self, artist_id, *, limit):

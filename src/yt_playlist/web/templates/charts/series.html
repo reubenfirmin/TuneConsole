@@ -1,0 +1,53 @@
+{% macro learning_trend(source, horizon) %}
+{% set peak = source.trend|max %}
+<svg class="learning-trend" viewBox="0 0 300 100" preserveAspectRatio="none" role="img"
+     aria-label="{{ source.title }} influence from {{ '%g'|format(horizon) }} days ago to today; {{ '%.3g'|format(source.trend[-1]) }} remains today">
+  <line x1="0" y1="92" x2="300" y2="92"/>
+  <polyline points="{% for value in source.trend %}{{ '%.2f'|format(300 * loop.index0 / ([1, source.trend|length - 1]|max)) }},{{ '%.2f'|format(92 - 78 * value / peak if peak else 92) }} {% endfor %}"/>
+</svg>
+<div class="learning-trend-axis"><span>{{ '%g'|format(horizon) }} days ago</span><span>Today</span></div>
+{% endmacro %}
+
+{% macro model_comparison(f, start_date, unchanged) %}
+<figure class="selection-chart">
+  <figcaption>Later plays predicted over time <span>{{ f.trials }} later tracks</span></figcaption>
+  <div class="selection-chart-plot">
+    <div class="selection-axis" aria-hidden="true"><span>100%</span><span>50%</span><span>0%</span></div>
+    <svg viewBox="40 20 620 140" preserveAspectRatio="none" role="img" aria-label="Prediction matches since model selection, from zero to one hundred percent">
+      <g class="selection-grid"><path d="M40 20H660 M40 90H660 M40 160H660"/></g>
+      {% if not unchanged %}<polyline class="previous" points="{{ f.previous_path }}"/>{% endif %}<polyline class="selected" points="{{ f.selected_path }}"/>
+    </svg>
+  </div>
+  <div class="selection-chart-dates"><span>{{ start_date }}</span><span>{{ f.updated_date }}</span></div>
+</figure>
+{% endmacro %}
+
+{% macro run_timeline(chart_series, chart_height, chart_bottom, run_ticks, time_ticks, selected_series, latest_run_id) %}
+<div class="enrich-run-chart" role="region" aria-label="Enrichment run chart">
+  <svg viewBox="0 0 1160 {{ chart_height }}" role="img" aria-label="First checks and repeat checks over time">
+    <text class="enrich-axis-title" x="72" y="80">Tracks checked · logarithmic scale</text>
+    {% for tick in run_ticks %}
+    <line class="enrich-grid" x1="72" y1="{{ tick.y }}" x2="1136" y2="{{ tick.y }}" />
+    <text class="enrich-axis-number" x="62" y="{{ tick.y + 4 }}" text-anchor="end">{{ '{:,}'.format(tick.count) }}</text>
+    {% endfor %}
+    {% for series in chart_series %}
+    <g id="enrich-run-{{ 'first-checks' if series.first else series.id }}" class="enrich-series {{ 'enrich-first-series' if series.first else 'enrich-repeat-series' }}{{ ' is-active' if selected_series == loop.index0 else '' }}" style="--run-color: {{ series.color }}" tabindex="0" aria-label="{{ series.label }}: {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}{{ '' if series.first else ' checked again' }}">
+      <title>{{ series.label }}: {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}{% if not series.first %} · {{ series.started }}{% if series.finished != series.started %} to {{ series.finished }}{% endif %}{% endif %}</title>
+      <path class="enrich-run-hit" d="{{ series.path }}" />
+      <circle class="enrich-run-hit" cx="{{ series.x }}" cy="{{ series.y }}" r="16" />
+      <line class="enrich-run-guide" x1="{{ series.x }}" y1="100" x2="{{ series.x }}" y2="{{ chart_bottom }}" />
+      <path class="enrich-run-line {{ 'enrich-first-line' if series.first else '' }}" d="{{ series.path }}" />
+      <circle class="enrich-run-dot" cx="{{ series.x }}" cy="{{ series.y }}" r="6" />
+      <circle class="enrich-run-ring" cx="{{ series.x }}" cy="{{ series.y }}" r="11" />
+      <g class="enrich-run-readout" aria-hidden="true">
+        <circle cx="79" cy="18" r="6" />
+        <text x="96" y="24">{{ 'First checks' if series.first else 'Earlier checks' if series.id == 'retained-repeat-checks' else 'Latest run' if series.id == latest_run_id else 'Re-enrichment' }} · {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}</text>
+        <text class="enrich-run-dates" x="96" y="49">{{ series.started }}{% if series.finished != series.started %} to {{ series.finished }}{% endif %}</text>
+      </g>
+    </g>
+    {% endfor %}
+    {% for tick in time_ticks %}<text class="enrich-axis-time" x="{{ tick.x }}" y="{{ chart_bottom + 30 }}" text-anchor="{{ 'start' if loop.first else 'end' if loop.last else 'middle' }}">{{ tick.label }}{% if tick.time %}<tspan x="{{ tick.x }}" dy="20">{{ tick.time }}</tspan>{% endif %}</text>{% endfor %}
+    <text class="enrich-axis-title" x="604" y="{{ chart_bottom + 85 }}" text-anchor="middle">Dates · spacing expanded around runs</text>
+  </svg>
+</div>
+{% endmacro %}

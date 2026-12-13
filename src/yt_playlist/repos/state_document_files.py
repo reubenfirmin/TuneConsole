@@ -11,6 +11,7 @@ import json
 from yt_playlist.core import fao, file_paths
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.core.document_paths import record_id, record_path
+from yt_playlist.repos.collection_file_writes import validate_receipt
 
 MAX_BYTES = 16 * 1024 * 1024
 
@@ -19,6 +20,8 @@ MAX_BYTES = 16 * 1024 * 1024
 class Owner:
     domain: str
     names: tuple[str, ...] = ()
+    prefixes: tuple[str, ...] = ()
+    max_bytes: int = MAX_BYTES
 
     def directory(self, conn):
         return file_paths.directory(conn, self.domain)
@@ -32,8 +35,8 @@ class Owner:
             yield record_path(self.directory(conn), identity)
 
     def _name(self, name):
-        if name not in self.names and not (self.domain == 'choice-contexts'
-                and isinstance(name, str) and name.startswith('choice_context:')):
+        if name not in self.names and not (isinstance(name, str) and self.prefixes
+                and name.startswith(self.prefixes)):
             raise ValueError('Unknown document owner')
 
     def reference(self, conn, name):
@@ -47,11 +50,15 @@ class Owner:
                                 (self.domain, name)).fetchone()
 
     def read(self, conn, name):
-        reference = self.reference(conn, name)
+        return self.read_reference(conn, name, self.reference(conn, name))
+
+    def read_reference(self, conn, name, reference):
+        """Read the immutable receipt selected with a domain row's SQL facts."""
+        self._name(name)
         if reference is None:
             return None
         identity, digest, size = reference
-        encoded = fao.read(record_path(self.directory(conn), identity), max_bytes=MAX_BYTES, digest=digest).bytes
+        encoded = fao.read(record_path(self.directory(conn), identity), max_bytes=self.max_bytes, digest=digest).bytes
         if len(encoded) != size:
             raise fao.CorruptFile('Document differs from its receipt')
         value = json.loads(encoded)
@@ -59,31 +66,73 @@ class Owner:
             raise fao.CorruptFile('Document has a different owner')
         return value['document']
 
-    def write(self, conn, name, value):
+    def encode(self, name, value):
+        self._name(name)
+        encoded = json.dumps({'owner': name, 'document': value}, ensure_ascii=False,
+                             separators=(',', ':'), allow_nan=False).encode()
+        if len(encoded) > self.max_bytes:
+            raise fao.FileBudgetExceeded('Document exceeds its file byte budget')
+        validate_receipt(self.domain, name, len(encoded))
+        return encoded, hashlib.sha256(encoded).hexdigest(), len(encoded)
+
+    def reserve(self, conn, name, digest, size):
+        self._name(name)
+        if not conn.in_transaction:
+            raise RuntimeError('Document reservation requires an outer transaction')
+        validate_receipt(self.domain, name, size)
+        identity = conn.execute(
+            'INSERT INTO collection_file_writes '
+            "(kind,owner_id,content_digest,byte_size,file_status) VALUES (?,?,?,?,'pending')",
+            (self.domain, name, digest, size),
+        ).lastrowid
+        return identity, record_path(self.directory(conn), identity)
+
+    def write_reserved(self, path, encoded, digest):
+        with fao.prepare(path, fao.Content(encoded, max_bytes=self.max_bytes)) as prepared:
+            prepared.publish()
+            if fao.read(path, max_bytes=self.max_bytes, digest=digest).bytes != encoded:
+                raise fao.CorruptFile('Document publication was incomplete')
+
+    def commit_reserved(self, conn, name, identity, digest, size):
         self._name(name)
         if not conn.in_transaction:
             raise RuntimeError('Document publication requires the outer transaction')
-        encoded = json.dumps({'owner': name, 'document': value}, ensure_ascii=False,
-                             separators=(',', ':'), allow_nan=False).encode()
-        if len(encoded) > MAX_BYTES:
-            raise fao.FileBudgetExceeded('Document exceeds its file byte budget')
-        digest = hashlib.sha256(encoded).hexdigest()
+        changed = conn.execute(
+            "UPDATE collection_file_writes SET file_status='ready' "
+            "WHERE id=? AND kind=? AND owner_id=? AND content_digest=? AND byte_size=? AND file_status='pending'",
+            (identity, self.domain, name, digest, size),
+        ).rowcount
+        if changed != 1:
+            raise ValueError('Document reservation changed before completion')
+        conn.execute('DELETE FROM collection_file_writes WHERE kind=? AND owner_id=? AND id<>?',
+                     (self.domain, name, identity))
+        return identity
+
+    def discard_reserved(self, conn, identity):
+        if identity is None:
+            return
+        conn.execute(
+            "DELETE FROM collection_file_writes WHERE id=? AND kind=? AND file_status='pending'",
+            (identity, self.domain),
+        )
+
+    def write(self, conn, name, value):
+        if not conn.in_transaction:
+            raise RuntimeError('Document publication requires the outer transaction')
+        encoded, digest, size = self.encode(name, value)
         previous = self.reference(conn, name)
-        if previous is not None and previous[1] == digest and previous[2] == len(encoded):
+        if previous is not None and previous[1] == digest and previous[2] == size:
             return previous[0]
         identity = conn.execute('INSERT INTO collection_file_writes '
             '(kind,owner_id,content_digest,byte_size,file_status) VALUES (?,?,?,?,\'ready\')',
-            (self.domain, name, digest, len(encoded))).lastrowid
+            (self.domain, name, digest, size)).lastrowid
         path = record_path(self.directory(conn), identity)
         # Keep the staged inode leased until SQL has its reference. A failed
         # file write must not retire the previous receipt, even if caught.
         try:
-            with fao.prepare(path, fao.Content(encoded, max_bytes=MAX_BYTES)) as prepared:
-                prepared.publish()
-                if fao.read(path, max_bytes=MAX_BYTES, digest=digest).bytes != encoded:
-                    raise fao.CorruptFile('Document publication was incomplete')
-                conn.execute('DELETE FROM collection_file_writes WHERE kind=? AND owner_id=? AND id<>?',
-                             (self.domain, name, identity))
+            self.write_reserved(path, encoded, digest)
+            conn.execute('DELETE FROM collection_file_writes WHERE kind=? AND owner_id=? AND id<>?',
+                         (self.domain, name, identity))
         except BaseException:
             conn.execute('DELETE FROM collection_file_writes WHERE id=?', (identity,))
             raise
@@ -93,15 +142,64 @@ class Owner:
         self._name(name)
         conn.execute('DELETE FROM collection_file_writes WHERE kind=? AND owner_id=?', (self.domain, name))
 
+    def entries(self, conn, prefix):
+        names = [row[0] for row in conn.execute(
+            'SELECT owner_id FROM collection_file_writes WHERE kind=? AND file_status=\'ready\' '
+            'AND substr(owner_id,1,?)=? ORDER BY owner_id', (self.domain, len(prefix), prefix))]
+        return [(name, self.read(conn, name)) for name in names]
+
 
 LISTENER = Owner('listener-model', ('permanent', 'replay', 'choice-support'))
 PATTERNS = Owner('listening-patterns', ('current',))
-HOME = Owner('home-prepared', ('taste-summary', 'offer-window', 'vibe-session'))
+HOME = Owner('home-prepared', ('taste-summary', 'offer-window', 'vibe-session', 'tuning-session'))
 HISTORY = Owner('migration-history', ('previous', 'shared-policy-repair'))
-CONTEXTS = Owner('choice-contexts')
+CONTEXTS = Owner('choice-contexts', prefixes=('choice_context:',))
 COMMANDS = Owner('commands', ('definitions',))
-PREPARATION = Owner('recommendation-preparation', ('content_preparation_full', 'home_genre_request', 'home_genre_reset'))
-OWNERS = {owner.domain: owner for owner in (LISTENER, PATTERNS, HOME, HISTORY, CONTEXTS, COMMANDS, PREPARATION)}
+PREPARATION = Owner('recommendation-preparation', ('content_preparation_full', 'home_genre_request', 'home_genre_reset',
+    'album_menu_tuning', 'album_menu_refresh', 'home_vibe_request', 'vibe-readiness:current', 'choice_window:albums',
+    'choice_window:mixes', 'choice_window:radio', 'group_descriptions'),
+    prefixes=('clicked:', 'unresolved:', 'prepared_home:', 'prepared_listening:', 'prepared_report:'))
+CHOICES = Owner('choice-learning', ('choice_bandit', 'group_choice_bandit', 'choice_interests', 'sequence',
+                                   'header:choice_bandit', 'header:choice_interests', 'header:group_choice_bandit'),
+                max_bytes=32 * 1024 * 1024 + 4096)
+TV = Owner('tv-state', ('pool', 'artwork', 'visuals', 'draw', 'continuations'), prefixes=('appends:',))
+ANNOTATIONS = Owner('audio-annotations', prefixes=('annotation:',))
+SPOTIFY = Owner('spotify-records', ('spotify_import_report', 'spotify_import_current'),
+                prefixes=('spotify_import_record:', 'spotify_transfer_record:', 'spotify_history_source:'))
+WORKERS = Owner('worker-documents', ('catalog_artist_identity_sweep', 'catalog_relationship_groom_v1',
+    'catalog_provider_work_sweep', 'catalog_youtube_credits_sweep', 'graph_groom_cursor', 'group_worker_progress',
+    'metadata_expiry_checkpoint', 'daily_model_schedule', 'taste_mode_maintenance', 'tv_preparation',
+    'content_preparation_basis', 'content_preparation_fit', 'recording_rank_progress'),
+    prefixes=('cleanup:', 'association-plan:'))
+MODEL_STATE = Owner('content-model-state', ('recording_model_state', 'artist_model_state'))
+SYNC = Owner('sync-progress', ('library_sync_attempt', 'library_sync_resources'), prefixes=('account:', 'scope:'))
+FIT = Owner('acousticbrainz-fit', ('current',))
+REDIRECTS = Owner(
+    'catalog-redirects',
+    prefixes=(
+        'artist:',
+        'recording:',
+        'credit-observation:',
+        'relationships:',
+        'association-events:',
+        'metadata-events:',
+    ),
+)
+TASTE = Owner('taste-controls', ('taste_saved_checkpoint', 'taste_saved_comparison'))
+ACTION_BACKUPS = Owner('action-backup-inventories', prefixes=('action:',))
+PLAYLIST_UNDO = Owner('playlist-undo', prefixes=('playlist:',))
+MODEL_RUNS = Owner('model-run-artifacts', prefixes=('result:', 'forecast:', 'restore:'), max_bytes=256 * 1024 * 1024)
+RECIPES = Owner('recipe-selections', prefixes=('facets:', 'road-trip:', 'draft:'))
+LOCAL = Owner('local-library-state', ('local_music', 'local_music_scan_checkpoint'), prefixes=('file:',))
+PROVIDERS = Owner('provider-documents', prefixes=('similar:', 'note:', 'share:', 'description:'))
+PLAYBACK = Owner(
+    'playback-documents',
+    ('radio-seed-reference', 'choice-playback-pending'),
+    prefixes=('album:', 'first-sounds:', 'steering:', 'event:', 'mirror-baseline:', 'mirror-attempt:'),
+)
+OWNERS = {owner.domain: owner for owner in (
+    LISTENER, PATTERNS, HOME, HISTORY, CONTEXTS, COMMANDS, PREPARATION, CHOICES, TV, ANNOTATIONS, SPOTIFY,
+    WORKERS, MODEL_STATE, SYNC, FIT, REDIRECTS, TASTE, ACTION_BACKUPS, PLAYLIST_UNDO, MODEL_RUNS, RECIPES, LOCAL, PROVIDERS, PLAYBACK)}
 
 
 def required(conn, domain, path):

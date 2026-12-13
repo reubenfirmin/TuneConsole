@@ -4,7 +4,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 
-from yt_playlist.providers import waterfall
+from yt_playlist.controllers.enrichment import start_or_rejoin_enrichment
 from yt_playlist.core.activity import activity_for
 
 
@@ -16,7 +16,7 @@ def start_library_sync(ctx):
 
 def start_playlist_enrichment(ctx, playlist_id):
     """Start or rejoin a playlist waterfall, shared by creation and the manual enrich action."""
-    return waterfall.start_or_rejoin_enrichment(ctx.jobs, ctx.store, ctx.logger,
+    return start_or_rejoin_enrichment(ctx.jobs, ctx.store, ctx.logger,
         lambda target: activity_for(ctx).start_worker(target, worker='playlist_enrichment', parallel=True),
         playlist_id=playlist_id)
 
@@ -38,7 +38,7 @@ def start_fresh_pool(ctx, parameters):
             job.error = "Couldn't prepare fresh songs just now. Try again."
             job.outcome = 'failed'
         finally:
-            job.done = job.outcome != 'waiting'
+            job.done = True
 
     try:
         activity_for(ctx).start_worker(run, worker='fresh_pool', outcome=lambda: job)

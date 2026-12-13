@@ -22,7 +22,7 @@ def test_readiness_hash_retains_exact_legacy_page_bytes(tmp_path, count):
                      'musical_profile_version TEXT,musical_profile_digest TEXT)')
         conn.execute('CREATE TABLE recording_vibes(recording_id INTEGER,vibe TEXT,score REAL,'
                      'support TEXT,source TEXT,measurement_id INTEGER,prediction_id INTEGER,'
-                     'artist_key TEXT,subgenre_key TEXT,recordings INTEGER,variance REAL)')
+                     'subgenre_key TEXT,recordings INTEGER,variance REAL)')
         conn.execute('CREATE VIEW served_vibe_fits AS SELECT * FROM recording_vibes')
         expected_rows = {}
         for index in range(count):
@@ -34,7 +34,7 @@ def test_readiness_hash_retains_exact_legacy_page_bytes(tmp_path, count):
                 # Deliberately insert opposite to the required vibe order.
                 for vibe, serial in [('relax', 1), ('concentrate', 0)]:
                     fit = (vibe, .125 + serial / 2, '{"support":0.8}', 'audio_measurement')
-                    conn.execute('INSERT INTO recording_vibes VALUES (?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL)',
+                    conn.execute('INSERT INTO recording_vibes VALUES (?,?,?,?,?,NULL,NULL,NULL,NULL,NULL)',
                                  (index + 1, *fit))
                     rows.append((key, *profile, *fit))
             expected_rows[key] = sorted(rows, key=lambda row: row[3]) or [(key, *profile, *([None] * 4))]

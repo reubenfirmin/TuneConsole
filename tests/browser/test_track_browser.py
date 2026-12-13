@@ -631,7 +631,7 @@ def test_local_album_without_art_can_be_saved_and_unsaved_offline(song_app, page
                             'duration': 180, 'tagged': True, 'root': str(tmp_path), 'file': audio.name,
                             'revision': file_revision(audio.stat())}}})
     song_app['clients'].clear()
-    local, = song_app['store'].tracks.repository.local_playback_sources()
+    local, = song_app['store'].tracks.local_sources.local_playback_sources()
     recording = local['recording_id']
     album, = song_app['store'].tracks.recording_albums([recording])
     assert album['album'] == 'Local album' and not album['thumb']

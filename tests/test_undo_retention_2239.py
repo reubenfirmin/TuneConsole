@@ -24,9 +24,9 @@ DAY = 86400
 BASE_NOW = 1_750_000_000.0
 
 
-def test_action_history_delete_trigger_allows_settled_and_blocks_live_actions(store):
+def test_action_history_repository_allows_settled_and_blocks_live_actions(store):
     active_id = store.actions.record_action(COPY_PLAYLIST, '{}', '{}', 'pending', '{}', BASE_NOW)
-    with pytest.raises(sqlite3.IntegrityError, match='Action history is retained'):
+    with pytest.raises(ValueError, match='Action history is retained'):
         store.actions.delete_action(active_id)
 
     settled_id = store.actions.record_action(COPY_PLAYLIST, '{}', '{}', 'executed', '{}', BASE_NOW)

@@ -40,11 +40,8 @@ def configured_worker(store, clock, providers):
 
 
 def subject(store, video, *, library=True):
-    entry = store.tracks.upsert_track(video, video, 'Artist', None, 200)
+    entry = store.tracks.upsert_track(video, video, 'Artist', None, 200, library=library)
     track = store.tracks.catalog_subject(entry)
-    if not library:
-        with store.conn:
-            store.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (entry,))
     store.enrichment_queue.mark_recordings_enriched([track['recording_id']], 100.)
     return track
 

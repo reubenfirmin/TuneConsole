@@ -14,7 +14,7 @@ from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.controllers.discovery_preparation import DiscoveryArtists, DiscoveryPreparation
 from yt_playlist.controllers.road_trip_transitions import RoadTripFacts, RoadTripTransitions
 from yt_playlist.controllers.suggestions import Suggestions, SuggestionFeedback
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.rec.discover import _rank_candidates
 
 pytestmark = pytest.mark.usefixtures('no_database')

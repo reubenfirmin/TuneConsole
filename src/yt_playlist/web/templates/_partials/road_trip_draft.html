@@ -11,6 +11,10 @@
 {% set rid = draft.recipe_id %}
 {% set stats = s.stats %}
 <section id="rt-draft-{{ rid }}" class="card rt-draft{{ ' is-building' if s.building }}">
+  <div class="rt-control-deck{{ ' is-building' if s.building }}">
+    {% set embedded = true %}
+    {% include "_partials/road_trip_form.html" %}
+  </div>
   <header class="rt-draft-head">
     <div class="rt-draft-title">
       <h2>{{ s.name }}</h2>
@@ -39,9 +43,7 @@
     </span>
   </header>
   {% if s.building %}
-  {# Their half is still arriving. Poll until the worker marks the draft done; the list, the counts
-     and the sliders all grow with each pass. Controls stay out until then: the worker owns the
-     draft while it runs. #}
+  {# Refresh the list, counts and sliders together until the build finishes. #}
   <p class="section-note rt-building" hx-get="/road_trip/draft/{{ rid }}/progress"
      hx-trigger="every 900ms" hx-target="#road-trip-body" hx-swap="innerHTML">
     <span class="spinner"></span>
@@ -53,15 +55,10 @@
       {{ (s.done_inputs | length) + (s.pending | length) }} done</span>
     {% endif %}
   </p>
-  {% else %}
   {% endif %}
   {% if s.build_error %}
   <p class="muted rt-error">Couldn't finish adding their tracks. What's here is still yours to edit and save.</p>
   {% endif %}
-  <div class="rt-control-deck{{ ' is-building' if s.building }}">
-  {% set embedded = true %}
-  {% include "_partials/road_trip_form.html" %}
-  </div>
 
   {# One track per row, laid out as columns rather than a stacked title/subtitle: every row uses the
      same track, so title, artist, genre and year line up down the list and the ✕ sits right after

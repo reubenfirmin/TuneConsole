@@ -88,7 +88,7 @@ def test_share_export_uses_confirmed_youtube_copy_for_local_playlist_entry(store
         (local['id'], local['recording_id'], None)])
 
     assert [entry['exact_video'] for entry in
-            store.playlists.repository.mirror_state(playlist)['entries']] == ['abcdefghijk', None, 'abcdefghijk']
+            store.youtube.mirror_state(playlist)['entries']] == ['abcdefghijk', None, 'abcdefghijk']
     shared = build_profile(store, 1000)
     exported = next(row for row in shared['playlists'] if row['title'] == 'Shared set')
     assert [song['video_id'] for song in exported['tracks']] == ['abcdefghijk', 'abcdefghijk']
@@ -389,7 +389,7 @@ def test_guest_open_copy_private_switch_back(store):
         assert copied.json()['tracks']['added'] == [
             {'video_id': 'abcdefghijk', 'title': 'First', 'artist': 'A'},
             {'video_id': 'lmnopqrstuv', 'title': 'Second', 'artist': 'B'}]
-        assert store.playlists.reconcile_mirror(copied.json()['playlist_id'], {account: recipient}) in (
+        assert store.youtube.reconcile_mirror(copied.json()['playlist_id'], {account: recipient}) in (
             'confirmed', 'pending_update')
         assert recipient.privacy == 'PRIVATE'
         assert recipient.added[-1][1] == ['abcdefghijk', 'lmnopqrstuv']
@@ -444,7 +444,7 @@ def test_guest_copy_saves_locally_while_disconnected_and_mirrors_once_on_return(
         assert [row[1] for row in store.playlists.get_playlist_tracks_with_meta(playlist_id)] == [
             'abcdefghijk', 'lmnopqrstuv']
         assert store.conn.execute('SELECT count(*) FROM playlists').fetchone()[0] == before + 1
-        assert store.playlists.reconcile_mirror(playlist_id, clients) == 'waiting_for_account'
+        assert store.youtube.reconcile_mirror(playlist_id, clients) == 'waiting_for_account'
 
         assert http.post('/share/leave').status_code == 200
         personal = http.get(f'/playlist/{playlist_id}')
@@ -457,11 +457,11 @@ def test_guest_copy_saves_locally_while_disconnected_and_mirrors_once_on_return(
             for video, title, artist in [('abcdefghijk', 'First', 'A'),
                                          ('lmnopqrstuv', 'Second', 'B')]})
         clients[account] = recipient
-        assert store.playlists.reconcile_mirror(playlist_id, clients) in ('confirmed', 'pending_update')
+        assert store.youtube.reconcile_mirror(playlist_id, clients) in ('confirmed', 'pending_update')
         mirror = store.playlists.get_playlist(playlist_id).provider_playlist_id
         assert mirror and len(recipient.created) == 1
         assert recipient.added[-1][1] == ['abcdefghijk', 'lmnopqrstuv']
-        assert store.playlists.reconcile_mirror(playlist_id, clients) in ('confirmed', 'pending_update')
+        assert store.youtube.reconcile_mirror(playlist_id, clients) in ('confirmed', 'pending_update')
         assert store.playlists.get_playlist(playlist_id).provider_playlist_id == mirror
         assert len(recipient.created) == 1
         assert store.conn.execute('SELECT count(*) FROM playlists').fetchone()[0] == before + 1
@@ -517,7 +517,7 @@ def test_guest_copy_preserves_displayed_selection_order_and_playlist_repeats(
         assert [song['video_id'] for song in copied.json()['tracks']['added']] == expected
         pid = copied.json()['playlist_id']
         for _ in range(3):
-            if store.playlists.reconcile_mirror(pid, {account: recipient}) == 'confirmed':
+            if store.youtube.reconcile_mirror(pid, {account: recipient}) == 'confirmed':
                 break
         playlist = store.playlists.get_playlist(pid)
         assert playlist is not None

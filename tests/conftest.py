@@ -844,6 +844,8 @@ def seed_catalog_track(store, key, title, artist, *, video_id=None, track_id=Non
             source_values += ('youtube' if video_id is not None else 'unresolved',)
         store.conn.execute(f'INSERT INTO track_sources({source_columns}) '
                            f'VALUES ({",".join("?" for _ in source_values)})', source_values)
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, (rid,))
         save_to_library(store.conn, (rid,), None, origin='fixture')
         store.conn.execute("INSERT INTO recording_aliases VALUES (?,?,'fixture')", (key,rid))
         if metadata:

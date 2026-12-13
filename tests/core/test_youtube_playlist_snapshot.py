@@ -8,7 +8,7 @@ from tests.test_saved_album_snapshot import SnapshotBridge, _production_client
 from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 from yt_playlist.integrations.youtube_music_report import youtube_playlist_snapshot, _layout_probe
 from yt_playlist.integrations.youtube_music_sdk import bridge_client
-from yt_playlist.library.playlist_snapshot import is_complete_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import is_complete_playlist
 
 
 def _sdk_client(responses, *, brand_account_id=None):

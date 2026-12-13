@@ -223,7 +223,7 @@ def test_tuning_prepares_off_writer_without_holding_playback(radio_app, store, m
         return for_tuning(values)
 
     monkeypatch.setattr(s.candidates, 'for_tuning', held)
-    monkeypatch.setattr(radio.direction_jobs, 'request', lambda session, **kw: requested.append(kw))
+    monkeypatch.setattr(radio.queue.directions, 'request', lambda session, **kw: requested.append(kw))
     # Apply must ask the independent stream jobs for new output. It must never
     # run the old all-stream calculation inside its own response boundary.
     monkeypatch.setattr(radio.policy, 'update_directions',

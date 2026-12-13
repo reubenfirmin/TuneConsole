@@ -1,17 +1,17 @@
 <details class="track-musical-evidence">
-  <summary>Musical character <span class="muted">{{ musical.known }} of {{ musical.total }} signals</span></summary>
-  <p>Used by On Air and Mix Tapes. Sources below distinguish model estimates, genre hints and your corrections.</p>
+  <summary>Sources and musical character</summary>
+  {% include '_partials/track_metadata_sources.html' %}
+  <h3>Musical estimates <span class="muted">{{ musical.known }} of {{ musical.total }} signals</span></h3>
   <dl class="track-musical-signals">
     {% for row in musical.rows %}<div data-musical-signal="{{ row.name }}">
       <dt>{{ row.label }}</dt>
-      <dd>{{ row.description }}{% if row.limited %} <span class="muted">· Limited evidence</span>{% endif %}
+      <dd>{% if row.name == 'tempo' and not row.known and not row.basis and track.bpm is number %}—{% else %}{{ row.description }}{% endif %}{% if row.limited %} <span class="muted">· Limited evidence</span>{% endif %}
         {% if row.basis %}<small>{{ row.basis }}</small>{% endif %}
         {% if row.conflict %}<small>Sources disagree.</small>{% endif %}
       </dd>
     </div>{% endfor %}
   </dl>
   <details class="track-vibe-evidence"><summary>Vibe estimates</summary>
-    <p>Estimated suitability for each listening purpose. These scores are model estimates, not your ratings.</p>
     <dl class="track-musical-signals">
       {% for row in musical.vibes %}<div data-vibe-evidence="{{ row.name }}">
         <dt>{{ row.label }}</dt>
@@ -23,7 +23,6 @@
   </details>
   {% if musical.sources %}
   <details class="track-musical-sources"><summary>Source observations</summary>
-    <p>Native model outputs describe their classifier result, not confidence that the recording matches. Lookup methods have not been manually verified.</p>
     {% for source in musical.sources %}<div class="track-musical-source">
       <strong>{{ source.provider }} · {{ source.scope }}</strong>
       <ul>{% for observation in source.observations %}<li>
@@ -35,5 +34,4 @@
     </div>{% endfor %}
   </details>
   {% endif %}
-  {% if musical.truncated %}<p>Some source details are unavailable or awaiting refresh.</p>{% endif %}
 </details>

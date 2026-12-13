@@ -86,14 +86,14 @@ def test_playlist_page_keeps_conflicts_out_of_listener_controls(store):
     account = store.accounts.upsert_account('main', None, True)
     pid = _playlist(store, account, 'one', 'two')
     provider = MirrorClient()
-    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'pending_update'
-    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'confirmed'
+    assert store.youtube.reconcile_mirror(pid, {account: provider}) == 'pending_update'
+    assert store.youtube.reconcile_mirror(pid, {account: provider}) == 'confirmed'
     remote = store.playlists.get_playlist(pid).provider_playlist_id
     saved = store.playlists.device_playlist(pid)
     store.playlists.edit_device_playlist(pid, saved['content_hash'], 'remove',
                                          occurrence=saved['entries'][1]['id'])
     provider.playlists[remote]['tracks'].append(provider._track('three'))
-    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'conflict'
+    assert store.youtube.reconcile_mirror(pid, {account: provider}) == 'conflict'
 
     client = _client(store, lambda: {account: provider})
     page = client.get(f'/playlist/{pid}')
@@ -102,7 +102,7 @@ def test_playlist_page_keeps_conflicts_out_of_listener_controls(store):
     assert 'Keep this order' not in page.text and 'Use YouTube changes' not in page.text
     assert 'Choose playlist changes' not in page.text
     assert client.post(f'/playlist/{pid}/resolve-order', data={'choice': 'youtube'}).status_code == 404
-    assert [entry['video_id'] for entry in store.playlists.repository.mirror_state(pid)['entries']] == [
+    assert [entry['video_id'] for entry in store.youtube.mirror_state(pid)['entries']] == [
         'one']
 
 

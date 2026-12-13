@@ -6,7 +6,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.controllers.merge_drafts import ordered as _ordered, liked_id as _liked_id
-from yt_playlist.library.playlist_mutation import PlaylistWriteUnconfirmed
+from yt_playlist.controllers.youtube.playlist_mutation import PlaylistWriteUnconfirmed
 from yt_playlist.rec.actions import refresh_cleanup
 
 

@@ -1,41 +1,43 @@
 """Current fitted estimates on recordings, independent of their selected Vibe fits."""
-from . import acousticbrainz_vibe_schema as schema
-from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE
+
+from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_COLUMNS as COLUMNS, ACOUSTICBRAINZ_VIBES as VIBES
+
+PRESENT = '(' + ' OR '.join(column + ' IS NOT NULL' for column in COLUMNS) + ')'
 
 
-COLUMN = 'acousticbrainz_estimates'
-INDEX = 'ix_recording_acousticbrainz_estimates'
-VIBES = ('cruise', 'release', 'relax', 'uplift', 'energize', 'concentrate')
-PRESENT = f"{COLUMN}<>'{{}}'"
-DECLARATION = (
-    f"{COLUMN} TEXT NOT NULL DEFAULT '{{}}' CHECK(json_type({COLUMN}) IS 'object' "
-    f"AND json_remove({COLUMN},{','.join(repr('$.' + vibe) for vibe in VIBES)})='{{}}')"
-)
-VERIFIED_MATCH = schema._verified_match(f' INDEXED BY {schema.MATCH_INDEX}')
-SCORE = "CASE e.type WHEN 'array' THEN e.value->>0 ELSE e.value END"
-VIEW = f"""CREATE VIEW {schema.SERVED} AS
-    SELECT {schema.FIT_COLUMNS} FROM recording_vibes WHERE source NOT IN ('provider_measurement','heuristic')
-    UNION ALL
-    SELECT r.id AS recording_id,e.key,{SCORE},1.0,'{ACOUSTICBRAINZ_ESTIMATE}',NULL,NULL,
-           NULL,NULL,NULL,NULL
-    FROM ({schema.LINKED_CLASSIFIERS}) i JOIN recordings r ON r.id=i.recording_id
-    JOIN json_each(r.{COLUMN}) e
-    WHERE r.{PRESENT} AND {VERIFIED_MATCH}"""
+def values(row):
+    return {vibe: row[column] for vibe, column in zip(VIBES, COLUMNS) if row[column] is not None}
+
+
+def score_rows(table='recordings'):
+    return ' UNION ALL '.join(
+        f"SELECT id AS recording_id,'{vibe}' AS vibe,{column} AS score FROM {table} WHERE {column} IS NOT NULL"
+        for vibe, column in zip(VIBES, COLUMNS))
 
 
 def put(conn, recording, vibe, score, *, existing=False):
     if vibe not in VIBES or not 0 <= score <= 1:
         raise ValueError('Invalid AcousticBrainz estimate')
-    path = '$.' + vibe
-    clause = f' AND json_type({COLUMN},?) IS NOT NULL' if existing else ''
-    parameters = (path, score, recording, *((path,) if existing else ()))
-    result = conn.execute(f'UPDATE recordings SET {COLUMN}=json_set({COLUMN},?,?) WHERE id=?' + clause,
-                          parameters)
+    column = COLUMNS[VIBES.index(vibe)]
+    clause = f' AND {column} IS NOT NULL' if existing else ''
+    result = conn.execute(f'UPDATE recordings SET {column}=? WHERE id=?' + clause, (score, recording))
     if not existing and result.rowcount != 1:
         raise ValueError('AcousticBrainz estimate has no recording')
     return bool(result.rowcount)
 
 
 def remove(conn, rows):
-    conn.executemany(f'UPDATE recordings SET {COLUMN}=json_remove({COLUMN},?) WHERE id=? AND {PRESENT}',
-                     (('$.' + vibe, recording) for recording, vibe in rows))
+    grouped = {}
+    for recording, vibe in rows:
+        if vibe not in VIBES:
+            raise ValueError('Invalid AcousticBrainz estimate')
+        grouped.setdefault(vibe, []).append((recording,))
+    for vibe, recordings in grouped.items():
+        column = COLUMNS[VIBES.index(vibe)]
+        conn.executemany(f'UPDATE recordings SET {column}=NULL WHERE id=? AND {column} IS NOT NULL', recordings)
+
+
+def clear(conn, recordings):
+    assignments = ','.join(column + '=NULL' for column in COLUMNS)
+    conn.executemany(f'UPDATE recordings SET {assignments} WHERE id=? AND {PRESENT}',
+                     ((recording,) for recording in dict.fromkeys(recordings)))

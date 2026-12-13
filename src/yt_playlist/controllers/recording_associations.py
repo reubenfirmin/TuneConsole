@@ -6,7 +6,8 @@ from yt_playlist.core.track_policy import combined_ratings
 
 
 class RecordingAssociations:
-    def __init__(self, repository, metadata, keys, discovery, calendar, model):
+    def __init__(self, repository, metadata, keys, discovery, calendar, model, *, ratings):
+        self.ratings = ratings
         self.repository, self.metadata, self.keys = repository, metadata, keys
         self.discovery, self.calendar, self.model = discovery, calendar, model
 
@@ -25,7 +26,7 @@ class RecordingAssociations:
             self.repository.copy_provider_answers(previous, target)
         old_key, new_key = inputs['previous_key'], inputs['target_key']
         rating_keys = {old_key, new_key}
-        ratings_before = self.repository.rating_rows(rating_keys)
+        ratings_before = self.ratings.rating_rows(rating_keys)
         prior_ratings = combined_ratings(ratings_before)
         payload = json.dumps(evidence, sort_keys=True)
         association = self.repository.record_association(video, previous, target, source, payload, now)
@@ -33,7 +34,7 @@ class RecordingAssociations:
         discovery = self.discovery.prepare_track_reassociation(
             video, previous, target, association, now, merge_recordings=merge_recordings)
         prepared_keys = self.keys.prepare_reassociation(old_key, new_key, previous) if merge_recordings else None
-        feedback = correction_feedback(self.repository.rating_feedback_rows(rating_keys), ratings_before,
+        feedback = correction_feedback(self.ratings.rating_feedback_rows(rating_keys), ratings_before,
                                        video, old_key, new_key, merge_recordings=merge_recordings)
         plan = dict(video=video, inputs=inputs, source=source, evidence=payload, now=now,
                     association=association, discovery=discovery, keys=prepared_keys, merge_recordings=merge_recordings,
@@ -61,8 +62,8 @@ class RecordingAssociations:
         self.calendar.reconcile_recordings({previous, target})
         if not completed.get('model'):
             combined, feedback = {}, {old_key: [], new_key: []}
-            if merge_recordings or self.repository.has_youtube_rating(video):
-                rows = self.repository.rating_rows({old_key, new_key})
+            if merge_recordings or self.ratings.has_youtube_rating(video):
+                rows = self.ratings.rating_rows({old_key, new_key})
                 combined = combined_ratings(rows)
                 for key in set(plan['rating_keys']) - combined.keys():
                     combined[key] = Rating('INDIFFERENT', plan['now'])

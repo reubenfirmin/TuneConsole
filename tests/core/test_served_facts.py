@@ -113,7 +113,7 @@ def test_missing_corrupt_diagnostic_are_errors_but_reports_work(store):
     with pytest.raises(ValueError, match='Unexpectedly missing'):
         scorecard.served_recommendation(store, 1)
     assert reports(store) == baseline
-    path.write_bytes(encoded.replace(b'large explanation', b'wrong explanation', 1))
+    fao.write(path, encoded.replace(b'large explanation', b'wrong explanation', 1))
     with pytest.raises(ValueError, match='differs'):
         scorecard.served_recommendation(store, 1)
 

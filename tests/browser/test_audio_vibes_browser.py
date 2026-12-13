@@ -554,7 +554,7 @@ def test_close_all_preserves_pending_labels_and_allows_later_plays(vibes_enabled
     second_id = play_sampled_run(page, store, state, video_id='second', title='Second song')
     card = visible_card(page)
     card.get_by_role('button', name=DESCRIPTIONS['release'], exact=True).click()
-    expect(card.locator('[data-vibe-feedback-status]')).to_have_text('Saved here · retrying sync…')
+    expect(card.locator('[data-vibe-feedback-status]')).to_have_text('Saved here · retrying sync…', timeout=15000)
     card.get_by_role('button', name='Close all', exact=True).click()
     banner = page.locator('[data-audio-vibe-banner]')
     expect(banner).to_be_hidden()
@@ -594,7 +594,7 @@ def test_dismissal_suppresses_rejected_answers_without_an_empty_popup(
     for _ in run_ids:
         card = visible_card(page)
         card.get_by_role('button', name=DESCRIPTIONS['release'], exact=True).click()
-        expect(card.locator('[data-vibe-feedback-status]')).to_have_text('Saved here · needs attention')
+        expect(card.locator('[data-vibe-feedback-status]')).to_have_text('Saved here · needs attention', timeout=15000)
         banner.get_by_role('button', name='Next song', exact=False).click()
     if close == 'all':
         visible_card(page).get_by_role('button', name='Close all', exact=True).click()

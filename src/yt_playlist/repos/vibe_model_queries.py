@@ -1,11 +1,96 @@
 """Bounded SQL facts and immutable identities for shared vibe models."""
 from itertools import batched
+import sqlite3
 
-from yt_playlist.core.activity import check_stopping
+from yt_playlist.core.activity import WorkBudgetExceeded, check_stopping
 from yt_playlist.core.schema_contract import tokens
 from yt_playlist.repos import recording_library
 from yt_playlist.repos.schema_inspection import definitions
 from yt_playlist.core.sql import chunked, in_placeholders
+
+
+def accuracy_changed(conn):
+    """Mark completed comparison inputs in their owner's transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError('Vibe accuracy publication requires an outer transaction')
+    conn.execute('UPDATE rec_vibe_pending SET accuracy_revision=accuracy_revision+1 WHERE position=0')
+
+
+def evidence_changed(conn):
+    """Invalidate cached artist evidence after a complete repository write."""
+    if not conn.in_transaction:
+        raise RuntimeError('Vibe evidence publication requires an outer transaction')
+    conn.execute('UPDATE rec_vibe_pending SET evidence_revision=evidence_revision+1 WHERE position=0')
+
+
+def recording_artists(conn, recordings, *, projected=False):
+    """Read complete distinct recording memberships, including an empty set."""
+    result = {rid: set() for rid in recordings}
+    for batch in chunked(result):
+        marks = in_placeholders(batch)
+        if projected:
+            sql = (f'SELECT id,primary_credit_artist_id FROM recordings WHERE id IN ({marks}) '
+                   'UNION ALL SELECT recording_id,artist_id FROM recording_additional_artists '
+                   f'WHERE recording_id IN ({marks})')
+            parameters = batch * 2
+        else:
+            sql = ('SELECT DISTINCT e.recording_id,c.artist_id FROM track_sources e '
+                   f'JOIN entry_artists c ON c.entry_id=e.id WHERE e.recording_id IN ({marks})')
+            parameters = batch
+        for rid, artist in conn.execute(sql, parameters):
+            if artist is not None:
+                result[rid].add(artist)
+    return {rid: sorted(artists) for rid, artists in result.items()}
+
+
+def artist_refreshes(conn, artists, vibes):
+    """Queue current artist dependencies within the caller's transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError('Vibe artist refresh requires an outer transaction')
+    conn.executemany('INSERT INTO rec_vibe_pending(group_key) VALUES (?) '
+        "ON CONFLICT(group_key) DO UPDATE SET revision=revision+1,cursor=''",
+        ((f'@joint-artist:{vibe}:{artist}',) for vibe in sorted(set(vibes)) for artist in sorted(set(artists))))
+
+
+def credit_changes(conn, before, after):
+    """Publish changed donor memberships without keeping another credit copy."""
+    changed = False
+    for rid, previous in before.items():
+        current = after[rid]
+        if previous == current:
+            continue
+        vibes = [row[0] for row in conn.execute(
+            "SELECT vibe FROM recording_vibes WHERE recording_id=? AND source='audio_measurement'", (rid,))]
+        if vibes:
+            artist_refreshes(conn, set(previous) | set(current), vibes)
+            changed = True
+    if changed:
+        evidence_changed(conn)
+
+
+def selected_evidence_changes(conn, deleted, publications):
+    """Compare measured inputs before and after a bounded score publication."""
+    keys = list(dict.fromkeys([*(tuple(key) for key in deleted), *((row[0], row[1]) for row in publications)]))
+    before = {}
+    for batch in chunked(keys, 200):
+        wanted = ','.join('(?,?)' for _ in batch)
+        before.update(((row[0], row[1]), tuple(row[2:])) for row in conn.execute(
+            'WITH wanted(recording_id,vibe) AS (VALUES ' + wanted + ') '
+            'SELECT v.recording_id,v.vibe,v.measurement_id,v.subgenre_key '
+            'FROM wanted w JOIN recording_vibes v USING(recording_id,vibe)',
+            [value for key in batch for value in key]))
+    after = dict(before)
+    for key in deleted:
+        after.pop(tuple(key), None)
+    for row in publications:
+        after[(row[0], row[1])] = (row[5], row[7])
+    changed = [key for key in keys if before.get(key) != after.get(key)
+               and any(value is not None and value[0] is not None
+                       for value in (before.get(key), after.get(key)))]
+    memberships = recording_artists(conn, {rid for rid, _ in changed})
+    for rid, vibe in changed:
+        artist_refreshes(conn, memberships[rid], (vibe,))
+    return bool(changed)
 
 
 def album_facts(conn, recordings):
@@ -25,16 +110,42 @@ def album_facts(conn, recordings):
     return result
 
 
-def training_rows(conn, vibe, limit):
-    """Return at most limit plus one original rows so callers detect overflow."""
-    return [dict(row) for row in conn.execute(
-        'SELECT v.recording_id,v.measurement_id,v.artist_key,v.subgenre_key,'
-        'm.score,m.support,m.source,m.input_digest '
-        'FROM recording_vibes v '
-        f'JOIN ({recording_library.ENRICHMENT_SQL}) scope ON scope.recording_id=v.recording_id '
-        'JOIN measurements m ON m.id=v.measurement_id '
-        "WHERE v.vibe=? AND m.source='audio_measurement' AND v.source='audio_measurement' "
-        'AND m.support>0 ORDER BY v.recording_id LIMIT ?', (vibe, limit + 1))]
+def training_rows(conn, vibes, limit, artists):
+    """Read selected measurements in recording order, with a separate limit per Vibe."""
+    groups = {vibe: [] for vibe in vibes}
+    selected = set()
+    for batch in chunked(sorted(artists)):
+        rows = conn.execute(
+            'WITH candidates AS MATERIALIZED ('
+            'SELECT DISTINCT e.recording_id FROM entry_artists c INDEXED BY ix_entry_artist_subject '
+            'JOIN track_sources e ON e.id=c.entry_id '
+            f'WHERE c.artist_id IN ({in_placeholders(batch)})) '
+            'SELECT v.vibe,v.recording_id,v.measurement_id,v.subgenre_key,'
+            'm.score,m.support,m.source,m.input_digest '
+            'FROM candidates c JOIN recording_vibes v ON v.recording_id=c.recording_id '
+            f'JOIN ({recording_library.ENRICHMENT_SQL}) scope ON scope.recording_id=v.recording_id '
+            'JOIN measurements m ON m.id=v.measurement_id '
+            f'WHERE v.vibe IN ({in_placeholders(groups)}) '
+            "AND m.source='audio_measurement' AND v.source='audio_measurement' AND m.support>0 "
+            'AND (SELECT count(DISTINCT credit.artist_id) FROM track_sources source '
+            'JOIN entry_artists credit ON credit.entry_id=source.id WHERE source.recording_id=v.recording_id) '
+            'BETWEEN 1 AND 16 LIMIT ?',
+            (*batch, *groups, len(groups) * limit + 1)).fetchall()
+        memberships = recording_artists(conn, {row['recording_id'] for row in rows})
+        for source in rows:
+            row = dict(source)
+            key = row['vibe'], row['recording_id']
+            if key in selected:
+                continue
+            selected.add(key)
+            row['artists'] = memberships[row['recording_id']]
+            group = groups[row['vibe']]
+            if len(group) >= limit:
+                raise WorkBudgetExceeded('Joint vibe original manifest exceeds bounded admission')
+            group.append(row)
+    for group in groups.values():
+        group.sort(key=lambda row: row['recording_id'])
+    return groups
 
 
 def linked(conn, prediction):
@@ -71,6 +182,19 @@ def insert_measurements(conn, rows):
                      'VALUES (?,?,?,?,?,?,?,?)', rows)
 
 
+def link_samples(conn, rows):
+    rows = tuple(dict.fromkeys(rows))
+    for batch in chunked(rows, 200):
+        values = ','.join('(?,?)' for _ in batch)
+        found = conn.execute('WITH links(measurement_id,sample_id) AS (VALUES ' + values + ') '
+                             'SELECT count(*) FROM links l JOIN measurements m ON m.id=l.measurement_id '
+                             'JOIN sample_attributes s ON s.id=l.sample_id AND s.recording_id=m.recording_id',
+                             [value for row in batch for value in row]).fetchone()[0]
+        if found != len(batch):
+            raise sqlite3.IntegrityError('Measurement sample belongs to another recording')
+    conn.executemany('INSERT OR IGNORE INTO measurement_samples VALUES (?,?)', rows)
+
+
 def retain_measurements(conn, identities):
     for batch in batched(dict.fromkeys(identities), 128):
         slots = in_placeholders(batch)
@@ -80,12 +204,8 @@ def retain_measurements(conn, identities):
         conn.execute(f'UPDATE measurements SET used_by_model=1 WHERE used_by_model=0 AND id IN ({slots})', batch)
 
 
-def referenced(conn, generation, *, inline_heads=True):
-    from yt_playlist.core.vibe_model_files import HEAD_PREFIX
-
-    head = (conn.execute('SELECT 1 FROM vibe_definitions WHERE joint_head=? LIMIT 1', (generation,)).fetchone()
-            if inline_heads else conn.execute('SELECT 1 FROM settings WHERE key GLOB ? AND value=? LIMIT 1',
-                                               (HEAD_PREFIX + '*', generation)).fetchone())
+def referenced(conn, generation):
+    head = conn.execute('SELECT 1 FROM vibe_definitions WHERE joint_head=? LIMIT 1', (generation,)).fetchone()
     return (head
             or conn.execute(
                 'SELECT 1 FROM predictions p JOIN recording_vibes rv '
@@ -124,64 +244,41 @@ def install_receipts(conn, generations, roots, markers):
         raise RuntimeError('Receipt rebuild requires its SQL batch')
     retain_measurements(conn, roots)
     models = dict(generations)
+    markers = list(markers)
+    changed = False
+    for batch in chunked([marker[0] for marker in markers]):
+        changed |= any(generation != models.get(pid) for pid, generation in conn.execute(
+            'SELECT id,model_generation FROM predictions WHERE provenance_state IS NULL AND id IN ('
+            + in_placeholders(batch) + ')', batch))
     conn.executemany("UPDATE predictions SET model_generation=?,provenance_fingerprint=?,"
-                     "provenance_bytes=?,provenance_state='ready' WHERE id=? AND provenance_state IS NULL",
-                     ((models[pid], fingerprint, size, pid) for pid, fingerprint, size in markers))
+                     "provenance_bytes=?,provenance_file_id=?,provenance_state='ready' WHERE id=? AND provenance_state IS NULL",
+                     ((models.get(pid), fingerprint, size, identity, pid) for pid, fingerprint, size, identity in markers))
+    if changed:
+        accuracy_changed(conn)
 
 
-def referenced_file(conn, generation, file_reference, file_digest, *, inline_heads=True):
-    if type(generation) is int:
-        digest = file_digest(generation)
-        if digest is None:
-            return False
-        return file_reference(digest) == generation and bool(referenced(conn, digest, inline_heads=inline_heads))
-    if file_reference(generation) is not None:
-        return False
-    return bool(referenced(conn, generation, inline_heads=inline_heads))
-
-
-def offline_schema(conn):
-    schema = definitions(conn, ('vibe_model_file_writes', 'ix_vibe_model_file_identity', 'vibe_definitions'))
-    return ('vibe_model_file_writes' in schema, 'ix_vibe_model_file_identity' in schema,
-            'joint_head' in tokens(schema.get('vibe_definitions')))
-
-
-def legacy_file_reference(conn, generation):
-    row = conn.execute("SELECT id FROM vibe_model_file_writes WHERE generation=? AND file_status='ready' "
-                       'ORDER BY id DESC LIMIT 1', (bytes.fromhex(generation),)).fetchone()
-    return row[0] if row else None
-
-
-def legacy_file_digest(conn, identity):
-    row = conn.execute('SELECT generation FROM vibe_model_file_writes WHERE id=?', (identity,)).fetchone()
-    return row[0].hex() if row else None
+def referenced_file(conn, identity, file_reference, file_digest):
+    digest = file_digest(identity)
+    return digest is not None and file_reference(digest) == identity and bool(referenced(conn, digest))
 
 
 def available(conn):
-    return bool(definitions(conn, ('prediction_model_generations', 'predictions_provenance_immutable')))
+    objects = definitions(conn, ('prediction_model_generations', 'predictions'))
+    return ('prediction_model_generations' in objects
+            or 'provenance_fingerprint' in tokens(objects.get('predictions', '')))
 
 
-def referenced_generations(conn, *, inline_heads):
-    from yt_playlist.core.vibe_model_files import HEAD_PREFIX
-
+def referenced_generations(conn):
     seen = set()
     # Expired history no longer requires its model. Its SQL identity lasts
     # until bounded prediction-history retirement removes that calculation.
-    if definitions(conn, ('prediction_model_generations',)):
-        sql = ("SELECT DISTINCT g.generation FROM prediction_model_generations g "
-               "JOIN prediction_provenance p ON p.prediction_id=g.prediction_id "
-               "JOIN predictions pred ON pred.id=g.prediction_id "
-               "JOIN recording_vibes rv ON rv.recording_id=pred.recording_id AND rv.vibe=pred.vibe AND rv.prediction_id=pred.id "
-               "WHERE p.state='ready'")
-    else:
-        sql = ("SELECT DISTINCT p.model_generation FROM predictions p "
-               "JOIN recording_vibes rv ON rv.recording_id=p.recording_id AND rv.vibe=p.vibe AND rv.prediction_id=p.id "
-               "WHERE p.model_generation IS NOT NULL AND p.provenance_state='ready'")
+    sql = ("SELECT DISTINCT p.model_generation FROM predictions p "
+           "JOIN recording_vibes rv ON rv.recording_id=p.recording_id AND rv.vibe=p.vibe AND rv.prediction_id=p.id "
+           "WHERE p.model_generation IS NOT NULL AND p.provenance_state='ready'")
     for generation, in conn.execute(sql):
         seen.add(generation.hex())
         yield generation.hex()
-    heads = (conn.execute("SELECT joint_head FROM vibe_definitions WHERE joint_head IS NOT NULL")
-             if inline_heads else conn.execute("SELECT value FROM settings WHERE key GLOB ?", (HEAD_PREFIX + '*',)))
+    heads = conn.execute("SELECT joint_head FROM vibe_definitions WHERE joint_head IS NOT NULL")
     for generation, in heads:
         if generation and generation not in seen:
             seen.add(generation)

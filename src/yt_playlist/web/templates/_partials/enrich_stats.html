@@ -1,6 +1,6 @@
 {# Live enrichment stats: worker state + pause, coverage bars, queue/conflict tiles, and dated runs.
    Re-rendered standalone by /enrich/stats (the page polls it) and by /enrich/toggle. #}
-{% from "_partials/_viz_tip.html" import tip %}
+{% from "charts/series.html" import run_timeline %}
 <section class="card workflow-console enrich-status-card" aria-label="Enrichment status">
   <div class="enrich-status-summary" role="status">
     <strong class="enrich-state state-{{ state }}">
@@ -47,33 +47,7 @@
 <div class="cov-trend">
   <p id="enrich-runs" class="section-note enrich-chart-heading">Checks over time</p>
   {% if history.n or runs %}
-  <div class="enrich-run-chart" role="region" aria-label="Enrichment run chart">
-    <svg viewBox="0 0 1160 {{ chart_height }}" role="img" aria-label="First checks and repeat checks over time">
-      <text class="enrich-axis-title" x="72" y="80">Tracks checked · logarithmic scale</text>
-      {% for tick in run_ticks %}
-      <line class="enrich-grid" x1="72" y1="{{ tick.y }}" x2="1136" y2="{{ tick.y }}" />
-      <text class="enrich-axis-number" x="62" y="{{ tick.y + 4 }}" text-anchor="end">{{ '{:,}'.format(tick.count) }}</text>
-      {% endfor %}
-      {% for series in chart_series %}
-      <g id="enrich-run-{{ 'first-checks' if series.first else series.id }}" class="enrich-series {{ 'enrich-first-series' if series.first else 'enrich-repeat-series' }}{{ ' is-active' if selected_series == loop.index0 else '' }}" style="--run-color: {{ series.color }}" tabindex="0" aria-label="{{ series.label }}: {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}{{ '' if series.first else ' checked again' }}">
-        <title>{{ series.label }}: {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}{% if not series.first %} · {{ series.started }}{% if series.finished != series.started %} to {{ series.finished }}{% endif %}{% endif %}</title>
-        <path class="enrich-run-hit" d="{{ series.path }}" />
-        <circle class="enrich-run-hit" cx="{{ series.x }}" cy="{{ series.y }}" r="16" />
-        <line class="enrich-run-guide" x1="{{ series.x }}" y1="100" x2="{{ series.x }}" y2="{{ chart_bottom }}" />
-        <path class="enrich-run-line {{ 'enrich-first-line' if series.first else '' }}" d="{{ series.path }}" />
-        <circle class="enrich-run-dot" cx="{{ series.x }}" cy="{{ series.y }}" r="6" />
-        <circle class="enrich-run-ring" cx="{{ series.x }}" cy="{{ series.y }}" r="11" />
-        <g class="enrich-run-readout" aria-hidden="true">
-          <circle cx="79" cy="18" r="6" />
-          <text x="96" y="24">{{ 'First checks' if series.first else 'Earlier checks' if series.id == 'retained-repeat-checks' else 'Latest run' if series.id == latest_run_id else 'Re-enrichment' }} · {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}</text>
-          <text class="enrich-run-dates" x="96" y="49">{{ series.started }}{% if series.finished != series.started %} to {{ series.finished }}{% endif %}</text>
-        </g>
-      </g>
-      {% endfor %}
-      {% for tick in time_ticks %}<text class="enrich-axis-time" x="{{ tick.x }}" y="{{ chart_bottom + 30 }}" text-anchor="{{ 'start' if loop.first else 'end' if loop.last else 'middle' }}">{{ tick.label }}{% if tick.time %}<tspan x="{{ tick.x }}" dy="20">{{ tick.time }}</tspan>{% endif %}</text>{% endfor %}
-      <text class="enrich-axis-title" x="604" y="{{ chart_bottom + 85 }}" text-anchor="middle">Dates · spacing expanded around runs</text>
-    </svg>
-  </div>
+  {{ run_timeline(chart_series, chart_height, chart_bottom, run_ticks, time_ticks, selected_series, latest_run_id) }}
   {% else %}
   <p class="section-note">No checks recorded yet.</p>
   {% endif %}

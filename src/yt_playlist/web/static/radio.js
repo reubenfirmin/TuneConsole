@@ -398,8 +398,10 @@ function radioHome(initial = {}) {
         url.searchParams.delete('radio_playlist');
         history.replaceState(null, '', url.pathname + url.search + url.hash);
       }
-      if (this.launchPlaylist) {
-        this.$nextTick(() => this.start(this.launchPlaylist, true));
+      // A live status update can clear the launch display before the next tick.
+      const playlist = this.launchPlaylist;
+      if (playlist) {
+        this.$nextTick(() => this.start(playlist, true));
         return;
       }
       this.$nextTick(() => {

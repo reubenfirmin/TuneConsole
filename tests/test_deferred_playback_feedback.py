@@ -68,6 +68,26 @@ def playing(video='known'):
         'playlist': 'PLplaying', 'position': 15, 'duration': 180, 'brandKnown': True, 'brandId': ''})
 
 
+def test_native_rating_refresh_reads_only_committed_choices(library):
+    store, main, _, _, _ = library
+    observed = []
+
+    def refresh():
+        with store.read_view() as reader:
+            observed.append(reader.tracks.item_rating(main, 'known')['status'])
+
+    for at, (action, success) in enumerate([
+        ('like', False), ('like', True), ('removelike', True), ('dislike', True),
+    ], start=100):
+        playback_feedback.capture(store, 'player', main, {
+            'kind': 'rate', 'url': f'https://music.youtube.com/youtubei/v1/like/{action}',
+            'body': json.dumps({'target': {'videoId': 'known'}}),
+            'phase': 'settled', 'success': success, 'httpStatus': 200 if success else 500,
+        }, at)
+    assert playback_feedback.drain(store, rating_confirmed=refresh) == 4
+    assert observed == ['LIKE', 'INDIFFERENT', 'DISLIKE']
+
+
 def test_late_confirmed_like_uses_the_original_verified_choice(library):
     from yt_playlist.composition.choice_composition import playback
     from yt_playlist.rec import choice_attribution, choice_evidence
@@ -153,7 +173,7 @@ def test_native_like_keeps_its_requested_playback_through_confirmation_and_repla
 
 
 def test_playback_binding_handoff_clears_when_response_is_selected(library):
-    from yt_playlist.repos import playback_bindings, worker_settings
+    from yt_playlist.repos import playback_bindings
     from yt_playlist.rec import choice_evidence
 
     store, main, _, _, _ = library
@@ -161,12 +181,12 @@ def test_playback_binding_handoff_clears_when_response_is_selected(library):
     assert playback_feedback.drain(store) == 1
     store.rec_ledger.bind_choice_playback(main, 'PLplaying', 'known', offer, 'song', 100, 3600,
                                           response_id='pending-onset')
-    pending = worker_settings.read(store.conn, playback_bindings.KEY)
-    assert json.loads(pending)[0]['opportunity_id'] == offer
+    pending = playback_bindings.pending(store.conn)
+    assert pending[0]['opportunity_id'] == offer
     assert store.rec_ledger.choice_playback(main, 'PLplaying', 'known', 100, 0)['opportunity_id'] == offer
     choice_evidence.respond(store, offer, 'experience', 100, option_id='song', action_id='pending-onset',
         details={'account_id': main, 'playlist': 'PLplaying', 'video_id': 'known'}, synchronous=True)
-    assert worker_settings.read(store.conn, playback_bindings.KEY) is None
+    assert playback_bindings.pending(store.conn) == []
     receipt = playback_bindings.lookup(store.conn, main, 'PLplaying', 'known', before=100, through=100)
     assert receipt['response_id'] == 'pending-onset'
     assert store.rec_ledger.choice_playback(main, 'PLplaying', 'known', 100, 0)['opportunity_id'] == offer
@@ -434,7 +454,7 @@ def test_exit_attribution_resumes_after_receipt_commit(library, monkeypatch):
     capture = playback_feedback.capture(store, 'player', main, {
         'kind': 'ended', 'videoId': 'known', 'position': 180, 'duration': 180, 'playlist': 'PL'}, 275)
 
-    def interrupted(*_):
+    def interrupted(*_, rating_confirmed):
         raise RuntimeError('interrupted before exit attribution')
 
     with monkeypatch.context() as failure:

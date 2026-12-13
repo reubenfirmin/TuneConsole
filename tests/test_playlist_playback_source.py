@@ -67,8 +67,10 @@ def test_explicit_unavailable_source_never_uses_the_other_copy(store, music_api,
     request = PlayMusic(kind='playlist', id=pid, source=requested)
     initial = music_api.queue(request)
     with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE id=?',
-                           (local if requested == 'local' else remote,))
+        target_source = local if requested == 'local' else remote
+        store.conn.execute('UPDATE track_sources SET available=0 WHERE id=?', (target_source,))
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, (target_source,))
     if missing_at_queue:
         initial = music_api.queue(request)
     ctx = SimpleNamespace(store=store, local_music=music_api.music,

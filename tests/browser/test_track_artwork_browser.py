@@ -86,6 +86,7 @@ def test_track_artwork_loading(live_app, store, page, request, width, outcome):
     expect(page.get_by_role('heading', name='Listening history', exact=True)).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     report = Path(request.config.getoption('output'))
+    report.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=report / f'track-artwork-{outcome}-{width}.png', full_page=True)
     (report / f'track-artwork-{outcome}-{width}.json').write_text(json.dumps({
         'hero_results': hero_results, 'requests': requests, 'thumbnail_results': thumbnail_results,

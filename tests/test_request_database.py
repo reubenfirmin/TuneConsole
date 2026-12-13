@@ -130,8 +130,6 @@ def test_app_navigation_and_journal_capture_do_not_join_a_busy_writer(file_backe
     store.settings.set_setting('test_navigation', 'committed')
     app = create_app(store, dict, now_fn=lambda: 1000., background_work=False)
     ctx = app.state.ctx
-    # Observe capture without letting its consumer join the held writer yet.
-    store.choice_capture.wake = lambda: None
     scheduled = []
     monkeypatch.setattr(ctx.rec_worker, '_schedule', lambda **kw: scheduled.append(kw))
     entered, release = threading.Event(), threading.Event()

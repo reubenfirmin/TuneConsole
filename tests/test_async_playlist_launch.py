@@ -19,7 +19,7 @@ def test_saved_play_dispatches_while_full_native_queue_is_unconfirmed(store, mon
     remote = MirrorClient()
     app = create_app(store, lambda: {account: remote}, background_work=False)
     entered, release = threading.Event(), threading.Event()
-    reconcile = store.playlists.reconcile_mirror
+    reconcile = store.youtube.reconcile_mirror
 
     def held(*args, **kwargs):
         entered.set()
@@ -32,7 +32,7 @@ def test_saved_play_dispatches_while_full_native_queue_is_unconfirmed(store, mon
             started = ctx.radio.start(playlist_id=playlist)
             playlist = started['local_id']
         saved = store.playlists.device_playlist(playlist)
-        monkeypatch.setattr(store.playlists, 'reconcile_mirror', held)
+        monkeypatch.setattr(store.youtube, 'reconcile_mirror', held)
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as extension:
             try:
                 response = client.post('/play', json={
@@ -66,7 +66,7 @@ def test_saved_play_dispatches_while_full_native_queue_is_unconfirmed(store, mon
             assert ctx.work.wait(10)
             # Independent maintenance completes the same full saved order.
             assert ctx.work.start_worker(settle_mirror,
-                args=(store.playlists, playlist, {account: remote})).result(5) == 'confirmed'
+                args=(store.youtube, playlist, {account: remote})).result(5) == 'confirmed'
             assert remote.creations == 1
             assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['first', 'second']
             assert store.playlists.device_playlist(playlist) == saved
@@ -120,14 +120,14 @@ def test_obsolete_queue_worker_cannot_dispatch_after_another_play(store, monkeyp
     remote = MirrorClient()
     app = create_app(store, lambda: {account: remote}, background_work=False)
     entered, release = threading.Event(), threading.Event()
-    reconcile = store.playlists.reconcile_mirror
+    reconcile = store.youtube.reconcile_mirror
 
     def held(*args, **kwargs):
         entered.set()
         assert release.wait(10)
         return reconcile(*args, **kwargs)
 
-    monkeypatch.setattr(store.playlists, 'reconcile_mirror', held)
+    monkeypatch.setattr(store.youtube, 'reconcile_mirror', held)
     with TestClient(app, base_url='http://localhost') as client:
         ctx = app.state.ctx
         frames = []
@@ -341,10 +341,10 @@ def test_mix_card_opens_its_created_playlist_and_the_save_adopts_it(store):
         saved_reply = client.post('/home/generate', data=data, headers={'HX-Request': 'true'})
         assert saved_reply.status_code == 200
         saved, = store.playlists.get_playlists()
-        assert store.playlists.mirror_state(saved.id)['provider_playlist_id'] == 'PL_MIRROR_1'
+        assert store.youtube.mirror_state(saved.id)['provider_playlist_id'] == 'PL_MIRROR_1'
         # Independent maintenance appends the rest to the same provider playlist.
         assert ctx.work.start_worker(settle_mirror,
-            args=(store.playlists, saved.id, {account: remote})).result(10) == 'confirmed'
+            args=(store.youtube, saved.id, {account: remote})).result(10) == 'confirmed'
         assert remote.creations == 1
         assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['first', 'second', 'third']
 

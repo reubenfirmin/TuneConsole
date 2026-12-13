@@ -46,7 +46,7 @@ def queue_provider_refresh(conn, provider, fingerprint):
     conn.execute(
         "INSERT INTO enrichment_provider_state "
         "(recording_id,provider,cycle,at,status,failures,retry_at,error,queued) "
-        "SELECT id,?,-1,0,'queued',0,0,'',1 FROM recordings WHERE enrichment_run_history<>'[]' "
+        "SELECT id,?,-1,0,'queued',0,0,'',1 FROM recordings WHERE first_enriched_at IS NOT NULL "
         "ON CONFLICT(recording_id,provider) DO UPDATE SET queued=1", (provider,))
 
 
@@ -86,11 +86,12 @@ def musical_catalog(conn):
 
 def metadata_evidence(conn):
     import json
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
     from yt_playlist.repos import metadata_runtime_files
 
-    for source_key, provider, revision in conn.execute(
-            'SELECT source_key,provider,revision FROM rec_musical_sources WHERE revision IS NOT NULL'):
-        document = metadata_runtime_files.read(conn, 'native', (source_key,), revision)
+    for provider, scope, entity, revision in conn.execute(
+            'SELECT provider,scope,entity_id,revision FROM rec_musical_sources WHERE revision IS NOT NULL'):
+        document = metadata_runtime_files.read(conn, 'native', (native_source_key(provider, scope, entity),), revision)
         for value in document.get('observations', {}).values():
             provenance = value.get('provenance')
             if provenance:

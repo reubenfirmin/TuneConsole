@@ -37,8 +37,9 @@ function roadTripBalance(rows) {
   };
 }
 
-function roadTripScreen() {
+function roadTripScreen(initialDrawer) {
   return {
+    activeDrawer: initialDrawer,
     requests: [],
     editors: [],
     revision: 0,
@@ -49,14 +50,14 @@ function roadTripScreen() {
     saveRecovery(event) {
       if (event.detail?.state) event.detail.state.roadTripScreen = {
         error: this.error,
-        drawer: Alpine.$data(this.$el.querySelector('#road-trip-body')).activeDrawer,
+        drawer: this.activeDrawer,
       };
     },
     restoreRecovery(event) {
       const state = event.detail?.state?.roadTripScreen;
       if (!state) return;
       this.error = state.error;
-      Alpine.$data(this.$el.querySelector('#road-trip-body')).activeDrawer = state.drawer;
+      this.activeDrawer = state.drawer;
     },
     get loadingMessage() {
       return this.requests.at(-1)?.message || 'Finding music for your passenger…';
@@ -100,6 +101,15 @@ function roadTripScreen() {
       if (this.loading || dirty || this.progressRequests.get(detail.xhr) !== this.revision) {
         detail.shouldSwap = false;
       }
+    },
+    showBuiltPlaylist(event) {
+      // Only the explicit build moves the page. Progress and edits share this target.
+      const {target, requestConfig} = event.detail;
+      if (target?.id !== 'road-trip-body' || !requestConfig?.path?.endsWith('/build')) return;
+      const header = target.querySelector('.rt-draft-head');
+      if (!header || target.querySelector(':scope > .rt-error')) return;
+      this.activeDrawer = null;
+      this.$nextTick(() => header.scrollIntoView({block: 'start'}));
     },
     editorChanged(event) {
       const {owner, pending} = event.detail;

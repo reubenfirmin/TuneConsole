@@ -101,6 +101,23 @@ NATIVE_QUEUE = '''<script>
 </script>'''
 
 
+def trace_radio_starts(monkeypatch):
+    """Distinguish native playback starts from the regular Now Playing report."""
+    from yt_playlist.library import live_plays
+
+    starts = []
+    handle = live_plays.handle_play_event
+
+    def record_radio_start(ctx, msg, now):
+        accepted = handle(ctx, msg, now)
+        starts.append({'video': msg.get('videoId'), 'playlist': msg.get('playlist'),
+                       'native': msg.get('nativeRadioStart', False), 'accepted': accepted})
+        return accepted
+
+    monkeypatch.setattr(live_plays, 'handle_play_event', record_radio_start)
+    return starts
+
+
 class HeldBrowserReply:
     """Withhold one real browser reply without freezing the coordinator.
 
@@ -227,14 +244,16 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     monkeypatch.setattr(ctx, 'client_provider', lambda: {h.main: remote})
     # The second switch jumps to Song 5; leave enough later candidates to
     # replenish after both actual media endings as well.
-    for index in range(10):
-        h.store.tracks.upsert_track(f'switch{index:04d}', f'Song {index}', f'Artist {index}',
+    starts = trace_radio_starts(monkeypatch)
+    videos = [f'switch_{index:04d}' for index in range(10)]
+    for index, video in enumerate(videos):
+        h.store.tracks.upsert_track(video, f'Song {index}', f'Artist {index}',
                                     duration_s=180, available=True)
     rows = {row['video_id']: row for row in h.store.radio_catalog.starter_library_tracks(600)}
-    following = tuple(rows[f'switch{index:04d}'] for index in range(1, 10))
+    following = tuple(rows[video] for video in videos[1:])
     monkeypatch.setattr(radio.policy, 'next_track', lambda view: next(
         (row for row in following if row['key'] not in {saved['key'] for saved in view.selected}), None))
-    started = radio.start(recording_key=rows['switch0000']['key'])
+    started = radio.start(recording_key=rows[videos[0]]['key'])
     # This check starts from a rotated, prepared session; the separate
     # seed-launch browser check exercises first audio before preparation.
     assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
@@ -247,19 +266,19 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
                 if slot != radio.session.directions.active)
     ))
     assert radio.work.start_worker(settle_mirror,
-        args=(h.store.playlists, started['local_id'], {h.main: remote})).result(10) == 'confirmed'
+        args=(h.store.youtube, started['local_id'], {h.main: remote})).result(10) == 'confirmed'
     # Freeze the offered recommendations, not the worker that also replenishes
     # the saved queue after each playing observation. Disabling that scheduler
     # would make this fixture itself prevent the later playback assertions.
     monkeypatch.setattr(radio.listening, 'direction_requests', lambda *args, **kwargs: [])
     slot, branch = next((slot, branch) for slot, branch in enumerate(radio.session.directions.slots)
                         if branch and slot != radio.session.directions.active)
-    branch['tracks'] = [rows[f'switch{index:04d}'] for index in range(3, 10)]
+    branch['tracks'] = [rows[video] for video in videos[3:]]
     if second_switch:
         second_slot, second_branch = next(
             (other, proposal) for other, proposal in enumerate(radio.session.directions.slots)
             if proposal and other not in (slot, radio.session.directions.active))
-        second_branch['tracks'] = [rows[f'switch{index:04d}'] for index in range(5, 10)]
+        second_branch['tracks'] = [rows[video] for video in videos[5:]]
 
     def selected_stream_successor(view):
         # Model the production picker's active-stream selection. A shared
@@ -295,7 +314,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     page.on('request', lambda request: dispatches.append(request.post_data_json)
             if urlsplit(request.url).path == '/play' else None)
     page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
-    music.wait_for_url('**/watch?v=switch0000&list=PL_MIRROR_1&index=0&tcPlayback=*', timeout=20000)
+    music.wait_for_url(f'**/watch?v={videos[0]}&list=PL_MIRROR_1&index=0&tcPlayback=*', timeout=20000)
     music.wait_for_function('window.fixture && window.__tcNowPoller')
     _sample(h, music)
     try:
@@ -326,7 +345,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     # Initial adoption may legitimately refresh an incomplete native tail.
     # Establish that saved queue before measuring the later replacement.
     music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)',
-                            arg=['switch0000', 'switch0001', 'switch0002'])
+                            arg=videos[:3])
     # Prepare the second tab before withholding a reply. Loading an unrelated
     # page must not consume the real control request's five-second lifetime.
     other = h.context.new_page()
@@ -384,10 +403,10 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         # Deliver the selected intent before deliberately forcing a real end,
         # without requiring provider publication or a passive queue readback.
         music.wait_for_function('video => window.__tcRadioSession.inspect().expected?.videoIds[1] === video',
-                                arg=f'switch{selected_next:04d}', timeout=15000)
+                                arg=videos[selected_next], timeout=15000)
     saved = h.store.playlists.device_playlist(started['local_id'])
     assert saved['entries'][0]['id'] == started['entries'][0]['occurrenceId']
-    assert saved['entries'][1]['identity_key'] == rows[f'switch{selected_next:04d}']['key']
+    assert saved['entries'][1]['identity_key'] == rows[videos[selected_next]]['key']
     expect(page.locator(f'.radio-direction[data-slot="{slot}"]')).to_have_class(
         re.compile(r'\bis-active\b'))
     assert music.evaluate('!document.querySelector("video").paused && fixture.retained === fixture')
@@ -399,16 +418,16 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     assert len(dispatches) == initial_dispatches
     for command in music.evaluate('fixture.refreshCommands'):
         watch = command['queueUpdateCommand']['fetchContentsCommand']['watchEndpoint']
-        assert watch['videoId'] == 'switch0000'
+        assert watch['videoId'] == videos[0]
         assert 'index' not in watch and 'startTimeSeconds' not in watch
-    heard = ['switch0000']
+    heard = [videos[0]]
     if delayed_refresh:
-        assert music.evaluate('fixture.nativeIds') == ['switch0000', 'switch0001', 'switch0002']
+        assert music.evaluate('fixture.nativeIds') == videos[:3]
     elif not delayed_publication and not delayed_observation:
         # One-way membership ensures the selected stream's songs on the mirror
         # without waiting for background mirror removal of superseded entries.
         music.wait_for_function('ids => ids.every(id => fixture.nativeIds.includes(id))',
-                                arg=[f'switch{index:04d}' for index in (0, selected_next, selected_next + 1)],
+                                arg=[videos[0], *videos[selected_next:selected_next + 2]],
                                 timeout=15000)
     capture_name = ('pending-observation' if delayed_observation else
                     'pending-publication' if delayed_publication else str(delayed_refresh))
@@ -427,16 +446,16 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
             const video = document.querySelector('video');
             video.loop = false; video.currentTime = video.duration - .15;
         }''')
-        music.wait_for_function('fixture.videoId === "switch0001" && !document.querySelector("video").paused')
+        music.wait_for_function('id => fixture.videoId === id && !document.querySelector("video").paused', arg=videos[1])
         _sample(h, music)
-        page.wait_for_function('window.playbackController.state()?.entry.videoId === "switch0001"')
+        page.wait_for_function('id => window.playbackController.state()?.entry.videoId === id', arg=videos[1])
         expect(other.locator('.hs-now-title')).to_have_text('Song 1')
-        expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows['switch0001']['key'])
-        heard.append('switch0001')
+        expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows[videos[1]]['key'])
+        heard.append(videos[1])
         h.eventually(lambda: [track['video_id'] for track in radio.session.heard] == heard)
         adopted = h.store.playlists.device_playlist(started['local_id'])['entries']
         assert adopted[1]['id'] == original_entries[1]['occurrenceId']
-        assert adopted[2]['identity_key'] == rows['switch0003']['key']
+        assert adopted[2]['identity_key'] == rows[videos[3]]['key']
         assert len(dispatches) == initial_dispatches
         assert remote.observation.pending()
         remote.observation.release()
@@ -445,10 +464,10 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         # let ordinary maintenance repair the chosen continuation.
         monkeypatch.setattr(radio.playback, 'dispatch', dispatch)
         radio.session.wake.set()
-        h.eventually(lambda: [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']] == [
-            'switch0000', 'switch0001', 'switch0003', 'switch0004'])
-        music.wait_for_function('JSON.stringify(fixture.nativeIds) === JSON.stringify(["switch0000","switch0001","switch0003","switch0004"])')
-    for offset, video in enumerate(f'switch{index:04d}' for index in (selected_next, selected_next + 1)):
+        repaired = videos[:2] + videos[3:5]
+        h.eventually(lambda: [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']] == repaired)
+        music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)', arg=repaired)
+    for offset, video in enumerate(videos[selected_next:selected_next + 2]):
         # End the actual media. Music's target listener would use its stale
         # loaded successor unless the extension selects the saved occurrence.
         music.evaluate('''() => {
@@ -512,12 +531,27 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         assert h.bridge.now_playing['playback_id'] == token
         assert music.evaluate('fixture.retained === fixture && !document.querySelector("video").paused')
         assert page.evaluate('window.__retainedPlayer === window.playbackController')
-        h.eventually(lambda: len([event for event in h.store.history.play_events_since(0)
-                                 if event['video_id'] == video]) == 1)
-        discarded = (('switch0001', 'switch0002', 'switch0003', 'switch0004') if second_switch else
-            ('switch0002',) if missed_dispatch else ('switch0001', 'switch0002'))
-        assert not any(event['video_id'] in discarded
-                       for event in h.store.history.play_events_since(0))
+        plays = []
+
+        def heard_once():
+            plays[:] = [event['video_id'] for event in h.store.history.play_events_since(0)]
+            return plays.count(video) == 1
+
+        try:
+            h.eventually(heard_once, message=lambda: f'Expected one listen for {video}, found {plays.count(video)}')
+        finally:
+            (artifacts / f'stream-{capture_name}-listen-{offset}.json').write_text(json.dumps({
+                'expected': video, 'count': plays.count(video), 'plays': plays, 'starts': starts,
+                'native': music.evaluate('fixture.videoId'), 'bridge': h.bridge.now_playing,
+                'radio_playlists': h.store.playlists.radio_playlist_ids(),
+                'active_mirrors': sorted(h.store.radio_checkpoints.protected_app_mirrors()),
+                'player': page.evaluate('window.playbackController.state()'),
+                'session_position': radio.session.position, 'pending': h.store.playback_feedback.pending(),
+            }, indent=2))
+        discarded = videos[2:3] if missed_dispatch else videos[1:selected_next]
+        assert not set(discarded).intersection(plays)
+        for earlier in videos[selected_next:selected_next + offset]:
+            assert plays.count(earlier) == 1, (earlier, plays)
         if delayed_refresh and offset == 0:
             music.evaluate('fixture.holdRefresh = false')
         # The previous song's late end shares the document token.
@@ -537,7 +571,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         assert remote.reply.released and remote.reply.request['id'] not in h.bridge._pending
     if delayed_observation:
         assert not remote.observation.pending()
-    assert 'switch0002' not in heard
+    assert videos[2] not in heard
     other.close()
     music.close()
     page.close()

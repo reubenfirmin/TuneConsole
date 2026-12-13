@@ -155,11 +155,12 @@ def test_unordered_live_edge_is_visible_from_either_endpoint_and_revised_in_plac
 def test_remeasurement_keeps_last_link_until_queued_audio_work_settles():
     with closing(sqlite3.connect(':memory:')) as conn:
         conn.executescript('''
-            CREATE TABLE recordings(id INTEGER PRIMARY KEY,identity_key TEXT,
-                                     content_pending_position INTEGER);
+            CREATE TABLE recordings(id INTEGER PRIMARY KEY,identity_key TEXT);
+            CREATE TABLE content_refresh_queue(identity_key TEXT PRIMARY KEY);
             CREATE TABLE recording_vibes(recording_id INTEGER,source TEXT);
             CREATE TABLE sample_attributes(recording_id INTEGER,file_status TEXT);
-            INSERT INTO recordings VALUES(1,'a',1),(2,'b',NULL),(3,'c',NULL);
+            INSERT INTO recordings VALUES(1,'a'),(2,'b'),(3,'c');
+            INSERT INTO content_refresh_queue VALUES ('a');
             INSERT INTO recording_vibes VALUES(1,'audio_measurement'),
                                                    (3,'audio_measurement');
             INSERT INTO sample_attributes VALUES(1,'ready');
@@ -175,7 +176,7 @@ def test_remeasurement_keeps_last_link_until_queued_audio_work_settles():
         recording_neighbor_edges.replace_current(conn, [revised], pending_audio=pending)
         assert conn.execute('SELECT likeness,scored_at FROM recording_neighbor_edges').fetchone() == (.8, 1.)
         assert recording_neighbor_edges.pending_audio_remeasurement(conn) == {1}
-        conn.execute('UPDATE recordings SET content_pending_position=NULL WHERE id=1')
+        conn.execute('DELETE FROM content_refresh_queue')
         assert recording_neighbor_edges.pending_audio_remeasurement(conn) == set()
         recording_neighbor_edges.replace_current(conn, [revised])
         assert conn.execute('SELECT likeness,scored_at FROM recording_neighbor_edges').fetchone() == (.2, 2.)
@@ -229,10 +230,10 @@ def test_partial_first_graph_sweep_does_not_mark_other_grouped_tracks_as_gaps():
     with closing(sqlite3.connect(':memory:')) as conn:
         conn.executescript('''
             CREATE TABLE settings(key TEXT,value TEXT);
-            CREATE TABLE taste_groups(id INTEGER,current_definition TEXT);
+            CREATE TABLE taste_groups(id INTEGER,name TEXT);
             CREATE TABLE group_members(group_id INTEGER,recording_id INTEGER);
             CREATE TABLE recording_neighbor_edges(recording_a_id INTEGER,recording_b_id INTEGER);
-            INSERT INTO taste_groups VALUES(1,'{}');
+            INSERT INTO taste_groups VALUES(1,'Group');
             INSERT INTO group_members VALUES(1,1),(1,2);
             INSERT INTO recording_neighbor_edges VALUES(1,3);
         ''')

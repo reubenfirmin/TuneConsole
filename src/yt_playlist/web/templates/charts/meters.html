@@ -1,0 +1,53 @@
+{% from "charts/bars.html" import percent_bar %}
+
+{% macro range_marker(left, right, percent) -%}
+<div class="taste-eclecticism-scale" aria-hidden="true">
+  <i style="--score: {{ percent }}%"></i>
+  <span>{{ left }}</span><span>{{ right }}</span>
+</div>
+{%- endmacro %}
+
+{% macro bipolar_scale(left, right, position) -%}
+<div class="axis"><span>{{ left }}</span><i class="axis-bar" style="--v: {{ position }}"></i><span>{{ right }}</span></div>
+{%- endmacro %}
+
+{# The curve encodes direction only, independent of the size of the change. #}
+{% macro transition_curve(direction) -%}
+{% set start, end = (29, 7) if direction == 'boost' else (7, 29) if direction == 'reduction' else (18, 18) %}
+<svg class="taste-preference-path" viewBox="0 0 80 36" aria-hidden="true" focusable="false">
+  <path d="M6 {{ start }} C28 {{ start }}, 52 {{ end }}, 74 {{ end }}" />
+  <circle class="taste-preference-path-start" cx="6" cy="{{ start }}" r="5" />
+  <circle class="taste-preference-path-end" cx="74" cy="{{ end }}" r="5" />
+</svg>
+{%- endmacro %}
+
+{% macro fractional_stars(value, scale) -%}
+<span class="album-stars" aria-hidden="true">
+  {% for layer in ('base', 'fill') %}
+  <span class="album-stars-{{ layer }}"{% if layer == 'fill' %} style="width:{{ (value / scale * 100)|round(2) }}%"{% endif %}>{% for star in range(5) %}<svg viewBox="0 0 24 24"><path d="m12 2.5 2.94 5.96 6.58.96-4.76 4.64 1.12 6.55L12 17.52l-5.88 3.09 1.12-6.55-4.76-4.64 6.58-.96Z"/></svg>{% endfor %}</span>
+  {% endfor %}
+</span>
+{%- endmacro %}
+
+{% macro meter_fill(percent, fill='') -%}
+<span{% if fill %} class="{{ fill }}"{% endif %} style="width: {{ percent }}%"></span>
+{%- endmacro %}
+
+{% macro coverage_meter(share) -%}
+{{ percent_bar('%.1f'|format(share * 100), 'model-health-meter') }}
+{%- endmacro %}
+
+{% macro fit_meter(share, style) -%}
+<div class="taste-vibe-bar" aria-hidden="true">
+  {{ meter_fill('%.4f'|format(share * 100), 'taste-vibe-' ~ style) }}
+</div>
+{%- endmacro %}
+
+{% macro layer_meter(label, value, maximum=1, color='var(--layer-accent)', neutral=none) -%}
+<div class="taste-layer-meter">
+  <div><span>{{ label }}</span><strong>{% if neutral is not none %}{{ '%.2f'|format(value) }}×{% else %}{{ '%.0f'|format(value * 100) }}%{% endif %}</strong></div>
+  <div class="taste-layer-track" aria-hidden="true" style="--layer-fill:{{ value / maximum * 100 }}%; --meter-color:{{ color }}">
+    <i></i>{% if neutral is not none %}<b style="--layer-neutral:{{ neutral / maximum * 100 }}%"></b>{% endif %}
+  </div>
+</div>
+{%- endmacro %}

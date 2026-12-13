@@ -1,10 +1,12 @@
 """Radio ranking on captured similarities, taxonomy decisions and musical facts."""
 from heapq import nlargest
 
-from yt_playlist.rec import journeys, musical_character, radio_rotation, radio_tuning
+from yt_playlist.rec import journeys, musical_character, radio_intensity, radio_rotation, radio_tuning
 from yt_playlist.rec.radio_identity import excluded as track_excluded
 from yt_playlist.util import genre_map
+from yt_playlist.util.version_policy import VersionSelection
 
+GENRE_POOL_LIMIT = 4
 SEQUENCING_LOOKAHEAD = 8
 SEQUENCING_SCORE_RANGE = .18
 ENERGY_ARC_SPAN = 6
@@ -107,3 +109,63 @@ def choice_tier(tracks, decisions, *, breadth):
     tracks = fit or tracks
     gap = max(decisions[t['key']]['artist_gap'] for t in tracks)
     return [t for t in tracks if decisions[t['key']]['artist_gap'] == gap]
+
+
+def eligible_tier(model, eligible, history, target, genres, *, load_vectors=True, preference=None, spaced=False,
+                 allow_any_intensity=False):
+    eligible = list(eligible)
+    allowed = [t for t in eligible if model._allowed(t) and genres.allows(t)
+               and (allow_any_intensity or model.in_intensity_range(t))]
+    if load_vectors:
+        model._rotation_facts([*allowed, *history[-radio_rotation.WINDOW:]])
+    model._artist_credits([*allowed, *history[-radio_rotation.ARTIST_GAP:]])
+    if not spaced:
+        allowed = radio_rotation.spaced(allowed, history) or allowed
+    allowed = radio_rotation.prefer_other_artists(allowed, history)
+    allowed = radio_rotation.source(allowed, history, model.tuning['comfort'])
+    preference = radio_intensity.rested(preference, allowed, max(model.prepared_at, model.now_sampled_at))
+    allowed = radio_intensity.narrow(allowed, preference)
+    if genres.breadth == 1 and allowed:
+        contrast = max(genres.contrast(t) for t in allowed)
+        allowed = [t for t in allowed if genres.contrast(t) == contrast]
+    if load_vectors:
+        model._read_vectors([t['key'] for t in allowed])
+    decisions = {t['key']: dict(allowed=True, contrast=genres.contrast(t),
+        fits=model.fits(t, genres.current if genres.pinned else target), artist_gap=radio_rotation.artist_gap(t, history))
+        for t in allowed}
+    return choice_tier(allowed, decisions, breadth=genres.breadth)
+
+
+def choose(model, eligible, history, target, feedback, genres, *, other_anchors=(), sequence=False,
+            prefetched=False, preference=None, recurring=None, record_recurring=False, spaced=False,
+            allow_any_intensity=False):
+    eligible = eligible_tier(model, eligible, history, target, genres, load_vectors=not prefetched,
+                             preference=preference, spaced=spaced, allow_any_intensity=allow_any_intensity)
+    if not eligible:
+        return None
+    versions = model.version_policy()
+    selection = VersionSelection(versions if isinstance(versions, dict) else None)
+    values = {}
+
+    def score(track):
+        baseline = model._score(track, history, target, feedback, genres)
+        projected = baseline
+        if recurring is not None:
+            from yt_playlist.rec import recurring_choices
+            # Genre and family already shape which groups enter the offer.
+            projected += recurring.score(recurring_choices.track_cues(track, model.axes), genre_only=False)
+        if record_recurring:
+            values[track['key']] = baseline, projected
+        return projected
+
+    track = select_next(eligible, history, comfort=model.tuning['comfort'],
+        now=max(model.prepared_at, model.now_sampled_at),
+        score=score,
+        similarity=model.similarity, other_anchors=other_anchors, rng=model.rng,
+        journey=model.tuning.get('journey') if sequence else None, axes=model.axes,
+        draw_key=selection.draw_key if selection.memberships else None,
+        intensity=preference is not None)
+    if record_recurring and track is not None and track['key'] in values:
+        baseline, projected = values[track['key']]
+        return {**track, '_recurring_baseline': baseline, '_recurring_projected': projected}
+    return track

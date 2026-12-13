@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from tests.test_playlist_mirroring import MirrorClient, _local, _video, settle_mirror
 from yt_playlist.core.playlist_backup_files import PlaylistBackupFiles
 from yt_playlist.library import playlist_undo
-from yt_playlist.library.playlist_deletion import (
+from yt_playlist.controllers.youtube.playlist_deletion import (
     delete_saved_playlist, queued_playlist_deletions, run_playlist_delete)
 from yt_playlist.web.app import create_app
 
@@ -44,7 +44,7 @@ def _mixed(store, tmp_path):
     store.playlists.set_playlist_group(scope, 'Saved group')
     store.playlist_recipes.set_recipe(scope, {'model': 'test', 'facets': {}}, 1)
     provider = MirrorClient()
-    assert settle_mirror(store.playlists, playlist, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist, {account: provider}) == 'confirmed'
     return account, playlist, provider
 
 
@@ -88,7 +88,7 @@ def test_ordinary_delete_undo_restores_song_order_and_exact_choices(store, tmp_p
             assert store.playlists.playlist_provenance(restored.playlist_scope_id)['origin'] == 'tuneconsole'
             assert [track['videoId'] for track in provider.playlists[restored.provider_playlist_id]['tracks']] == [
                 'one', 'two']
-            assert settle_mirror(store.playlists, restored.id, clients) == 'confirmed'
+            assert settle_mirror(store.youtube, restored.id, clients) == 'confirmed'
 
 
 def test_mixed_undo_keeps_unpublished_songs_and_remote_additions(store, tmp_path):
@@ -150,8 +150,8 @@ def test_local_delete_does_not_lose_an_unprotected_playlist(store, tmp_path, mon
     elif failure == 'action':
         monkeypatch.setattr(store.actions, 'record_action', unavailable)
     elif failure == 'pending-mirror':
-        state = store.playlists.mirror_state(playlist)
-        store.playlists.repository.set_mirror_attempt(playlist, state['local_revision'],
+        state = store.youtube.mirror_state(playlist)
+        store.youtube.repository.set_mirror_attempt(playlist, state['local_revision'],
             {'kind': 'create', 'marker': 'uncertain-create'})
     else:
         capture = store.playlist_backups.capture

@@ -4,6 +4,7 @@ A new choice supports its displayed stable group, not every generated song.
 Older saved titles and rough genres can still be interpreted against today's
 groups without loading an earlier group tree or version.
 """
+from collections import defaultdict
 import re
 
 from yt_playlist.rec import choice_bandit, musical_profiles
@@ -36,6 +37,43 @@ def theme_genres(option, genres, *, titles=None):
 def genre_labels(observations, head):
     return {label.strip().casefold() for observation in observations for label in observation['option'].get('genres', ())} | {
         label.strip().casefold() for group in head['groups'] for label, *_ in group.get('genres', ())}
+
+
+def _daily_scores(responses):
+    """Combine each menu independently, keeping only the strongest responses per day."""
+    menus = defaultdict(list)
+    days = defaultdict(dict)
+    for response in responses:
+        observation, targets = response
+        day = observation['day']
+        menus[day, observation['opportunity']].append(response)
+        # Preserve the original summation order even when choices from separate
+        # menus are interleaved and a group first appears late in a menu.
+        for gid in targets:
+            days[gid].setdefault(day, (0., 0.))
+
+    for (day, _), choices in menus.items():
+        scores = {}
+        for observation, targets in choices:
+            option = observation['option']
+            theme = (option.get('intent'), option.get('label'), option.get('note'), tuple(option.get('genres', ())))
+            positive = observation['positive'] / len(targets)
+            negative = observation['negative'] / len(targets)
+            for gid in targets:
+                previous = scores.get(gid)
+                if previous is None:
+                    scores[gid] = positive, negative, theme
+                else:
+                    pos, neg, first = previous
+                    scores[gid] = max(pos, positive), max(neg, negative), first if first == theme else None
+        for gid, (positive, negative, theme) in scores.items():
+            # Choosing one of several distinct themes for the same group
+            # cancels the negative evidence from its alternatives in this menu.
+            if theme is None and positive:
+                negative = 0.
+            pos, neg = days[gid][day]
+            days[gid][day] = max(pos, positive), max(neg, negative)
+    return days
 
 
 def compile(observations, now, head, *, params, excluded, axes=None, estimates_only=False):
@@ -75,7 +113,8 @@ def compile(observations, now, head, *, params, excluded, axes=None, estimates_o
         destinations[signature] = tuple(matches)
         return destinations[signature]
 
-    menus = {}
+    responses = []
+    group_menus = defaultdict(set)
     # Many historical headings map to the same groups. Collect each heading's
     # exposures once, then share the completed sets with its destination groups.
     # Learning responses still retain their per-group, per-menu day limits.
@@ -85,7 +124,6 @@ def compile(observations, now, head, *, params, excluded, axes=None, estimates_o
         if estimates_only and observation['positive'] + observation['negative'] == 0:
             continue
         option = observation['option']
-        theme = (option.get('intent'), option.get('label'), option.get('note'), tuple(option.get('genres', ())))
         targets = destination(option)
         if not targets:
             excluded['legacy_ambiguous' if option.get('mode_id') is not None else 'unmapped_definition'] += 1
@@ -99,27 +137,11 @@ def compile(observations, now, head, *, params, excluded, axes=None, estimates_o
             expiry.append(observation['expires_at'])
         if observation['positive'] + observation['negative'] == 0:
             continue
-        for gid in targets:
-            key = (gid, observation['day'], observation['opportunity'])
-            unit = menus.get(key)
-            if unit is None:
-                unit = menus[key] = {'positive': 0., 'negative': 0., 'themes': set()}
-            unit['positive'] = max(unit['positive'], observation['positive'] / len(targets))
-            unit['negative'] = max(unit['negative'], observation['negative'] / len(targets))
-            unit['themes'].add(theme)
-    days = {}
-    for (gid, day, oid), unit in menus.items():
-        positive, negative = unit['positive'], unit['negative']
-        if len(unit['themes']) > 1 and positive:
-            negative = 0.
-        record = days.setdefault((gid, day), {'positive': 0., 'negative': 0., 'menus': set()})
-        record['positive'] = max(record['positive'], positive)
-        record['negative'] = max(record['negative'], negative)
+        responses.append((observation, targets))
         if not estimates_only:
-            record['menus'].add(oid)
-    group_days = {}
-    for (gid, _day), unit in days.items():
-        group_days.setdefault(gid, []).append(unit)
+            for gid in targets:
+                group_menus[gid].add(observation['opportunity'])
+    group_days = _daily_scores(responses)
     visible, picked = {}, {}
     for targets, (shown, chosen) in exposures.items():
         for gid in targets:
@@ -127,24 +149,23 @@ def compile(observations, now, head, *, params, excluded, axes=None, estimates_o
             picked.setdefault(gid, set()).update(chosen)
     rows = {}
     for gid, group in groups.items():
-        own = group_days.get(gid, ())
-        positive = sum(unit['positive'] / max(1., unit['positive'] + unit['negative']) for unit in own)
-        negative = sum(unit['negative'] / max(1., unit['positive'] + unit['negative']) for unit in own)
+        own = group_days[gid].values()
+        positive = sum(pos / max(1., pos + neg) for pos, neg in own)
+        negative = sum(neg / max(1., pos + neg) for pos, neg in own)
         alpha = 1 + positive
         beta = 1 + negative
         if estimates_only:
             rows[gid] = {'group_id': gid, 'estimate': alpha / (alpha + beta)}
             continue
-        all_menus = set().union(*(unit['menus'] for unit in own)) if own else set()
         rows[gid] = {'group_id': gid,
                      'positive': positive, 'negative': negative,
                      'offered': len(visible.get(gid, ())), 'picked': len(picked.get(gid, ())),
-                     'days': len(own), 'menus': sorted(all_menus),
+                     'days': len(own), 'menus': sorted(group_menus[gid]),
                      'alpha': alpha, 'beta': beta, 'estimate': alpha / (alpha + beta)}
     if estimates_only:
         # Serving needs these estimates, not another copy of every historical
         # offer and its diagnostic report. The learning calculation is shared.
-        return {'rows': [{'group_id': gid, 'estimate': row['estimate']} for gid, row in rows.items()]}
+        return {'rows': list(rows.values())}
     themes = [{key: observation[key] for key in (
         'opportunity', 'positive', 'negative', 'selected', 'day', 'offer_at', 'expires_at')} | {
             'option': {key: value for key, value in observation['option'].items()
@@ -179,10 +200,10 @@ def current_state(store, preview, now, *, estimates_only=False):
 
 def current_allocation(store, preview, now, *, prior=None, recent=None):
     """The effective serving input, excluding report timestamps and diagnostics."""
-    from yt_playlist.rec import scoring
+    from yt_playlist.rec import score_weights
 
     return allocation(preview, current_state(store, preview, now, estimates_only=True),
-                      scoring.group_preferences(store, preview, now, prior=prior, recent=recent))
+                      score_weights.group_preferences(store, preview, now, prior=prior, recent=recent))
 
 
 def mix_allocation(store, preview, now, *, recent=None):

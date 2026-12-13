@@ -425,8 +425,12 @@ def test_uncertain_launch_retains_pending_view_and_new_selection_requires_stop_r
 def test_rejected_launch_returns_keyboard_focus_to_picker(page, radio_ui):
     radio_ui.hold_seed = True
     first = page.locator('.radio-seed-start').first
+    expect(first).to_be_visible()
+    expect(first).to_be_enabled()
+    first.focus()
+    expect(first).to_be_focused()
     with page.expect_request('**/radio/seed'):
-        first.press('Enter')
+        page.keyboard.press('Enter')
     page.evaluate('''() => {
       const grid = document.querySelector('.radio-seeds');
       const reveal = grid._x_doShow;

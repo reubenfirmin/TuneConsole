@@ -7,7 +7,6 @@ import pytest
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded
 from yt_playlist.core.evidence_inventory import Inventory
 from yt_playlist.core.evidence_ledger import EvidenceLedger
-from yt_playlist.core.evidence_paths import maintenance_path
 from yt_playlist.core.evidence_retirement import Retirements, BATCH
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence
@@ -117,7 +116,6 @@ def test_deleted_file_receipts_resume_only_unacknowledged_batches_after_restart(
     ledger, source, playlist = saved_evidence(store, expired=70)
     expected = {kind: ledger.get(kind, identity) for kind, identity in (
         ('opportunity', 'kept'), ('response', 'chosen'))}
-    path = maintenance_path(ledger.directory, 1, 'retirements')
     retire, attempted = EvidenceFileRepo.retire_files, []
 
     def interrupted(repository, identities):
@@ -137,7 +135,7 @@ def test_deleted_file_receipts_resume_only_unacknowledged_batches_after_restart(
             args=(store, 10**9), worker='evidence_storage').result(10)
     assert result['deferred']
     assert len(attempted) == 2 and len(attempted[0]) == BATCH
-    remaining = Retirements(ledger.directory, path=path)
+    remaining = Retirements(ledger.directory)
     assert remaining.files.isdisjoint(attempted[0])
     assert attempted[1] <= remaining.files
     assert store.evidence_files.maintenance_state()['pending']
@@ -150,7 +148,7 @@ def test_deleted_file_receipts_resume_only_unacknowledged_batches_after_restart(
                 args=(reopened, 10**9), worker='evidence_storage').result(10)
         assert not result['deferred']
         assert all(batch.isdisjoint(attempted[0]) for batch in attempted[2:])
-        assert not Retirements(ledger.directory, path=path).files
+        assert not Retirements(ledger.directory).files
         assert not reopened.evidence_files.maintenance_state()['pending']
         assert_saved(reopened, source, playlist, expected)
         assert {row['id'] for row in reopened.rec_ledger.evidence().records('opportunity')} == {'kept'}

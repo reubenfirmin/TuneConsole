@@ -49,9 +49,9 @@ def publication_inputs(store, monkeypatch, *, tracks_per_card=1, stable_options=
     for mid, keys in enumerate(group_keys):
         styles[mid] = {'mode_id': None, 'group_id': membership[keys[0]]}
     publications = type(store.recommendations)
-    head = publications.head
-    monkeypatch.setattr(publications, 'head',
-        lambda self, surface: {'id': 1} if surface == 'home' else head(self, surface))
+    available = publications.available
+    monkeypatch.setattr(publications, 'available',
+        lambda self, surface: surface == 'home' or available(self, surface))
     requests, options = [], None
 
     def cards(self, request):

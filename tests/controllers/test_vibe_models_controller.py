@@ -9,7 +9,6 @@ from tests.repository_mock_support import no_database
 from yt_playlist.controllers.vibe_models import VibeModels
 from yt_playlist.core import fao, vibe_model_files
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.composition.vibe_provenance import ProvenanceFiles
 from yt_playlist.repos.vibe_models import VibeModelsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -18,8 +17,7 @@ pytestmark = pytest.mark.usefixtures('no_database')
 @pytest.fixture
 def models():
     service = VibeModels(create_autospec(VibeModelsRepo, instance=True, spec_set=True),
-        create_autospec(vibe_model_files.VibeModelFiles, instance=True, spec_set=True),
-        create_autospec(ProvenanceFiles, instance=True, spec_set=True))
+        create_autospec(vibe_model_files.VibeModelFiles, instance=True, spec_set=True))
     service.repository.file_reference.return_value = None
     return service
 
@@ -45,7 +43,7 @@ def test_snapshot_preparation_reserves_on_the_original_writer(models):
     writer = create_autospec(VibeModelsRepo, instance=True, spec_set=True)
     writer.reserve_file.return_value = 1
     models.files.describe.return_value = 'a'*64, b'model'
-    reader = VibeModels(models.repository, models.files, models.provenance, file_repository=writer)
+    reader = VibeModels(models.repository, models.files, file_repository=writer)
     reader.stage({'inputs': []})
     writer.reserve_file.assert_called_once_with('a'*64, 5)
     models.repository.reserve_file.assert_not_called()
@@ -114,26 +112,17 @@ def rebuilt(models):
     models.repository.receipt_facts.return_value = {
         'prediction': ('relax', 8), 'generation': None, 'marker': None, 'artists': {4}}
     receipt = vibe_model_files.receipt(generation, [4], .01, .1)
-    publication = Mock()
-    models.provenance.stage_many.return_value = [publication], [(9, b'fingerprint', 100)], []
-    return receipt, publication
+    return receipt
 
 
-def test_rebuilt_receipt_files_precede_sql_references(models):
-    receipt, publication = rebuilt(models)
-    events = []
-    publication.publish.side_effect = lambda: events.append('file')
-    models.repository.install_receipts.side_effect = lambda *args: events.append('sql')
-    models.publish_receipts([(9, receipt, [4])])
-    assert events == ['file', 'sql']
-    models.repository.install_receipts.assert_called_once_with(
-        [(9, bytes.fromhex(receipt['generation']))], [7], [(9, b'fingerprint', 100)])
-    publication.close.assert_called_once()
+def test_rebuilt_receipts_keep_the_original_generation_and_measurements(models):
+    receipt = rebuilt(models)
+    assert models.validate_receipts([(9, receipt, [4])]) == ([(9, bytes.fromhex(receipt['generation']))], {7})
 
 
 @pytest.mark.parametrize('failure', ['self', 'vibe', 'artist', 'artists', 'generation', 'marker', 'variance'])
 def test_invalid_rebuilt_receipt_cannot_prepare_files_or_write_sql(models, failure):
-    receipt, _publication = rebuilt(models)
+    receipt = rebuilt(models)
     facts = models.repository.receipt_facts.return_value
     if failure == 'self':
         facts['prediction'] = ('relax', 3)
@@ -150,26 +139,14 @@ def test_invalid_rebuilt_receipt_cannot_prepare_files_or_write_sql(models, failu
     else:
         receipt['new_track_variance'] = 0
     with pytest.raises(ValueError):
-        models.publish_receipts([(9, receipt, [4])])
-    models.provenance.stage_many.assert_not_called()
-    models.repository.install_receipts.assert_not_called()
+        models.validate_receipts([(9, receipt, [4])])
 
 
 def test_exact_rebuilt_receipt_is_idempotently_admitted(models):
-    receipt, _publication = rebuilt(models)
+    receipt = rebuilt(models)
     models.repository.receipt_facts.return_value.update(
         generation=receipt['generation'], marker=(hashlib.sha256(canonical(receipt)).digest(), 'ready', receipt['generation']))
-    models.publish_receipts([(9, receipt, [4])])
-    models.repository.install_receipts.assert_called_once()
-
-
-def test_failed_receipt_file_publication_closes_files_without_sql(models):
-    receipt, publication = rebuilt(models)
-    publication.publish.side_effect = OSError('full')
-    with pytest.raises(OSError, match='full'):
-        models.publish_receipts([(9, receipt, [4])])
-    publication.close.assert_called_once()
-    models.repository.install_receipts.assert_not_called()
+    assert models.validate_receipts([(9, receipt, [4])]) == ([(9, bytes.fromhex(receipt['generation']))], {7})
 
 
 def test_retirement_preserves_references_and_recent_unpublished_files(models):

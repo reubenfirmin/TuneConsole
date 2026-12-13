@@ -52,7 +52,14 @@ function toRgba(v) {
 window.themeColor = (function () {
   let probe = null;
   const cache = new Map();
+  let rootClass, rootStyle;
   return function themeColor(token, fallback) {
+    const root = document.documentElement;
+    if (rootClass !== root.className || rootStyle !== root.style.cssText) {
+      rootClass = root.className;
+      rootStyle = root.style.cssText;
+      cache.clear();
+    }
     if (cache.has(token)) return cache.get(token);
     if (!probe) {
       probe = document.createElement('span');

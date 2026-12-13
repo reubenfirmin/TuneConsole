@@ -23,9 +23,7 @@ class ActionDocuments:
             row['revision'], row['execution_token'])
 
     def draft(self, row):
-        value = self.read(row, 'action-draft', row['id'])
-        # Earlier draft documents contained only the selected parameters.
-        return value if isinstance(value, dict) else dict(params=value, undo=None)
+        return self.read(row, 'action-draft', row['id'])
 
     def document(self, facts):
         row = facts['row']
@@ -57,7 +55,7 @@ class ActionDocuments:
         undo = action_policy.decode(value['undo'])
         if not isinstance(undo, dict):
             return value
-        changed = action_policy.upgrade_journal(undo)
+        changed = False
         if undo.get('backup'):
             undo['backup'] = action_policy.relocate_backup(facts['backups'], undo['backup'])
             changed = True
@@ -68,7 +66,7 @@ class ActionDocuments:
             if step['operation'] == 'place_tracks':
                 continue
             entry = self.read(step, 'action-step', step['id'])
-            entry['phase'] = 'uncertain' if action_policy.imported_pending(row, step) else step['phase']
+            entry['phase'] = step['phase']
             if step['backup_filename'] is not None:
                 field = 'deletion_backup' if step['operation'] == 'delete_copy' else 'backup'
                 entry[field] = action_policy.relocate_backup(facts['backups'], step['backup_filename'])

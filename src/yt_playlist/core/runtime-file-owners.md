@@ -17,19 +17,20 @@ normal preparation does not create new ones.
 
 `D` is the database filename, including its extension. `HH` is the positive
 integer file ID modulo 256, encoded as two lowercase hexadecimal digits. Paths
-are relative to the indicated root. Installed layouts can retain earlier paths;
-their readers and explicit backup adapters remain supported.
+are relative to the indicated root. The database upgrade converts earlier paths.
 
 | Domain and root | Owning SQL identity | New path |
 | --- | --- | --- |
 | Collection/workflow state, `D.collections` | `collection_file_writes.id`, bound to kind and domain owner | `by-id/HH/ID.json` |
-| Retained action playlist backups, `D.collections` | `actions.backup_inventory` | `backups/HH/ID.json` |
+| Retained action playlist backups, `D.collections` | Inventory in `D.action-backup-inventories`, selected by the action's shared receipt | `backups/HH/ID.json` |
+| Whole state documents, `D.DOMAIN` | Shared receipt selected by domain and logical owner | `by-id/HH/ID.json` |
 | Recommendation/prepared output, `D.recommendations` | `collection_file_writes` recommendation receipt, bound to file ID, output owner, surface and chunk | `by-id/HH/ID.json` |
 | Musical profiles, `D.profiles` | Shared `profile` receipt with a recording or source owner | `KIND/by-id/HH/ID.json` |
-| Recording/artist embeddings, `D.embeddings` | `recording_embedding_files` and `artist_embedding_files` | `KIND/HH/DIGEST.bin`, with the original numeric locator for previously selected packs |
+| Recording/artist embeddings, `D.embeddings` | `recording_embedding_files` and `artist_embedding_files` | `KIND/HH/DIGEST.bin`, where HH is the first byte of the digest |
 | Shared Vibe models, `D.vibe-models` | `vibe_model_file_writes.id` | `by-id/HH/ID.json` |
 | Prediction input detail, `D.vibe-provenance` | Shared `prediction-provenance` receipt referenced by the prediction | `by-id/HH/ID.json` |
 | Audio measurements, adjacent `sample-attributes` | `sample_attributes.id` | `by-id/FIRST-UTF8-BYTE/ESCAPED-ID.json` |
+| Paid album descriptions, `D.descriptions` | Album description requests and paid evidence receipts | `by-id/HH/ID.json` |
 | Captured metadata deliveries, `D.metadata` | Shared `metadata-delivery` receipt with the contract digest and selected delivery ID | `by-id/HH/ID.json` |
 | Runtime metadata, `D.metadata-runtime` | Shared `runtime-metadata` receipt selected by kind, owner and revision | `by-id/HH/ID.json` |
 | Listening evidence, `D.evidence` | Shared `listening-evidence` receipt selected by kind and record key | `KIND/HH/ID.json` |
@@ -49,6 +50,29 @@ Shared receipts in these five file domains use `collection_file_writes.file_addr
 The address retains the original path ID for existing files and uses the shared
 row ID for new files.
 
+[`state_document_files.py`](../repos/state_document_files.py) defines the finite
+whole-document domains and logical owners. These include learned publications,
+TV state, annotation labels and archives, Spotify records, worker checkpoints,
+model state and run artifacts, taste controls, backup inventories, playlist undo,
+recipe selections, local scan state, provider documents, playback documents,
+preparation requests, sync progress, fitted models and redirect proofs. Bodies
+remain in files; SQLite holds their scalar receipt, address, digest and size.
+Repositories publish and verify an immutable replacement before switching its
+receipt in the caller's transaction. Rollback preserves the previous document,
+and older readers retain their file until ordinary managed-file collection allows
+its removal. Read lookup uses the shared domain/owner index.
+
+Registered local files use the local-library-state domain with logical owner
+`file:LOCAL_ID`. Each body holds its captured filesystem revision and metadata,
+including identification and association evidence. Source rows retain paths,
+availability and recording identity; matching compares the shared receipt digest.
+
+Player event request bodies and other unqueried context use the playback domain
+with logical owner `event:ID`. Playback state, capture IDs and rating facts remain
+typed columns on `player_events`. Listening provenance and ordered sound feedback
+seeds use `play_event_sources` and `player_event_seeds`; analytical readers do not
+load the context files.
+
 Recommendation output owners are `prepared_outputs`,
 `listening_output_files`, `home_display_files`,
 `recommendation_report_publications` and `radio_seed_output`. Listening evidence has six kinds: opportunity, response,
@@ -57,7 +81,7 @@ alternatives, native inputs, choices and conflicts.
 
 Playback captures live in `D.playback-feedback/records/` as individually
 published FAO records, ordered by sequence and identified by capture ID.
-The `sequence` and `format` files hold allocation and format state. Appending
+The `sequence` file holds the last allocated number. Appending
 one capture does not rewrite the backlog. Projection commits local effects
 and receipts before acknowledgement; observations with pending provider delivery
 remain retained. The upgrade reader converts the former `inbox.json` envelope
@@ -70,12 +94,10 @@ eviction policy. It has no SQL owner and can be repopulated by story preparation
 
 ## Existing formats and operational files
 
-Existing hash-named packs, compound metadata revision paths, old inline records,
-and model/provenance generations remain readable alongside ID-named files.
-Explicit preparation and backup/recovery may read or reproduce these installed
-formats. Their manifests and temporary staging trees belong to that explicit
-operation, rather than a new runtime file owner. Bulk conversion does not run at
-startup or inside regular migrations. Applied migration history is preserved.
+The database upgrade compresses installed plain bodies before reading them.
+It verifies converted files before committing their new locations. A subsequent
+migration removes the old copies. If interrupted, it resumes from the last
+committed change. Ordinary readers use only the current layout.
 
 Runtime reconciliation no longer writes recovery-original archives or journals.
 The old journal reader, writer, SQL receipt view and publication settings have

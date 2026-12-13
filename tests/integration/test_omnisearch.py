@@ -34,6 +34,30 @@ def _section(result, kind):
     return next((s["rows"] for s in result["sections"] if s["kind"] == kind), [])
 
 
+def test_identical_versions_share_a_search_slot_and_keep_their_recordings(store):
+    for video, title, duration in [
+        ('original', 'Offshore', 553), ('reissue', 'Offshore', 553),
+        ('longer', 'Offshore', 600), ('live', 'Offshore (Live)', 553),
+        ('unrelated', 'Offshore', 553),
+    ]:
+        store.tracks.upsert_track(video, title, 'Chicane', video, duration, True,
+                                  album_browse_id='release-' + video, artist_browse_id='chicane-channel')
+    store.artists.ensure_artist('Artist alias', provider='youtube', provider_id='chicane-channel')
+    for video in ('reissue', 'longer', 'live'):
+        store.tracks.edit_recording_relationships(video, 'link', now=20, kind='version_group',
+                                                  other_video='original')
+
+    for query in ('offshore', 'chicane', 'Artist alias'):
+        rows = _section(store.search.omni_search(query, per_section=4), 'songs')
+        assert {row['video_id'] for row in rows} == {'original', 'longer', 'live', 'unrelated'}
+    members = store.tracks.recording_relationships('original')['group_members']
+    assert any(row['video_id'] == 'reissue' for group in members.values() for row in group)
+    link = next(row for row in store.tracks.recording_relationships('reissue')['relationships']
+                if row['kind'] == 'version_group' and row['status'] == 'accepted')
+    store.tracks.edit_recording_relationships('reissue', 'split', relationship=link['id'], now=30)
+    assert len(_section(store.search.omni_search('offshore'), 'songs')) == 5
+
+
 def test_song_search_matches_reordered_title_artist_and_apostrophes(store):
     store.tracks.upsert_track('bon-song', 'It’s My Life', 'Bon Jovi')
     store.tracks.upsert_track('bon-prayer', "Livin' On A Prayer", 'Bon Jovi')

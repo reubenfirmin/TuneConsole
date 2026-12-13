@@ -5,10 +5,12 @@ import time
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.repos import artist_credit_storage as artist_credits
+from yt_playlist.repos import feedback_writes
 from yt_playlist.repos.artist_keys import canonical_id, lookup
 from yt_playlist.repos.discovery_sources import reconcile_artist as reconcile_discovery_artist
 from yt_playlist.repos.artist_reconciliation import move_lastfm_cache
 from yt_playlist.repos.recommendation_invalidation import artist_reconciled
+from yt_playlist.repos.state_document_files import REDIRECTS
 from yt_playlist.util.matching import normalize
 from yt_playlist.core.sql import chunked, in_placeholders
 
@@ -26,17 +28,36 @@ def mark_ambiguity(conn, artist_id):
     conn.execute('UPDATE artists SET contextual_credit=1 WHERE id=? AND contextual_credit=0', (artist_id,))
 
 
+def confirmed_redirect_proof(source):
+    try:
+        proof = json.loads(source)
+    except (TypeError, ValueError):
+        proof = None
+    return (isinstance(proof, dict) and proof.get('source') == 'catalog_artist_identity'
+                 and isinstance(proof.get('shared_references'), list) and bool(proof['shared_references'])
+                 and isinstance(proof.get('artists'), list) and len(proof['artists']) == 2)
+
+
 def redirect(conn, previous, target, source, now):
-    changed = conn.execute('UPDATE artists SET redirect_artist_id=?,redirect_source=?,redirect_created_at=? '
-                           'WHERE id=? AND redirect_artist_id IS NULL', (target, source, now, previous)).rowcount
+    row = conn.execute('SELECT provisional FROM artists WHERE id=?', (previous,)).fetchone()
+    if (source is None or row is None or (not row[0] and not confirmed_redirect_proof(source))
+            or conn.execute('SELECT 1 FROM artist_provider_ids WHERE artist_id=?', (previous,)).fetchone()
+            or not conn.execute('SELECT 1 FROM artists a JOIN artist_provider_ids p ON p.artist_id=a.id '
+                                'WHERE a.id=? AND a.provisional=0 AND a.redirect_artist_id IS NULL', (target,)).fetchone()):
+        raise sqlite3.IntegrityError('Artist redirect requires identity evidence and canonical target')
+    changed = conn.execute('UPDATE artists SET redirect_artist_id=?,redirect_created_at=? '
+                           'WHERE id=? AND redirect_artist_id IS NULL', (target, now, previous)).rowcount
     if changed != 1:
         raise sqlite3.IntegrityError('Artist redirect source changed during reconciliation')
+    REDIRECTS.write(conn, f'artist:{previous}', {'source': source})
+    conn.execute('DELETE FROM artist_embedding_files WHERE artist_id=? OR artist_id IN '
+                 '(SELECT id FROM artists WHERE redirect_artist_id=?)', (previous, previous))
     conn.execute('UPDATE artists SET redirect_artist_id=? WHERE redirect_artist_id=?', (target, previous))
 
 
 def _reconcile_feature_state(conn, previous, target, source):
     """Compatibility workflow for offline catalog preparation."""
-    conn.execute('UPDATE rec_feedback SET artist_id=? WHERE artist_id=?', (target, previous))
+    feedback_writes.patch(conn, {'artist_id': target}, 'artist_id=?', (previous,))
     move_lastfm_cache(conn, previous, target)
     edges = conn.execute('SELECT * FROM artist_similarity_targets WHERE source_artist_id=? OR target_artist_id=?',
                          (previous, previous)).fetchall()
@@ -67,13 +88,14 @@ def reconcile_provisional(conn, previous, target, *, source, now=None):
                         'WHERE a.id=? AND a.provisional=0',(target,)).fetchone():
         return previous
     redirect(conn, previous, target, source, time.time() if now is None else now)
-    artist_credits.reconcile_current(conn, previous, target, source, time.time() if now is None else now)
+    changes = artist_credits.reconcile_current(conn, previous, target, source, time.time() if now is None else now)
     conn.execute('UPDATE album_artists SET artist_id=? WHERE artist_id=?',(target,previous))
     conn.execute('INSERT OR IGNORE INTO artist_aliases SELECT ?,alias,source FROM artist_aliases WHERE artist_id=?',
                  (target,previous))
     reconcile_discovery_artist(conn,previous,target,source=source)
     _reconcile_feature_state(conn, previous, target, source)
     conn.execute('UPDATE main.spotify_history_listens SET artist_id=? WHERE artist_id=?', (target,previous))
+    artist_credits.publish(conn, changes, notify=False)
 
     return target
 
@@ -138,17 +160,21 @@ def observe(conn, entry_id, credit, credits=None, *, browse_id=None, source='you
     # reconcile a provisional identity. The caller owns their transaction.
     artist_credits.prepare(conn, credit or '', structured, source)
     artist_ids = []
+    reconciled = False
     for a in structured:
         previous = credit_subject(conn,existing,a['name'])
         artist_id = ensure(conn,a['name'],provider=source,provider_id=a.get('id') or a.get('browseId'),
                            previous=previous)
         artist_ids.append(artist_id)
+        if previous is not None and artist_id != previous and canonical_id(conn, previous) != previous:
+            reconciled = True
     value = artist_credits.prepare(conn, credit or '', structured, source, artist_ids=artist_ids)
     version = artist_credits.intern(conn, value)
     observation, select = artist_credits.capture(conn, entry_id, version, source,
         time.time() if now is None else now, delivery_key=delivery_key)
     if select:
-        artist_credits.select(conn, entry_id, observation)
+        change = artist_credits.select(conn, entry_id, observation)
+        artist_credits.publish(conn, (change,), notify=not reconciled)
 
 
 def state_id(conn, value):

@@ -19,7 +19,7 @@ def album_menu(store, writer, *, now_playing, worker_available, logger):
 
 
 def note_preparation(store, *, now_playing, clients, now, stage):
-    from yt_playlist.core.accounts import catalog_client
+    from yt_playlist.controllers.youtube.accounts import catalog_client
     return AlbumNotesPreparation(tuning=lambda at: album_tuning.state(store, at),
         epoch=lambda: _epoch(store, 'album_choices'),
         excluded=lambda epoch: album_choices.excluded_from_refresh(store, epoch),

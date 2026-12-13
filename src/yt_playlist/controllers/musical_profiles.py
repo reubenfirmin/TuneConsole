@@ -1,5 +1,6 @@
 """Musical-profile file access, conflict policy and ordered publication."""
 import hashlib
+from itertools import batched
 import json
 import time
 
@@ -9,16 +10,18 @@ from yt_playlist.core.worker_coordinator import finalizer
 
 
 class MusicalProfiles:
-    def __init__(self, repository, files, metadata, predictions, refresh):
+    def __init__(self, repository, files, metadata, predictions, refresh, *, file_repository=None):
         self.repository, self.files, self.metadata = repository, files, metadata
         self.predictions, self.refresh = predictions, refresh
+        self.file_repository = file_repository if file_repository is not None else repository
         self.pending_collection = False
+        self._staged_recordings = None
 
     def _write(self, kind, values):
         if not values:
             return []
         records = self.files.describe(kind, values)
-        identities = self.repository.reserve_files(records)
+        identities = self.file_repository.reserve_files(records)
         return self.files.write_reserved([record | {'file_id': identity}
             for record, identity in zip(records, identities, strict=True)])
 
@@ -32,8 +35,7 @@ class MusicalProfiles:
                     if not self.repository.file_required(kind, reference):
                         if self.files.remove(path, info):
                             removed += 1
-                            if type(reference) is int:
-                                removed_ids.append(reference)
+                            removed_ids.append(reference)
             if removed_ids:
                 self.repository.delete_unreferenced_receipts(removed_ids)
             return removed
@@ -49,8 +51,7 @@ class MusicalProfiles:
                         if not self.repository.file_required(kind, reference):
                             if self.files.remove(path, info):
                                 removed += 1
-                                if type(reference) is int:
-                                    removed_ids.append(reference)
+                                removed_ids.append(reference)
             except WorkBudgetExceeded:
                 if removed_ids:
                     self.repository.delete_unreferenced_receipts(removed_ids)
@@ -125,13 +126,8 @@ class MusicalProfiles:
                 profiles.update(page)
             return _recording_inputs(facts, profiles)
 
-    def publish_recordings(self, rows, now):
-        """Persist musical evidence; current Vibe scores belong to the SQL rows.
-
-        Preparation attaches fits temporarily for content encoding. Never save
-        that projection: profile and score publication commit independently.
-        """
-        self.repository.assert_idle()
+    @staticmethod
+    def _clean_recording_rows(rows):
         prepared = []
         for key, payload, version, digest in rows:
             if payload is not None:
@@ -141,12 +137,65 @@ class MusicalProfiles:
                     payload = json.dumps(profile, sort_keys=True, separators=(',', ':'), allow_nan=False)
                     digest = hashlib.sha256(payload.encode()).hexdigest()
             prepared.append((key, payload, version, digest))
+        return tuple(prepared)
+
+    def stage_recordings(self, rows, *, owners=None, target=None):
+        """Prepare immutable recording profile packs off the serving writer lock."""
+        rows_tuple = tuple(rows)
+        prepared = self._clean_recording_rows(rows_tuple)
+        present_keys = [key for key, payload, _version, _digest in prepared if payload is not None]
+        state = self.repository.recording_publication_state(present_keys)
+        to_write = []
+        for key, payload, version, digest in prepared:
+            if payload is None:
+                continue
+            rid, cur_version, cur_digest = state[key]
+            if owners is not None and key in owners and owners[key] != rid:
+                rid = owners[key]
+            elif (cur_version, cur_digest) == (version, digest):
+                continue
+            to_write.append((key, rid, payload, version, digest))
         with self.files.retained():
-            owners = self.repository.publication_owners('recording',
-                [key for key, payload, _version, _digest in prepared if payload is not None])
-            references = self._write('recording',
-                [(key, owners[key], payload, version, digest) for key, payload, version, digest in prepared
-                 if payload is not None])
+            references = tuple(self._write('recording', to_write))
+        staged = (rows_tuple, prepared, references)
+        owner = target if target is not None else self
+        owner._staged_recordings = staged
+        return staged
+
+    def publish_recordings(self, rows, now):
+        """Persist musical evidence; current Vibe scores belong to the SQL rows.
+
+        Preparation attaches fits temporarily for content encoding. Never save
+        that projection: profile and score publication commit independently.
+        """
+        self.repository.assert_idle()
+        rows_tuple = tuple(rows)
+        staged = self._staged_recordings
+        self._staged_recordings = None
+        with self.files.retained():
+            if staged is not None and staged[0] == rows_tuple:
+                _, prepared, staged_refs = staged
+                by_key = {ref[0]: ref for ref in staged_refs}
+            else:
+                prepared = self._clean_recording_rows(rows_tuple)
+                by_key = {}
+            present_keys = [key for key, payload, _version, _digest in prepared if payload is not None]
+            live_state = self.repository.recording_publication_state(present_keys)
+            references = []
+            missing_writes = []
+            for key, payload, version, digest in prepared:
+                if payload is None:
+                    continue
+                rid, cur_version, cur_digest = live_state[key]
+                if (cur_version, cur_digest) == (version, digest):
+                    continue
+                ref = by_key.get(key)
+                if ref is not None and ref[1] == rid and ref[4:6] == (version, digest):
+                    references.append(ref)
+                else:
+                    missing_writes.append((key, rid, payload, version, digest))
+            if missing_writes:
+                references.extend(self._write('recording', missing_writes))
             changed = self.repository.publish_recordings(prepared, now, references=references)
         if changed:
             self.refresh.publish_notification()
@@ -178,27 +227,22 @@ class MusicalProfiles:
         return digest.hexdigest(), profiles
 
     def by_keys(self, keys):
-        keys = list(dict.fromkeys(keys))
-        with self.files.retained():
-            references = []
-            for start in range(0, len(keys), 512):
-                references.extend(self.repository.profile_references(keys[start:start+512]))
-            result = {}
-            # Preserve file order across SQL pages, avoiding repeated decoding
-            # of the same packed file when a caller reads a complete corpus.
-            for page in self.files.read_ordered_pages('recording', references):
-                result.update(page)
-        selected = list(result)
-        for start in range(0, len(selected), 512):
-            page = {key: result[key] for key in selected[start:start+512]}
-            result.update(self.predictions.overlay(page))
-        return result
+        return {key: profile for page in self.profile_pages(keys) for key, profile in page.items()}
+
+    def profile_pages(self, keys):
+        """Group by file first, then batch the score lookups across small files."""
+        items = (item for page in self.base_profile_pages(keys) for item in page.items())
+        for rows in batched(items, 128):
+            yield self.predictions.overlay(dict(rows))
 
     def base_profile_pages(self, keys):
         """Read immutable musical evidence before deriving Vibes from SQL rows."""
         keys = list(dict.fromkeys(keys))
         with self.files.retained():
-            references = self.repository.profile_references(keys)
+            references = []
+            for start in range(0, len(keys), 512):
+                check_cancellable_work()
+                references.extend(self.repository.profile_references(keys[start:start+512]))
             yield from self.files.read_ordered_pages('recording', references)
 
     def provenance_sources(self, key, digests, *, limit=16, max_bytes=256 * 1024):

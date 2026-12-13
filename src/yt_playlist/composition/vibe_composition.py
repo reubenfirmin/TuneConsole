@@ -7,8 +7,8 @@ def recording_preparation(reader):
     from yt_playlist.rec import acousticbrainz_vibes
     from yt_playlist.rec import vibe_heuristic
 
-    def evidence(vibe):
-        return vibe_heuristic.evidence_index(reader, vibe)
+    def evidence(vibes, artists):
+        return vibe_heuristic.evidence_indexes(reader, vibes, artists)
 
     return RecordingPreparation(reader.vibe_predictions, reader.musical_profiles, reader.genres,
         prediction=lambda: prediction().capture(),

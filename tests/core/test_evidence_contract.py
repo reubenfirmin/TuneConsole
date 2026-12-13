@@ -6,7 +6,8 @@ import json
 import pytest
 
 from yt_playlist.core import choice_checkpoints, evidence_contract, fao
-from yt_playlist.core.evidence_ledger import EvidenceLedger, canonical
+from tests.rec.evidence_files import EvidenceLedger
+from yt_playlist.core.evidence_ledger import canonical
 
 
 VALUE = {'z': [1, -0.0, True, None, {'$artifact': 'child'}], 'é': '雪',

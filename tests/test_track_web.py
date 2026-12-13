@@ -301,12 +301,13 @@ def test_musical_evidence_uses_saved_profiles_without_foreground_preparation(son
     before = store.conn.total_changes
     body = songs['http'].get('/track/owned-song').text
     evidence = body.split('class="track-musical-evidence"')[1].split('</section>')[0]
-    assert 'Used by On Air and Mix Tapes' in evidence
+    assert 'Sources and musical character' in evidence and 'Musical estimates' in evidence
+    assert 'Used by On Air and Mix Tapes' not in evidence
     assert 'Model prediction' in evidence and 'AcousticBrainz (recording)' in evidence
     assert 'mood aggressive: 0.9 (probability)' in evidence
     assert 'native-v1' in evidence and 'mood-aggressive' in evidence
-    assert 'Recording ID lookup' in evidence and 'not been manually verified' in evidence
-    assert 'Unknown' in evidence and 'confidence that the recording matches' in evidence
+    assert 'Recording ID lookup' in evidence and 'not been manually verified' not in evidence
+    assert 'Unknown' in evidence and 'confidence that the recording matches' not in evidence
     assert store.conn.total_changes == before
     profile = store.musical_profiles.by_keys([key])[key]
     # A source cache can advance before the recording resolver gets its next turn.
@@ -314,8 +315,10 @@ def test_musical_evidence_uses_saved_profiles_without_foreground_preparation(son
     with store.conn:
         store.conn.execute("UPDATE rec_musical_sources SET musical_profile_digest='newer-source' "
                            "WHERE musical_profile_version IS NOT NULL")
-    body = songs['http'].get('/track/owned-song').text
-    assert 'Some source details are unavailable or awaiting refresh.' in body
+    response = songs['http'].get('/track/owned-song')
+    body = response.text
+    assert response.context['musical']['truncated']
+    assert 'Some source details are unavailable or awaiting refresh.' not in body
     assert 'mood aggressive: 0.9 (probability)' not in body
     assert store.musical_profiles.by_keys([key])[key] == profile
 
@@ -411,7 +414,7 @@ def test_vibe_estimates_explain_audio_inheritance_and_unknowns_without_inference
     assert '63/100' in inherited and 'Artist estimate' in inherited and '3 other recordings' in inherited
     assert 'Unknown' in unknown and '50/100' not in unknown
     assert 'Estimate versions' not in body and 'Prediction policy:' not in body
-    assert 'not your ratings' in body and store.conn.total_changes == before
+    assert 'not your ratings' not in body and store.conn.total_changes == before
 
 
 @pytest.mark.parametrize('dimension,support', [('tempo', 1), ('intensity', 0), ('intensity', 1)])

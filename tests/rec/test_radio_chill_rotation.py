@@ -7,7 +7,7 @@ from random import Random
 import pytest
 
 from tests.radio_candidate_support import intensity_inputs
-from yt_playlist.rec import radio_intensity, radio_rotation
+from yt_playlist.rec import radio_intensity, radio_rotation, radio_tuned
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_genres import GenrePolicy
@@ -44,7 +44,7 @@ def test_due_category_survives_a_different_preferred_intensity_band(wanted):
     bands = {radio_intensity.band(row['intensity_evidence']): [row] for row in rows}
     preference = radio_intensity.preference(.1, 0, rng=Random(1944))
     history = [{'_radio_rotation_slot': kind} for kind in radio_rotation.KINDS if kind != wanted]
-    selected = RadioCandidates._fill_tier(bands, {}, preference, history, .5, set(), set(), GenrePolicy(.5, []), now=0)
+    selected = radio_tuned.fill_tier(bands, {}, preference, history, .5, set(), set(), GenrePolicy(.5, []), now=0)
     assert selected and {row['_radio_rotation'] for row in selected} == {wanted}
 
 
@@ -54,7 +54,7 @@ def test_missing_category_lends_its_share_before_drawing_intensity():
                  chill_evidence=1 - value, _radio_rotation=kind) for kind, value in (('familiar', .08), ('unplayed', .24))]
     bands = {radio_intensity.band(row['intensity_evidence']): [row] for row in rows}
     preference = radio_intensity.preference(.1, 0, rng=Random(1944))
-    selected = RadioCandidates._fill_tier(bands, {}, preference, history, .5, set(), set(), GenrePolicy(.5, []), now=0)
+    selected = radio_tuned.fill_tier(bands, {}, preference, history, .5, set(), set(), GenrePolicy(.5, []), now=0)
     assert [row['key'] for row in selected] == ['unplayed']
 
 
@@ -70,12 +70,12 @@ def test_rotation_does_not_override_artist_spacing_or_chill_evidence():
             dict(key='unplayed', artist='Rested artist', purpose='membership', genre='Ambient',
                  intensity_evidence=.3, chill_evidence=.7, _radio_rotation='unplayed')]
     preference = radio_intensity.preference(.1, 0, rng=Random(1944))
-    selected = RadioCandidates._fill_tier({0: rows}, {}, preference, history, .5,
+    selected = radio_tuned.fill_tier({0: rows}, {}, preference, history, .5,
                                          set(), set(), GenrePolicy(.5, []), now=0)
     assert [row['key'] for row in selected] == ['unplayed']
     # With every other recording excluded, an artist can still fill the pool;
     # missing or out-of-range intensity cannot do so.
-    selected = RadioCandidates._fill_tier({0: rows}, {}, preference, history, .5,
+    selected = radio_tuned.fill_tier({0: rows}, {}, preference, history, .5,
                                          {'unplayed'}, set(), GenrePolicy(.5, []), now=0)
     assert [row['key'] for row in selected] == ['recent-new']
 
@@ -92,7 +92,7 @@ def test_recent_single_song_bands_get_soft_rest_before_the_draw():
     for position in range(400):
         preference = radio_intensity.preference(.1, position, rng=rng)
         before[radio_intensity.narrow(rows, preference)[0]['key']] += 1
-        chosen = RadioCandidates._fill_tier(bands, {}, preference, [], .5, set(), set(), GenrePolicy(.5, []), now=now)
+        chosen = radio_tuned.fill_tier(bands, {}, preference, [], .5, set(), set(), GenrePolicy(.5, []), now=now)
         after[chosen[0]['key']] += 1
     assert 0 < after['yesterday'] < before['yesterday']
     assert after['rested'] > before['rested']
@@ -130,11 +130,11 @@ def test_just_heard_or_shown_singleton_band_yields_to_a_rested_alternative(recen
     preference = replace(preference, band_races=tuple(races),
                          band_ranks=radio_intensity._band_ranks(races))
     bands = {0: [recent, older]}
-    selected = RadioCandidates._fill_tier(bands, {}, preference, [], .5, set(), set(),
+    selected = radio_tuned.fill_tier(bands, {}, preference, [], .5, set(), set(),
                                          GenrePolicy(.5, []), now=now)
     assert [row['key'] for row in selected] == ['older']
     # Recency still cannot make a thin but playable library stop.
-    selected = RadioCandidates._fill_tier(bands, {}, preference, [], .5, {'older'}, set(),
+    selected = radio_tuned.fill_tier(bands, {}, preference, [], .5, {'older'}, set(),
                                          GenrePolicy(.5, []), now=now)
     assert [row['key'] for row in selected] == ['recent']
 
@@ -168,7 +168,7 @@ def test_ranked_bridge_follows_eligible_waypoints_before_widening(intensity_inpu
     candidates, rows = ranked_inputs(intensity_inputs)
     try:
         seed = candidates.pools['1'][0]
-        picker = candidates.tuned_fill_picker([seed], energy=True)
+        picker = radio_tuned.tuned_fill_picker(candidates, [seed], energy=True)
         excluded = set()
         for group in ('5', '4'):
             chosen = picker([seed], None, {}, excluded, seed, 0, (),
@@ -204,7 +204,7 @@ def test_recent_favorites_do_not_hide_an_older_fitting_alternative(
             intensity_inputs.profiles[row['key']]['vibes']['intensity_fits']['energize']['score'] = .24
         rows[:] = selected
         seed = candidates.pools['3'][0]
-        picker = candidates.tuned_fill_picker([seed], energy=True)
+        picker = radio_tuned.tuned_fill_picker(candidates, [seed], energy=True)
         chosen = picker([seed], None, {}, set(), seed, 0, (), preferred_group='1')
         assert chosen and chosen['key'] == older['key']
         # Rest remains a preference: favorites can still fill an exhausted pool.

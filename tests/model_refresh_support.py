@@ -24,6 +24,8 @@ def seed(store, *, distinct_albums=False, track_count=96, mode_count=3):
                                [(tid, artist, name) for artist, tid, name in credits])
         store.conn.executemany('UPDATE recordings SET bpm=?,danceability=? WHERE id=?',
                                [(80 + i, (i % 10) / 10, tid) for i, tid in enumerate(tids)])
+        from yt_playlist.repos import catalog_metadata
+        catalog_metadata.refresh_recordings(store.conn, tids)
         for i in range(8):
             size, offset = track_count // 4, i * (track_count // 8)
             pid = store.playlists.upsert_playlist(iid, f'p{i}', f'Playlist {i}', size, '', 1)

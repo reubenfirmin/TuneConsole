@@ -108,7 +108,7 @@ def _measure_refill(monkeypatch, store, now):
 
         with monkeypatch.context() as timing:
             timing.setattr(workers, '_invoke_finalizer', observe)
-            assert controller._fill_recording_forward(session, size - 1)
+            assert controller.queue.fill_forward(session, size - 1)
             controller._persist(session)
         appends = [duration for duration, name in holds if name == '_append_prepared']
         assert len(appends) == len(session.tracks) - size

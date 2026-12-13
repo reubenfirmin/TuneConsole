@@ -1,6 +1,8 @@
 """Detached value types for cluster seed lookup and track relationships."""
 from dataclasses import dataclass
 
+MAX_EVIDENCE_PLAYLIST = 120
+
 
 @dataclass(frozen=True)
 class PlaylistNeighbor:

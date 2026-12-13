@@ -8,7 +8,7 @@ from uuid import uuid4
 from yt_playlist.util import genre_map
 from yt_playlist.util.version_policy import VersionSelection, freshness_key
 from yt_playlist.core.work_diagnostics import work_span
-from yt_playlist.rec import radio_intensity, radio_rotation
+from yt_playlist.rec import radio_intensity, radio_rotation, radio_tuned
 from yt_playlist.rec.radio_genres import GenrePolicy, genre
 from yt_playlist.rec.radio_identity import excluded as track_excluded
 from yt_playlist.rec.radio_restored import RestoredCandidates
@@ -77,7 +77,12 @@ class RadioDirections:
         if reader is None:
             reader = getattr(self.candidates, 'store', None)
         catalog = getattr(reader, 'tracks', None)
-        query = getattr(self.candidates, 'version_policy', None) or getattr(catalog, 'version_policy', None)
+        custom = getattr(self.candidates, 'version_policy', None)
+        query = custom or getattr(catalog, 'version_policy', None)
+        if custom is None and callable(query):
+            prepared = getattr(self.candidates, 'prepared', None)
+            if getattr(prepared, 'current_reader', None) is not None:
+                return catalog, prepared.planning_fact('radio-version-policy', query)
         return catalog, query() if callable(query) else None
 
     def snapshot(self):
@@ -122,14 +127,17 @@ class RadioDirections:
         intensity_active = self.mix_position(history) is not None
         destination = proposal[-1] if proposal and intensity_active else anchor
         excluded = set(excluded) | self.blocked | self.retired
-        stream = (self.candidates.stream_picker(self.candidates.cluster_for(anchor), anchor=anchor)
+        version_blocked = set()
+        if selection.memberships:
+            initial_keys = selected | {t['key'] for t in proposal}
+            if (versions and versions.get('destination_recordings')) or any(
+                    k in selection.memberships for k in initial_keys):
+                version_blocked = set(catalog.version_exclusion_videos(initial_keys, versions))
+        stream = (self.candidates.streams.stream_picker(self.candidates.cluster_for(anchor), anchor=anchor)
                   if prepared and len(proposal) < depth else None)
         while len(proposal) < depth:
             sequence = history + proposal
-            blocked = excluded
-            if selection.memberships:
-                blocked = excluded | catalog.version_exclusion_videos(
-                    selected | {t['key'] for t in proposal}, versions)
+            blocked = excluded | version_blocked if version_blocked else excluded
             position = self.mix_position(sequence)
             if picker is not None:
                 pick = picker(sequence, destination, self.feedback, blocked, current, position, reserved)
@@ -154,6 +162,8 @@ class RadioDirections:
             elif not selection.take(pick['key']):
                 break
             proposal.append(pick)
+            if selection.memberships and pick['key'] in selection.memberships:
+                version_blocked.update(catalog.version_exclusion_videos((pick['key'],), versions))
             if intensity_active:
                 destination = pick
         return proposal
@@ -192,7 +202,7 @@ class RadioDirections:
                        recurring=None, record_recurring=False, guide_entries):
         if role not in ('nearby', 'distant'):
             return []
-        guide = self.candidates.stream_bridge(history, anchor,
+        guide = self.candidates.streams.stream_bridge(history, anchor,
             set(excluded) | self.blocked | self.retired | {track['key'] for track in prefix},
             distant=role == 'distant', picker=picker, recurring=recurring, record_recurring=record_recurring,
             energy=self.mix_position(history) is not None, avoid_entries=guide_entries)
@@ -260,12 +270,12 @@ class RadioDirections:
             visible = [track for branch in self.slots if branch for track in branch['tracks']]
             credits([*history[-radio_rotation.ARTIST_GAP:], *scheduled, *visible], refresh=True)
         position = self.mix_position(history)
-        if only is None and depth == 1 and hasattr(self.candidates, 'tuned_heads'):
+        if only is None and depth == 1 and hasattr(self.candidates, 'streams'):
             excluded = played | self.blocked | self.retired | self.continuation_excluded
             if versions and versions['confirmed_memberships']:
                 excluded |= catalog.version_exclusion_videos(
                     self.version_occupied | {t['key'] for t in history + scheduled}, versions)
-            heads = self.candidates.tuned_heads(history, anchor, excluded, self.feedback, mix_position=position)
+            heads = self.candidates.streams.tuned_heads(history, anchor, excluded, self.feedback, mix_position=position)
             if heads is not None:
                 if scheduled:
                     # A confirmed queue head can be the listener's explicit choice.
@@ -330,10 +340,10 @@ class RadioDirections:
             adjacent = [slot for slot in refill if roles.get(slot, 'adjacent') == 'adjacent']
             if adjacent:
                 excluded = used | self.blocked | {t['key'] for branch in retained for t in branch['tracks']}
-                options = self.candidates.alternative_pools(history, anchors[0], retained_anchors, len(adjacent),
+                options = self.candidates.streams.alternative_pools(history, anchors[0], retained_anchors, len(adjacent),
                     excluded, depth, **({'recurring': recurring} if recurring else {}))
                 pools = dict(zip(adjacent, options))
-        fill_picker = (self.candidates.tuned_fill_picker(history, energy=position is not None)
+        fill_picker = (radio_tuned.tuned_fill_picker(self.candidates, history, energy=position is not None)
                        if any(role != 'adjacent' for role in roles.values())
                        and getattr(self.candidates, '_tuning_read', False)
                        else None)
@@ -348,12 +358,12 @@ class RadioDirections:
                 tracks = self._guided_tracks(roles.get(slot), history, [], anchor, exclusions, depth,
                     picker=fill_picker, recurring=recurring, record_recurring=bool(captured), guide_entries=guide_entries)
                 if fill_picker is not None and tracks:
-                    self.candidates.finish_tuned_fill(tracks)
+                    radio_tuned.finish_tuned_fill(self.candidates, tracks)
                 target = tracks[0] if tracks else None
                 scores = None
                 if pool is not None:
                     previous = list({t['key']: t for t in [*anchors, *retained_anchors]}.values())
-                    target = self.candidates.next_in_pool(pool, history, None, self.feedback,
+                    target = self.candidates.streams.next_in_pool(pool, history, None, self.feedback,
                         exclusions | self.blocked | {t['key'] for t in previous}, other_anchors=previous,
                         mix_position=position, require_spacing=True,
                         **({'recurring': recurring, 'record_recurring': True} if captured else {}))
@@ -551,7 +561,7 @@ class RadioDirections:
             picker = None
             if getattr(self.candidates, '_tuning_read', False):
                 self.candidates.tuning_inputs(history[-8:], self.candidates.eligibility_at)
-                picker = self.candidates.tuned_fill_picker(history, energy=intensity_active)
+                picker = radio_tuned.tuned_fill_picker(self.candidates, history, energy=intensity_active)
             used = {track['key'] for branch in self.slots if branch for track in branch['tracks']}
             played = {track['key'] for track in history} | self.retired
             refill = [slot for slot, branch in enumerate(self.slots) if slot != self.active and branch
@@ -591,7 +601,8 @@ class RadioDirections:
                 branch['tracks'] = tracks
                 used.update(track['key'] for track in tracks)
             if picker is not None:
-                self.candidates.finish_tuned_fill(track for branch in self.slots if branch for track in branch['tracks'])
+                tracks = (track for branch in self.slots if branch for track in branch['tracks'])
+                radio_tuned.finish_tuned_fill(self.candidates, tracks)
         self.filling = False
         self.revision += 1
 

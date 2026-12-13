@@ -45,11 +45,11 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
     elif job == 'attribution':
         original = playback_feedback._attribute
 
-        def attribute(subject, row, result):
+        def attribute(subject, row, result, *, rating_confirmed):
             if row['body'].get('videoId') == 'older-song':
                 assert subject.player_events.event_for_capture(account, 100., row['capture_id']) is not None
                 hold()
-            return original(subject, row, result)
+            return original(subject, row, result, rating_confirmed=rating_confirmed)
 
         monkeypatch.setattr(playback_feedback, '_attribute', attribute)
         store.playback_feedback.capture('player', account, {'kind': 'rate',
@@ -489,3 +489,87 @@ def test_older_local_rating_replay_cannot_overwrite_newer_recording_rating(file_
     assert store.tracks.repository.device_rating('local-song') == 'LIKE'
 
 
+def test_coordinator_delivers_search_rating_attribution_after_mid_write_skip(file_backed_store, monkeypatch):
+    import time
+    from yt_playlist.rec import choice_evidence, search_choices
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist', duration_s=180)
+    store.tracks.upsert_track('confirmed-copy', 'Owned Song', 'Artist', duration_s=180)
+    original = store.tracks.recording_for_source('owned-song')
+    copy = store.tracks.recording_for_source('confirmed-copy')
+    offer = search_choices.choose(store, original, 'search-first', 90)
+    search_choices.choose(store, copy, 'search-second', 91)
+    store.tracks.associate_youtube_item('owned-song', copy, source='test-confirmed-match',
+                                        evidence={'same_recording': True}, now=95, same_recording=True)
+    assert not hasattr(store.choice_capture, 'wake')
+
+    mark = store.choice_capture.file.mark_frontend_applied
+    mid_write_entered, release_mid_write = Event(), Event()
+
+    def held_mark(row):
+        mid_write_entered.set()
+        assert release_mid_write.wait(5)
+        return mark(row)
+
+    monkeypatch.setattr(store.choice_capture.file, 'mark_frontend_applied', held_mark)
+    remote = FakeClient()
+    app = create_app(store, lambda: {account: remote}, now_fn=lambda: 100., background_work=False)
+    with TestClient(app, base_url='http://localhost') as http, ThreadPoolExecutor(max_workers=1) as pool:
+        pending_post = pool.submit(
+            http.post, f'/track/recording/{copy}/rating',
+            data={'status': 'LIKE', 'listening_choice': offer})
+        try:
+            assert mid_write_entered.wait(5)
+            # Let an ordinary rating-delivery tick inspect the unapplied capture
+            # while save() is still finishing; it must not enter a 5s error sleep.
+            assert app.state.ctx._deliver_ratings() is None
+        finally:
+            release_mid_write.set()
+        assert pending_post.result(5).json()['status'] == 'LIKE'
+        started = time.monotonic()
+        expected = dict(days=1, sessions=2, songs_played=0, finished=0, skipped=0, liked=1)
+        eventually(lambda: choice_evidence.compile_report(store, 101)['intent']['rows']['search'] == expected,
+                   timeout=3.0)
+        assert time.monotonic() - started < 3.0
+        eventually(lambda: remote.rated == [('owned-song', 'LIKE')], timeout=3.0)
+
+
+def test_search_rating_attribution_proceeds_during_provider_failure_cooldown(file_backed_store):
+    import time
+    from yt_playlist.rec import choice_evidence, search_choices
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    store.tracks.upsert_track('flaky-song', 'Flaky Song', 'Artist', duration_s=180)
+    store.tracks.upsert_track('searched-song', 'Searched Song', 'Artist', duration_s=180)
+    flaky_recording = store.tracks.recording_for_source('flaky-song')
+    searched_recording = store.tracks.recording_for_source('searched-song')
+    offer = search_choices.choose(store, searched_recording, 'search-cooldown', 90)
+
+    attempts = []
+
+    class FlakyProvider(FakeClient):
+        def rate_song(self, video, status):
+            attempts.append((video, status, time.monotonic()))
+            if video == 'flaky-song':
+                raise RuntimeError('Temporary YouTube failure')
+            return super().rate_song(video, status)
+
+    remote = FlakyProvider()
+    app = create_app(store, lambda: {account: remote}, now_fn=lambda: 100., background_work=False)
+    with TestClient(app, base_url='http://localhost') as http:
+        assert http.post(f'/track/recording/{flaky_recording}/rating', data={'status': 'LIKE'}).json()['ok']
+        eventually(lambda: len(attempts) == 1, timeout=3.0)
+
+        started = time.monotonic()
+        assert http.post(f'/track/recording/{searched_recording}/rating',
+                         data={'status': 'LIKE', 'listening_choice': offer}).json()['ok']
+        expected = dict(days=1, sessions=1, songs_played=0, finished=0, skipped=0, liked=1)
+        eventually(lambda: choice_evidence.compile_report(store, 101)['intent']['rows']['search'] == expected,
+                   timeout=2.5)
+        assert time.monotonic() - started < 2.5
+        eventually(lambda: remote.rated == [('searched-song', 'LIKE')], timeout=2.5)
+        # The failing item remained in its 5s cooldown instead of spamming retries every 0.5s.
+        assert [video for video, _, _ in attempts if video == 'flaky-song'] == ['flaky-song']

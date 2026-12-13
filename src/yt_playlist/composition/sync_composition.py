@@ -3,7 +3,7 @@ from yt_playlist.controllers.sync_execution import SyncExecution
 from yt_playlist.controllers.sync_commands import SyncCommands
 from yt_playlist.core.activity import activity_for
 from yt_playlist.library import sync_outcomes, ratings
-from yt_playlist.library.playlist_positions import retry_insertions
+from yt_playlist.controllers.youtube.playlist_positions import retry_insertions
 from yt_playlist.library.album_catalog import remember_album
 from yt_playlist.controllers.library_synchronization import LibrarySynchronization
 

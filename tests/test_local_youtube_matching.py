@@ -202,12 +202,12 @@ def test_explicit_youtube_recording_review_preserves_mirror_source_choice(store,
     playlist = store.playlists.create_device_playlist('Local song', [entry], account_id=account)
     client = MirrorClient()
     saved = store.playlists.device_playlist(playlist)['entries'][0]
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'local_only'
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'local_only'
     confirm_youtube_source(store, registered)
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'pending_update'
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'pending_update'
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'confirmed'
     assert [row['videoId'] for row in client.playlists['PL_MIRROR_1']['tracks']] == [VIDEO]
-    assert store.playlists.playback_plan(playlist) == {'kind': 'local'}
+    assert store.youtube.playback_plan(playlist) == {'kind': 'local'}
     linked = store.playlists.device_playlist(playlist)['entries'][0]
     assert (linked['id'], linked['track_source_id'], linked['playback_source_policy'], linked['source_pin_id']) == (
         saved['id'], saved['track_source_id'], entry[3], entry[4])

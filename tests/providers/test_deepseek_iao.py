@@ -74,7 +74,7 @@ def request_state(store, album=ALBUM):
 def assert_credential_not_stored(store):
     rows = store.conn.execute('SELECT * FROM album_description_requests').fetchall()
     assert KEY not in json.dumps([tuple(row) for row in rows])
-    rows = store.conn.execute("SELECT description_access FROM enrichment_provider_config WHERE provider='deepseek'").fetchall()
+    rows = store.conn.execute('SELECT * FROM paid_description_access').fetchall()
     assert KEY not in json.dumps([tuple(row) for row in rows])
     record = store.album_descriptions.cached(store.album_descriptions.album_id(ALBUM),
         deepseek.description_configuration())

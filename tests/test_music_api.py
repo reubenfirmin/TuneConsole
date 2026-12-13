@@ -22,7 +22,8 @@ from yt_playlist.web.music_player import MusicPlayer
 @pytest.fixture
 def music_api(store):
     return MusicAPI(MusicAPIRepo(store), profiles=store.musical_profiles, tracks=store.tracks,
-        playlists=store.playlists.repository, music=SimpleNamespace(catalog={'tracks': {}, 'copies': {}, 'albums': {}}))
+        playlists=store.playlists.repository, predictions=store.vibe_predictions,
+        music=SimpleNamespace(catalog={'tracks': {}, 'copies': {}, 'albums': {}}))
 
 
 def song(store, video, *, saved=True, **fields):
@@ -40,8 +41,10 @@ def test_structured_search_scopes_precede_metrics_and_missing_is_not_zero(store,
     a, _ = song(store, 'dub')
     missing, _ = song(store, 'unknown')
     outside, _ = song(store, 'outside', saved=False)
-    store.conn.execute('UPDATE recordings SET bpm=95 WHERE id IN (?,?)', (a, outside))
-    store.conn.commit()
+    with store.conn:
+        store.conn.execute('UPDATE recordings SET bpm=95 WHERE id IN (?,?)', (a, outside))
+        from yt_playlist.repos import catalog_metadata
+        catalog_metadata.refresh_recordings(store.conn, (a, outside))
     result = music_api.search(SearchMusic(metrics={'bpm': {'minimum': 80, 'maximum': 110}}))
     assert [r['track_id'] for r in result['results']] == [a]
     all_rows = music_api.search(SearchMusic(sort='bpm', descending=True))['results']
@@ -101,36 +104,14 @@ def test_metadata_listens_keep_every_timestamp_and_actual_audible_duration(store
     assert data.duration_seconds == 200
 
 
-def test_metadata_reports_reused_selected_pool_once_without_ppr_or_old_surfaces(store, music_api):
+def test_metadata_reports_current_rank_without_ppr(store, music_api):
     recording, _ = song(store, 'song')
-    with store.conn as conn:
-        generations = [conn.execute('''INSERT INTO recommendation_generations
-            (external_key,output_digest,input_revision,created_at) VALUES (?,?,0,1)''',
-            (f'g-{i}', str(i) * 64)).lastrowid for i in range(2)]
-        pools = []
-        for i, purpose in enumerate(('card', 'ppr', 'card')):
-            pool = conn.execute('''INSERT INTO recommendation_pools
-                (pool_key,input_fingerprint,content_digest,purpose,eligible_count)
-                VALUES (?,?,?,?,1)''', (f'pool-{i}', 'a' * 64, str(i) * 64, purpose)).lastrowid
-            conn.execute('INSERT INTO recommendation_candidates(pool_id,recording_id,rank,score) VALUES (?,?,0,?)',
-                         (pool, recording, None if purpose == 'ppr' else .7))
-            conn.execute('UPDATE recommendation_pools SET complete=1 WHERE id=?', (pool,))
-            pools.append(pool)
-        for generation, selections in ((generations[0], [pools[0], pools[0], pools[1]]),
-                                       (generations[1], [pools[2]])):
-            conn.execute('''INSERT INTO recommendation_generation_surfaces
-                (generation_id,surface,pool_count,output_count) VALUES (?,'home',?,0)''',
-                (generation, len(selections)))
-            for mode, pool in enumerate(selections):
-                conn.execute('''INSERT INTO recommendation_surface_pools
-                    (generation_id,surface,mode_key,purpose,pool_id) VALUES (?,'home',?,'card',?)''',
-                    (generation, str(mode), pool))
-            conn.execute("UPDATE recommendation_generations SET status='published',published_at=2 WHERE id=?", (generation,))
-        conn.execute('UPDATE recommendation_generation_surfaces SET selected=1 WHERE generation_id=?',
-                     (generations[0],))
+    from yt_playlist.core.recommendation_pools import RankingChange
+    for lane in ('wheelhouse', 'ppr'):
+        store.recommendations.revise_rankings('home', 'all', lane, [RankingChange(recording, 0, .7)], evaluated_at=2)
     result = music_api.metadata(recording).personalized_predictions
     assert len(result) == 1
-    assert result[0]['pool_key'] == 'pool-0' and result[0]['score'] == .7
+    assert result[0]['pool_key'] == 'wheelhouse' and result[0]['score'] == .7
 
 
 def test_create_device_playlist_preserves_order_without_implicit_source_pins(store, music_api):
@@ -447,16 +428,18 @@ def test_album_search_and_playback_require_the_complete_order(store, music_api):
 
 
 def local_album_track(store, music_api, title, album, *, saved=True):
-    from yt_playlist.repos import local_sources, track_sources, worker_settings
+    from yt_playlist.repos import local_sources, track_sources
 
     recording, remote = song(store, title, saved=saved)
     identity = 'local-' + uuid5(NAMESPACE_URL, title).hex
     with store.conn:
         source = track_sources.create(store.conn, recording, None, None, title, 'Artist',
             local={'local_id': identity, 'local_root': '/controlled', 'local_path': '/controlled/' + identity + '.wav',
-                   'local_revision': '[1,2,3,4]', 'local_details': json.dumps({
-                       'title': title, 'artist': 'Artist', 'album': album, 'tagged': True}), 'local_present': 1})
+                   'local_file': {'revision': [1, 2, 3, 4], 'details': {
+                       'title': title, 'artist': 'Artist', 'album': album, 'tagged': True}}, 'local_present': 1})
         store.conn.execute('UPDATE track_sources SET mb_year=?,available=1 WHERE id=?', ('2001', source))
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, (source,))
     store.tracks.set_track_genre(remote, 'Dub')
     entry = {'source': 'local', 'localId': identity, 'title': title, 'artist': 'Artist', 'album': album,
              'mediaUrl': '/local-audio/' + identity, 'available': True, 'thumbnail': None}
@@ -467,9 +450,10 @@ def local_album_track(store, music_api, title, album, *, saved=True):
         local_id: {'root': '/controlled', 'file': local_id + '.wav', 'revision': [1, 2, 3, 4],
                    'title': item['title'], 'artist': item['artist'], 'album': item['album'], 'tagged': True}
         for local_id, item in music_api.music.catalog['tracks'].items()}}
-    with store.conn as conn:
-        worker_settings.save(conn, local_sources.CONFIG_KEY, json.dumps({'folders': snapshot['folders']}))
-        local_sources.publish_albums(conn, snapshot, 1)
+    with store.conn.atomic():
+        from yt_playlist.repos import local_document_state
+        local_document_state.put(store.conn, {local_sources.CONFIG_KEY: json.dumps({'folders': snapshot['folders']})})
+        local_sources.publish_albums(store.conn, snapshot, 1)
     album_id = store.conn.execute("SELECT album_id FROM album_provider_ids WHERE provider='local' AND provider_id=?",
                                   (aid,)).fetchone()[0]
     return album_id, identity, recording, source, remote
@@ -729,7 +713,7 @@ def test_radio_playlist_entries_use_the_same_ordered_pinned_playback_as_music_ap
         (second_source, second, None, 'youtube', second_source),
         (first_source, first, None, 'youtube', first_source),
     ], account_id=account, generated=True)
-    radio = RecordingRadioPlayback(store, lambda: music_api, None, lambda: 0, lambda: None)
+    radio = RecordingRadioPlayback(store, lambda: music_api, lambda: 0)
     session = SimpleNamespace(local_id=playlist, episode_id='radio-copy')
 
     ordinary = music_api.queue(PlayMusic(kind='playlist', id=playlist))

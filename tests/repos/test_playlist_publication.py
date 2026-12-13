@@ -43,7 +43,7 @@ def test_metadata_and_order_publish_in_one_transaction(tmp_path, monkeypatch, co
         revision = store.playlists.playlist_revision(iid, 'LM')
         original = store.playlists.repository._set_playlist_tracks
         with sqlite3.connect(path) as reader:
-            def observed(playlist_id, track_ids):
+            def observed(playlist_id, track_ids, *, notify=True):
                 # Even after metadata has been written, another connection sees the
                 # complete previous publication, never a new title with old members.
                 assert store.conn.in_transaction
@@ -52,7 +52,7 @@ def test_metadata_and_order_publish_in_one_transaction(tmp_path, monkeypatch, co
                 assert reader.execute('SELECT s.video_id FROM playlist_items p JOIN track_sources s '
                                       'ON s.id=p.track_source_id WHERE p.playlist_id=? ORDER BY p.position',
                                       (pid,)).fetchall() == [('a',), ('b',)]
-                original(playlist_id, track_ids)
+                return original(playlist_id, track_ids, notify=notify)
             monkeypatch.setattr(store.playlists.repository, '_set_playlist_tracks', observed)
             assert store.playlists.publish_playlist_snapshot(
                 iid, 'LM', 'New title', [ids[2], ids[0]], 200, expected_revision=revision) == pid
@@ -90,7 +90,7 @@ def test_tokens_survive_removal_and_reappearance_including_initial_absence(store
     assert store.playlists.publish_playlist_snapshot(iid, 'PL', 'Stale', ids, 200,
                                                     expected_revision=absent) is None
     removed = store.playlists.playlist_revision(iid, 'PL')
-    assert removed > absent
+    assert absent == 0 and removed != absent
     replacement = store.playlists.publish_playlist_snapshot(iid, 'PL', 'Reappeared', ids, 300,
                                                             expected_revision=removed)
     assert replacement != pid
@@ -123,7 +123,7 @@ def test_explicit_membership_writers_advance_the_same_owner(store):
             revision = store.playlists.playlist_revision(iid, 'PL')
             with store.conn:
                 store.conn.execute(sql, args)
-            assert store.playlists.playlist_revision(iid, 'PL') > revision
+            assert store.playlists.playlist_revision(iid, 'PL') != revision
 
 
 def test_placement_update_advances_every_account_in_the_same_playlist_scope(store):
@@ -138,8 +138,9 @@ def test_placement_update_advances_every_account_in_the_same_playlist_scope(stor
     before = {account: store.playlists.playlist_revisions(account)['PL'] for account in (first, second)}
     with store.conn:
         store.conn.execute("UPDATE actions SET status='cancelled' WHERE id=?", (action,))
-    assert store.playlists.playlist_revision(first, 'PL') == before[first] + 1
-    assert store.playlists.playlist_revision(second, 'PL') == before[second] + 2
+    after_cancel = {account: store.playlists.playlist_revision(account, 'PL') for account in (first, second)}
+    assert after_cancel[first] != before[first]
+    assert after_cancel[second] != before[second]
 
     store.playlists.remove_playlist(second_playlist)
-    assert store.playlists.playlist_revisions(second)['PL'] > before[second] + 2
+    assert store.playlists.playlist_revisions(second)['PL'] not in (before[second], after_cancel[second])

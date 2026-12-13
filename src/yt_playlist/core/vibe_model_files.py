@@ -15,9 +15,6 @@ from .vibe_accuracy_files import VibeAccuracyFiles
 
 MAX_BYTES = 16 * 1024 * 1024
 FILE_KIND = 'vibe-model'
-HEAD_PREFIX = 'rec_vibe_joint_head_'
-STATE_PREFIX = 'rec_vibe_joint_state_'
-REVISION = 'rec_vibe_joint_revision'
 
 
 class VibeModelFiles:
@@ -25,14 +22,8 @@ class VibeModelFiles:
         self.root = Path(root)
         self.accuracy = VibeAccuracyFiles(self.root)
 
-    def read(self, generation, file_id=None):
+    def read(self, generation, file_id):
         return read(self.root, generation, file_id)
-
-    def exists(self, generation, file_id=None):
-        return (self.root / relative(file_id or generation)).is_file()
-
-    def stage(self, value):
-        return stage(self.root, value)
 
     @staticmethod
     def describe(value):
@@ -50,9 +41,9 @@ class VibeModelFiles:
             if not admitted:
                 yield None
                 return
-            with file_collection.collection(self, self.root, name='.collection.json',
+            with file_collection.collection(self, self.root, name='.model-collection.json',
                     valid_shard=file_paths.is_shard_dir,
-                    prefixes=('', 'by-id')) as work:
+                    prefixes=('by-id',)) as work:
                 yield ModelCollection(self.root, work)
 
 
@@ -75,56 +66,55 @@ class ModelCollection:
         self.root, self.cursor = root, cursor
 
     def generations(self, limit, *, state=None):
-        def classify(path):
-            if path.stem.isdecimal():
-                identity = int(path.stem)
-                if identity > 0 and path.relative_to(self.root) == relative(identity):
-                    return identity
-                return None
-            if (path.suffix == '.json' and file_paths.is_hex_id(path.stem, 64)
-                    and path.relative_to(self.root) == relative(path.stem)):
-                return path.stem
-            return None
-        yield from file_collection.step_cursor(self.cursor, limit, classify, state=state)
+        yield from file_collection.step_cursor(self.cursor, limit, file_paths.parse_sharded_id, state=state)
 
-    def created_at(self, generation):
-        return fao.read(self.root / relative(generation)).info.mtime_ns / 1e9
+    def created_at(self, identity):
+        return fao.read(self.root / relative(identity)).info.mtime_ns / 1e9
 
-    def remove(self, generation):
-        path = self.root / relative(generation)
+    def remove(self, identity):
+        path = self.root / relative(identity)
         return bool(fao.delete(path, missing_ok=True)) or not path.exists()
 
     def save(self):
         self.cursor.save()
 
 
-def relative(generation):
-    if type(generation) is int and generation > 0:
-        return file_paths.sharded_id_path(generation, error='Invalid shared vibe generation identity')
-    return file_paths.sharded_id_path(
-        generation, prefix=(), hex_length=64, error='Invalid shared vibe generation identity')
+def relative(identity):
+    return file_paths.sharded_id_path(identity, error='Invalid shared vibe file identity')
 
 
 def encode(value):
+    validate_manifest(value)
     raw = canonical(value)
     if len(raw) > MAX_BYTES:
         raise fao.FileBudgetExceeded('Shared vibe generation exceeds artifact budget')
     return hashlib.sha256(raw).hexdigest(), raw
 
 
-def read(root, generation, file_id=None):
+def read(root, generation, file_id):
+    if not file_paths.is_hex_id(generation, 64):
+        raise fao.CorruptFile('Invalid shared vibe generation identity')
+    if file_id is None:
+        raise fao.CorruptFile('Required shared vibe generation is missing')
     try:
-        raw = fao.read(root / relative(file_id if file_id is not None else generation),
-                       max_bytes=MAX_BYTES, digest=generation).bytes
+        raw = fao.read(root / relative(file_id), max_bytes=MAX_BYTES, digest=generation).bytes
     except FileNotFoundError as exc:
         raise fao.CorruptFile('Required shared vibe generation is missing') from exc
     except fao.CorruptFile as exc:
         raise fao.CorruptFile('Shared vibe generation differs from its identity') from exc
     try:
         value = json.loads(raw)
+    except ValueError as exc:
+        raise fao.CorruptFile('Invalid shared vibe generation') from exc
+    validate_manifest(value)
+    return value
+
+
+def validate_manifest(value):
+    try:
         rows = value['inputs']
-        if (value['format'] not in (1, 2, 3, 4) or not isinstance(value['vibe'], str) or not isinstance(rows, list)
-                or not rows or len(rows) > (1024 if value['format'] == 1 else 32768)
+        if (value['format'] != 4 or not isinstance(value['vibe'], str) or not isinstance(rows, list)
+                or not rows or len(rows) > 32768
                 or len({row['recording'] for row in rows}) != len(rows)
                 or len({row['measurement'] for row in rows}) != len(rows)
                 or not isinstance(value['configuration'], dict)
@@ -137,29 +127,11 @@ def read(root, generation, file_id=None):
                        or not math.isfinite(row['support']) or not 0 < row['support'] <= 1
                        or any(not isinstance(row[key], str) or not row[key]
                               for key in ('source','input_digest'))
+                       or 'version' in row or '/' in row['source']
                        for row in rows)):
             raise ValueError('Invalid shared training manifest')
     except (KeyError, TypeError, ValueError) as exc:
         raise fao.CorruptFile('Invalid shared vibe generation') from exc
-    # The digest verifies the original bytes. Retired score labels do not
-    # describe the measurement and need no historical file conversion.
-    for item in rows:
-        item.pop('version', None)
-        item['source'] = item['source'].split('/', 1)[0]
-    return value
-
-
-def stage(root, value):
-    generation, raw = encode(value)
-    path = root / relative(generation)
-    source = fao.read(path, max_bytes=MAX_BYTES) if path.is_file() else None
-    if source is not None:
-        try:
-            if source.bytes == raw:
-                return generation, None
-        except (OSError, ValueError):
-            pass
-    return generation, fao.prepare(path, source.replacing(raw) if source is not None else raw)
 
 
 def measurement_ids(value):
@@ -167,7 +139,8 @@ def measurement_ids(value):
 
 
 def receipt(generation, artists, mean_variance, new_track_variance, *, conditioning=None):
-    relative(generation)
+    if not file_paths.is_hex_id(generation, 64):
+        raise ValueError('Invalid shared vibe generation identity')
     if (not isinstance(mean_variance, (int, float)) or not isinstance(new_track_variance, (int, float))
             or not 0 <= mean_variance <= new_track_variance < float('inf')):
         raise ValueError('Invalid joint vibe uncertainty')

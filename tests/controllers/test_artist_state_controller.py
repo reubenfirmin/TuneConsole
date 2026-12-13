@@ -5,6 +5,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.artist_state import ArtistState
 from yt_playlist.repos.artist_state import ArtistStateRepo
+from yt_playlist.repos.state_document_files import PROVIDERS
 
 @pytest.fixture
 def state():
@@ -15,14 +16,17 @@ def state():
 def test_similarity_merge_prefers_latest_then_target(store, old_time, new_time, winner):
     old = store.artists.ensure_artist('Old')
     target = store.artists.ensure_artist('Target')
-    with store.conn:
-        store.conn.executemany('UPDATE artists SET lastfm_similar_json=?,lastfm_fetched_at=? WHERE id=?',
-                               [('"old"', old_time, old), ('"new"', new_time, target)])
+    with store.conn.atomic():
+        store.conn.executemany('UPDATE artists SET lastfm_fetched_at=? WHERE id=?',
+                               [(old_time, old), (new_time, target)])
+        PROVIDERS.write(store.conn, f'similar:{old}', 'old')
+        PROVIDERS.write(store.conn, f'similar:{target}', 'new')
     store.artist_state.reconcile_artist(old, target, source='youtube')
-    query = 'SELECT lastfm_similar_json,lastfm_fetched_at FROM artists WHERE id=?'
-    assert tuple(store.conn.execute(query, (target,)).fetchone()) == (
-        f'"{winner}"', old_time if winner == 'old' else new_time)
-    assert tuple(store.conn.execute(query, (old,)).fetchone()) == (None, None)
+    query = 'SELECT lastfm_fetched_at FROM artists WHERE id=?'
+    assert PROVIDERS.read(store.conn, f'similar:{target}') == winner
+    assert store.conn.execute(query, (target,)).fetchone()[0] == (old_time if winner == 'old' else new_time)
+    assert PROVIDERS.read(store.conn, f'similar:{old}') is None
+    assert store.conn.execute(query, (old,)).fetchone()[0] is None
 
 
 @pytest.mark.usefixtures('no_database')

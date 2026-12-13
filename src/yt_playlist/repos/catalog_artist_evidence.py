@@ -1,6 +1,6 @@
 """Read complete performing credits for catalog version matching."""
 from collections import defaultdict
-import json
+from yt_playlist.core.metadata_values import has_corrected_field
 from yt_playlist.util.matching import artist_key, candidate_name
 from yt_playlist.core.sql import chunked, in_placeholders
 
@@ -16,15 +16,21 @@ def source_credits(conn, source_ids):
         ''', batch):
             current[row['entry_id']].append((row['artist_id'], row['credit']))
             current_providers[row['entry_id']].add(row['source'])
+        observations = {}
         for row in conn.execute(f'''
-            SELECT o.entry_id,o.source,c.members_json FROM artist_credit_observations o
-            JOIN artist_credits c ON c.id=o.credit_id
+            SELECT o.id,o.entry_id,o.source,m.artist_id,m.name FROM artist_credit_observations o
+            JOIN artist_credit_members m ON m.credit_id=o.credit_id
             WHERE o.entry_id IN ({placeholders}) AND o.retired=0
-              AND (o.source='youtube' OR o.source LIKE 'confirmed_recording_credit:%')
-            ORDER BY o.id
+              AND o.source IN ('youtube', 'confirmed_recording_credit')
+            ORDER BY o.id,m.position
         ''', batch):
-            target = retained if row['source'] == 'youtube' else bound
-            target[row['entry_id']].append([(member[0], member[1]) for member in json.loads(row['members_json'])])
+            obs = observations.get(row['id'])
+            if obs is None:
+                target = retained if row['source'] == 'youtube' else bound
+                obs = []
+                observations[row['id']] = obs
+                target[row['entry_id']].append(obs)
+            obs.append((row['artist_id'], row['name']))
     captures = [*current.values(), *(credit for values in (*retained.values(), *bound.values()) for credit in values)]
     identities = {identity for credit in captures for identity, _ in credit if identity is not None}
     if not identities:
@@ -99,22 +105,20 @@ def recording_credit(conn, source):
     ''', (source['id'],))]
     if not own or any(not row['provisional'] or row['identified'] for row in own):
         return None
-    if any(json.loads(source['metadata_corrected_fields'] or '{}').get(field)
-           for field in ('artist', 'orig_artist', 'artist_browse_id')):
+    if has_corrected_field(source.get('corrected_fields_mask'), 'artist', 'orig_artist', 'artist_browse_id'):
         return None
     labels = sorted(row['credit'] for row in own)
     if len(set(labels)) != len(labels):
         return None
     peers = [dict(row) for row in conn.execute('''
-        SELECT id,metadata_corrected_fields FROM track_sources WHERE recording_id=? AND id<>?
+        SELECT id,corrected_fields_mask FROM track_sources WHERE recording_id=? AND id<>?
     ''', (source['recording_id'], source['id']))]
     credits = source_credits(conn, [row['id'] for row in peers])
     candidates = []
     for peer in peers:
         members = credits.get(peer['id'], [])
         if (not _complete(members) or sorted(member['credit'] for member in members) != labels
-                or any(json.loads(peer['metadata_corrected_fields'] or '{}').get(field)
-                       for field in ('artist', 'orig_artist', 'artist_browse_id'))):
+                or has_corrected_field(peer['corrected_fields_mask'], 'artist', 'orig_artist', 'artist_browse_id')):
             continue
         candidates.append((peer['id'], sorted(members, key=lambda member: member['credit'])))
     if not candidates or len({tuple(member['artist_id'] for member in members)

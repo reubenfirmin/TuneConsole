@@ -158,14 +158,14 @@ def test_completed_generated_local_play_adds_permanent_taste_support(
     from fastapi.testclient import TestClient
 
     from tests.web.test_local_playback_prototype import wait_for_identification
-    from yt_playlist.library import local_music
+    from yt_playlist.library import local_audio_files
     from yt_playlist.web.app import create_app
 
     store = file_backed_store
     folder = tmp_path / 'music'
     folder.mkdir()
     (folder / 'Local song.mp3').write_bytes(b'local audio fixture')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {
         'title': 'Local song', 'artist': 'Local artist', 'album': 'Local album',
         'original_tags': {'stream': {}, 'container': {'genre': 'Rock', 'date': '2002'}},
         'duration': 180,
@@ -174,7 +174,7 @@ def test_completed_generated_local_play_adds_permanent_taste_support(
     with TestClient(app, base_url='http://localhost') as client:
         assert client.post('/setup/local-music', data={'folder': str(folder)}).status_code == 200
         wait_for_identification(app)
-    source, = store.tracks.repository.local_playback_sources()
+    source, = store.tracks.local_sources.local_playback_sources()
     key = source['identity_key']
     facets = transient.facets_for(store, [key])
     assert facets['artist:Local artist'] == [key]

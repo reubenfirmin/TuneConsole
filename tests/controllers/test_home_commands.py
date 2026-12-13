@@ -190,18 +190,16 @@ def test_complete_home_query_captures_page_then_presenter_renders_supplied_model
 def test_clicked_pool_plan_releases_capture_before_publishing():
     from yt_playlist.controllers.pool_preparation import LibraryPoolPreparation
     events = []
-    recommendations = Mock(spec_set=['prepare_clicked_pool', 'build',
-                                     'remember_clicked_pool_parameters', 'stage', 'publish'])
-    recommendations.prepare_clicked_pool.return_value = 'plan'
-    recommendations.build.return_value = nullcontext(SimpleNamespace(generation_id='generation'))
+    recommendations = Mock(spec_set=['save_clicked_pool', 'available'])
+    recommendations.available.return_value = True
     capture = SimpleNamespace(calculate=lambda now, parameters: [{'key': 'exact'}],
         recommendations=recommendations, serial=lambda: 42,
         release=lambda: events.append('release'), publish=lambda work, **kw: work())
-    recommendations.publish.side_effect = lambda *args: events.append('publish') or True
+    recommendations.save_clicked_pool.side_effect = lambda *args: events.append('publish') or True
     command = LibraryPoolPreparation(recommendations, vibe=lambda now: '',
         scheduled=Mock(), snapshot=lambda: nullcontext(capture))
     parameters = {'lane': 'comfort'}
     assert command.prepare(1000, parameters) == {'empty': False}
     assert events == ['release', 'publish']
-    assert 'pending_policies' not in recommendations.prepare_clicked_pool.call_args.kwargs
-    assert recommendations.prepare_clicked_pool.call_args.kwargs['input_revision'] == 42
+    recommendations.save_clicked_pool.assert_called_once_with(
+        'home_pool:comfort', {'parameters': parameters, 'tracks': [{'key': 'exact'}]}, 1000)

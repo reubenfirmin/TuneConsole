@@ -1,10 +1,4 @@
-"""Home rotation and story cooldowns stored with the settings for each surface."""
-import json
-
-from yt_playlist.repos import worker_settings
-
-
-PREFIX = 'recommendation_impression_counts:'
+"""Home rotation and cooldowns, one counter per surface and subject."""
 CARD = 'card'
 STORY = 'into_recently'
 STORY_VIEW_COOLDOWN_S = 6 * 3600
@@ -12,39 +6,42 @@ EDITORIAL = 'listening_editorial'
 
 
 def counts(conn, surface):
-    return json.loads(worker_settings.read(conn, PREFIX + surface, '{}'))
+    return {subject: [views, last] for subject, views, last in conn.execute(
+        'SELECT subject,views,last_shown FROM recommendation_exposure_counts WHERE surface=?', (surface,))}
 
 
-def save(conn, surface, values):
-    worker_settings.save(conn, PREFIX + surface, json.dumps(values, ensure_ascii=False) if values else None)
+def exposure(conn, surface, subject):
+    return conn.execute('SELECT views,last_shown FROM recommendation_exposure_counts '
+                        'WHERE surface=? AND subject=?', (surface, subject)).fetchone()
+
+
+def record(conn, surface, subject, views, now):
+    conn.execute("""INSERT INTO recommendation_exposure_counts(surface,subject,views,first_shown,last_shown)
+                    VALUES(?,?,?,?,?) ON CONFLICT(surface,subject) DO UPDATE SET
+                    views=excluded.views,last_shown=excluded.last_shown""", (surface, subject, views, now, now))
 
 
 def advance(conn, surface, subjects, now, *, eligible):
-    values = counts(conn, surface)
     changed = False
     for subject in subjects:
-        prior = values.get(subject)
+        prior = exposure(conn, surface, subject)
         if prior is None or (prior[1] is not None and eligible(prior[1])):
-            values[subject] = [prior[0] + 1 if prior else 1, now]
+            record(conn, surface, subject, prior[0] + 1 if prior else 1, now)
             changed = True
-    if changed:
-        save(conn, surface, values)
     return changed
 
 
 def rekey(conn, old_key, new_key):
     if old_key == new_key:
         return
-    surfaces = [key.removeprefix(PREFIX) for key, in conn.execute('SELECT key FROM settings WHERE key GLOB ?',
-                                                               (PREFIX + '*',))]
-    for surface in surfaces:
-        values = counts(conn, surface)
-        if (old := values.pop(old_key, None)) is None:
-            continue
-        current = values.get(new_key)
-        values[new_key] = old if current is None else [old[0] + current[0], max(old[1] or 0, current[1] or 0)]
-        save(conn, surface, values)
+    conn.execute("""INSERT INTO recommendation_exposure_counts(surface,subject,views,first_shown,last_shown)
+                    SELECT surface,?,views,first_shown,last_shown FROM recommendation_exposure_counts WHERE subject=?
+                    ON CONFLICT(surface,subject) DO UPDATE SET views=views+excluded.views,
+                    first_shown=min(first_shown,excluded.first_shown),
+                    last_shown=coalesce(max(last_shown,excluded.last_shown),last_shown,excluded.last_shown)""",
+                 (new_key, old_key))
+    conn.execute('DELETE FROM recommendation_exposure_counts WHERE subject=?', (old_key,))
 
 
 def clear(conn):
-    conn.execute('DELETE FROM settings WHERE key GLOB ?', (PREFIX + '*',))
+    conn.execute('DELETE FROM recommendation_exposure_counts')

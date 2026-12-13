@@ -135,3 +135,72 @@ const radio=vm.runInContext('createRadioSession',worker)({pickTab:async()=>({id:
     result = subprocess.run([node, '-e', script, endpoint_playlist], text=True,
                             capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('blocker', ['closed_tab', 'loading_document', 'superseded', 'endpoint_conflict'])
+def test_forced_refresh_survives_transient_blockers_until_requested(blocker):
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is required to exercise extension delivery')
+    script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const blocker = process.argv[1];
+let timer, ready = false, releaseTab, pickCount = 0;
+const applied = [];
+const context = vm.createContext({
+  setTimeout: callback => { timer = callback; return callback; },
+  clearTimeout: () => { timer = null; },
+  chrome: {scripting: {executeScript: async options => {
+    if (blocker === 'loading_document' && !ready) throw Error('Document is loading');
+    if (!options.args) return [];
+    const arg = options.args[0];
+    applied.push(arg);
+    if (blocker === 'endpoint_conflict' && !ready) {
+      return [{result: {ok: true, playback_synced: false, refresh: 'waiting for current playback endpoint'}}];
+    }
+    return [{result: {ok: true, playback_synced: false, refresh: 'requested'}}];
+  }}},
+});
+vm.runInContext(fs.readFileSync('extension/worker/intents.js', 'utf8'), context);
+vm.runInContext(fs.readFileSync('extension/worker/radio.js', 'utf8'), context);
+const session = vm.runInContext('createRadioSession', context)({pickTab: () => {
+  pickCount++;
+  if (blocker === 'superseded' && pickCount === 1) return new Promise(resolve => { releaseTab = resolve; });
+  if (blocker === 'closed_tab' && !ready) return null;
+  return {id: 7};
+}});
+const frame = {playlist: 'PL_FORCE', videoIds: ['a', 'b'], refresh: true};
+(async () => {
+  await session.stage(frame);
+  if (blocker === 'superseded') {
+    const first = session.reconciled('PL_FORCE');
+    await session.update({...frame, videoIds: ['a', 'b', 'c']});
+    releaseTab({id: 7});
+    await first;
+    assert.equal(applied.length, 1);
+    assert.deepEqual(Array.from(applied[0].videoIds), ['a', 'b', 'c']);
+    assert.equal(applied[0].forceRefresh, true, 'superseding frame for same playlist must keep forceRefresh');
+  } else {
+    await session.reconciled('PL_FORCE');
+    assert.equal(typeof timer, 'function', 'retry must be scheduled after transient blocker');
+    ready = true;
+    const retry = timer; timer = null;
+    retry();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    const last = applied[applied.length - 1];
+    assert(last, 'update must reach radio_session once blocker clears');
+    assert.equal(last.forceRefresh, true, 'forceRefresh must remain latched until refresh is requested');
+    // Subsequent unforced retry after refresh === 'requested' must clear forceRefresh back to false.
+    const nextRetry = timer; timer = null;
+    nextRetry();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(applied[applied.length - 1].forceRefresh, false, 'forceRefresh clears once requested');
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script, blocker], text=True, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr

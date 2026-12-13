@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.providers import enrichment
+from yt_playlist.providers import enrichment, waterfall
 from yt_playlist.web import jobs
 
 
@@ -25,7 +25,7 @@ def test_concurrent_playlist_requests_share_a_fully_initialized_job(monkeypatch)
 
     monkeypatch.setattr(jobs, 'SyncJob', PausedMetadataJob)
     monkeypatch.setattr(enrichment, 'load_config', lambda store: {})
-    monkeypatch.setattr(jobs.waterfall, 'run_waterfall',
+    monkeypatch.setattr(waterfall, 'run_waterfall',
                         lambda store, tracks, config, on_progress=None, **kw: waterfalls.append(tracks))
     registry = jobs.SyncJobs()
     ctx = SimpleNamespace(jobs=registry, work=SimpleNamespace(

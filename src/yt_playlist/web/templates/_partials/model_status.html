@@ -1,3 +1,4 @@
+{% from "charts/meters.html" import coverage_meter %}
 {# Re-fetch the data summary and lazy prediction checks when Auto-tune finishes. #}
 <div id="model-status"
      hx-get="/taste/model-status" hx-trigger="autotune-done from:body" hx-swap="outerHTML">
@@ -26,7 +27,7 @@
       <div class="model-health-fact model-health-fact--groups"><dt>Song sets compared</dt><dd><strong>{{ '{:,}'.format(baskets) }}</strong>
         <p>Sets of at least two songs linked by a playlist, album, artist, listening day, or shared music details.</p></dd></div>
       <div class="model-health-fact model-health-fact--coverage"><dt>Genre coverage</dt><dd><strong>{% if tracks_total %}{{ '%.0f'|format(coverage * 100) }}%{% else %}—{% endif %}</strong>
-        {% if tracks_total %}<span class="model-health-meter" aria-hidden="true"><i style="width: {{ '%.1f'|format(coverage * 100) }}%"></i></span>{% endif %}
+        {% if tracks_total %}{{ coverage_meter(coverage) }}{% endif %}
         <p>{{ '{:,}'.format(tagged) }} of {{ '{:,}'.format(tracks_total) }} Library recordings have a genre tag. A tag describes a song; the similarity map needs a connection to other songs.</p></dd></div>
     </dl>
     {% if unmodeled %}

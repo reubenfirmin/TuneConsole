@@ -6,7 +6,6 @@ def observations(store, worker=None, *, in_projection=False):
     from yt_playlist.core import playback_inbox
     from yt_playlist.composition.choice_composition import playback
     from yt_playlist.library import rating_projection
-    from yt_playlist.library import command_hooks
     from yt_playlist.rec import listening_analytics
     from yt_playlist.library.playback_context import validated_body
     choices = playback(store, in_projection=in_projection)
@@ -19,9 +18,9 @@ def observations(store, worker=None, *, in_projection=False):
         rating_observations=lambda *args, **kwargs: rating_projection.record_observations(store, *args, **kwargs),
         confirmed_rating=lambda *args, **kwargs: rating_projection.record_confirmed(store, *args, **kwargs),
         reconcile_ratings=lambda *args: rating_projection.reconcile_recordings(store, *args),
-        command_started=(lambda **context: command_hooks.playback_started(store, **context))
+        command_started=store.command_hooks.playback_started
             if not in_projection else lambda **context: None,
-        command_exit=(lambda **context: command_hooks.playback_exit(store, **context))
+        command_exit=store.command_hooks.playback_exit
             if not in_projection else lambda **context: None,
-        command_state=(lambda **context: command_hooks.playback_state(store, **context))
+        command_state=store.command_hooks.playback_state
             if not in_projection else lambda **context: None)

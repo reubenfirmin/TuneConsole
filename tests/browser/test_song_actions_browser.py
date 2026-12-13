@@ -506,11 +506,11 @@ def test_playlist_reply_stays_with_its_submission_after_back(
     other.playlists['DEST'] = {'title': 'Evening mix', 'description': '', 'tracks': []}
     clients = {song_app['main_id']: main, store.playlists.get_playlist(song_app['destination']).account_id: other}
     for playlist in created:
-        assert settle_mirror(store.playlists, playlist.id, clients) == 'confirmed'
+        assert settle_mirror(store.youtube, playlist.id, clients) == 'confirmed'
         remote = store.playlists.get_playlist(playlist.id).provider_playlist_id
         assert [track['videoId'] for track in main.playlists[remote]['tracks']] == [
             'other-song' if playlist.title == 'Second action draft' else 'owned-song']
-    assert settle_mirror(store.playlists, song_app['destination'], clients) == 'confirmed'
+    assert settle_mirror(store.youtube, song_app['destination'], clients) == 'confirmed'
     assert [track['videoId'] for track in other.playlists['DEST']['tracks']] == (
         ['other-song', 'owned-song'] if action == 'add' and outcome == 'confirmed' else ['other-song'])
     assert main.creations == len(created) and other.creations == 0

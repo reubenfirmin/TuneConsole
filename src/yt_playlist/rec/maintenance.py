@@ -24,6 +24,7 @@ class Projections:
     def request(self, kind):
         with self.lock:
             self.requested.add(kind)
+            self.retry_at.pop(kind, None)
         self.poll(kinds=(kind,))
 
     def failed(self, kind):
@@ -91,4 +92,5 @@ class Projections:
                     # concurrent edit cannot be marked clean accidentally.
                     self.completed[kind] = (*fingerprint[:-1], True)
                     self.failures[kind] = 0
-                    self.retry_at[kind] = time.monotonic() + (900 if kind == 'analytics' else 30)
+                    cooldown = {'analytics': 900, 'trends': 300, 'eclecticism': 300}.get(kind, 30)
+                    self.retry_at[kind] = time.monotonic() + cooldown

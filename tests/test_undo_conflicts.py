@@ -137,8 +137,8 @@ def test_edited_copy_destination_is_never_deleted(store, monkeypatch, tmp_path, 
         copied = playlist_creation.copy_playlist(store, [pid], 'Copy', client, 1)['db_pid']
         aid = store.actions.get_actions()[0].id
         assert client.creations == 0
-        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
-        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+        assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'pending_update'
+        assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'confirmed'
         created = store.playlists.get_playlist(copied).provider_playlist_id
         metadata = client.playlists[created]
         tracks = metadata['tracks']
@@ -155,7 +155,7 @@ def test_edited_copy_destination_is_never_deleted(store, monkeypatch, tmp_path, 
     if not move and change in ('description', 'replace'):
         # A later worker observation must not redefine the copy's original
         # post-action snapshot and make independent edits safe to delete.
-        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+        assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'confirmed'
     writes = None if move else client.writes
     with pytest.raises(ValueError, match="created playlist has changed"):
         playlist_undo.undo_action(store, aid, {1: source_client, iid: client}, 2)
@@ -179,8 +179,8 @@ def test_local_copy_undo_removes_only_the_unchanged_copy(store, monkeypatch, tmp
     action = store.actions.get_actions()[0]
     assert len(store.playlists.device_playlist(copied)['entries']) == 3
     if mirrored:
-        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
-        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+        assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'pending_update'
+        assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'confirmed'
     playlist_undo.undo_action(store, action.id, {iid: client}, 2)
     assert store.actions.get_action(action.id).status == 'undone'
     assert store.playlists.get_playlist(copied) is None
@@ -200,8 +200,8 @@ def test_local_copy_undo_preserves_later_local_edits(store, monkeypatch, tmp_pat
     copied = playlist_creation.copy_playlist(store, [source], 'Copy', client, 1)['db_pid']
     action = store.actions.get_actions()[0]
     if mirrored:
-        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
-        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+        assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'pending_update'
+        assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'confirmed'
     current = store.playlists.device_playlist(copied)
     store.playlists.edit_device_playlist(copied, current['content_hash'], 'settings', title='Edited later')
     writes = client.writes
@@ -220,8 +220,8 @@ def test_unknown_copy_delete_is_not_replayed_or_recreated_by_mirroring(store, mo
     client = MirrorClient()
     copied = playlist_creation.copy_playlist(store, [source], 'Copy', client, 1)['db_pid']
     action = store.actions.get_actions()[0]
-    assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
-    assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+    assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'pending_update'
+    assert store.youtube.reconcile_mirror(copied, {iid: client}) == 'confirmed'
     remote = store.playlists.get_playlist(copied).provider_playlist_id
     deletes = []
 
@@ -239,7 +239,7 @@ def test_unknown_copy_delete_is_not_replayed_or_recreated_by_mirroring(store, mo
     # unlink the old mirror and create a replacement before Undo reconciles it.
     del client.playlists[remote]
     with pytest.raises(ValueError, match='prior remote outcome is unknown'):
-        store.playlists.reconcile_mirror(copied, {iid: client})
+        store.youtube.reconcile_mirror(copied, {iid: client})
     assert client.creations == 1 and store.playlists.get_playlist(copied) is not None
     playlist_undo.undo_action(store, action.id, {iid: client}, 4)
     assert store.actions.get_action(action.id).status == 'undone'
@@ -276,4 +276,4 @@ def test_forward_merge_records_actual_post_action_sequence(store):
     for entry in entries:
         assert entry["post"] == ["a", "c"]
         assert entry["local"] is True
-        assert entry["post_local_revision"] == store.playlists.mirror_state(entry["playlist_id"])["local_revision"]
+        assert entry["post_local_revision"] == store.youtube.mirror_state(entry["playlist_id"])["local_revision"]

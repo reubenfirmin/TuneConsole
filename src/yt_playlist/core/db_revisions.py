@@ -27,7 +27,7 @@ _KEY_COLUMNS = {"settings": "key", "player_events": "kind",
                 "entry_field_choices": "entry_id", "library_memberships": "entry_id",
                 "discovery_memberships": "recording_id", "discovery_sources": "recording_id",
                 "rec_content_pending": "identity_key", "prepared_recording_inputs": ("recording_id", "raw_key"),
-                "rec_musical_sources": "source_key", "rec_musical_links": ("source_key", "recording_id"),
+                "rec_musical_sources": ("id", "source_key"), "rec_musical_links": ("source_id", "source_key", "recording_id"),
                 "metadata_choice_heads": "entry_id",
                 "metadata_runtime_choices": "entry_id", "metadata_runtime_recording_sources": "recording_id",
                 "metadata_runtime_entry_sources": "entry_id", "metadata_runtime_recording_genres": "recording_id",
@@ -55,14 +55,12 @@ _SNAPSHOT_KEY_COLUMNS = {**_KEY_COLUMNS, 'playlists': 'playlist_scope_id',
                          'unresolved_preparation_inputs': 'raw_key',
                          'rec_musical_source_profiles': 'source_key',
                          'metadata_file_references': 'owner_key',
-                         'collection_file_writes': ('owner_id', 'metadata_owner_key', 'content_digest', 'file_address', 'display_key',
-                                                    'chunk_generation_id'),
+                         'collection_file_writes': ('owner_id', 'metadata_owner_key', 'content_digest', 'file_address', 'display_key'),
                          'playlist_scopes': 'provider_playlist_id',
                          'playlist_items': 'playlist_id',
                          'choice_learning_publications': 'surface'}
-# Chunk generations and file addresses can have the same numeric ID.
-_SNAPSHOT_KEY_NAMESPACES = {('collection_file_writes', 'chunk_generation_id'): 'chunk-generation:',
-                            ('collection_file_writes', 'owner_id'): 'owner:'}
+_SNAPSHOT_KEY_NAMESPACES = {('collection_file_writes', 'owner_id'): 'owner:',
+                            ('rec_musical_links', 'source_id'): 'source:'}
 # Keyed musical-link readers consume membership and verified classifier values. The
 # delivery token fences incoming alternatives; changing it alone must not
 # discard a model calculation. Unannotated reads still guard the complete row.
@@ -72,16 +70,18 @@ _KEY_COLUMN_EXCLUSIONS = {"rec_musical_links": {"delivery_id"},
 # and the separately read AcousticBrainz estimates. Default reads guard the row.
 # Excluding only these fields also guards newly added catalog columns.
 _COLUMN_GROUP_EXCLUSIONS = {
-    "recordings": {"catalog": {"enrichment_run_history",
+    "recordings": {"catalog": {"first_enriched_at", "last_enriched_at",
                                 "musical_profile_prepared_at",
-                                "acousticbrainz_estimates", "content_pending_position", "content_pending_revision"}},
+                                "acousticbrainz_cruise", "acousticbrainz_release", "acousticbrainz_relax",
+                                "acousticbrainz_uplift", "acousticbrainz_energize", "acousticbrainz_concentrate"}},
     "rec_musical_profiles": {"definition": {"prepared_at"}},
 }
 _COLUMN_GROUP_INCLUSIONS = {
     "recordings": {
         "identity": {"id", "identity_key", "redirect_recording_id"},
         "enrichment_history": {"id", "has_saved_source", "has_eligible_listen", "in_collection_album",
-                               "discovery_entry_id", "redirect_recording_id", "enrichment_run_history"},
+                               "discovery_entry_id", "redirect_recording_id",
+                               "first_enriched_at", "last_enriched_at"},
     },
     "taste_axes": {
         "weights": {"id", "kind", "genre_key", "family_key", "value", "weight", "weight_updated_at"},
@@ -96,7 +96,6 @@ _SNAPSHOT_COLUMN_GROUP_INCLUSIONS = {
     **_COLUMN_GROUP_INCLUSIONS,
     'prepared_recording_inputs': {**_COLUMN_GROUP_INCLUSIONS['prepared_recording_inputs'],
                                   'repair': {'recording_id'}},
-    'recommendation_generation_surfaces': {'selection': {'selected'}},
     'metadata_runtime_state': {**_COLUMN_GROUP_INCLUSIONS['metadata_runtime_state'],
                                'enrichment_queue': {'enrichment_caught_up_at'}},
     'playlists': {'recap': {'id', 'account_id', 'title', 'track_count', 'created_at', 'created_at_source',
@@ -107,7 +106,9 @@ _SNAPSHOT_COLUMN_GROUP_INCLUSIONS = {
         **_COLUMN_GROUP_INCLUSIONS["recordings"],
         "content_profile": {"id", "identity_key", "musical_profile_version", "musical_profile_digest",
                             "musical_profile_publication", "musical_profile_size", "musical_profile_file_id"},
-        "vibe_evidence": {"id", "mb_recording_id", "effective_mb_recording_id", "acousticbrainz_estimates"},
+        "vibe_evidence": {"id", "mb_recording_id", "effective_mb_recording_id",
+                          "acousticbrainz_cruise", "acousticbrainz_release", "acousticbrainz_relax",
+                          "acousticbrainz_uplift", "acousticbrainz_energize", "acousticbrainz_concentrate"},
     },
 }
 
@@ -223,10 +224,6 @@ class Revisions(ConnectionRepo):
                 for group, group_columns in groups.items():
                     if not group_columns:
                         continue
-                    if name == 'recommendation_generation_surfaces' and group == 'selection':
-                        # Only an update can select or unselect an existing surface.
-                        if operation != 'UPDATE' or 'selected' not in columns:
-                            continue
                     group_changed = " OR ".join(
                         f"OLD.{_identifier(c)} IS NOT NEW.{_identifier(c)}"
                         for c in group_columns)

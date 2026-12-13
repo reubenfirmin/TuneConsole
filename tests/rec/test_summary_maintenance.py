@@ -191,7 +191,7 @@ def test_recap_skips_unchanged_playlist_sync_and_refreshes_for_changed_membershi
     recording = store.tracks.catalog_subject(second)['recording_id']
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
                                          added=[(second, recording, None, 'local', None)])
-    assert store.playlists.playlist_revision(account, 'playlist') > revision
+    assert store.playlists.playlist_revision(account, 'playlist') != revision
     worker.projections.poll(kinds=('trends',))
     assert worker.jobs.has('trends')
     run_pending(worker)

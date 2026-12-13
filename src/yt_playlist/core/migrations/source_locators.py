@@ -48,5 +48,7 @@ def install(conn, _context):
 
 
 def validate(conn):
-    if set(definitions(conn, (INDEX, *GUARDS))) != {INDEX, *GUARDS}:
+    retired = conn.execute("SELECT 1 FROM schema_changes WHERE name='local_source_files'").fetchone()
+    expected = (INDEX,) if retired else (INDEX, *GUARDS)
+    if set(definitions(conn, expected)) != set(expected):
         raise MigrationError('Source locator storage is missing')

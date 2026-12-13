@@ -12,6 +12,7 @@ from yt_playlist.core import fao
 from yt_playlist.core.document_paths import record_path
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.core.migrations import state_document_storage as upgrade
+from yt_playlist.core.migrations import retire_recommendation_counters
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos import mix_choices
 from yt_playlist.repos.collection_retention import CollectionRetentionRepo
@@ -45,6 +46,42 @@ def document_database(tmp_path, document_predecessor):
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA foreign_keys=ON')
         yield conn, path
+
+
+def test_counter_removal_preserves_replay_cursors_reports_and_refreshes(document_database):
+    conn, path = document_database
+    old = ['policy', 100, [3, 8, 12, 29], 4, 5, 6, 7, 'groups']
+    work = {'until': 35, 'after': [14, 3], 'ratings_after': [13, 1], 'inputs': old}
+    current = {'inputs': old, 'through': 36}
+    permanent = {'inputs': old, 'through': 34, 'weights': {'artist:One': 1.2}, 'current': current}
+    patterns = {'id': 42, 'document': {'support': 7, 'listening_inputs': [100, 200, 17, 9]}}
+    triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger' "
+                                 "AND instr(sql,'recommendation_evidence_revision')"))
+    assert len(triggers) == 35
+    with conn:
+        conn.executemany('INSERT INTO settings(key,value) VALUES (?,?)', [
+            (key, json.dumps({'payload': json.dumps(value), 'updated_at': 36}))
+            for key, value in zip(upgrade.LISTENER_KEYS, (permanent, work))])
+        conn.execute("INSERT INTO settings VALUES ('choice_learned:recurring_now',?)", (json.dumps(patterns),))
+    boundary = next(i for i, change in enumerate(regular.CHANGES)
+                    if change.name == retire_recommendation_counters.NAME)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(regular, 'CHANGES', regular.CHANGES[:boundary + 1])
+        migrate(conn)
+        migrate(conn)
+    assert not conn.execute("SELECT 1 FROM settings WHERE key IN "
+                            "('recommendation_evidence_revision','content_input_revision')").fetchone()
+    updated = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
+    for name, trigger in triggers.items():
+        assert updated[name].partition(' BEGIN ')[0] == trigger.partition(' BEGIN ')[0]
+        assert updated[name].count('recommendation_refresh_revision') == 1
+        assert 'recommendation_evidence_revision' not in updated[name]
+    revised = ['policy', [3, 8, 12, 29, 0, 0, 0], 4, 5, 6, 7, 'groups']
+    assert LISTENER.read(conn, 'replay')['payload'] == {**work, 'inputs': revised}
+    assert LISTENER.read(conn, 'permanent')['payload'] == {
+        **permanent, 'inputs': revised, 'current': {**current, 'inputs': revised}}
+    assert PATTERNS.read(conn, 'current') == {
+        'id': 42, 'document': {'support': 7, 'listening_inputs': [0] * 7 + [17, 9]}}
 
 
 def test_populated_normal_upgrade_preserves_documents_ids_and_history(document_database):
@@ -92,6 +129,41 @@ def test_populated_normal_upgrade_preserves_documents_ids_and_history(document_d
         assert HOME.read(reopened.conn, 'offer-window') == old['home_shown']
         assert CONTEXTS.read(reopened.conn, 'choice_context:independent:captured')['at'] == 25.
     assert not conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
+@pytest.mark.parametrize('new_vibe', [['current', 20.], None])
+def test_home_session_upgrade_recovers_recreated_settings(document_database, monkeypatch, new_vibe):
+    conn, path = document_database
+    vibe = 'home_mix_vibe_updated_at_session'
+    ordinary = 'home_mix_tuning_updated_at_session'
+    with conn:
+        conn.execute('INSERT INTO settings VALUES (?,?)', (vibe, json.dumps(['previous', 1.])))
+    boundary = next(i for i, change in enumerate(regular.CHANGES) if change.name == 'home_session_files')
+    with monkeypatch.context() as patch:
+        patch.setattr(regular, 'CHANGES', regular.CHANGES[:boundary])
+        migrate(conn)
+    assert HOME.read(conn, 'vibe-session') == ['previous', 1.]
+    with conn:
+        conn.executemany('INSERT INTO settings VALUES (?,?)', [
+            (vibe, json.dumps(new_vibe)), (ordinary, json.dumps(['current', 18.])),
+        ])
+    migrate(conn)
+    assert not conn.execute('SELECT key FROM settings WHERE key IN (?,?)', (vibe, ordinary)).fetchall()
+    reopened = Store(path)
+    with closing(reopened.conn):
+        reopened.init_schema()
+        assert HOME.read(reopened.conn, 'tuning-session') == ['current', 18.]
+        assert HOME.read(reopened.conn, 'vibe-session') == new_vibe
+        if new_vibe is None:
+            assert HOME.reference(reopened.conn, 'vibe-session') is None
+    # Once recovered, neither marker can reappear in settings.
+    for key in (vibe, ordinary):
+        with conn:
+            conn.execute('INSERT INTO settings VALUES (?,?)', (key, 'null'))
+        with pytest.raises(MigrationError, match='Retired Home session'):
+            migrate(conn)
+        with conn:
+            conn.execute('DELETE FROM settings WHERE key=?', (key,))
 
 
 def test_file_failure_does_not_advance_migration_or_erase_source(document_database, monkeypatch):

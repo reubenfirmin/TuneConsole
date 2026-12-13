@@ -321,7 +321,7 @@ def test_rapid_finalizers_coalesce_phase_flushes_while_keeping_live_timings_exac
 def test_clean_shutdown_flushes_recent_worker_phase_timings(tmp_path):
     import asyncio
     from types import SimpleNamespace
-    from yt_playlist.web.app_shutdown import drain_application
+    from yt_playlist.web.app_lifecycle import drain_application
 
     clock, executions = measured(tmp_path)
     activity = Activity()
@@ -338,8 +338,8 @@ def test_clean_shutdown_flushes_recent_worker_phase_timings(tmp_path):
         work=activity,
         radio=SimpleNamespace(stop_workers=lambda: None),
         pending_restart=SimpleNamespace(close=noop_close),
-        rec_worker=SimpleNamespace(shutdown=lambda: None, join=lambda timeout: None),
-        enrich_worker=SimpleNamespace(shutdown=lambda: None, join=lambda timeout: None),
+        rec_worker=SimpleNamespace(shutdown=lambda: None, finish_shutdown=lambda: None),
+        enrich_worker=SimpleNamespace(shutdown=lambda: None),
         updater=None,
     )
     asyncio.run(drain_application(

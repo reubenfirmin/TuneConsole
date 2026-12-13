@@ -32,6 +32,8 @@ def install(conn, _context):
 
 
 def validate(conn):
+    if conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_vibe_accuracy_triggers'").fetchone():
+        return
     for name in TRIGGERS:
         row = conn.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?", (name,)).fetchone()
         if row is None or 'model_generation' in row[0]:

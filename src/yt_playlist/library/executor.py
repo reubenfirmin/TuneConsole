@@ -5,6 +5,7 @@ from collections import Counter, deque
 from contextlib import ExitStack
 from dataclasses import dataclass, asdict
 from types import SimpleNamespace
+from yt_playlist.controllers.youtube.transfer import transfer_destination
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
@@ -13,15 +14,15 @@ from yt_playlist.util.music_catalog import source_fields
 from yt_playlist.util.retry import with_retry
 from yt_playlist.library.playlist_backups import backup_playlist, backup_playlist_local
 from yt_playlist.library.playlist_catalog import fetch_song_duration
-from yt_playlist.library.playlist_positions import cancel_insertions, retry_insertions
-from yt_playlist.library.playlist_mutation import (
-    apply_playlist_permutation, confirm_playlist_write, same_playlist_items)
-from yt_playlist.library.playlist_snapshot import http_status, playlist_if_present, validate_playlist, read_playlist, saved_video
-from yt_playlist.library.playlist_deletion import (
+from yt_playlist.controllers.youtube.playlist_positions import cancel_insertions, retry_insertions
+from yt_playlist.controllers.youtube.playlist_mutation import (
+    rename_remote, remove_remote, reorder_remote)
+from yt_playlist.controllers.youtube.playlist_snapshot import playlist_if_present, validate_playlist, read_playlist, saved_video
+from yt_playlist.controllers.youtube.playlist_deletion import (
     delete_backed_up, deletion_status, pending_deletion, resume_pending_deletion, reconcile_deletion)
 from yt_playlist.library.undo_capture import capture_copy
-from yt_playlist.library.playlist_writes import (
-    add_items as _add_items, add_items_resilient, account_additions, AdditionOutcome,
+from yt_playlist.controllers.youtube.playlist_writes import (
+    add_items_resilient, account_additions,
     PlaylistAddUncertain, retain_addition_snapshot, observe_snapshot_sources)
 from yt_playlist.util.action_kinds import (
     PLAN, APPLY_MERGE, MOVE_IDENTITY, DELETE_EMPTY, DELETE_PLAYLIST,
@@ -91,15 +92,6 @@ def store_plan(store, plan, mode, source_provider_playlist_id, now) -> int:
 def _tracks_with_meta(store, playlist_id):
     return store.playlists.get_playlist_tracks_with_meta(playlist_id)
 
-def _resolve_in_target(target_client, key, title, artist, source_vid, source_dur, fuzzy_threshold):
-    # Prefer reusing the source videoId; else fuzzy-search the target identity,
-    # picking the best candidate (within +/-3s of source duration preferred, then highest score).
-    if source_vid:
-        return Resolution(key, source_vid, source_vid, "reuse")
-    results = with_retry(lambda: target_client.search(f"{title} {artist}", "songs")) or []
-    return resolve_search(key, title, artist, source_vid, source_dur, fuzzy_threshold, results)
-
-
 def resolve_search(key, title, artist, source_vid, source_dur, fuzzy_threshold, results):
     """Choose a recording from detached search facts, preserving exact YouTube source identity."""
     want = normalize(f"{title} {artist}")
@@ -120,14 +112,11 @@ def resolve_search(key, title, artist, source_vid, source_dur, fuzzy_threshold, 
         return Resolution(key, source_vid, best[2], "search")
     return Resolution(key, source_vid, None, "unresolved")
 
-def _remote_snapshot(client, provider_playlist_id):
-    return read_playlist(client, provider_playlist_id)
-
 
 def _remote_keys(client, provider_playlist_id):
     """Exact remote video IDs, or None if the complete contents cannot be established."""
     try:
-        detail = _remote_snapshot(client, provider_playlist_id)
+        detail = read_playlist(client, provider_playlist_id)
     except Exception:  # noqa: BLE001 - deleted playlist or ytmusicapi parse failure
         logger.warning('Failed to read remote playlist %s', provider_playlist_id, exc_info=True)
         return None
@@ -149,7 +138,7 @@ def _verify_and_delete(store, source_playlist_id, source_client, target_client, 
     # Only an explicit merge selection may exclude known sources. Fresh remote
     # additions must survive too; an acknowledgement cannot prove the kept copy.
     try:
-        source_snapshot = _remote_snapshot(source_client, source.provider_playlist_id)
+        source_snapshot = read_playlist(source_client, source.provider_playlist_id)
     except Exception as exc:
         raise ValueError("Couldn't read the source playlist from YouTube to verify its contents. "
                          "Refusing to delete. Re-sync and try again.") from exc
@@ -381,51 +370,15 @@ def copy_or_move_playlist(store, playlist_id, target_account_id, source_client, 
         raise ValueError("playlist no longer exists")
     if src.account_id == target_account_id:
         raise ValueError("the source and target identity are the same")
-    projected, source_count = store.playlists.transfer_projection(playlist_id)
+    projected, source_count = store.youtube.transfer_projection(playlist_id)
     if not projected:
         raise ActionInputError('playlist_transfer_no_exact_tracks')
     db_pid, attempt, create_remote = store.playlists.prepare_transfer_copy(
         playlist_id, target_account_id, src.title, now, projected)
     video_ids = [item['video_id'] for item in attempt['projection']]
     unresolved = source_count - len(projected)
-    description = 'Copied by TuneConsole\n' + attempt['marker']
-    if create_remote:
-        # The marker and all local occurrences are durable before this call.
-        try:
-            new_pid = target_client.create_playlist(src.title, description)
-        except Exception as exc:
-            if http_status(exc) in (400, 401, 403):
-                store.playlists.reject_transfer_create(db_pid, attempt['marker'])
-            raise
-        addition = account_additions(_add_items, target_client, new_pid, video_ids, prior_tracks=[])
-    else:
-        new_pid = store.playlists.find_transfer_create(
-            db_pid, target_client, src.title, attempt['marker'])
-        if not new_pid:
-            raise ValueError('The pending YouTube playlist is not yet visible')
-        detail = _remote_snapshot(target_client, new_pid)
-        if attempt['marker'] not in (detail.get('description') or ''):
-            raise ValueError('The pending YouTube playlist no longer has its creation marker')
-        remote_videos = [track.get('playlistVideoId') or track['videoId']
-                         for track in detail['tracks']]
-        # Only a proven ordered prefix may be extended. An intervening remote
-        # edit or a rejected middle occurrence must never be overwritten.
-        if remote_videos == video_ids[:len(remote_videos)]:
-            remainder = account_additions(_add_items, target_client, new_pid,
-                video_ids[len(remote_videos):], prior_tracks=detail['tracks'])
-            addition = AdditionOutcome(tuple(remote_videos) + remainder.confirmed,
-                                      remainder.skipped, remainder.failure)
-        else:
-            remaining = deque(video_ids)
-            skipped = []
-            for video in remote_videos:
-                while remaining and remaining[0] != video:
-                    skipped.append(remaining.popleft())
-                if not remaining:
-                    raise ValueError('The pending YouTube playlist has changed')
-                remaining.popleft()
-            skipped.extend(remaining)
-            addition = AdditionOutcome(tuple(remote_videos), tuple(skipped))
+    new_pid, description, addition = transfer_destination(
+        store.youtube, db_pid, target_client, src.title, video_ids, attempt, create_remote)
     added, skipped = addition.added, addition.skipped
     undo = capture_copy(target_client, new_pid, target_account_id,
                       [v for v in video_ids if v not in skipped],
@@ -569,7 +522,7 @@ def add_tracks_to_playlist(store, playlist_id, tracks, client, now, after_video_
             keys = store.tracks.identity_keys_for_videos(videos)
             if any(key in current['confirmed_memberships'] for key in keys.values()):
                 if prior_tracks is None:
-                    prior_tracks = _remote_snapshot(client, pl.provider_playlist_id)['tracks']
+                    prior_tracks = read_playlist(client, pl.provider_playlist_id)['tracks']
                 present = {t['videoId'] for t in prior_tracks}
                 existing = store.tracks.identity_keys_for_videos(present)
                 selection = VersionSelection(current, existing=existing.values())
@@ -639,10 +592,7 @@ def rename_playlist(store, playlist_id, title, client, now) -> dict:
     title = (title or "").strip()
     if not title:
         raise ActionInputError('playlist_name_required')
-    confirm_playlist_write(
-        lambda: client.edit_playlist(pl.provider_playlist_id, title=title),
-        lambda: _remote_snapshot(client, pl.provider_playlist_id),
-        lambda detail: detail.get("title") == title, "rename")
+    rename_remote(client, pl.provider_playlist_id, title)
     store.playlists.set_playlist_title(playlist_id, title, now)
     store.actions.record_action(RENAME_PLAYLIST,
                         json.dumps({"from": pl.title, "to": title}), "{}", "executed", "{}", now)
@@ -657,27 +607,9 @@ def remove_track(store, playlist_id, video_id, client, now) -> dict:
         raise ActionInputError('playlist_missing')
     if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
         raise ActionInputError('playlist_regular_required')
-    snapshot = _remote_snapshot(client, pl.provider_playlist_id)
-    tracks = snapshot["tracks"]
-    index = next((i for i, track in enumerate(tracks) if track["videoId"] == video_id), None)
-    if index is None or not tracks[index].get("setVideoId"):
-        raise ValueError("track not found on YouTube (already removed?)")
-    expected = tracks[:index] + tracks[index + 1:]
-    verified_snapshot = None
-
-    def _read_after_remove():
-        nonlocal verified_snapshot
-        verified_snapshot = _remote_snapshot(client, pl.provider_playlist_id)
-        return verified_snapshot["tracks"]
-
-    confirm_playlist_write(
-        lambda: client.remove_playlist_items(pl.provider_playlist_id, [tracks[index]]),
-        _read_after_remove,
-        lambda actual: same_playlist_items(actual, expected), "track removal")
+    verified_snapshot = remove_remote(client, pl.provider_playlist_id, video_id)
     cancel_insertions(store, playlist_id, now)
-    if verified_snapshot is None:
-        verified_snapshot = {**snapshot, "tracks": expected, "trackCount": len(expected)}
-    store.playlists.accept_confirmed_remote_edit(playlist_id, verified_snapshot)
+    store.youtube.accept_confirmed_remote_edit(playlist_id, verified_snapshot)
     ids = store.playlists.get_playlist_track_ids(playlist_id)
     store.actions.record_action(REMOVE_TRACK,
                         json.dumps({"playlist": pl.title, "video_id": video_id}),
@@ -695,19 +627,9 @@ def reorder_track(store, playlist_id, video_id, before_video_id, client, now) ->
         raise ValueError("can't reorder a system playlist")
     if not video_id or video_id == before_video_id:
         return {"ok": True}
-    tracks = _remote_snapshot(client, pl.provider_playlist_id)["tracks"]
-    moved = next((i for i, track in enumerate(tracks) if track["videoId"] == video_id), None)
-    if moved is None:
-        raise ValueError("track not found on YouTube")
-    successor = next((i for i, track in enumerate(tracks) if track["videoId"] == before_video_id), None)
-    if before_video_id and successor is None:
-        raise ValueError("the requested destination track is not on YouTube. Re-sync before reordering")
-    target = [i for i in range(len(tracks)) if i != moved]
-    target.insert(target.index(successor) if successor is not None else len(target), moved)
-    apply_playlist_permutation(client, pl.provider_playlist_id, tracks, target, movable={moved})
+    snapshot = reorder_remote(client, pl.provider_playlist_id, video_id, before_video_id)
     cancel_insertions(store, playlist_id, now)
-    store.playlists.accept_confirmed_remote_edit(playlist_id,
-        _remote_snapshot(client, pl.provider_playlist_id))
+    store.youtube.accept_confirmed_remote_edit(playlist_id, snapshot)
     return {"ok": True}
 
 
@@ -718,7 +640,7 @@ def execute_planned(store, action_id, clients, now) -> None:
     if action is None:
         raise ValueError(f"no such action {action_id}")
     if action.status == "delete_pending":
-        from yt_playlist.library.playlist_deletion import reconcile_deletion
+        from yt_playlist.controllers.youtube.playlist_deletion import reconcile_deletion
         result = reconcile_deletion(store, action_id, clients, now)
         if result.status != "executed":
             raise ValueError("The playlist still exists. Review the saved deletion in the Action Log.")

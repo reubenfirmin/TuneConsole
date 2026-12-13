@@ -17,9 +17,9 @@ def profiled_recordings(conn):
 
 
 def recording_profile_sources(conn, recording_id):
-    return conn.execute('''SELECT p.source_key,p.musical_profile_digest AS digest
-        FROM rec_musical_links l JOIN rec_musical_sources p ON p.source_key=l.source_key
-        WHERE l.recording_id=? ORDER BY p.source_key''', (recording_id,))
+    return conn.execute('''SELECT p.id AS source_id,p.id AS source_key,p.musical_profile_digest AS digest
+        FROM rec_musical_links l JOIN rec_musical_sources p ON p.id=l.source_id
+        WHERE l.recording_id=? ORDER BY p.provider,p.scope,p.entity_id''', (recording_id,))
 
 
 def current_fit_lineage(conn, key):
@@ -57,9 +57,9 @@ def predictions_with_lineage(conn):
 
 def recording_provider_sources(conn, recording_id):
     return [dict(row) for row in conn.execute('''
-        SELECT s.source_key,s.provider,s.scope,s.entity_id FROM rec_musical_links l
-        JOIN rec_musical_sources s USING(source_key)
-        WHERE l.recording_id=? ORDER BY s.source_key LIMIT 64
+        SELECT s.id AS source_id,s.id AS source_key,s.provider,s.scope,s.entity_id FROM rec_musical_links l
+        JOIN rec_musical_sources s ON s.id=l.source_id
+        WHERE l.recording_id=? ORDER BY s.provider,s.scope,s.entity_id LIMIT 64
     ''', (recording_id,)) if row['scope'] == 'recording']
 
 
@@ -90,7 +90,7 @@ def direct_measurement_samples(conn, recording_id):
 
 def measured_mapping_population(conn):
     return conn.execute('''
-        SELECT r.id,r.mb_recording_id,min(v.artist_key) AS artist_key,
+        SELECT r.id,r.mb_recording_id,
             EXISTS(SELECT 1 FROM recording_identifiers i WHERE i.recording_id=r.id
                 AND i.scheme='musicbrainz' AND i.entity_type='recording' AND i.source='musicbrainz'
                 AND i.status<>'conflicting' AND lower(i.value)=lower(r.mb_recording_id)) AS corroborated
@@ -101,7 +101,7 @@ def measured_mapping_population(conn):
 
 def linked_acousticbrainz_ids(conn, recording_id):
     return {row[0] for row in conn.execute('''
-        SELECT lower(s.entity_id) FROM rec_musical_links l JOIN rec_musical_sources s USING(source_key)
+        SELECT lower(s.entity_id) FROM rec_musical_links l JOIN rec_musical_sources s ON s.id=l.source_id
         WHERE l.recording_id=? AND s.provider='acousticbrainz' AND s.scope='recording'
     ''', (recording_id,))}
 

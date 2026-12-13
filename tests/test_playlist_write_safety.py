@@ -9,7 +9,7 @@ import pytest
 from tests.conftest import FakeClient, _track
 from yt_playlist.core import fao
 from yt_playlist.library import executor, undo_capture
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 
 
 @pytest.fixture
@@ -200,7 +200,7 @@ def test_merge_honors_explicit_track_exclusions(transfer, selected):
 
 @pytest.mark.parametrize("operation", ["merge", "move"])
 def test_lost_delete_response_preserves_backup_evidence(transfer, monkeypatch, operation):
-    from yt_playlist.library.playlist_deletion import run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
 
     t = transfer
 
@@ -227,7 +227,7 @@ def test_lost_delete_response_preserves_backup_evidence(transfer, monkeypatch, o
 @pytest.mark.parametrize('operation', ['merge', 'move'])
 def test_partial_action_summary_keeps_delete_diagnostic_out_of_the_page(transfer, monkeypatch, operation):
     from fastapi.testclient import TestClient
-    from yt_playlist.library.playlist_deletion import run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
     from yt_playlist.web.app import create_app
 
     t = transfer

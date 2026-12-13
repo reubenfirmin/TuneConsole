@@ -134,7 +134,11 @@ class DiscoveryRepo(Repo):
     @synchronized
     def apply_album_merge(self, previous, target, origins, member):
         with self.conn.atomic():
-            self.conn.execute('UPDATE albums SET discovery_found_at=NULL WHERE id=?', (previous,))
+            self.conn.execute(
+                'UPDATE albums SET discovery_found_at=NULL,discovery_offered_count=0,'
+                'discovery_first_shown=NULL,discovery_last_shown=NULL WHERE id=?',
+                (previous,),
+            )
             self.conn.execute('UPDATE albums SET discovery_found_at=? WHERE id=?', (member, target))
             self._move_origins('album_id', target, origins)
             provenance.merge_subject(self.conn, 'album', previous, target)
@@ -282,7 +286,12 @@ class DiscoveryRepo(Repo):
         ids = list(dict.fromkeys(album_queries.primary_ids(self.conn, browse_ids).values()))
         if not ids:
             return 0
-        self.conn.executemany("DELETE FROM discovered_albums WHERE browse_id=?", [(b,) for b in ids])
+        self.conn.executemany(
+            'UPDATE albums SET discovery_found_at=NULL,discovery_offered_count=0,'
+            'discovery_first_shown=NULL,discovery_last_shown=NULL WHERE id=(SELECT album_id '
+            "FROM album_provider_ids WHERE provider='youtube' AND provider_id=?)",
+            [(b,) for b in ids],
+        )
         self.conn.commit()
         return len(ids)
 
@@ -314,6 +323,7 @@ class DiscoveryRepo(Repo):
         with self.conn:
             self.conn.execute('UPDATE albums SET discovery_found_at=? WHERE id=? AND discovery_found_at IS NULL',
                               (now, album_id))
+            provenance.refresh_counts(self.conn, 'album', album_id)
 
     @snapshot_read
     def origin_inputs(self, value, account):
@@ -415,18 +425,9 @@ class DiscoveryRepo(Repo):
                     f'WHERE id IN ({marks}) AND discovery_candidate=1 '
                     'AND NOT EXISTS (SELECT 1 FROM discovery_artist_sources WHERE artist_id=artists.id '
                     f'AND {independent})', (*page, *excluded_kinds))
-                updates = []
-                for aid, raw_views in self.conn.execute(
-                        f'SELECT id,discovery_views FROM artists WHERE id IN ({marks}) '
-                        'AND discovery_candidate=1', page):
-                    views = json.loads(raw_views) if raw_views else {}
-                    times = views.values()
-                    updates.append((sum(not view.startswith('play:') for view in views),
-                                    min(times, default=None), max(times, default=None), aid))
-                if updates:
-                    self.conn.executemany(
-                        'UPDATE artists SET discovery_offered_count=?,discovery_first_shown=?,'
-                        'discovery_last_shown=? WHERE id=? AND discovery_candidate=1', updates)
+                for (aid,) in self.conn.execute(
+                        f'SELECT id FROM artists WHERE id IN ({marks}) AND discovery_candidate=1', page):
+                    provenance.refresh_counts(self.conn, 'artist', aid)
         return seeded
 
     def _discovered_album_genres(self, browse_ids=()):
@@ -553,16 +554,13 @@ class DiscoveryRepo(Repo):
         with ExitStack() as stack:
             with self._lock:
                 dependencies = {(table, '') for table in self._store._snapshot_revisions.tables}
-                dependencies.add(('recommendation_generation_surfaces', 'group:selection'))
             snapshot = stack.enter_context(self._store.read_snapshot(dependencies=dependencies))
             yield snapshot
 
     @snapshot_read
     def cleanup_head_rows(self, *, limit):
-        with column_group_reads(self._store, 'recommendation_generation_surfaces', 'selection'):
-            return [dict(row) for row in self.conn.execute(
-                'SELECT surface,generation_id FROM recommendation_generation_surfaces '
-                'WHERE selected=1 ORDER BY surface LIMIT ?', (limit,))]
+        return [dict(row) for row in self.conn.execute(
+            'SELECT DISTINCT surface FROM recommendation_pools ORDER BY surface LIMIT ?', (limit,))]
 
     @staticmethod
     def _dtrack_row(r) -> dict:
@@ -782,11 +780,18 @@ class DiscoveryRepo(Repo):
     @synchronized
     def delete_pool_entries(self, albums, artists, tracks):
         with self.conn.atomic():
-            self.conn.executemany('DELETE FROM main.discovered_albums WHERE browse_id=?', [(bid,) for bid in albums])
-            self.conn.executemany(f'UPDATE artists SET {candidates.CLEAR_ARTIST} '
-                                  'WHERE id=? AND discovery_candidate=1', [(aid,) for aid in artists])
-            self.conn.executemany(f'UPDATE recordings SET {candidates.CLEAR_TRACK} '
-                                  'WHERE identity_key=? AND discovery_entry_id IS NOT NULL', [(key,) for key in tracks])
+            self.conn.executemany(
+                'UPDATE albums SET discovery_found_at=NULL,discovery_offered_count=0,'
+                'discovery_first_shown=NULL,discovery_last_shown=NULL WHERE id=(SELECT album_id '
+                "FROM album_provider_ids WHERE provider='youtube' AND provider_id=?)",
+                [(bid,) for bid in albums],
+            )
+            for artist in artists:
+                candidates.clear_artist(self.conn, artist)
+            for key in tracks:
+                row = self.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
+                if row:
+                    candidates.clear_track(self.conn, row[0])
 
     @snapshot_read
     def prunable_album_rows(self):

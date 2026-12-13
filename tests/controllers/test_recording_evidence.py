@@ -304,7 +304,7 @@ def test_album_evidence_reuses_ordinary_tracklist_reads_and_provider_failure_rec
 def test_import_composes_the_search_iao_with_alias_and_annotation_proof_and_retains_the_result(store, monkeypatch):
     from tests.conftest import FakeClient
     from tests.test_spotify_library_import import _zip
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
     from yt_playlist.library.spotify_library import import_spotify_library
     from yt_playlist.providers import musicbrainz, spotify
 

@@ -1,4 +1,4 @@
-"""Home display validation, reference preparation, and file publication."""
+"""Home display validation and file publication."""
 from collections import OrderedDict
 from dataclasses import dataclass
 import os
@@ -23,28 +23,25 @@ def _parts_stat_key(parts):
 class Publication:
     prepared: home_outputs.Prepared
     filenames: tuple
-    roots: tuple | None
     file_ids: tuple = ()
 
 
 class HomeOutputs:
-    def __init__(self, repository, references, files, read_manifest):
+    def __init__(self, repository, files, read_manifest):
         self.repository = repository
-        self.references = references
         self.files = files
         self.read_manifest = read_manifest
 
-    def prepare(self, surface, raw, now, *, cache=False):
+    def prepare(self, surface, raw, now):
         prepared = raw if isinstance(raw, home_outputs.Prepared) else home_outputs.prepare(surface, raw, now)
         if prepared.surface != surface or prepared.built_at != now:
             raise ValueError('Prepared Home surface or observation time does not match')
         if self.repository.unchanged(prepared):
             try:
                 if self.encoded(surface) == prepared.raw:
-                    return Publication(prepared, (), None)
+                    return Publication(prepared, ())
             except (OSError, ValueError):
                 pass  # A matching SQL digest cannot establish file health.
-        roots = self.references.prepare_references(surface, prepared.value, now)
         filenames, file_ids = [], []
         try:
             for position, encoded in enumerate(prepared.parts):
@@ -57,7 +54,7 @@ class HomeOutputs:
         except BaseException:
             self._discard_pending(filenames, file_ids)
             raise
-        return Publication(prepared, tuple(filenames), roots, tuple(file_ids))
+        return Publication(prepared, tuple(filenames), tuple(file_ids))
 
     def _discard_pending(self, filenames, file_ids):
         if hasattr(self.files, 'delete_file'):
@@ -71,19 +68,13 @@ class HomeOutputs:
 
     def publish(self, publication, *, input_revision=None):
         return self.repository.publish(publication.prepared, publication.filenames,
-                                       publication.roots, input_revision=input_revision, file_ids=publication.file_ids)
+                                       input_revision=input_revision, file_ids=publication.file_ids)
 
     def put(self, surface, raw, now, *, input_revision=None):
         with self.files.retained():
-            prepared = home_outputs.prepare(surface, raw, now)
-            if self.repository.unchanged(prepared):
-                try:
-                    if self.encoded(surface) == raw:
-                        return
-                except (OSError, ValueError):
-                    pass  # Recreate missing/damaged files before acknowledging.
-            publication = self.prepare(surface, prepared, now)
-            return self.publish(publication, input_revision=input_revision)
+            publication = self.prepare(surface, raw, now)
+            if publication.file_ids:
+                return self.publish(publication, input_revision=input_revision)
 
     def document(self, surface):
         return self.repository.document(surface)

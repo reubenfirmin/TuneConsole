@@ -1,3 +1,4 @@
+{% from "charts/comparisons.html" import interval_dot %}
 {% macro chart(rows, adaptive, window_days) -%}
 {% set offers_label = 'Offers' if adaptive else 'Mixes included' %}
 {% set picks_label = 'Selections' if adaptive else 'Mixes created' %}
@@ -41,7 +42,7 @@
     <span class="choice-estimate" role="cell" tabindex="0"
           aria-label="{{ title }}. {{ r.profile.size }} tracks. {{ period }}. {% for detail in details.rows %}{{ detail.l }}: {{ detail.v }}. {% endfor %}">
       {% if scored %}
-      <span class="choice-range" aria-hidden="true"><i class="choice-band" style="left:{{ r.low*100 }}%;width:{{ (r.high-r.low)*100 }}%"></i><i class="choice-dot" style="left:{{ r.estimate*100 }}%"></i></span>
+      {{ interval_dot(r.estimate, r.low, r.high) }}
       <span class="mono" aria-hidden="true">{{ score }}</span>
       {% else %}<span class="choice-waiting" aria-hidden="true">{{ score }}</span>{% endif %}
     </span>

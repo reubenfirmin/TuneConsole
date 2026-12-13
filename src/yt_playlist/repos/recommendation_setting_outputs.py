@@ -1,9 +1,8 @@
 """The saved Radio offer has a dedicated file owner."""
 import json
 
-from yt_playlist.repos import recommendation_outputs as files
+from yt_playlist.repos import recommendation_output_records, recommendation_outputs as files
 from yt_playlist.core.file_collection import retained_reader
-from yt_playlist.repos import worker_settings
 from yt_playlist.repos import radio_reads
 
 KEYS = frozenset({'radio_seed_offer'})
@@ -52,7 +51,7 @@ def put(conn, values):
         raise ValueError('Unknown saved recommendation owner')
     prepared = {key: prepare_record(key, raw) if raw else None for key, raw in values.items()}
     with retained_reader(files.directory(conn)):
-        durable = {key: files.publish(files.directory(conn), output['encoded'])
+        durable = {key: files.publish(conn, OWNERS[key], key, '', output['encoded'])
                    for key, output in prepared.items() if output is not None}
         register(conn, prepared, durable)
 
@@ -60,9 +59,9 @@ def put(conn, values):
 def register(conn, prepared, durable):
     """Replace the current saved file references and their captured metadata."""
     for key, output in prepared.items():
-        setting = files.SAVED_OUTPUTS[OWNERS[key]][0]
+        owner = OWNERS[key]
         if output is None:
-            worker_settings.save(conn, setting, None)
+            recommendation_output_records.save_reference(conn, owner, None)
             continue
         value = output['value']
         filename, digest, size = durable[key]
@@ -80,7 +79,7 @@ def register(conn, prepared, durable):
         document.update(menu_id=menu, comparison_run_id=run, run_ref=run if known else None,
                         run_resolution=None if run is None or known else 'missing_run',
                         seed_subjects=subjects)
-        worker_settings.save(conn, setting, json.dumps(document, allow_nan=False))
+        recommendation_output_records.save_reference(conn, owner, document)
 
 
 def reference(conn, key):

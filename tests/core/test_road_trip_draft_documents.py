@@ -51,7 +51,7 @@ def test_rekey_draft_changes_only_declared_keys_and_fences_stale_completion(stor
     assert revised['picks'] == state['picks'] and revised['banned'] == state['banned']
     assert revised['revision'] != state['revision']
     after = dict(store.conn.execute('SELECT * FROM road_trip_recipes').fetchone())
-    for field in ('id', 'draft_id', 'draft_account_id', 'draft_state', 'draft_updated_at', 'draft_selections'):
+    for field in ('id', 'draft_id', 'draft_account_id', 'draft_state', 'draft_updated_at'):
         assert after[field] == before[field]
     assert not store.road_trip.replace_road_trip_draft(recipe, state, 20, expected_revision='worker-input')
     assert store.road_trip.get_road_trip_draft(recipe) == revised

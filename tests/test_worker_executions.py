@@ -181,11 +181,14 @@ def test_scheduler_records_each_admitted_job(executions, job):
         modes=lambda: None, bundles=lambda: None, content_changed=lambda: None, home=lambda: False,
         poll_tv=lambda: None, choices=lambda: False, artwork=lambda payload: None,
         stories=lambda: False, tv=lambda: (False, False), groups=lambda: None)
-    dispatch = PendingDispatch(jobs, commands, stop=threading.Event(),
+    dispatch = PendingDispatch(jobs.retry, commands,
         lock=threading.Lock(), checkpoint=lambda: None,
-        schedule=lambda **kwargs: None, active=lambda value: None, running=lambda value: None,
+        schedule=lambda **kwargs: None,
         clock=lambda: 100, logger=logging.getLogger(__name__), execute=executions.run)
-    list(dispatch.steps())
+    batch = jobs.drain()
+    list(dispatch.steps(batch))
+    if Job.GROUPS in batch:
+        dispatch.groups()
     assert [row['job'] for row in executions.records()] == [job.value]
 
 
@@ -213,15 +216,15 @@ def test_projection_records_before_its_error_handler(executions, monkeypatch, ki
 def test_rank_pool_runs_report_handled_outcomes_without_changing_retries(
         executions, store, monkeypatch, outcome):
     from yt_playlist.composition import mode_composition
-    from yt_playlist.rec import candidate_refresh
     from yt_playlist.rec.rec_worker import RecWorker
     from yt_playlist.web.context import Ctx
 
     ctx = Ctx(store=store, client_provider=lambda: {}, now_fn=lambda: 1000., templates=None, jobs=None)
     ctx.work.executions = executions
     worker = RecWorker(ctx)
-    monkeypatch.setattr(candidate_refresh, 'check_due', lambda *args: outcome != 'not_due')
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: None)
+    if outcome == 'not_due':
+        worker.jobs.retry[Job.BUNDLES].retry_at = float('inf')
     result = object() if outcome == 'completed' else None
     def prepare(*args, **kwargs):
         if outcome == 'failed':

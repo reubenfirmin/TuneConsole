@@ -1,0 +1,55 @@
+{% import "_partials/_viz_tip.html" as vt %}
+
+{# Percentages are already scaled (0..100). Keep fixed-point and rounded
+   widths distinct: some tracks use the full precision of a prepared rate. #}
+{% macro bar_fill(percent, fill='') -%}
+<i{% if fill %} class="{{ fill }}"{% endif %} style="width:{{ percent }}%"></i>
+{%- endmacro %}
+
+{% macro percent_bar(percent, track, fill='', hidden=true) -%}
+<span class="{{ track }}"{% if hidden %} aria-hidden="true"{% endif %}>{{ bar_fill(percent, fill) }}</span>
+{%- endmacro %}
+
+{% macro share_bar(share) -%}
+{{ percent_bar('%.2f'|format(share * 100), 'taste-share-track', hidden=false) }}
+{%- endmacro %}
+
+{% macro ranked_bar(value, maximum, track='taste-share-track', fill='', precision=none, hidden=true) -%}
+{% set percent = value / maximum * 100 if maximum else 0 -%}
+{{ percent_bar(percent|round(precision) if precision is not none else percent, track, fill, hidden) }}
+{%- endmacro %}
+
+{# The labels are absolute rates. Their prepared widths share a separate scale. #}
+{% macro paired_rates(before, after, before_width, after_width) -%}
+{% for label, rate, width in [('Before', before, before_width), ('After', after, after_width)] %}
+<div class="listening-bar listening-bar--{{ label|lower }}"><span>{{ label }}</span><i style="--bar-width: {{ width }}%"></i><strong>{{ '%.2f'|format(rate) }}%</strong></div>
+{% endfor %}
+{%- endmacro %}
+
+{% macro provider_rate(percent, count, total) -%}
+{{ percent_bar(percent or 0, 'enrich-provider-bar') }}
+<span class="enrich-provider-pct">{% if count and percent == 0 %}&lt;0.1%{% elif percent is not none %}{{ '%g'|format(percent) }}%{% else %}—{% endif %}</span>
+<span class="enrich-provider-count">{{ '{:,}'.format(count) }} / {{ '{:,}'.format(total) }}</span>
+{%- endmacro %}
+
+{# Bound to each group in the heatmap's Alpine comparison list. #}
+{% macro comparison_bar() -%}
+<span class="taste-liked-comparison-bar" aria-hidden="true"><i :style="{width: group.fill, opacity: group.opacity}"></i></span>
+{%- endmacro %}
+
+{% macro ticker_bar(row, dimension, close_days, span_days, compare) -%}
+{% set g = row.geo -%}
+<span class="ticker-candle dim-{{ dimension }}" tabindex="0" {{ vt.ticker_tip(row, dimension, close_days, span_days, compare) }}>
+  {% if row.high > row.low %}<i class="tk-whisker" style="left:{{ g.whisker_lo_pct|round(2) }}%;width:{{ (g.whisker_hi_pct - g.whisker_lo_pct)|round(2) }}%"></i>{% endif %}
+  {{ bar_fill(g.bar_pct|round(2), 'tk-bar over' if compare and g.over else 'tk-bar') }}
+  {% if g.open_pct is not none %}<i class="tk-open" style="left:{{ g.open_pct|round(2) }}%"></i>{% endif %}
+</span>
+{%- endmacro %}
+
+{% macro mode_ribbon(segments, palette, layer, scale, note, detailed=false) -%}
+<div class="breadth-ribbon layer-ribbon">
+  {% for seg in segments %}{% set pc = palette[seg.color_idx % palette|length] %}<i class="seg{{ ' other' if seg.other else '' }}"
+    role="img" tabindex="0" aria-label="{{ seg.label }}, {{ ('%.3f' if detailed else '%.0f')|format(seg.share*100) }}%"
+    style="width:{{ ('%.4f' if detailed else '%.1f')|format(seg.share*100) }}%; --petal-c:{{ pc }}" {{ vt.mode_tip(seg, layer, scale, note, dot=pc, detailed=detailed) }}></i>{% endfor %}
+</div>
+{%- endmacro %}

@@ -101,12 +101,28 @@ class EnrichmentQueueRepo(Repo):
             return
         with self.conn.atomic(join=True):
             run_id = self._active_run()
-            self.conn.executemany('''UPDATE recordings SET
-                enrichment_run_history=CASE
-                    WHEN enrichment_run_history->>'$[#-1][1]'=? THEN enrichment_run_history
-                    ELSE json_insert(enrichment_run_history,'$[#]',json_array(?,?,enrichment_run_history<>'[]'))
-                END WHERE id=?''',
-                [(now, run_id, now, rid) for rid in recording_ids])
+            for rid in dict.fromkeys(recording_ids):
+                row = self.conn.execute(
+                    'SELECT first_enriched_at, last_enriched_at FROM recordings WHERE id=?',
+                    (rid,),
+                ).fetchone()
+                if row is None or row['last_enriched_at'] == now:
+                    continue
+                is_refresh = int(row['first_enriched_at'] is not None)
+                next_pos = self.conn.execute(
+                    'SELECT COALESCE(MAX(position) + 1, 0) FROM recording_enrichment_runs WHERE recording_id=?',
+                    (rid,),
+                ).fetchone()[0]
+                self.conn.execute(
+                    'INSERT INTO recording_enrichment_runs(recording_id,position,run_id,completed_at,is_refresh) '
+                    'VALUES (?,?,?,?,?)',
+                    (rid, next_pos, run_id, now, is_refresh),
+                )
+                self.conn.execute(
+                    'UPDATE recordings SET first_enriched_at=COALESCE(first_enriched_at,?), last_enriched_at=? '
+                    'WHERE id=?',
+                    (now, now, rid),
+                )
 
     # Track plays and the play sums of each track's playlist, album and artist containers.
     _QUEUE_CTES = """
@@ -115,14 +131,16 @@ class EnrichmentQueueRepo(Repo):
                 SELECT DISTINCT pe.account_id, COALESCE(r.identity_key, pe.unresolved_subject_key) AS identity_key, pe.day
                 FROM play_events pe
                 LEFT JOIN recordings r ON r.id=pe.recording_id
-                WHERE pe.day IS NOT NULL AND pe.is_generated=1 AND pe.sources<>'[]' AND json_array_length(pe.sources)>0
+                WHERE pe.day IS NOT NULL AND pe.is_generated=1
+                  AND EXISTS(SELECT 1 FROM play_event_sources s WHERE s.event_id=pe.id)
             )
             SELECT CAST(identity_key AS TEXT) identity_key, COUNT(*) c
             FROM (
                 SELECT pe.account_id, COALESCE(r.identity_key, pe.unresolved_subject_key) AS identity_key, pe.day
                 FROM play_events pe
                 LEFT JOIN recordings r ON r.id=pe.recording_id
-                WHERE pe.day IS NOT NULL AND COALESCE(pe.is_generated,0)=0 AND pe.sources<>'[]' AND json_array_length(pe.sources)>0
+                WHERE pe.day IS NOT NULL AND COALESCE(pe.is_generated,0)=0
+                  AND EXISTS(SELECT 1 FROM play_event_sources s WHERE s.event_id=pe.id)
                 UNION
                 SELECT o.account_id, COALESCE(r.identity_key, o.unresolved_subject_key) AS identity_key, o.day
                 FROM listening_observations o

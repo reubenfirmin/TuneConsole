@@ -11,7 +11,7 @@ from tests.store_fixture_support import reuse_reporting_reader
 from yt_playlist.repos import genre_identity
 from yt_playlist.composition import mode_composition
 from yt_playlist.repos import radio_provenance
-from yt_playlist.rec import album_feedback_state, candidate_refresh, measurement, mode_inputs, vibe_pools, mode_inputs as mode_surfaces
+from yt_playlist.rec import album_feedback_state, measurement, recording_ranking
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -75,34 +75,24 @@ def test_real_installed_rankings_publish_after_listening_index_invalidation(inst
     # Completed models are lower inputs. Actual ranking, concurrent listening,
     # settings deletion, file publication and selected cards remain real.
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args: True)
-    monkeypatch.setattr(candidate_refresh, 'prepared_settings',
-                        lambda reader, now: {'rec_candidate_preferences': 'installed-ranker-inputs'})
-    # Optional six-preset production has independent worker/serving owners.
-    # This case verifies installed Home/Fresh rankings across a listening write.
-    monkeypatch.setattr(vibe_pools, 'prepare', lambda reader, payload, now: payload)
     # Real older libraries retain these cached index markers. An empty fixture
     # misses the settings deletion performed by the public listening write.
     store.settings.set_setting('trend_first_play_source', 'canonical_listening')
     store.settings.set_setting('trend_first_play_watermark', 'captured')
-    calculate = mode_inputs._calculate_bundles
-    ranked = []
-
-    def during_playback(reader, now):
-        result = calculate(reader, now)
+    calculate = recording_ranking._placements
+    def during_playback(reader, *args):
+        result = calculate(reader, *args)
         account = store.accounts.get_accounts()[0].id
         assert store.history.record_play_event(
             account, store.tracks.identity_key_for_video('v0'), 'v0', 150000)
         if version == 93:
             assert store.settings.get_setting('trend_first_play_source') is None
             assert store.settings.get_setting('trend_first_play_watermark') is None
-        ranked.append(result[0])
         return result
 
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', during_playback)
-    result = mode_composition.prepare_bundles(store, 2000)
-    assert result is ranked[0]
-    assert result['all']['wheelhouse']
-    assert store.recommendations.head('home')['id'] == store.recommendations.head('fresh')['id']
+    monkeypatch.setattr(recording_ranking, '_placements', during_playback)
+    mode_composition.scheduled(store, 2000)
+    assert store.recommendations.available('home')
     with store.read_view() as reader:
         page = reader.recommendations.candidate_page('home', 'all', 'wheelhouse', limit=10)
         assert page['tracks']

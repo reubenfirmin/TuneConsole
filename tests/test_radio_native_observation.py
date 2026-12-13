@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from yt_playlist.core.bridge import Bridge, BridgeError
-from yt_playlist.web.radio_playback import PlaybackRequest, RadioPlayback
+from yt_playlist.controllers.youtube.playback import PlaybackRequest, QueueDelivery, YouTubePlayback
 
 
 @pytest.fixture
@@ -15,7 +15,47 @@ def output_only(monkeypatch):
     acknowledgements = Mock(side_effect=AssertionError('Queue command awaited extension completion'))
     monkeypatch.setattr(bridge, 'request_control_sync', acknowledgements)
     monkeypatch.setattr(bridge, 'request_control', acknowledgements)
-    return bridge, RadioPlayback(bridge), frames, acknowledgements
+    return bridge, YouTubePlayback(bridge), frames, acknowledgements
+
+
+@pytest.mark.parametrize('require_seed', [True, False])
+def test_newer_edit_during_publish_wins_and_is_delivered_once(output_only, require_seed):
+    bridge, playback, frames, acknowledgements = output_only
+    delivery = QueueDelivery(7, bridge.begin_playback_intent(), ('a', 'token'), lambda: True,
+                             require_seed=require_seed)
+    state = dict(provider_playlist_id='saved', local_revision='first')
+    writes = []
+
+    def publish(pid, clients):
+        revision = state['local_revision']
+        writes.append(revision)
+        if revision == 'first':
+            state['local_revision'] = 'second'
+            playback.sync(delivery)
+        return 'saved', revision
+
+    playback.clients = dict
+    playback.youtube = Mock(mirror_state=lambda pid: dict(state), publish_membership=publish)
+    playback.request = lambda pid, mirror, **kw: PlaybackRequest('saved', ('a', mirror['local_revision'], 'a'))
+    playback.sync(delivery)
+    playback.sync(delivery)
+    assert writes == ['first', 'second']
+    assert [frame['videoIds'] for frame, _ in frames] == [['a', 'second', 'a']]
+    acknowledgements.assert_not_called()
+
+
+def test_slow_projection_cannot_replace_a_newer_selection(output_only):
+    bridge, playback, frames, _ = output_only
+    delivery = QueueDelivery(7, bridge.begin_playback_intent(), None, lambda: True)
+
+    def project(pid, mirror, **kwargs):
+        if mirror == 'older':
+            playback.send(delivery, 'newer')
+        return PlaybackRequest('saved', ('seed', mirror))
+
+    playback.request = project
+    playback.send(delivery, 'older')
+    assert [frame['videoIds'] for frame, _ in frames] == [['seed', 'newer']]
 
 
 def test_queue_dispatch_preserves_seed_and_source_boundaries_without_feedback(output_only):

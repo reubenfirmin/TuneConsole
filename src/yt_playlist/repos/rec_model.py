@@ -8,6 +8,7 @@ from yt_playlist.repos import taste_axes, taste_control_state
 from yt_playlist.repos import model_state
 from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos import collection_file_writes
+from yt_playlist.repos import feedback_writes
 from yt_playlist.repos.settings import SettingsRepo
 from yt_playlist.core.sql import chunked, in_placeholders
 
@@ -126,12 +127,12 @@ class RecModelRepo(Repo):
     def insert_feedback(self, surface, key, kind, reason, scope, until, now, artist):
         with self.conn.atomic(join=True):
             artist_id = artists.state_id(self.conn, artist) if artist is not None else None
-            self.conn.execute('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at,artist_id,target_type) '
-                'VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(surface,item_key,scope) DO UPDATE SET '
-                'kind=excluded.kind,reason=excluded.reason,until=excluded.until,created_at=excluded.created_at,'
-                "artist_id=excluded.artist_id,target_type=CASE WHEN excluded.artist_id IS NOT NULL THEN 'artist' ELSE rec_feedback.target_type END",
-                (surface, key, kind, reason, scope, until, now, artist_id,
-                 'artist' if artist_id is not None else 'legacy_unresolved'))
+            fields = ('kind', 'reason', 'until', 'created_at', 'artist_id')
+            if artist_id is not None:
+                fields += ('target_type',)
+            changed = feedback_writes.write(self.conn, dict(surface=surface, item_key=key, kind=kind,
+                reason=reason, scope=scope, until=until, created_at=now, artist_id=artist_id), update=fields)
+            feedback_writes.publish(self.conn, changed)
 
     @snapshot_read
     def feedback_suppression(self, surface, scope, now, keys, *, local_kinds, global_kind, artist_kind):
@@ -167,27 +168,34 @@ class RecModelRepo(Repo):
     @synchronized
     def publish_ratings(self, deleted, actions, inserted):
         with self.conn.atomic(join=True):
-            self._publish_ratings(deleted, actions, inserted)
+            feedback_writes.publish(self.conn, self._publish_ratings(deleted, actions, inserted))
 
     def _publish_ratings(self, deleted, actions, inserted):
-        self.conn.executemany("DELETE FROM rec_feedback WHERE item_key=? AND kind IN ('like','dislike') AND kind<>?", deleted)
-        self.conn.executemany("UPDATE rec_feedback SET reason='action' WHERE surface='like' AND item_key=? AND scope=''", actions)
-        self.conn.executemany('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at) '
-                              "VALUES (?,?,?,?,'',?,?)", inserted)
+        changed = False
+        for key, kind in deleted:
+            changed |= feedback_writes.delete(self.conn, "item_key=? AND kind IN ('like','dislike') AND kind<>?", (key, kind))
+        for key, in actions:
+            changed |= feedback_writes.patch(self.conn, {'reason': 'action'}, "surface='like' AND item_key=? AND scope=''", (key,))
+        for surface, key, kind, reason, until, at in inserted:
+            changed |= feedback_writes.write(self.conn, dict(surface=surface, item_key=key, kind=kind,
+                reason=reason, scope='', until=until, created_at=at))
+        return changed
 
     @finalizer
     @synchronized
     def publish_association_ratings(self, deleted, actions, inserted, ages, guards, *, association=None):
         with self.conn.atomic(join=True):
-            self._publish_ratings(deleted, actions, inserted)
-            self.conn.executemany(
-                "UPDATE rec_feedback SET created_at=?,until=?,reason=? WHERE surface=? AND item_key=? AND scope=''", ages)
-            self.conn.executemany('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at) '
-                "VALUES ('like_grad',?,'like_grad',?,'',NULL,?) ON CONFLICT(surface,item_key,scope) "
-                'DO UPDATE SET created_at=excluded.created_at,reason=excluded.reason '
-                'WHERE rec_feedback.created_at IS NULL OR excluded.created_at<rec_feedback.created_at', guards)
+            changed = self._publish_ratings(deleted, actions, inserted)
+            for at, until, reason, surface, key in ages:
+                changed |= feedback_writes.patch(self.conn, dict(created_at=at, until=until, reason=reason),
+                    "surface=? AND item_key=? AND scope=''", (surface, key))
+            for key, reason, at in guards:
+                changed |= feedback_writes.write(self.conn, dict(surface='like_grad', item_key=key,
+                    kind='like_grad', reason=reason, scope='', until=None, created_at=at),
+                    update=('created_at', 'reason'), age='earlier')
             from yt_playlist.repos.association_work import complete
             complete(self.conn, association, 'model')
+            feedback_writes.publish(self.conn, changed)
 
     @lookup_read
     def unban_facts(self, key):
@@ -200,12 +208,12 @@ class RecModelRepo(Repo):
 
     @synchronized
     def publish_unban(self, key, recording, cutoff):
-        with self.conn.atomic():
-            self.conn.execute("DELETE FROM rec_feedback WHERE item_key=? AND kind='dislike'", (key,))
-            self.conn.execute('INSERT INTO rec_feedback(surface,item_key,kind,scope,created_at,target_type,recording_id) '
-                "VALUES ('rating_override',?,'unban','',?,?,?) ON CONFLICT(surface,item_key,scope) DO UPDATE SET "
-                'kind=excluded.kind,created_at=excluded.created_at,target_type=excluded.target_type,recording_id=excluded.recording_id',
-                (key, cutoff, 'recording' if recording is not None else 'legacy_unresolved', recording))
+        with self.conn.atomic(join=True):
+            changed = feedback_writes.delete(self.conn, "item_key=? AND kind='dislike'", (key,))
+            changed |= feedback_writes.write(self.conn, dict(surface='rating_override', item_key=key, kind='unban',
+                scope='', created_at=cutoff, target_type='recording' if recording is not None else 'legacy_unresolved',
+                recording_id=recording))
+            feedback_writes.publish(self.conn, changed)
 
     @lookup_read
     def disliked_identity_keys(self, *, keys=None, now=None):
@@ -248,10 +256,14 @@ class RecModelRepo(Repo):
         if until is not None:
             conditions.append('created_at<=?')
             params.append(until)
-        rows = [(row[0], float(row[1])) for row in self.conn.execute(
-            'SELECT item_key, MAX(created_at) AS at FROM rec_feedback WHERE ' + ' AND '.join(conditions)
-            + ' GROUP BY item_key ORDER BY at DESC, item_key', params)]
-        return rows[:limit] if limit else rows
+        limit_sql = ''
+        if limit:
+            limit_sql = ' LIMIT ?'
+            params.append(int(limit))
+        return [(row[0], float(row[1])) for row in self.conn.execute(
+            'SELECT item_key, MAX(created_at) AS at FROM rec_feedback INDEXED BY ix_rec_feedback_like_action WHERE '
+            + ' AND '.join(conditions)
+            + ' GROUP BY item_key ORDER BY at DESC, item_key' + limit_sql, params)]
 
     @lookup_read
     def like_provenance(self, key):
@@ -261,12 +273,13 @@ class RecModelRepo(Repo):
     @finalizer
     @synchronized
     def mark_graduated_once(self, key, kind, now):
-        if self.conn.execute("SELECT 1 FROM rec_feedback WHERE surface=? AND item_key=? AND scope='' AND kind=?", (kind, key, kind)).fetchone():
-            return False
-        self.conn.execute('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at) '
-                          "VALUES (?,?,?,NULL,'',NULL,?)", (kind, key, kind, now))
-        self.conn.commit()
-        return True
+        with self.conn.atomic(join=True):
+            if self.conn.execute("SELECT 1 FROM rec_feedback WHERE surface=? AND item_key=? AND scope='' AND kind=?", (kind, key, kind)).fetchone():
+                return False
+            changed = feedback_writes.write(self.conn, dict(surface=kind, item_key=key, kind=kind,
+                reason=None, scope='', until=None, created_at=now))
+            feedback_writes.publish(self.conn, changed)
+            return changed
 
     @lookup_read
     def disliked_with_ts(self):
@@ -381,9 +394,10 @@ class RecModelRepo(Repo):
 
     @synchronized
     def clear_feedback(self, *, retained_kinds):
-        with self.conn.atomic():
-            self.conn.execute('DELETE FROM rec_feedback WHERE kind NOT IN (' + in_placeholders(retained_kinds) + ')', retained_kinds)
+        with self.conn.atomic(join=True):
+            changed = feedback_writes.delete(self.conn, 'kind NOT IN (' + in_placeholders(retained_kinds) + ')', retained_kinds)
             recommendation_impressions.clear(self.conn)
+            feedback_writes.publish(self.conn, changed)
 
     @lookup_read
     def next_feedback_expiry(self, now):

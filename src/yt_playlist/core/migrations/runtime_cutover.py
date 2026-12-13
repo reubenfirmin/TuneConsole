@@ -5,8 +5,10 @@ from uuid import uuid4
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.core.schema_contract import MigrationError
+from yt_playlist.repos import collection_documents
 from yt_playlist.repos.state_document_files import PREPARATION
 from yt_playlist.util.matching import recording_title
+from .collection_file_layout import read_old
 from .retained_weights import correct_weights
 
 NAME = 'runtime_cutover'
@@ -35,10 +37,10 @@ def _drafts(conn):
     for owner, filename, digest, size in conn.execute(
             'SELECT draft_id,recovery_filename,recovery_digest,recovery_bytes '
             'FROM road_trip_recipes WHERE draft_id IS NOT NULL').fetchall():
-        state = collection_recovery.read(filename, digest, size, kind='road-trip-draft', owner=owner)
+        state = read_old(filename, digest, size, kind='road-trip-draft', owner=owner)
         upgrade_draft(state)
         state['revision'] = uuid4().hex
-        reference = collection_recovery.publish(conn, 'road-trip-draft', owner, state)
+        reference = collection_documents.publish(conn, 'road-trip-draft', owner, state)
         if collection_recovery.read(*reference, kind='road-trip-draft', owner=owner) != state:
             raise MigrationError('Road Trip draft conversion failed')
         conn.execute('UPDATE road_trip_recipes SET draft_revision=?,recovery_filename=?,recovery_digest=?,'

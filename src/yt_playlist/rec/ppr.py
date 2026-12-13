@@ -4,6 +4,8 @@ Computed once per bundle rebuild with the configured solver. Home defaults to a 
 PPR/cosine experiment. Final displayed cards and the other policy's counterfactual are recorded
 in the local recommendation ledger. Only displayed cards receive observed outcomes.
 """
+import time
+
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
@@ -57,6 +59,7 @@ def ppr_rank(W, seed_idx, alpha=_ALPHA, iters=_ITERS, tol=0.0):
     r = p.copy()
     for _ in range(iters):
         check_stopping()
+        time.sleep(0)
         nxt = (1.0 - alpha) * p + alpha * (W @ r)
         if tol > 0.0 and np.abs(nxt - r).sum() < tol:
             return nxt
@@ -89,6 +92,7 @@ def rankings_from_members(members, graph, *, alpha, iters, tol, depth):
         pending = np.arange(m)
         for _ in range(iters):
             check_stopping()
+            time.sleep(0)
             nxt = (1.0 - alpha) * P[:, pending] + alpha * (W @ R[:, pending])
             diff = np.abs(nxt - R[:, pending]).sum(axis=0)
             R[:, pending] = nxt
@@ -98,6 +102,7 @@ def rankings_from_members(members, graph, *, alpha, iters, tol, depth):
     else:
         for _ in range(iters):
             check_stopping()
+            time.sleep(0)
             R = (1.0 - alpha) * P + alpha * (W @ R)
     for col, group in enumerate(active_groups):
         r = R[:, col]

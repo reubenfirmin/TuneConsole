@@ -3,6 +3,7 @@ import json
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.rec import home_vibe, mix_tuning, recurring_vibe_selections
 from yt_playlist.web.context import Ctx, form_float, request_form
@@ -43,23 +44,25 @@ def build(ctx, views):
 
     # Vibe access already establishes access through Mix Tapes.
     @router.post("/home/vibe")
-    def home_vibe_change(request: Request, form=Depends(request_form)):
-        with vibe_selection(ctx) as now:
-            vibe = form.get("vibe", "")
-            if vibe and vibe not in home_vibe.PRESETS:
-                return Response(status_code=400)
-            def apply():
-                with mix_tuning.adjusting_vibe(store, now) as adjustment:
-                    previous = store.settings.get_setting(home_vibe.SETTING)
-                    if vibe:
-                        store.settings.set_setting(home_vibe.SETTING, vibe)
-                    else:
-                        store.settings.delete_setting(home_vibe.SETTING)
-                    recurring_vibe_selections.record(store, vibe, previous, now)
-                return adjustment.remaining
-            remaining = ctx.work.command(apply)
-            with home_vibe.authorized(store, vibe):
-                return views.cards_safe(request, now, remaining=remaining)
+    async def home_vibe_change(request: Request, form=Depends(request_form)):
+        def select():
+            with vibe_selection(ctx) as now:
+                vibe = form.get("vibe", "")
+                if vibe and vibe not in home_vibe.PRESETS:
+                    return Response(status_code=400)
+                def apply():
+                    with mix_tuning.adjusting_vibe(store, now) as adjustment:
+                        previous = store.settings.get_setting(home_vibe.SETTING)
+                        if vibe:
+                            store.settings.set_setting(home_vibe.SETTING, vibe)
+                        else:
+                            store.settings.delete_setting(home_vibe.SETTING)
+                        recurring_vibe_selections.record(store, vibe, previous, now)
+                    return adjustment.remaining
+                remaining = ctx.work.command(apply)
+                with home_vibe.authorized(store, vibe):
+                    return views.cards_safe(request, now, remaining=remaining)
+        return await run_in_threadpool(select)
 
     @mixes.post("/home/breadth")
     def home_breadth(request: Request, form=Depends(request_form)):

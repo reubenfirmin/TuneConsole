@@ -109,7 +109,7 @@ def test_rewritten_sql_plans_avoid_full_table_scans(store):
         'SELECT w.mkey,w.rev,c.file_address,c.content_digest,c.byte_size '
         'FROM wanted w CROSS JOIN collection_file_writes c '
         "WHERE c.kind='runtime-metadata' AND c.selected=1 "
-        'AND c.metadata_owner_key=w.mkey AND c.owner_id->>0=? AND c.owner_id->>2=w.rev',
+        'AND c.metadata_owner_key=w.mkey AND c.receipt_subkind=? AND c.owner_revision=w.rev',
         ('k1', '1', 'k2', '2', 'conflicts'),
     )
     assert any('ix_collection_selected_metadata' in line for line in plan), plan

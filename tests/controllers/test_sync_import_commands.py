@@ -228,19 +228,25 @@ def test_history_repair_failure_keeps_confirmed_import_results():
 
 
 @pytest.mark.parametrize('replacement', [None, {'status': 'done'}, {'status': 'error'}])
-def test_restart_recovery_rechecks_saved_report_before_publishing(replacement):
+def test_restart_recovery_rechecks_saved_report_before_publishing(replacement, monkeypatch):
+    from yt_playlist.core import worker_coordinator
+
     settings = Mock()
-    settings.spotify_import_job.side_effect = [{'status': 'running'}, replacement]
+    settings.spotify_import_job.return_value = {'status': 'running'}
+    settings.spotify_import_header.return_value = replacement
     reports = TransferReports(settings, threading.Lock(), now=lambda: 100)
     assert reports.current()['status'] == 'error'
     settings.save_spotify_import_job.assert_not_called()
+    monkeypatch.setattr(worker_coordinator, 'finalize',
+                        lambda *args, **kwargs: pytest.fail('Inactive Spotify recovery entered writer finalize'))
     assert reports.recover() == replacement
     settings.save_spotify_import_job.assert_not_called()
+    settings.save_spotify_import_header.assert_not_called()
 
 
 def test_restart_retains_retry_source_and_unimported_descriptions():
     settings = Mock()
-    settings.save_spotify_import_job.return_value = None
+    settings.spotify_import_header.return_value = dict(status='running', account_id=7)
     settings.spotify_import_job.return_value = dict(status='running', account_id=7,
         source=dict(playlists=[dict(name='Mix', tracks=[dict(title='Song', artist='Artist')])], albums=[]))
     reports = TransferReports(settings, threading.Lock(), now=lambda: 100)
@@ -249,7 +255,9 @@ def test_restart_retains_retry_source_and_unimported_descriptions():
     assert recovered['source']['playlists'][0]['tracks'][0]['title'] == 'Song'
     settings.save_spotify_import_job.assert_not_called()
     reports.recover()
-    settings.save_spotify_import_job.assert_called_once_with(retained_report(recovered))
+    settings.save_spotify_import_job.assert_not_called()
+    settings.save_spotify_import_header.assert_called_once_with(
+        {key: value for key, value in recovered.items() if key != 'source'})
     original = dict(report_schema=7, report=dict(details=dict(unmatched_tracks=[{'title': 'Song'}], albums=[])))
     assert retained_report(original)['report']['details']['unmatched_tracks'] == [{'title': 'Song'}]
 
@@ -353,7 +361,7 @@ def test_spotify_library_matching_uses_explicit_ports_without_mutation_or_duplic
     settings.get_setting.return_value = None
     save, playlists = Mock(), Mock(spec_set=[])
     from yt_playlist.controllers.recording_matching import RecordingMatcher
-    command = SpotifyLibrary(accounts=accounts, collection=collection, playlists=playlists,
+    command = SpotifyLibrary(accounts=accounts, collection=collection, playlists=playlists, youtube=Mock(spec_set=[]),
         settings=settings, save_album=save, matcher=RecordingMatcher,
         source_metadata=lambda uri: None, retain_sources=Mock())
     song = dict(title='Song', artist='Artist', album='', uri='spotify:track:one')

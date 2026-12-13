@@ -4,7 +4,7 @@ import sqlite3
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.repos import spotify_records
+from yt_playlist.repos import collection_documents, spotify_records
 
 
 def test_startup_retires_preview_and_keeps_source_and_completed_report(tmp_path, monkeypatch):
@@ -26,10 +26,10 @@ def test_startup_retires_preview_and_keeps_source_and_completed_report(tmp_path,
                 (1, 'preview', {'prepared': source, 'preview_token': 'retired-token'}),
                 (2, 'done', {'report': completed}),
             ):
-                reference = collection_recovery.publish(conn, 'spotify-import', owner, document)
-                spotify_records.save(conn, spotify_records.IMPORT + str(owner), {
+                reference = collection_documents.publish(conn, 'spotify-import', owner, document)
+                conn.execute('INSERT INTO settings(key,value) VALUES (?,?)', (spotify_records.IMPORT + str(owner), json.dumps({
                     'id': owner, 'status': status,
-                    **dict(zip(spotify_records.REFERENCE, reference))})
+                    **dict(zip(spotify_records.REFERENCE, reference))})))
             spotify_records.note_identity(conn, spotify_records.IMPORT, 2)
         migrate(conn)
         migrate(conn)

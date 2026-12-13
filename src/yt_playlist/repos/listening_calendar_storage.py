@@ -3,6 +3,7 @@ import datetime as dt
 from collections import defaultdict
 from yt_playlist.core.listening_calendar import day_at, zone
 from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.repos import recording_library, recommendation_invalidation
 
 EXACT_DAYS = ('SELECT pe.played_at,c.day FROM play_events pe '
     'JOIN play_event_calendar c ON c.event_id=pe.id WHERE pe.account_id=? '
@@ -74,14 +75,14 @@ def _foreign_rows(conn, account_id, observations, events):
         yield row
 
 
-def reconcile_foreign_days(conn, account_id, *, observations=None, events=None):
+def reconcile_foreign_days(conn, account_id, *, observations=None, events=None, notify=True):
     """Anchor affected foreign dates; a missing or ambiguous exact match stays unknown.
 
     Observation scopes are (key, source day, timezone); event scopes are (key,
     timestamp). Full account reconciliation is reserved for calendar/identity
     changes and source removal. Multiple sources for one date share a lookup.
     """
-    projected, bounds = {}, {}
+    projected, bounds, changed = {}, {}, set()
     rows = _foreign_rows(conn, account_id, observations, events)
     for row in rows:
         scope = row['identity_key'], row['source_day'], row['timezone']
@@ -100,9 +101,14 @@ def reconcile_foreign_days(conn, account_id, *, observations=None, events=None):
         day = projected[scope]
         if day != row['day']:
             conn.execute('UPDATE main.listening_observations SET day=? WHERE id=?', (day, row['id']))
+            changed.add(row['identity_key'])
+    recording_library.refresh(conn, keys=changed, saved=False, collection=False)
+    if changed and notify:
+        recommendation_invalidation.queue_refresh(conn)
+    return bool(changed)
 
 
-def reconcile_recordings(conn, recording_ids):
+def reconcile_recordings(conn, recording_ids, *, notify=True):
     """Reproject only foreign dates whose recording identity changed.
 
     Read the post-change subjects, including both sides of a partial correction.
@@ -120,5 +126,8 @@ def reconcile_recordings(conn, recording_ids):
                             "AND o.precision='calendar_day' AND o.timezone<>c.listening_timezone",
                             recording_ids):
         scopes[row['account_id']].add((row['identity_key'], row['source_day'], row['timezone']))
+    changed = False
     for account_id, observations in scopes.items():
-        reconcile_foreign_days(conn, account_id, observations=observations)
+        changed |= reconcile_foreign_days(conn, account_id, observations=observations, notify=False)
+    if changed and notify:
+        recommendation_invalidation.queue_refresh(conn)

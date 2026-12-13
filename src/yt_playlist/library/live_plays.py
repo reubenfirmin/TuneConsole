@@ -9,6 +9,8 @@ transient model no longer damps on sync staleness, each event decays on its own 
 and folds likeStatus into the like/dislike model. The daily full sync's get_history() stays as
 backfill for plays that happen while the app is not running; record_history_plays dedups per
 (track, date), so the two sources never double-count a day."""
+from dataclasses import dataclass
+
 from yt_playlist.library import rating_projection as ratings
 from yt_playlist.core import playback_inbox as playback_feedback
 from yt_playlist.util.matching import identity_key as make_key
@@ -28,14 +30,35 @@ def resolve_identity(store, brand_id):
     return matches[0] if len(matches)==1 else None
 
 
+@dataclass(frozen=True)
+class LiveSelection:
+    album: dict | None
+    radio_id: int | None = None
+
+    def matches_radio(self, store, playlist):
+        if self.radio_id is None:
+            return False
+        # Resolve the captured local queue's mirror on the history thread.
+        saved = store.playlists.get_playlist(self.radio_id)
+        return saved is not None and playlist == (saved.provider_playlist_id or saved.playlist_scope_id)
+
+
 def handle_play_event(ctx, msg, now) -> bool:
     from yt_playlist.composition.playback_composition import observations
     store = ctx.store
+    msg = msg.copy()
+    selection = msg.pop('_selection', None)
+    if not isinstance(selection, LiveSelection):
+        selection = None
     if msg.get('nativeRadioStart') is True:
         playlist = msg.get('playlist')
         if not isinstance(playlist, str) or not playlist:
             return False
         playlist = playlist.removeprefix('RDAMPL')
-        if playlist not in store.transient_radio_playlists and playlist not in store.playlists.radio_playlist_ids():
+        # A live On Air queue can acquire its YouTube ID after the episode starts.
+        active = (selection.matches_radio(store, playlist) if selection else
+                  playlist in store.radio_checkpoints.protected_app_mirrors())
+        if (not active and playlist not in store.transient_radio_playlists
+                and playlist not in store.playlists.radio_playlist_ids()):
             return False
-    return observations(store, getattr(ctx, 'rec_worker', None)).observe('live', msg, now)
+    return observations(store, getattr(ctx, 'rec_worker', None)).observe('live', msg, now, selection=selection)

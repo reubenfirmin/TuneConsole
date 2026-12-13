@@ -322,6 +322,20 @@ class SQLiteDatabase:
         calculate = getattr(self, '_memoized_read', None)
         return calculate(name, prepare, owner) if calculate is not None else prepare()
 
+    def capture_revisions(self, dependencies):
+        """Capture snapshot revisions and external data_version under the writer lock."""
+        source = getattr(self, '_evidence_source', self)
+        revisions = getattr(source, '_snapshot_revisions', None)
+        if revisions is None:
+            return None
+        writer_lock = getattr(source, '_connection_lock', source._lock)
+        writer_conn = getattr(source, '_connection', source.conn)
+        with writer_lock:
+            captured = revisions.capture(dependencies)
+            external = writer_conn.execute('PRAGMA data_version').fetchone()[0]
+            generation = getattr(source, '_database_generation', 0)
+        return id(revisions), generation, captured, external
+
     @classmethod
     def open_current(cls, db_path):
         """Open a validated preparation database without migrations or startup repair."""

@@ -30,12 +30,7 @@ def _prepared_index(encoded):
 
 
 def _encoded_index(store):
-    metadata = store.recommendations.output('home', 'ranking-evidence') or {}
-    home = store.recommendations.head('home')
-    if home and any((store.recommendations.head('vibe:' + preset) or {}).get('id') != home['id']
-                    for preset in home_vibe.PRESETS):
-        return None
-    return metadata.get('vibe_readiness')
+    return store.recommendations.repository.vibe_index()
 
 
 def _source(store):

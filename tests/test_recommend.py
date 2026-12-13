@@ -1,7 +1,7 @@
 import pytest
 
 from yt_playlist.util import genre_map
-from yt_playlist.rec import actions, embed, graduation, rec_params, scoring, surfaces, taste_analysis
+from yt_playlist.rec import actions, embed, graduation, rec_params, score_weights, surfaces, taste_analysis
 from tests import model_support
 from yt_playlist.util import duration
 from yt_playlist.composition.store import Store
@@ -418,8 +418,8 @@ def test_for_you_artist_boost_lifts_that_artist(store):
 
 def test_axis_adjusted_scores_neutral_is_noop(store):
     scores = {"a": 0.5, "b": 0.4}
-    assert scoring.axis_adjusted_scores(scores, {"a": 1.0, "b": 1.0}) == scores
-    assert scoring._axis_weights_for(store, ["a", "b"]) is None   # nothing stored -> neutral
+    assert score_weights.axis_adjusted_scores(scores, {"a": 1.0, "b": 1.0}) == scores
+    assert score_weights._axis_weights_for(store, ["a", "b"]) is None   # nothing stored -> neutral
 
 
 def test_complete_playlist_caps_flooding_artist_on_eclectic_playlist(store):

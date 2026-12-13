@@ -87,7 +87,9 @@ def test_shared_subscription_channel_reconciles_attributed_artists_and_versions(
     assert store.tracks.catalog_groom_due(101)
     assert store.artists.repository.provider_id('youtube', 'artist-one') == \
         store.artists.repository.provider_id('youtube', 'artist-two')
-    redirect = store.conn.execute('SELECT redirect_source FROM artists WHERE redirect_artist_id IS NOT NULL').fetchone()[0]
+    from yt_playlist.repos.state_document_files import REDIRECTS
+    retired = store.conn.execute('SELECT id FROM artists WHERE redirect_artist_id IS NOT NULL').fetchone()[0]
+    redirect = REDIRECTS.read(store.conn, f'artist:{retired}')['source']
     proof = json.loads(redirect)
     assert proof['source'] == 'catalog_artist_identity'
     assert proof['shared_references'] == [['youtube_channel', CHANNEL]]
@@ -849,5 +851,5 @@ def test_database_rejects_identified_redirect_without_retained_provider_proof(st
     with store.conn.atomic():
         store.conn.execute('DELETE FROM artist_provider_ids WHERE artist_id=?', (previous,))
         with pytest.raises(sqlite3.IntegrityError, match='identity evidence'):
-            store.conn.execute('UPDATE artists SET redirect_artist_id=?,redirect_source=? WHERE id=?',
-                               (target, source, previous))
+            from yt_playlist.repos.artist_catalog import redirect
+            redirect(store.conn, previous, target, source, 1)

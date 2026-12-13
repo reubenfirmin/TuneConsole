@@ -6,6 +6,7 @@ from statistics import median
 import pytest
 from playwright.sync_api import expect
 
+from tests.browser.chart_canvas import check_canvas_recolor
 from yt_playlist.composition import updatecheck
 
 
@@ -111,6 +112,8 @@ def model_map_overview_bounds(page, width):
 
 
 def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
+    import time
+
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     destination = Path(request.config.getoption('output'))
@@ -125,13 +128,23 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     settled(page)
     wait_for(page, 'stableView')
     model_map_overview_bounds(page, 1920)
+    # Also check the layout as seen with the browser's real frame rate.
+    overview = inspect(page, 'topology')
+    assert not overview['overlaps'], overview['overlaps']
+    assert min(overview['gaps']) > 0 and min(overview['feedbackGaps']) > 0
     page.screenshot(path=str(destination / 'model-force-1920.png'))
 
     width = 1440
     page.set_viewport_size({'width': width, 'height': 1050})
+    # Allow all 90 layout frames before the renderer's 2.5 s wall-clock
+    # cutoff, even when other Chromium workers are competing for CPU.
+    page.clock.install()
+    page.clock.pause_at(time.time() + 60)
     page.goto(live_app + '/model-admin')
     root = page.locator('#model-map')
     expect(root.locator('canvas')).to_have_count(1)
+    page.clock.run_for(1600)
+    page.clock.resume()
     settled(page)
     wait_for(page, 'stableView')
     first = canvas_node(page, 'now')
@@ -508,6 +521,7 @@ def test_force_graph_survives_navigation_and_keyboard_inspection(live_app, page)
     expect(page.locator('#mm-canvas canvas')).to_have_count(1)
     settled(page)
     assert inspect(page, 'sameDocument')
+    check_canvas_recolor(page.locator('#mm-canvas canvas'), '--surface-card')
     record_audit_bounds()
     open_tool('Schema map')
     expect(page.locator('#schema-map')).to_be_visible()

@@ -179,7 +179,8 @@ def test_provider_state_waits_for_runtime_charge_transaction(store, monkeypatch)
     execute = store.conn.execute
 
     def pause_charge(sql, parameters=()):
-        if sql.startswith('INSERT INTO settings') and parameters[0] == group_graph.GROOM_CURSOR:
+        if (sql.startswith('INSERT INTO collection_file_writes')
+                and parameters[:2] == ('worker-documents', group_graph.GROOM_CURSOR)):
             charge_open.set()
             assert release_charge.wait(3)
         return execute(sql, parameters)

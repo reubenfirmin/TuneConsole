@@ -77,6 +77,34 @@ def test_serving_estimates_preserve_day_limits_and_mixed_theme_choices():
     assert all(row['estimate'] == .5 for row in compact['rows'])
 
 
+def test_interleaved_menus_preserve_themes_and_daily_limits():
+    head = {'groups': [{'group_id': 'a', 'genres': [('Rock', 1.)]},
+                       {'group_id': 'b', 'genres': [('Rock', 1.)]}]}
+
+    def choice(menu, day, label, positive, negative, group=None):
+        return {'opportunity': menu, 'day': day, 'offer_at': 100., 'expires_at': 1000.,
+                'positive': positive, 'negative': negative, 'selected': bool(positive),
+                'option': {'id': label, 'label': label, 'group_id': group}}
+
+    observations = [
+        choice('mixed', 1, 'Rock', 0., 1.),
+        choice('other', 1, 'A', .25, .125, 'a'),
+        choice('repeat', 2, 'A', .5, 0., 'a'),
+        choice('mixed', 1, 'Classic Rock', 1., 0.),
+        choice('repeat', 2, 'A', 0., .5, 'a'),
+        choice('mixed', 1, 'Indie Rock', 0., 1.),
+        choice('mixed', 2, 'B', 0., .25, 'b'),
+    ]
+    full = group_learning.compile(observations, 200., head, params={}, excluded={})
+    a, b = full['rows']
+    # Mixed headings cancel only their own negative. A repeated heading
+    # retains both responses, and the same menu ID on another day is separate.
+    assert (a['positive'], a['negative'], a['days'], a['menus']) == (1., .625, 2, ['mixed', 'other', 'repeat'])
+    assert (b['positive'], b['negative'], b['days'], b['menus']) == (.5, .25, 2, ['mixed'])
+    assert group_learning.compile(iter(observations), 200., head, params={}, excluded={}, estimates_only=True) == {
+        'rows': [{'group_id': 'a', 'estimate': 2. / 3.625}, {'group_id': 'b', 'estimate': 1.5 / 2.75}]}
+
+
 def test_choice_chart_distinguishes_observed_offers_from_response_days():
     head = {'groups': [{'group_id': gid, 'name': gid, 'size': 10, 'display': True}
                        for gid in ('responded', 'seen', 'untried')]}

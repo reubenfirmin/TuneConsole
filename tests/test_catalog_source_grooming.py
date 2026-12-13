@@ -16,12 +16,12 @@ from tests.test_catalog_song_versions import official, sweep, grouped
 from yt_playlist.composition.store import Store
 from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError
 from yt_playlist.library.album_catalog import remember_album
 from yt_playlist.library import executor
 from yt_playlist.rec import catalog_source_grooming, catalog_work_grooming, catalog_artist_grooming
-from yt_playlist.repos import catalog_source_grooming as source_repo
+from yt_playlist.repos import metadata_history
 from yt_playlist.repos.catalog_grooming import REVISIT_SECONDS
 from yt_playlist.util.music_catalog import song, source_fields
 
@@ -85,7 +85,7 @@ def test_playlist_ingestion_preserves_source_fields_and_full_credits(store, norm
     playlist = store.playlists.create_video_playlist('Selected source', [row], now=100)
     saved, = store.playlists.device_playlist(playlist)['entries']
     entry = saved['track_source_id']
-    source = store.tracks.repository.catalog_source_subject(entry)
+    source = store.tracks.grooming.catalog_source_subject(entry)
     assert saved['recording_id'] == source['recording_id']
     assert source['artist_browse_id'] == ARTIST
     assert source['video_type'] == ATV
@@ -157,7 +157,7 @@ def test_retained_structured_credit_repairs_scalar_without_provider_guess(store)
     source = incomplete(store, artist=None)
     store.artists.observe(source['id'], 'Artist', [{'name': 'Artist', 'id': ARTIST}], source='youtube', now=99)
     assert catalog_source_grooming.run_one(store, 100, {})
-    repaired = store.tracks.repository.catalog_source_subject(source['id'])
+    repaired = store.tracks.grooming.catalog_source_subject(source['id'])
     assert repaired['artist_browse_id'] == ARTIST
     assert repaired['video_type'] is None
     assert repaired['recording_id'] == source['recording_id']
@@ -169,14 +169,13 @@ def test_exact_watch_evidence_repairs_and_revisits_versions(store):
     sweep(store)
     assert not grouped(store, original, version)
     assert catalog_source_grooming.run_one(store, 101, provider())
-    source = store.tracks.repository.catalog_source_subject(original['id'])
+    source = store.tracks.grooming.catalog_source_subject(original['id'])
     assert source['video_type'] == ATV
     assert source['available'] == 1
     assert store.tracks.catalog_groom_due(102)
     sweep(store, now=102)
     assert grouped(store, original, version)
-    history = json.loads(store.conn.execute('SELECT metadata_provider_history FROM recordings WHERE id=?',
-                                          (original['recording_id'],)).fetchone()[0])
+    history = metadata_history.event_tuples(store.conn, original['recording_id'], operation='select')
     proof = next(event[8] for event in reversed(history) if event[2] == 'video_type')
     assert proof['video_id'] == 'original'
     assert proof['endpoint'] == 'get_watch_playlist'
@@ -213,7 +212,7 @@ def test_release_lookup_requires_exact_video_membership(store):
     original = incomplete(store, album=None)
     row = youtube_video(album={'id': 'different-release', 'name': 'Wrong album'})
     catalog_source_grooming.run_one(store, 100, provider(row, {'title': 'Wrong album', 'tracks': [youtube_video('unrelated')]}))
-    source = store.tracks.repository.catalog_source_subject(original['id'])
+    source = store.tracks.grooming.catalog_source_subject(original['id'])
     assert source['album'] is None
     assert source['album_browse_id'] == 'release-original'
     # The response still proves the exact video's type.
@@ -224,7 +223,7 @@ def test_exact_release_lookup_can_supply_missing_title(store):
     original = incomplete(store, album=None)
     catalog_source_grooming.run_one(store, 100, provider(youtube_video(album=None),
         {'title': 'Correct album', 'tracks': [youtube_video()]}))
-    assert store.tracks.repository.catalog_source_subject(original['id'])['album'] == 'Correct album'
+    assert store.tracks.grooming.catalog_source_subject(original['id'])['album'] == 'Correct album'
 
 
 def test_listener_blank_choice_and_known_source_values_survive_repair(store):
@@ -296,7 +295,7 @@ def test_provider_failure_preserves_cursor_and_restart_can_retry(store):
     with closing(restarted.conn):
         restarted.init_schema()
         assert catalog_source_grooming.run_one(restarted, 101, provider())
-        assert restarted.tracks.repository.catalog_source_subject(original['id'])['video_type'] == ATV
+        assert restarted.tracks.grooming.catalog_source_subject(original['id'])['video_type'] == ATV
 
 
 def test_absent_catalog_client_keeps_unresolved_source_due_for_connection(store):
@@ -606,7 +605,7 @@ def test_confirmed_provider_miss_is_revisited_when_evidence_arrives_later(store)
         catalog_source_grooming.run_one(restarted, 101, {1: SimpleNamespace(
             get_watch_playlist=lambda **kwargs: pytest.fail('The source was already answered'))})
         restarted.tracks.upsert_track('original', 'Song', 'Artist', 'Album', 200, True, video_type=ATV)
-        assert restarted.tracks.repository.catalog_source_subject(original['id'])['video_type'] == ATV
+        assert restarted.tracks.grooming.catalog_source_subject(original['id'])['video_type'] == ATV
         sweep(restarted, now=3702)
         assert grouped(restarted, original, version)
 
@@ -625,17 +624,15 @@ def test_provider_outage_does_not_discard_retained_credit_repair(store):
 @pytest.mark.parametrize('error', [RuntimeError('Interrupted'), sqlite3.OperationalError('disk I/O error')])
 def test_failed_repair_commit_keeps_source_pending_and_rolls_back_history(store, monkeypatch, error):
     original = incomplete(store)
-    before = store.conn.execute('SELECT metadata_provider_history FROM recordings WHERE id=?',
-                               (original['recording_id'],)).fetchone()[0]
+    before = metadata_history.event_tuples(store.conn, original['recording_id'])
     def fail(*args, **kwargs):
         raise error
-    monkeypatch.setattr(source_repo, 'finish', fail)
+    monkeypatch.setattr(store.tracks.grooming, 'finish_catalog_source_subject', fail)
     with pytest.raises(type(error), match=str(error)):
         catalog_source_grooming.run_one(store, 100, provider())
-    assert store.tracks.repository.catalog_source_subject(original['id'])['video_type'] is None
+    assert store.tracks.grooming.catalog_source_subject(original['id'])['video_type'] is None
     assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
-    assert store.conn.execute('SELECT metadata_provider_history FROM recordings WHERE id=?',
-                             (original['recording_id'],)).fetchone()[0] == before
+    assert metadata_history.event_tuples(store.conn, original['recording_id']) == before
 
 
 def test_changed_source_is_reexamined_instead_of_overwriting_a_new_correction(store):
@@ -654,7 +651,7 @@ def test_source_sweep_uses_shared_library_scope_and_revisits_hourly(store):
     assert not catalog_source_grooming.run_one(store, 101, provider())
     inside = incomplete(store)
     assert catalog_source_grooming.run_one(store, 3701, provider())
-    assert store.tracks.repository.catalog_source_subject(inside['id'])['video_type'] == ATV
+    assert store.tracks.grooming.catalog_source_subject(inside['id'])['video_type'] == ATV
 
 
 @pytest.mark.parametrize('population', ['saved', 'listening', 'collection', 'discovery'])
@@ -675,10 +672,7 @@ def test_catalog_subject_queries_keep_the_shared_scope(population, independent, 
     elif population == 'collection':
         store.collection.cache_album_tracklist('collection', 'Collection', 'Artist', None, [],
             entries=[{'entry_id': first['id']}])
-        album = store.collection.album_id('collection')
-        with store.conn:
-            store.conn.execute("INSERT INTO account_albums(account_id,album_id,source) VALUES(?,?,'test')",
-                               (account, album))
+        store.collection.add_saved_album({'browse': 'collection'}, account_id=account)
     else:
         store.discovery.upsert_discovered_track(first['identity_key'], 'original', 'Song', 'Artist',
             None, None, None, None, None, 1)
@@ -696,7 +690,7 @@ def test_catalog_subject_queries_keep_the_shared_scope(population, independent, 
     assert artist['artist_id'] == store.artists.repository.provider_id('youtube', 'artist-one')
     assert catalog_source_grooming.run_one(store, 100, provider(youtube_video(
         artists=[{'name': 'Artist', 'id': 'artist-one'}])))
-    assert store.tracks.repository.catalog_source_subject(first['id'])['video_type'] == ATV
+    assert store.tracks.grooming.catalog_source_subject(first['id'])['video_type'] == ATV
     assert store.conn.execute("SELECT video_type FROM track_sources WHERE video_id='outside-one'").fetchone()[0] is None
     # Out-of-scope 'outside-two' shares the title 'Song' but must not make singleton 'first' eligible.
     assert store.tracks.next_catalog_work_subject(100) is None

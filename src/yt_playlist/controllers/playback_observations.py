@@ -140,7 +140,7 @@ class PlaybackObservations:
         self.command_state = command_state
         self.context_body = context_body
 
-    def observe(self, kind, body, now):
+    def observe(self, kind, body, now, *, selection=None):
         observation = admit(kind, self.accounts.get_accounts(), body, now)
         if observation is None:
             return False
@@ -149,6 +149,8 @@ class PlaybackObservations:
         # the worker, against the actual song in this observation.
         observation.body.pop('_album_choice', None)
         if kind == 'live':
+            if selection is not None:
+                observation.body['_album_choice'] = selection.album
             observation.body['_album_choice'] = self.album_context(
                 observation.body, now, account_id=observation.account_id)
         self.capture(kind, observation.account_id, observation.body, now)

@@ -174,7 +174,7 @@ def test_first_song_youtube_create_does_not_wait_for_interactive_db_worker(file_
                     'playlistId': saved['playlist_id'], 'occurrenceId': saved['occurrence_id'],
                 }, headers=headers)
                 assert r_play.status_code == 200 and r_play.json()['ok'] is True
-                mirror = store.playlists.mirror_state(saved['playlist_id'])
+                mirror = store.youtube.mirror_state(saved['playlist_id'])
                 assert mirror['provider_playlist_id'] == 'PL_2080_1'
 
                 r_mix = client.post('/home/generate/seed', json={

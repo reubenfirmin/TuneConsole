@@ -12,7 +12,6 @@ from yt_playlist.controllers.custom_commands import CustomCommands, OUTPUT_BYTES
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.command_contract import PREFIX
 from yt_playlist.core.command_log import CommandLog
-from yt_playlist.library import command_hooks
 from yt_playlist.repos.commands import CommandsRepo
 from tests.test_music_api import music_api, song
 from tests.test_song_actions import seed_song_actions
@@ -25,10 +24,11 @@ def commands(store, music_api, tmp_path):
                             music_api.metadata, CommandsRepo(store).resolve,
                             already_liked=CommandsRepo(store).already_liked,
                             work=work, lock=store._lock)
-    store.custom_commands = worker
+    store.command_hooks.connect_commands(worker)
     try:
         yield worker
     finally:
+        store.command_hooks.disconnect_commands(worker)
         worker.shutdown()
         work.close_admission()
         try:
@@ -53,6 +53,31 @@ def finished(commands, count):
             return records
         time.sleep(.01)
     pytest.fail(f'Expected {count} executions; got {records}')
+
+
+def test_only_writer_dispatches_commands_until_application_shutdown(file_backed_store, monkeypatch):
+    from yt_playlist.web.app import create_app
+
+    store = file_backed_store
+    app = create_app(store, dict, background_work=False)
+    worker = app.state.ctx.custom_commands
+    observed = []
+    monkeypatch.setattr(worker, 'emit', lambda kind, **event: observed.append(kind))
+    with TestClient(app, base_url='http://localhost'):
+        worker.save(definition('like'))
+        assert store.command_hooks.interested('like')
+        with store.read_view() as reader:
+            assert not reader.command_hooks.interested('like')
+            reader.command_hooks.emit('like')
+        with store.read_snapshot() as snapshot:
+            assert not snapshot.store.command_hooks.interested('like')
+            snapshot.store.command_hooks.emit('like')
+        store.command_hooks.emit('like')
+        assert observed == ['like']
+    assert worker.stopping.is_set()
+    assert not store.command_hooks.interested('like')
+    store.command_hooks.emit('like')
+    assert observed == ['like']
 
 
 def test_file_definitions_and_restart(commands, store):
@@ -287,8 +312,8 @@ def test_playlist_edit_once_and_unchanged_publication_is_silent(commands, store)
     assert [e['recording_id'] for e in payload['event']['playlist']['entries']] == [a, b]
     assert [e['recording_id'] for e in payload['event']['changes']['added']] == [b]
     assert next(r for r in records if r['command_id'] == add)['event']['recording_id'] == b
-    before = command_hooks.playlist_snapshot(store, pid)
-    command_hooks.playlist_changed(store, before, pid)
+    before = store.command_hooks.playlist_snapshot(pid)
+    store.command_hooks.playlist_changed(before, pid)
     commands.pending.join()
     assert len(commands.history.page()['items']) == 4
     store.playlists.set_playlist_tracks(pid, [])
@@ -306,21 +331,21 @@ def test_playback_completion_stop_and_skip_are_distinct(commands, store):
     for kind in ('now_playing', 'play_complete', 'skip', 'playback_ended'):
         commands.save(definition(kind))
     context = dict(video_id='One', at=1., account_id=1, body={})
-    command_hooks.playback_started(store, **context)
-    command_hooks.playback_exit(store, **context, kind='ended', position=200, duration=200)
-    command_hooks.playback_exit(store, **context, kind='bye', position=200, duration=200)
-    command_hooks.playback_exit(store, **context, kind='bye', position=200, duration=200)
+    store.command_hooks.playback_started(**context)
+    store.command_hooks.playback_exit(**context, kind='ended', position=200, duration=200)
+    store.command_hooks.playback_exit(**context, kind='bye', position=200, duration=200)
+    store.command_hooks.playback_exit(**context, kind='bye', position=200, duration=200)
     assert [r['event']['kind'] for r in reversed(finished(commands, 3))] == ['now_playing', 'play_complete', 'playback_ended']
-    command_hooks.playback_started(store, **context)
-    command_hooks.playback_exit(store, **context, kind='track_exit', position=20, duration=200)
+    store.command_hooks.playback_started(**context)
+    store.command_hooks.playback_exit(**context, kind='track_exit', position=20, duration=200)
     assert finished(commands, 5)[0]['event']['kind'] == 'skip'
 
     # Queue handoff closes the old YouTube document and reports a continuation
     # bye at its final position. This is the outgoing song's completion.
-    command_hooks.playback_started(store, **context)
+    store.command_hooks.playback_started(**context)
     handoff = {**context, 'body': {'continuation': True}}
-    command_hooks.playback_exit(store, **handoff, kind='bye', position=200, duration=200)
-    command_hooks.playback_exit(store, **handoff, kind='bye', position=200, duration=200)
+    store.command_hooks.playback_exit(**handoff, kind='bye', position=200, duration=200)
+    store.command_hooks.playback_exit(**handoff, kind='bye', position=200, duration=200)
     assert [r['event']['kind'] for r in reversed(finished(commands, 8)[:3])] == [
         'now_playing', 'play_complete', 'playback_ended']
 
@@ -338,8 +363,8 @@ def test_already_liked_completion_runs_unless_same_script_ran_for_like_recently(
     context = dict(at=clock[0], account_id=account, body={})
 
     # A completed unliked song never qualifies.
-    command_hooks.playback_started(store, video_id='Two', **context)
-    command_hooks.playback_exit(store, video_id='Two', kind='ended', position=200, duration=200, **context)
+    store.command_hooks.playback_started(video_id='Two', **context)
+    store.command_hooks.playback_exit(video_id='Two', kind='ended', position=200, duration=200, **context)
     assert commands.history.page()['items'] == []
 
     rating_projection.record_confirmed(store, account, 'One', 'LIKE', clock[0])
@@ -349,29 +374,29 @@ def test_already_liked_completion_runs_unless_same_script_ran_for_like_recently(
         commands.definitions[already].argv, recording, clock[0] - 86400)
     assert not CommandLog(commands.history.path).recent_like_run(
         [sys.executable, '-c', 'print("different script")'], recording, clock[0] - 86400)
-    command_hooks.playback_started(store, video_id='One', **context)
-    command_hooks.playback_exit(store, video_id='One', kind='ended', position=200, duration=200, **context)
+    store.command_hooks.playback_started(video_id='One', **context)
+    store.command_hooks.playback_exit(video_id='One', kind='ended', position=200, duration=200, **context)
     commands.pending.join()
     assert len(commands.history.page()['items']) == 1
 
     # A prior imported like has no Like-triggered run, so this completion runs.
     rating_projection.record_observations(store, account, {'Two': 'LIKE'}, source='sync', now=clock[0])
-    command_hooks.playback_started(store, video_id='Two', **context)
-    command_hooks.playback_exit(store, video_id='Two', kind='bye', position=200, duration=200,
+    store.command_hooks.playback_started(video_id='Two', **context)
+    store.command_hooks.playback_exit(video_id='Two', kind='bye', position=200, duration=200,
                                 at=context['at'], account_id=account, body={'continuation': True})
     assert finished(commands, 2)[0]['command_id'] == already
 
     rating_projection.record_confirmed(store, account, 'Two', 'DISLIKE', clock[0])
-    command_hooks.playback_started(store, video_id='Two', **context)
-    command_hooks.playback_exit(store, video_id='Two', kind='ended', position=200, duration=200, **context)
+    store.command_hooks.playback_started(video_id='Two', **context)
+    store.command_hooks.playback_exit(video_id='Two', kind='ended', position=200, duration=200, **context)
     commands.pending.join()
     assert len(commands.history.page()['items']) == 2
 
     # The prior Like run is outside the window; the saved history is still read.
     clock[0] += 86401
     context['at'] = clock[0]
-    command_hooks.playback_started(store, video_id='One', **context)
-    command_hooks.playback_exit(store, video_id='One', kind='ended', position=200, duration=200, **context)
+    store.command_hooks.playback_started(video_id='One', **context)
+    store.command_hooks.playback_exit(video_id='One', kind='ended', position=200, duration=200, **context)
     assert finished(commands, 3)[0]['event']['kind'] == 'play_complete_already_liked'
     assert CommandLog(commands.history.path).recent_like_run(
         commands.definitions[already].argv, recording, clock[0] - 86400) is False
@@ -481,7 +506,7 @@ def test_group_publication_emits_membership_changes_only(commands, store, comman
 
 
 def test_regroup_command_waits_for_successful_membership_commit(commands, store, command_group_inputs, monkeypatch):
-    from yt_playlist.rec import group_graph, live_group_worker
+    from yt_playlist.rec import group_graph, group_grooming, live_group_worker
     from yt_playlist.repos import live_group_queries
 
     rows = command_group_inputs
@@ -492,7 +517,7 @@ def test_regroup_command_waits_for_successful_membership_commit(commands, store,
     original = store.conn.execute('SELECT group_id FROM group_members WHERE recording_id=?', (recording,)).fetchone()[0]
     with store.conn:
         target = live_group_queries.create_group(store.conn, {'name': 'Another group'}, 21)
-    monkeypatch.setattr(live_group_worker, '_revisions', lambda *_args, **_kwargs: (
+    monkeypatch.setattr(group_grooming, 'plan_batch', lambda *_args, **_kwargs: (
         [], [(recording, original, target, bytes(32), 1)], {'after': '', 'cycle': 1, 'at': 621}, [], []))
     advance = live_group_queries.advance
 
@@ -517,9 +542,9 @@ def test_playback_heartbeat_dedup_and_actual_video(commands, store):
     commands.save(definition('now_playing'))
     context = dict(video_id='One', at=1., account_id=1,
                    body={'paused': False, 'brandKnown': True, 'outputReady': True})
-    command_hooks.playback_state(store, **context)
-    command_hooks.playback_started(store, **context)
-    command_hooks.playback_state(store, **context)
+    store.command_hooks.playback_state(**context)
+    store.command_hooks.playback_started(**context)
+    store.command_hooks.playback_state(**context)
     record = finished(commands, 1)[0]
     assert record['event']['playback_source'] == {'source': 'youtube', 'video_id': 'One'}
     assert record['event']['recording_id'] == recording
@@ -576,8 +601,8 @@ def test_local_payload_and_duplicate_delivery(store):
     with store.conn:
         track_sources.create(store.conn, recording, None, None, 'Owned Song', 'Artist',
                              local={'local_id': local_id, 'local_root': '/music',
-                                    'local_path': '/music/owned.wav', 'local_revision': '[1,2,3,4]',
-                                    'local_details': '{}', 'local_present': 1})
+                                    'local_path': '/music/owned.wav',
+                                    'local_file': {'revision': [1, 2, 3, 4], 'details': {}}, 'local_present': 1})
     with TestClient(data['app'], base_url='http://127.0.0.1') as http:
         commands = data['app'].state.ctx.custom_commands
         commands.save(definition('now_playing'))

@@ -4,7 +4,7 @@ import pytest
 
 from tests.rec.test_permanent_taste import _complete, _track
 from tests.test_home_tuning import client_at
-from yt_playlist.rec import rec_params, recommendation_feedback, scoring, surfaces, transient
+from yt_playlist.rec import rec_params, recommendation_feedback, score_weights, surfaces, transient
 
 
 DAY = 86400
@@ -64,7 +64,7 @@ def test_flow_votes_affect_ordering_and_opposing_sessions_offset(file_backed_sto
         clock[0] += DAY
         result = _complete(store, clock[0])
         assert not store.rec_model.get_session_weights(clock[0])
-        assert scoring.facet_preferences(store, clock[0], recent={}).weights[axis] > 1.
+        assert score_weights.facet_preferences(store, clock[0], recent={}).weights[axis] > 1.
         assert set(result['weights']) == {axis}
         assert {row['source'] for row in result['evidence'][axis]} == {'Playlist flow feedback'}
 

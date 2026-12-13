@@ -17,6 +17,7 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls, without_query_timing,
 )
 from yt_playlist.core import collection_recovery as recovery
+from yt_playlist.repos import collection_documents
 from yt_playlist.controllers.collection_retention import CollectionCollector
 from yt_playlist.core import activity, fao, work_budget
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded
@@ -51,18 +52,17 @@ def seed_recipe_owners(store, owners):
     # Collection scans SQL custody, not the recipe controller's write policy.
     # Publish real distinct files and insert their complete lower input in one
     # SQL batch instead of admitting and committing each recipe separately.
-    root = recovery.directory(store.conn)
     rows = []
-    for i in range(owners):
-        reference = recovery.publish_at(root, 'playlist-recipe', i + 1, {'model': 'fixture', 'value': i})
-        rows.append((i + 1, f'owned-{i}', f'{i:032x}', *reference))
-    with store.conn:
+    with store.conn.atomic():
+        for i in range(owners):
+            reference = collection_documents.publish(store.conn, 'playlist-recipe', i + 1, {'model': 'fixture', 'value': i})
+            rows.append((i + 1, f'owned-{i}', f'{i:032x}', *reference))
         store.conn.executemany(
             "INSERT INTO playlist_scopes(id,provider_playlist_id,kind) VALUES (?,?,'shared')",
             [(f'owned-{i}', f'owned-{i}') for i in range(owners)])
         store.conn.executemany(
             'UPDATE playlist_scopes SET recipe_id=?,recipe_revision=?,recipe_created_at=1,'
-            "recipe_model='fixture',recipe_recovery_filename=?,recipe_recovery_digest=?,recipe_recovery_bytes=?,recipe_facets='[]' "
+            "recipe_model='fixture',recipe_recovery_filename=?,recipe_recovery_digest=?,recipe_recovery_bytes=? "
             'WHERE id=?', [(row[0], *row[2:], row[1]) for row in rows])
     rows = store.conn.execute('SELECT recipe_id,id,recipe_created_at,recipe_model,recipe_recovery_filename,'
                               'recipe_recovery_digest,recipe_recovery_bytes FROM playlist_scopes ORDER BY recipe_id').fetchall()
@@ -73,6 +73,13 @@ def seed_recipe_owners(store, owners):
         assert recovery.read(*row[4:], kind='playlist-recipe', owner=i + 1) == {'model': 'fixture', 'value': i}
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
     return owners
+
+
+def expired_recipe(store, identity, value):
+    with store.conn.atomic():
+        path = Path(collection_documents.publish(store.conn, 'playlist-recipe', identity, value)[0])
+    expired(path)
+    return path
 
 
 def recipe_filenames(conn):
@@ -88,7 +95,7 @@ def test_batches_bound_candidates_and_allow_read_write_between_turns(
     monkeypatch.setattr(CollectionCollector, 'LIMIT', batch_size)
     held = recipe_filenames(store.conn)
     assert len(held) == owners
-    orphaned = {Path(recovery.publish(store.conn, 'playlist-recipe', f'orphan-{i}', {'value': i})[0])
+    orphaned = {expired_recipe(store, f'orphan-{i}', {'value': i})
                 for i in range(45)}
     queries, elapsed = [], []
     store.conn.set_trace_callback(queries.append)
@@ -118,7 +125,7 @@ def test_batches_bound_candidates_and_allow_read_write_between_turns(
     assert all(path.exists() for path in held)
     assert not any(path.exists() for path in orphaned)
     ownership = [sql for sql in queries if sql.startswith('WITH page AS MATERIALIZED')]
-    assert ownership and all(' IN (' in sql and ' LIMIT 2048)' in sql for sql in ownership)
+    assert ownership and all(' LIMIT 2048)' in sql for sql in ownership)
     record_property('owner_count', owners)
     record_property('maximum_turn_seconds', max(elapsed))
     record_property('turn_count', len(elapsed))
@@ -148,6 +155,31 @@ def test_snapshot_and_retained_action_backup_survive_collection(file_backed_stor
     assert not old.exists()
     assert retained.read_bytes() == exact
     assert store.playlist_recipes.get_recipe('P') == {'model': 'new'}
+
+
+def test_cleanup_after_restart_keeps_the_replacement_selected_during_a_read(tmp_path, _pristine_current_schema):
+    with _file_consumer_store(tmp_path, _pristine_current_schema) as store:
+        database = store._db_path
+        selected = "SELECT recipe_recovery_filename FROM playlist_scopes WHERE id='P'"
+        store.playlist_recipes.set_recipe('P', {'model': 'old'}, 1)
+        old = Path(store.conn.execute(selected).fetchone()[0])
+        expired(old)
+        with store.read_view(pinned=True) as reader:
+            assert reader.playlist_recipes.get_recipe('P') == {'model': 'old'}
+            store.playlist_recipes.set_recipe('P', {'model': 'new'}, 2)
+            current = Path(store.conn.execute(selected).fetchone()[0])
+            expired(current)
+            store.retention.maintain_collection_recovery()
+            assert old.exists() and current.exists()
+            assert reader.playlist_recipes.get_recipe('P') == {'model': 'old'}
+        store.retention.collections.close()
+
+    restarted = Store(database)
+    with closing(restarted.conn):
+        restarted.init_schema()
+        finish(restarted)
+        assert not old.exists() and current.exists()
+        assert restarted.playlist_recipes.get_recipe('P') == {'model': 'new'}
 
 
 @pytest.mark.parametrize('rollback', [False, True])
@@ -197,7 +229,7 @@ def test_inflight_publication_keeps_file_until_its_writer_finishes(
 
 def test_interrupted_batch_retains_cursor_and_releases_all_protection(file_backed_store, monkeypatch):
     store = file_backed_store
-    orphan = Path(recovery.publish(store.conn, 'playlist-recipe', 'orphan', {'exact': [1, 1, 2]})[0])
+    orphan = expired_recipe(store, 'orphan', {'exact': [1, 1, 2]})
     with monkeypatch.context() as interrupted:
         from yt_playlist.repos import collection_retention
         interrupted.setattr(collection_retention, 'check_cancellable_work',
@@ -207,6 +239,47 @@ def test_interrupted_batch_retains_cursor_and_releases_all_protection(file_backe
     store.settings.set_setting('after interrupted collection', 'usable')
     finish(store)
     assert not orphan.exists()
+
+
+@pytest.mark.parametrize('interruption', ['file', 'receipts'])
+def test_interrupted_recipe_cleanup_finishes_deleted_file_receipts(file_backed_store, monkeypatch, interruption):
+    store = file_backed_store
+    versions = []
+    for version in range(3):
+        store.playlist_recipes.set_recipe('P', {'model': f'v{version}'}, version + 1)
+        versions.append(next(iter(recipe_filenames(store.conn))))
+    for path in versions[:-1]:
+        expired(path)
+
+    def receipts():
+        return {row[0] for row in store.conn.execute(
+            "SELECT id FROM collection_file_writes WHERE kind='playlist-recipe'")}
+
+    clock = [0]
+    delete = fao.delete
+
+    def slow_delete(path, **kwargs):
+        deleted = delete(path, **kwargs)
+        if deleted:
+            clock[0] = 1
+        return deleted
+
+    def interrupt_receipts(ids):
+        raise WorkBudgetExceeded('Interrupted receipt cleanup')
+
+    with monkeypatch.context() as paused:
+        paused.setattr(work_budget, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        if interruption == 'file':
+            paused.setattr(fao, 'delete', slow_delete)
+        else:
+            paused.setattr(store.retention.collections.repository, 'delete_receipts', interrupt_receipts)
+        assert store.retention.maintain_collection_recovery() == (1 if interruption == 'file' else 2)
+    assert store.retention.collection_recovery_pending()
+    assert receipts() == {int(path.stem) for path in versions}
+    finish(store)
+    assert not any(path.exists() for path in versions[:-1])
+    assert versions[-1].is_file()
+    assert receipts() == {int(versions[-1].stem)}
 
 
 @pytest.fixture
@@ -224,7 +297,7 @@ def deadline_store(native_sql_calls, without_query_timing, tmp_path):
 def test_sql_deadline_interrupts_owner_scan_and_preserves_its_batch(
         deadline_store, monkeypatch):
     store = deadline_store
-    orphan = Path(recovery.publish(store.conn, 'playlist-recipe', 'orphan', {'value': 'unowned'})[0])
+    orphan = expired_recipe(store, 'orphan', {'value': 'unowned'})
     clock, interrupted_queries, interrupted_progress = [0], [], []
 
     def trace(sql):
@@ -277,7 +350,7 @@ def test_worker_continues_local_batches_without_clients(file_backed_store, monke
     store.playlists.set_playlist_tracks(mirrored, [source])
     store.playlists.mark_generated_playlist('REMOTE')
     before = store.playlists.device_playlist(mirrored)
-    orphaned = [Path(recovery.publish(store.conn, 'playlist-recipe', f'orphan-{i}', {'value': i})[0])
+    orphaned = [expired_recipe(store, f'orphan-{i}', {'value': i})
                 for i in range(3)]
     clock, batches, discoveries, generated_batches = [0], [], [], []
     maintain = store.retention.collections.maintain

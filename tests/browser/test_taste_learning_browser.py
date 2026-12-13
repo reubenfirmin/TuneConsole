@@ -159,7 +159,7 @@ def test_listening_patterns_show_the_published_evidence(live_app, store, page, r
     document = {'watermark': 'test-evidence', 'generation': None,
                 'timezone': choice_timezone(store), 'context_policy': CONTEXT_POLICY, 'at': .5, 'expires_at': 2.,
                 'audio_version': musical_character.VERSION, 'taxonomy_version': genre_catalog.REVISION,
-                'listening_inputs': [0] * 8, 'mix_facets': {},
+                'listening_inputs': [0] * 9, 'mix_facets': {},
                 'vibe_selections': {'choices': 0, 'days': 0, 'developing': []},
                 'live_checks': {key: {'choices': 0, 'days': 0, 'ordinary_rank': None,
                                       'pattern_rank': None, 'offered_options': None}

@@ -46,39 +46,12 @@ def resolved_genres(store, items):
     return items
 
 
-def genre_options(store, *, genre_plays=None, bundles=None):
-    """Offer genre families present in prepared candidates, using current track metadata.
-    Deduplicate tracks across modes/lanes so a frequently bundled track doesn't dominate labels.
-    Before the first rebuild, use the library's artist genres."""
+def genre_options(store, *, genre_plays=None):
+    """Use current ranked songs and fall back to artist genres before the first pass."""
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
-            return genre_options(reader, genre_plays=genre_plays, bundles=bundles)
-    if bundles is None:
-        return _stored_genre_options(store, genre_plays)
-    tracks = {}
-    for mid, bucket in bundles.items():
-        if mid.startswith("_"):
-            continue
-        for items in bucket.values():
-            for item in items:
-                if item.get("key"):
-                    tracks.setdefault(item["key"], item)
-    items = [copy(item) for item in tracks.values()]
-    attach_genres(items, genres=store.rec_query.track_genres(genre_keys(items)))
-    by_artist = (store.rec_query.artist_genre_years_for([item.get('artist', '') for item in items if not item.get('genre')])
-                 if items else store.rec_query.artist_genre_years())
-    if not items:
-        items = list(by_artist.values())
-    families = defaultdict(Counter)
-    counts = Counter()
-    for item in items:
-        genre = (item.get("genre") or (by_artist.get(item.get("artist")) or {}).get("genre") or "").strip().lower()
-        if genre:
-            counts[genre] += 1
-    axes = store.genres.feature_axes(counts)
-    for genre, count in counts.items():
-        families[axes[genre][0]][genre] = count
-    return _genre_options(store, families, genre_plays)
+            return genre_options(reader, genre_plays=genre_plays)
+    return _stored_genre_options(store, genre_plays)
 
 
 def _genre_options(store, families, genre_plays):

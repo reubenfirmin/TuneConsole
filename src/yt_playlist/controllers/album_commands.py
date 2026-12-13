@@ -1,5 +1,6 @@
 """Album acquisition, complete landing queries and playback actions."""
 from urllib.parse import quote
+from yt_playlist.controllers.youtube.controls import YouTubeControls
 
 from yt_playlist.core.album_aliases import shareable_album_tracks
 from yt_playlist.library.album_fetch import is_owned_youtube_album
@@ -190,7 +191,7 @@ class AlbumCommands:
                 self.ledger.remember_album_playback_context(dict(opportunity_id=opportunity, browse=browse,
                     playlist=playlist, at=self.now(), action_id=action_id, videos=[t['videoId'] for t in tracks if t.get('videoId')]))
         url = 'https://music.youtube.com/watch?v=' + quote(video, safe='') + '&list=' + quote(playlist, safe='')
-        if not player.send_control(dict(type='navigate', url=url), intent=intent):
+        if not YouTubeControls(player).navigate(url, intent):
             return None
         thumbnail = best_thumb(album.get('thumbnails'))
         return dict(browse=browse, playlist=playlist, title=album.get('title') or '',

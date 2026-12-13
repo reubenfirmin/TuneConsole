@@ -231,7 +231,7 @@ def _metadata_predecessor_statements():
 
 def validate(conn, *, foreign_keys=True, data=True):
     from . import radio_command_retirement, source_metadata_checked, vibe_source_priority, vibe_version_removal
-    from . import query_index_cleanup, slow_sql_indexes
+    from . import query_index_cleanup, recording_alias_index, slow_sql_indexes
     from . import artist_provider_reconciliation
     from . import provider_outcomes
     from . import radio_recording_queues, vibe_accuracy_revision, vibe_heuristic_cutover, vibe_prediction_intervals
@@ -248,7 +248,53 @@ def validate(conn, *, foreign_keys=True, data=True):
     from . import consolidate_schema_triggers, drop_dead_schema_columns, optimize_schema_views
     from . import simplify_recommendation_publication, retire_legacy_modes_and_mood_events, storage_retention_and_trigger_fixes
     from . import enrichment_preference_storage, playlist_merge_dismissal_storage
-    from . import provenance_cutover
+    from . import provenance_cutover, retire_recommendation_counters
+    from . import remove_library_update_triggers
+    from . import remove_recommendation_input_triggers
+    from . import remove_playlist_and_playback_refresh_triggers
+    from . import remove_feedback_write_triggers
+    from . import remove_artist_credit_triggers
+    from . import remove_vibe_accuracy_triggers
+    from . import remove_vibe_evidence_triggers, remove_vibe_link_triggers, remove_album_evidence_triggers
+    from . import remove_recovery_operation_triggers
+    from . import remove_recovery_reference_triggers
+    from . import remove_prepared_input_triggers
+    from . import remove_native_queue_triggers
+    from . import remove_sample_embedding_triggers
+    from . import remove_catalog_refresh_triggers, remove_source_projection_triggers, remove_album_work_triggers
+    from . import remove_recommendation_publication_guards, remove_embedding_publication_guards
+    from . import remove_vibe_calculation_guards, remove_served_impression_triggers, remove_classifier_retirement_triggers
+    from . import remove_album_publication_guards, remove_action_recovery_guards, remove_paid_description_guards
+    from . import remove_artist_credit_guards, remove_mix_choice_guards
+    from . import audio_file_layout, managed_layout, metadata_file_layout, retire_credit_checkpoint, retire_vibe_labels
+    from . import choice_learning_files, tv_state_files, audio_annotation_files, taste_control_files
+    from . import action_inventory_files
+    from . import playlist_undo_files
+    from . import model_run_files
+    from . import recipe_selection_files
+    from . import provider_document_files, playback_document_files
+    from . import clicked_selection_files
+    from . import background_document_files
+    from . import catalog_redirect_files
+    from . import listening_event_fields
+    from . import individual_rankings
+    from . import content_and_exposure, local_source_files
+    from . import acousticbrainz_score_columns
+    from . import current_rankings
+    from . import retire_vibe_intervals
+    from . import remove_vibe_artist_snapshots
+    from . import acousticbrainz_classifier_columns
+    from . import playback_state_cutover
+    from . import playlist_scope_state_cutover
+    from . import remove_domain_integrity_guards
+    from . import catalog_credits_and_relationships_cutover
+    from . import catalog_metadata_storage_cutover
+    from . import remove_remaining_schema_triggers
+    from . import discovery_exposure_cutover
+    from . import enrichment_results_and_musical_sources_cutover
+    from . import taste_group_and_graduation_cutover
+    from . import file_receipt_and_publication_cutover
+    from . import optimize_listening_and_playback_queries
 
     applied = _applied_changes(conn)
     if len(applied) < destination_schema.RELEASE_CHANGE:
@@ -256,6 +302,133 @@ def validate(conn, *, foreign_keys=True, data=True):
     statements = (tuple(destination_schema.statements()) if 'retire_metadata_evidence' in applied
                   else _metadata_predecessor_statements())
     if 'retire_metadata_evidence' in applied:
+        if optimize_listening_and_playback_queries.NAME not in applied:
+            statements = optimize_listening_and_playback_queries.predecessor(statements)
+        if file_receipt_and_publication_cutover.NAME not in applied:
+            statements = file_receipt_and_publication_cutover.predecessor(statements)
+        if taste_group_and_graduation_cutover.NAME not in applied:
+            statements = taste_group_and_graduation_cutover.predecessor(statements)
+        if enrichment_results_and_musical_sources_cutover.NAME not in applied:
+            statements = enrichment_results_and_musical_sources_cutover.predecessor(statements)
+        if discovery_exposure_cutover.NAME not in applied:
+            statements = discovery_exposure_cutover.predecessor(statements)
+        if remove_remaining_schema_triggers.NAME not in applied:
+            statements = remove_remaining_schema_triggers.predecessor(statements)
+        if catalog_metadata_storage_cutover.NAME not in applied:
+            statements = catalog_metadata_storage_cutover.predecessor(statements)
+        if catalog_credits_and_relationships_cutover.NAME not in applied:
+            statements = catalog_credits_and_relationships_cutover.predecessor(statements)
+        if remove_domain_integrity_guards.NAME not in applied:
+            statements = remove_domain_integrity_guards.predecessor(statements)
+        if playlist_scope_state_cutover.NAME not in applied:
+            statements = playlist_scope_state_cutover.predecessor(statements)
+        if playback_state_cutover.NAME not in applied:
+            statements = playback_state_cutover.predecessor(statements)
+        if acousticbrainz_classifier_columns.NAME not in applied:
+            statements = acousticbrainz_classifier_columns.predecessor(statements)
+        if remove_vibe_artist_snapshots.NAME not in applied:
+            statements = remove_vibe_artist_snapshots.predecessor(statements)
+        if retire_vibe_intervals.NAME not in applied:
+            statements = retire_vibe_intervals.predecessor(statements)
+        if current_rankings.NAME not in applied:
+            statements = current_rankings.predecessor(statements)
+        if acousticbrainz_score_columns.NAME not in applied:
+            statements = acousticbrainz_score_columns.predecessor(statements)
+        if content_and_exposure.NAME not in applied:
+            statements = content_and_exposure.predecessor(statements)
+        if local_source_files.NAME not in applied:
+            statements = local_source_files.predecessor(statements)
+        if individual_rankings.NAME not in applied:
+            statements = individual_rankings.predecessor(statements)
+        if listening_event_fields.NAME not in applied:
+            statements = listening_event_fields.predecessor(statements)
+        if catalog_redirect_files.NAME not in applied:
+            statements = catalog_redirect_files.predecessor(statements)
+        if background_document_files.NAME not in applied:
+            statements = background_document_files.predecessor(statements)
+        if clicked_selection_files.NAME not in applied:
+            statements = clicked_selection_files.predecessor(statements)
+        if playback_document_files.NAME not in applied:
+            statements = playback_document_files.predecessor(statements)
+        if provider_document_files.NAME not in applied:
+            statements = provider_document_files.predecessor(statements)
+        if recipe_selection_files.NAME not in applied:
+            statements = recipe_selection_files.predecessor(statements)
+        if model_run_files.NAME not in applied:
+            statements = model_run_files.predecessor(statements)
+        if playlist_undo_files.NAME not in applied:
+            statements = playlist_undo_files.predecessor(statements)
+        if action_inventory_files.NAME not in applied:
+            statements = action_inventory_files.predecessor(statements)
+        if taste_control_files.NAME not in applied:
+            statements = taste_control_files.predecessor(statements)
+        if audio_annotation_files.NAME not in applied:
+            statements = audio_annotation_files.predecessor(statements)
+        if tv_state_files.NAME not in applied:
+            statements = tv_state_files.predecessor(statements)
+        if choice_learning_files.NAME not in applied:
+            statements = choice_learning_files.predecessor(statements)
+        if retire_credit_checkpoint.NAME not in applied:
+            statements = retire_credit_checkpoint.predecessor(statements)
+        if managed_layout.NAME not in applied:
+            statements = audio_file_layout.predecessor(statements)
+            statements = metadata_file_layout.predecessor(statements)
+        if remove_mix_choice_guards.NAME not in applied:
+            statements = remove_mix_choice_guards.predecessor(statements)
+        if remove_artist_credit_guards.NAME not in applied:
+            statements = remove_artist_credit_guards.predecessor(statements)
+        if remove_paid_description_guards.NAME not in applied:
+            statements = remove_paid_description_guards.predecessor(statements)
+        if remove_action_recovery_guards.NAME not in applied:
+            statements = remove_action_recovery_guards.predecessor(statements)
+        if remove_album_publication_guards.NAME not in applied:
+            statements = remove_album_publication_guards.predecessor(statements)
+        if remove_classifier_retirement_triggers.NAME not in applied:
+            statements = remove_classifier_retirement_triggers.predecessor(statements)
+        if remove_served_impression_triggers.NAME not in applied:
+            statements = remove_served_impression_triggers.predecessor(statements)
+        if remove_vibe_calculation_guards.NAME not in applied:
+            statements = remove_vibe_calculation_guards.predecessor(statements)
+        if remove_embedding_publication_guards.NAME not in applied:
+            statements = remove_embedding_publication_guards.predecessor(statements)
+        if remove_recommendation_publication_guards.NAME not in applied:
+            statements = remove_recommendation_publication_guards.predecessor(statements)
+        if remove_album_work_triggers.NAME not in applied:
+            statements = remove_album_work_triggers.predecessor(statements)
+        if remove_source_projection_triggers.NAME not in applied:
+            statements = remove_source_projection_triggers.predecessor(statements)
+        if remove_catalog_refresh_triggers.NAME not in applied:
+            statements = remove_catalog_refresh_triggers.predecessor(statements)
+        if remove_sample_embedding_triggers.NAME not in applied:
+            statements = remove_sample_embedding_triggers.predecessor(statements)
+        if remove_native_queue_triggers.NAME not in applied:
+            statements = remove_native_queue_triggers.predecessor(statements)
+        if remove_prepared_input_triggers.NAME not in applied:
+            statements = remove_prepared_input_triggers.predecessor(statements)
+        if remove_recovery_reference_triggers.NAME not in applied:
+            statements = remove_recovery_reference_triggers.predecessor(statements)
+        if remove_recovery_operation_triggers.NAME not in applied:
+            statements = remove_recovery_operation_triggers.predecessor(statements)
+        if remove_album_evidence_triggers.NAME not in applied:
+            statements = remove_album_evidence_triggers.predecessor(statements)
+        if remove_vibe_link_triggers.NAME not in applied:
+            statements = remove_vibe_link_triggers.predecessor(statements)
+        if remove_vibe_evidence_triggers.NAME not in applied:
+            statements = remove_vibe_evidence_triggers.predecessor(statements)
+        if remove_vibe_accuracy_triggers.NAME not in applied:
+            statements = remove_vibe_accuracy_triggers.predecessor(statements)
+        if remove_artist_credit_triggers.NAME not in applied:
+            statements = remove_artist_credit_triggers.predecessor(statements)
+        if remove_feedback_write_triggers.NAME not in applied:
+            statements = remove_feedback_write_triggers.predecessor(statements)
+        if remove_playlist_and_playback_refresh_triggers.NAME not in applied:
+            statements = remove_playlist_and_playback_refresh_triggers.predecessor(statements)
+        if remove_recommendation_input_triggers.NAME not in applied:
+            statements = remove_recommendation_input_triggers.predecessor(statements)
+        if remove_library_update_triggers.NAME not in applied:
+            statements = remove_library_update_triggers.predecessor(statements)
+        if retire_recommendation_counters.NAME not in applied:
+            statements = retire_recommendation_counters.predecessor(statements)
         if storage_retention_and_trigger_fixes.NAME not in applied:
             statements = storage_retention_and_trigger_fixes.predecessor(statements)
         if retire_legacy_modes_and_mood_events.NAME not in applied:
@@ -270,10 +443,11 @@ def validate(conn, *, foreign_keys=True, data=True):
             statements = consolidate_schema_triggers.predecessor(statements)
     if vibe_version_removal.NAME not in applied:
         statements = vibe_version_removal.predecessor(statements)
-    elif conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='vibe_versions'").fetchone():
-        statements = vibe_version_removal.grooming(statements)
-    else:
-        statements = vibe_version_removal.without_labels(statements)
+    elif retire_vibe_labels.NAME not in applied:
+        if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='vibe_versions'").fetchone():
+            statements = vibe_version_removal.grooming(statements)
+        else:
+            statements = vibe_version_removal.without_labels(statements)
     if radio_command_retirement.NAME not in applied:
         statements = radio_command_retirement.predecessor(statements)
     if source_metadata_checked.NAME not in applied:
@@ -321,14 +495,14 @@ def validate(conn, *, foreign_keys=True, data=True):
                    if sql.startswith('CREATE TABLE "predictions" ('))
         expected['predictions'] = ('table', _reference_table('predictions',
             sql.replace(', ' + vibe_prediction_intervals.COLUMN, '', 1)))
-    if action_app_mirror_target.NAME not in applied:
+    if action_app_mirror_target.NAME not in applied and remove_action_recovery_guards.NAME not in applied:
         for name in action_app_mirror_target.TRIGGERS:
             sql = next(sql for sql in statements
                        if sql.startswith(f'CREATE TRIGGER {name} '))
             expected[name] = ('trigger', _tokens(sql.replace(
                 action_app_mirror_target.SCOPE_RULE,
                 action_app_mirror_target.OLD_SCOPE_RULE, 1)))
-    if action_history_retention.NAME not in applied:
+    if action_history_retention.NAME not in applied and remove_action_recovery_guards.NAME not in applied:
         sql = next(sql for sql in statements
                    if sql.startswith(f'CREATE TRIGGER {action_history_retention.TRIGGER} '))
         expected[action_history_retention.TRIGGER] = ('trigger', _tokens(sql.replace(
@@ -505,6 +679,9 @@ def validate(conn, *, foreign_keys=True, data=True):
     if slow_sql_indexes.NAME not in applied:
         for name in slow_sql_indexes.ADDED_INDEXES:
             expected.pop(name, None)
+    if recording_alias_index.NAME not in applied:
+        for name in recording_alias_index.ADDED_INDEXES:
+            expected.pop(name, None)
     if upload_recording_review_storage.NAME not in applied:
         table = 'recording_identifiers'
         sql = next(sql for sql in statements if sql.startswith(f'CREATE TABLE {table} ('))
@@ -620,9 +797,11 @@ def _validate(conn, expected_contract, *, foreign_keys=True, data=True):
     if 'taste_modes' in objects:
         raise MigrationError('Retired taste mode storage remains')
     has_predecessor_evidence = 'metadata_deliveries' in objects
-    runtime_views = (metadata_runtime.views(entry_owner='track_sources',
-                                           selection_relation=metadata_selections.VIEW)
-                     if metadata_runtime.active(conn) and has_predecessor_evidence else {})
+    if metadata_runtime.active(conn) and has_predecessor_evidence:
+        from . import metadata_runtime_cutover
+        runtime_views = metadata_runtime_cutover.predecessor_runtime_views()
+    else:
+        runtime_views = {}
     if not runtime_views and has_predecessor_evidence:
         # The frozen release snapshot is the exact installed predecessor. Keep
         # its view definitions in the upgrade validator, not in serving code.
@@ -690,8 +869,6 @@ def _validate_data(conn):
          'SELECT 1 FROM play_events WHERE is_generated IS NOT NULL AND is_generated NOT IN (0,1) LIMIT 1'),
         ('Missing exact-event calendar projection',
          'SELECT 1 FROM play_events pe LEFT JOIN play_event_calendar c ON c.event_id=pe.id WHERE c.event_id IS NULL LIMIT 1'),
-        ('Missing exact-event source contribution',
-         'SELECT 1 FROM play_events pe WHERE NOT EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=pe.id) LIMIT 1'),
         ('Invalid playlist scope ownership',
          'SELECT 1 FROM playlists p WHERE p.account_id IS NOT NULL AND NOT EXISTS '
          '(SELECT 1 FROM playlist_scopes s WHERE s.id=p.playlist_scope_id '
@@ -716,14 +893,23 @@ def _validate_data(conn):
     for message, sql in checks:
         if conn.execute(sql).fetchone():
             raise MigrationError(message)
-    from .artist_provider_reconciliation import PROOF
     if conn.execute(
             'SELECT 1 FROM artists old JOIN artists target ON target.id=old.redirect_artist_id '
-        f'WHERE (old.provisional<>1 AND NOT COALESCE(({PROOF.replace("NEW.", "old.")}),0)) '
-        'OR target.provisional<>0 '
+        'WHERE target.provisional<>0 '
             'OR target.redirect_artist_id IS NOT NULL '
             'OR EXISTS(SELECT 1 FROM artist_provider_ids WHERE artist_id=old.id) '
             'OR NOT EXISTS(SELECT 1 FROM artist_provider_ids WHERE artist_id=target.id) LIMIT 1').fetchone():
         raise MigrationError('Artist redirect requires identity evidence and canonical target')
+    if 'redirect_source' in {row[1] for row in conn.execute('PRAGMA table_info(artists)')}:
+        from .artist_provider_reconciliation import PROOF
+        if conn.execute('SELECT 1 FROM artists old WHERE old.redirect_artist_id IS NOT NULL '
+                        f'AND old.provisional<>1 AND NOT COALESCE(({PROOF.replace("NEW.", "old.")}),0) LIMIT 1').fetchone():
+            raise MigrationError('Artist redirect requires retained identity evidence')
+    else:
+        from yt_playlist.repos.artist_catalog import confirmed_redirect_proof
+        from yt_playlist.repos.state_document_files import REDIRECTS
+        for row in conn.execute('SELECT id FROM artists WHERE redirect_artist_id IS NOT NULL AND provisional<>1'):
+            if not confirmed_redirect_proof((REDIRECTS.read(conn, f'artist:{row[0]}') or {}).get('source')):
+                raise MigrationError('Artist redirect requires retained identity evidence')
     if conn.execute('SELECT 1 FROM discovered_artists WHERE artist_id IS NULL LIMIT 1').fetchone():
         raise MigrationError('Unresolved artist state: discovered_artists')

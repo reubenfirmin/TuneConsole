@@ -1,3 +1,4 @@
+{% from "charts/bars.html" import paired_rates %}
 {% macro song(track) %}
 {% from '_partials/thumbnails.html' import track_thumbnail %}
 {{ track_thumbnail(track.thumbnail, track.title, recording_id=track.recording_id, video_id=track.video_id, css='listening-song-art') }}
@@ -64,8 +65,7 @@
         <li>
           <div class="listening-mix-name">{{ row.label }}</div>
           {% if row['keys'] %}<div class="listening-mix-examples">{% for key in row['keys'] %}<span>{{ song(tracks[key]) }}</span>{% endfor %}</div>{% endif %}
-          <div class="listening-bar listening-bar--before"><span>Before</span><i style="--bar-width: {{ row.before_width }}%"></i><strong>{{ '%.2f'|format(row.before) }}%</strong></div>
-          <div class="listening-bar listening-bar--after"><span>After</span><i style="--bar-width: {{ row.after_width }}%"></i><strong>{{ '%.2f'|format(row.after) }}%</strong></div>
+          {{ paired_rates(row.before, row.after, row.before_width, row.after_width) }}
         </li>
       {% endfor %}
       </ul>

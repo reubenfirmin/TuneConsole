@@ -5,7 +5,7 @@ from tests.library_image.fixtures import managed_database
 from tests.schema.check_radio_tuning_actual import _actual_controller, _prepared
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import radio_rotation
-from yt_playlist.rec.radio_candidates import RadioCandidates
+from yt_playlist.rec.radio_streams import StreamPlanner
 from yt_playlist.rec.radio_directions import RadioDirections
 
 
@@ -24,7 +24,7 @@ def test_inxs_stream_routes(monkeypatch):
             ORDER BY album='Kick' DESC LIMIT 1""").fetchone()[0]
         routes, targets = {}, {}
         compose = RadioDirections._guided_tracks
-        bridge = RadioCandidates.stream_bridge
+        bridge = StreamPlanner.stream_bridge
 
         def observe(self, role, *args, **kwargs):
             tracks = compose(self, role, *args, **kwargs)
@@ -45,7 +45,7 @@ def test_inxs_stream_routes(monkeypatch):
             return bridge(self, *args, **{**kwargs, 'picker': observe_pick})
 
         monkeypatch.setattr(RadioDirections, '_guided_tracks', observe)
-        monkeypatch.setattr(RadioCandidates, 'stream_bridge', trace)
+        monkeypatch.setattr(StreamPlanner, 'stream_bridge', trace)
         with _actual_controller(monkeypatch, store, now) as controller:
             monkeypatch.setattr('yt_playlist.web.radio_recording_playback.randrange', randrange)
             assert controller.start(recording_key=seed)['ok']

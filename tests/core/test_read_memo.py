@@ -167,7 +167,7 @@ def test_nested_captures_retain_overlapping_dependencies(store):
 
 
 def test_version_policy_observes_listener_corrections_and_detaches_results(store, monkeypatch):
-    from yt_playlist.repos import recording_relationships
+    from yt_playlist.repos import recording_versions
     from yt_playlist.util.version_policy import VersionSelection
 
     keys = []
@@ -177,13 +177,13 @@ def test_version_policy_observes_listener_corrections_and_detaches_results(store
     store.tracks.edit_recording_relationships('remix', 'link', kind='remix_of',
                                              other_video='original', now=20)
     calls = []
-    original = recording_relationships.policy
+    original = recording_versions.policy
 
     def counted(conn):
         calls.append(True)
         return original(conn)
 
-    monkeypatch.setattr(recording_relationships, 'policy', counted)
+    monkeypatch.setattr(recording_versions, 'policy', counted)
 
     def read(destination=()):
         with store.read_view(pinned=True) as reader:
@@ -247,8 +247,7 @@ def test_home_group_reads_refresh_after_definition_edge_membership_and_library_c
     assert read() == (head, adjacent)
     assert calls == ['definitions', 'adjacency_map'] * 2
     with store.conn:
-        store.conn.execute('UPDATE taste_groups SET current_definition=? WHERE id=?',
-                           ('{"name":"Renamed","rep_keys":["one"]}', first))
+        store.conn.execute("UPDATE taste_groups SET name='Renamed' WHERE id=?", (first,))
     assert read()[0]['groups'][0]['name'] == 'Renamed'
     with store.conn:
         recording_neighbor_edges.update_pairs(store.conn, put=[(1, 2, .7, .9, bytes(32), 2.)])

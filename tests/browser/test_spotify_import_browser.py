@@ -134,7 +134,7 @@ def test_interrupted_import_exposes_retained_selection(spotify_app, page):
     page.set_viewport_size({"width": 1280, "height": 900})
     page.goto(spotify_app.base + "/setup?tab=import&source=spotify-library")
     expect(page.get_by_role("heading", name="Choose what to import")).to_be_visible()
-    expect(page.get_by_label("Saved source", exact=False)).to_be_checked()
+    expect(page.get_by_label("Saved source · 1 track", exact=True)).to_be_checked()
     expect(page.get_by_role("button", name="Import selected music")).to_be_visible()
     assert spotify_app.first.created == spotify_app.second.created == []
 

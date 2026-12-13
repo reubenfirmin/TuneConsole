@@ -182,7 +182,8 @@ def test_metadata_refresh_preserves_explicit_corrections(store, registered, monk
     saved = music.snapshot['files']['local-file']['identification']
     assert saved['album'] == 'Original Album'
     assert saved['year'] == '1997'
-    assert json.loads(store.conn.execute('SELECT local_details FROM track_sources WHERE id=?', (source,)).fetchone()[0])['identification']['musicbrainz'] == document
+    from yt_playlist.repos.state_document_files import LOCAL
+    assert LOCAL.read(store.conn, 'file:local-file')['details']['identification']['musicbrainz'] == document
 
 
 def test_replaced_file_cannot_receive_stale_metadata(registered, monkeypatch):

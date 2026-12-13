@@ -28,7 +28,10 @@ def test_tv_stream_input_keeps_empty_receipts_and_real_guards(_pristine_current_
     assert _pristine_current_schema.execute('PRAGMA query_only').fetchone()[0] == 1
     assert _pristine_current_schema._revision_script
     assert not _pristine_current_schema.execute("SELECT 1 FROM actions WHERE kind='tv_launch'").fetchone()
-    assert not _pristine_current_schema.execute('SELECT 1 FROM playlists WHERE tv_continuations IS NOT NULL').fetchone()
+    assert 'tv_continuations' not in {row[1] for row in _pristine_current_schema.execute('PRAGMA table_info(playlists)')}
+    assert not _pristine_current_schema.execute(
+        "SELECT 1 FROM collection_file_writes WHERE kind='tv-state' AND owner_id='continuations'"
+    ).fetchone()
     assert not _pristine_current_schema.execute(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'tv_*'").fetchone()
     assert not _pristine_current_schema.execute('PRAGMA foreign_key_check').fetchone()
@@ -81,7 +84,7 @@ def stream(store):
     pid = store.playlists.create_video_playlist('TV', items[:7], generated=True, account_id=iid, now=1)
     playlist = store.playlists.get_playlist(pid)
     store.playlist_recipes.set_recipe(playlist.playlist_scope_id, recipe, 1)
-    assert settle_mirror(store.playlists, pid, {iid: client}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {iid: client}) == 'confirmed'
     playlist = store.playlists.get_playlist(pid)
     return iid, client, playlist, recipe, items
 
@@ -189,7 +192,7 @@ def test_prior_provider_first_launch_keeps_destination_and_fills_local_queue(
     store.tv.save_launch(request, destination=(remote, title))
     previous = None
     if published_prefix:
-        entries = store.playlists._video_entries(selected[:4])
+        entries = store.playlists.video_entries(selected[:4])
         previous = store.playlists.publish_playlist_snapshot(
             account, remote, title, [entry[0] for entry in entries], 10,
             expected_revision=store.playlists.playlist_revision(account, remote),
@@ -239,7 +242,7 @@ def test_generated_tv_recovery_does_not_save_sources_as_spotify_imports(store, s
     account, client, _playlist, _recipe, items = stream
     selected = items[20:32]
     # Merely observing a recommendation is not a deliberate Library save.
-    entries = store.playlists._video_entries(selected)
+    entries = store.playlists.video_entries(selected)
     recordings = {entry[1] for entry in entries}
 
     def library_recordings():

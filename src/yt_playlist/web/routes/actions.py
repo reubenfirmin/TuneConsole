@@ -12,7 +12,7 @@ from yt_playlist.util.action_kinds import (
     MOVE_IDENTITY, PLAN, REMOVE_TRACK, REMOVE_LOCAL_PLAYLIST, RENAME_PLAYLIST, SAVE_CATALOG_ENTITY, SAVE_SONG, UNDO, is_undoable)
 from yt_playlist.library.executor import deserialize_plan
 from yt_playlist.library.undo_conflicts import UNDO_NOTICES
-from yt_playlist.library.playlist_deletion import queue_retry_playlist_delete
+from yt_playlist.controllers.youtube.playlist_deletion import queue_retry_playlist_delete
 
 
 def build(ctx) -> APIRouter:

@@ -5,8 +5,9 @@ import pytest
 
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot, PlaylistBrowseShell
-from yt_playlist.library import executor, playlist_deletion, playlist_mutation
-from yt_playlist.library.playlist_deletion import reconcile_deletion
+from yt_playlist.library import executor
+from yt_playlist.controllers.youtube import playlist_deletion, playlist_mutation
+from yt_playlist.controllers.youtube.playlist_deletion import reconcile_deletion
 
 
 class MutationClient(RecoveryClient):

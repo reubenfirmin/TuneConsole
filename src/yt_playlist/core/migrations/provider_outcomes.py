@@ -10,5 +10,8 @@ def install(conn, _context):
 
 
 def validate(conn):
-    if 'outcomes' not in {row[1] for row in conn.execute('PRAGMA table_info(enrichment_provider_state)')}:
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='enrichment_provider_outcomes'"
+    ).fetchone() is not None
+    if not has_table and 'outcomes' not in {row[1] for row in conn.execute('PRAGMA table_info(enrichment_provider_state)')}:
         raise MigrationError('Missing completed provider outcomes')

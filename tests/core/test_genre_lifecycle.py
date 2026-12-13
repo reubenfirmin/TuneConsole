@@ -6,7 +6,7 @@ from tests.store_fixture_support import bounded_consumer_schema, initialize_cons
 from yt_playlist.repos import audio_vibe_metadata, schema_inspection
 from yt_playlist.core import metadata_values
 from yt_playlist.repos import metadata_writes as metadata
-from yt_playlist.repos import genre_classifications, genre_identity, metadata_runtime
+from yt_playlist.repos import genre_classifications, genre_identity, metadata_history, metadata_runtime
 from yt_playlist.composition.store import Store
 from yt_playlist.providers import genres
 from yt_playlist.rec import album_choices, content_model, group_similarity, radio_genres, transient
@@ -287,8 +287,16 @@ def test_legacy_unattributed_genre_transfer_preserves_unresolved_label_without_n
     # A migrated base value can have known text and no provable supplying observation.
     with store.conn:
         genre_classifications.write(store.conn, 'recordings', previous, label)
-    original = tuple(store.conn.execute('SELECT genre_key,unresolved_genre,metadata_selections,metadata_provider_history '
-                                        'FROM recordings WHERE id=?', (previous,)).fetchone())
+    def snapshot(rec_id):
+        return (
+            tuple(store.conn.execute('SELECT genre_key,unresolved_genre FROM recordings WHERE id=?',
+                                     (rec_id,)).fetchone()),
+            list(map(tuple, store.conn.execute(
+                'SELECT field,runtime_provider_id,legacy_source,selected_at FROM field_metadata_selections '
+                'WHERE recording_id=? ORDER BY field', (rec_id,)))),
+            metadata_history.event_tuples(store.conn, rec_id),
+        )
+    original = snapshot(previous)
     with store.conn:
         store.conn.execute("INSERT INTO genre_alias VALUES (?,?,'synth pop','custom')", (label.casefold(), label))
     assert genre_identity.resolve(store.conn, label) == ('synth pop', None)
@@ -300,10 +308,7 @@ def test_legacy_unattributed_genre_transfer_preserves_unresolved_label_without_n
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (target_entry,)).fetchone()[0] == label
     selected = retained_genre(store, target)
     assert (selected['value'], selected['genre_key'], selected['source']) == (label, None, 'catalog_merge')
-    assert tuple(store.conn.execute(
-        'SELECT genre_key,unresolved_genre,metadata_selections,metadata_provider_history '
-        'FROM recordings WHERE id=?', (previous,)).fetchone()) == original
+    assert snapshot(previous) == original
     assert tuple(store.conn.execute('SELECT genre_key,unresolved_genre FROM recordings WHERE id=?',
                                     (previous,)).fetchone()) == (None, label)
-    assert store.conn.execute("SELECT metadata_provider_history->'$[#-1][8]'->>'recording_id' "
-                              'FROM recordings WHERE id=?', (target,)).fetchone()[0] == previous
+    assert metadata_history.event_tuples(store.conn, target)[-1][8]['recording_id'] == previous

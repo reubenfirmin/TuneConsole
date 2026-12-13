@@ -208,8 +208,8 @@ def test_retry_after_owner_commits_does_not_duplicate_discovery_or_feedback(stor
     with pytest.raises(RuntimeError, match='before identity publication'):
         store.collection.observe_album_representation(ALIAS, release(), now=31)
     assert store.collection.album_id(ALIAS) == retired
-    assert store.conn.execute('SELECT count(*) FROM albums a,json_each(a.discovery_views) WHERE a.id=?', (target,)).fetchone()[0] == 3
-    assert not store.conn.execute('SELECT 1 FROM albums a,json_each(a.discovery_views) WHERE a.id=?', (retired,)).fetchone()
+    assert store.conn.execute("SELECT count(*) FROM discovery_impressions WHERE kind='album' AND subject_id=?", (target,)).fetchone()[0] == 3
+    assert not store.conn.execute("SELECT 1 FROM discovery_impressions WHERE kind='album' AND subject_id=?", (retired,)).fetchone()
     responses = [tuple(row) for row in store.conn.execute('SELECT * FROM album_feedback ORDER BY id')]
     assert len(responses) == 2
     assert store.conn.execute('SELECT source_browse_id FROM album_feedback WHERE withdrawn_at IS NULL').fetchone()[0] == ALIAS
@@ -263,7 +263,8 @@ def test_preferred_id_can_use_full_cache_captured_under_its_verified_alias(store
     assert store.collection.cached_album_share(OLD)['video_ids'] == [track['videoId'] for track in payload['tracks']]
     assert store.conn.execute('SELECT provider_id FROM album_tracklists WHERE id='
         '(SELECT current_tracklist_id FROM albums WHERE id=?)',(store.collection.album_id(OLD),)).fetchone()[0] == ALIAS
-    assert not store.conn.execute('SELECT 1 FROM album_provider_ids WHERE share_json IS NOT NULL').fetchone()
+    from yt_playlist.repos.state_document_files import PROVIDERS
+    assert not PROVIDERS.entries(store.conn, 'share:')
 
 
 @pytest.mark.parametrize('first', [OLD, ALIAS])
@@ -346,8 +347,8 @@ def test_verified_aliases_survive_restart_without_repeating_reconciliation(store
         assert reopened.discovery.fetched_albums([OLD, ALIAS, 'unfetched']) == {OLD, ALIAS}
         for bid in (OLD, ALIAS):
             reopened.discovery.remember_album_fetch(bid)
-        markers = list(map(tuple, reopened.conn.execute('SELECT f.value->>1,o.album_id '
-            "FROM discovery_origins o,json_each(o.fetch_sources) f WHERE f.value->>0='album' ORDER BY 1")))
+        markers = list(map(tuple, reopened.conn.execute('SELECT f.source_identifier,o.album_id '
+            "FROM discovery_origins o JOIN discovery_origin_fetches f ON f.origin_id=o.id WHERE f.source_kind='album' ORDER BY 1")))
         assert markers == [(bid, canonical) for bid in sorted((OLD, ALIAS))]
         reopened.collection.observe_album_representation(ALIAS, payload, now=200)
         assert reopened.conn.execute('SELECT COUNT(*) FROM albums WHERE canonical_album_id IS NOT NULL').fetchone()[0] == 1

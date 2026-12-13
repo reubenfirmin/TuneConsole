@@ -15,7 +15,6 @@ from yt_playlist.rec.vibe_presets import (
 SETTING = "home_mix_vibe"
 VERSION = 'musical-vibes-10'
 # Retained pools contain candidates that can be ranked with current scores.
-READABLE_POOL_VERSIONS = (VERSION, 'musical-vibes-9', 'musical-vibes-8', 'musical-vibes-7')
 _NATURAL = ContextVar('onboarding_natural_mix', default=False)
 _AUTHORIZED = ContextVar('authorized_vibe_request', default=None)
 _ACCESS = ContextVar('vibe_access_policy', default=None)

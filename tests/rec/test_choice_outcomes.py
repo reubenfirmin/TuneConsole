@@ -149,14 +149,14 @@ def test_app_playlist_outcome_keeps_the_observed_account_and_context(app_playbac
 
 @pytest.mark.parametrize('reference', ['app', 'mirror'])
 def test_app_binding_handoff_preserves_account_playlist_and_video_boundaries(app_playback_choice, reference):
-    from yt_playlist.repos import playback_bindings, playlist_scopes, worker_settings
+    from yt_playlist.repos import playback_bindings, playlist_scopes
 
     case = app_playback_choice
     store = case.store
     playlist = case.scope if reference == 'app' else 'PLplaying'
     store.rec_ledger.bind_choice_playback(case.account, playlist, 'video-0', case.opportunity, 'record',
         101, 3600, response_id='onset')
-    assert worker_settings.read(store.conn, playback_bindings.KEY) is not None
+    assert playback_bindings.pending(store.conn)
     for account, context, video in [(case.other, case.scope, 'video-0'),
             (case.account, case.other_scope, 'video-0'), (case.account, case.scope, 'another-video')]:
         assert store.rec_ledger.choice_playback(account, context, video, 102, 3600) is None
@@ -165,7 +165,7 @@ def test_app_binding_handoff_preserves_account_playlist_and_video_boundaries(app
         assert store.rec_ledger.choice_playback(case.account, case.scope, 'video-0', now, 3600) is None
     choices.respond(store, case.opportunity, 'experience', 101, option_id='record', action_id='onset',
         details={'account_id': case.account, 'playlist': case.scope, 'video_id': 'video-0'}, synchronous=True)
-    assert worker_settings.read(store.conn, playback_bindings.KEY) is None
+    assert playback_bindings.pending(store.conn) == []
     binding = store.rec_ledger.choice_playback(case.account, playlist, 'video-0', 102, 3600)
     assert (binding['opportunity_id'], binding['option_id']) == (case.opportunity, 'record')
     for account, context, video in [(case.other, case.scope, 'video-0'),

@@ -1,10 +1,9 @@
 """Database-free, bounded directory work for idle file collection."""
-import json
 import os
 from pathlib import Path
+import stat
 
 from yt_playlist.core import fao, file_collection, metadata_file_contract
-from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.activity import check_cancellable_work
 
 
@@ -85,23 +84,47 @@ def prune_retired_tree(root, *, budget=512):
         return removed, not has_entries
 
 
-def metadata_owner(root, path):
-    """Inspect one legacy envelope; unknown evidence must remain retained."""
-    identity = metadata_file_contract.record_id(path)
-    if identity is not None:
-        return ('receipt', identity)
+def _retire_metadata_directory(directory, children, files):
+    """The file migration leaves a publication lock in each former owner directory."""
     try:
-        encoded = fao.read(path, max_bytes=metadata_runtime_files.MAX_BYTES).bytes
-        body = json.loads(encoded)['body']
-        kind, owner, revision = body['kind'], body['owner'], body['revision']
-        if not isinstance(owner, list) or len(owner) != (2 if kind == 'alternatives' else 1):
-            return None
-        if Path(path).resolve() != (root / metadata_runtime_files.relative(kind, owner, revision)).resolve():
-            return None
-        metadata_runtime_files._verified_data(encoded, kind, owner, revision)
-        return kind, owner, revision
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
-        return None
+        if not children and files == ['.fao.lock']:
+            lock = directory / '.fao.lock'
+            info = lock.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size:
+                return
+            with lock.open('r+b') as stream:
+                unlock = fao._try_file_lock(stream, exclusive=True)
+                if unlock is None:
+                    return
+                try:
+                    if os.name != 'nt':
+                        lock.unlink()
+                finally:
+                    unlock()
+            if os.name == 'nt':
+                lock.unlink()
+        elif files:
+            return
+        directory.rmdir()
+    except OSError:
+        # A nonempty or busy directory can be revisited on the next pass.
+        pass
+
+
+def _metadata_entries(root):
+    if root.is_symlink():
+        return
+    # Visit only the old revision trees, bottom up. Each directory consumes
+    # one step of the existing orphan scan, including empty shard directories.
+    for name in ('alternatives', 'native', 'choices', 'conflicts', 'history'):
+        retired = root / name
+        if not retired.is_symlink():
+            for folder, children, files in os.walk(retired, topdown=False):
+                _retire_metadata_directory(Path(folder), children, files)
+                yield None
+    current = root / 'by-id'
+    if not current.is_symlink():
+        yield from file_collection.walk_entries(current)
 
 
 class Orphans:
@@ -113,7 +136,7 @@ class Orphans:
     def candidates(self, now, limit=256):
         root, domain = self.contracts[self.position]
         if self.paths is None:
-            self.paths = file_collection.walk_entries(root)
+            self.paths = _metadata_entries(root) if domain == 'metadata-runtime' else file_collection.walk_entries(root)
         cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
         for _ in range(limit):
             try:
@@ -129,7 +152,7 @@ class Orphans:
                 yield root, domain, path, info
 
     def owner(self, root, domain, path):
-        return metadata_owner(root, path) if domain == 'metadata-runtime' else None
+        return metadata_file_contract.record_id(path) if domain == 'metadata-runtime' else None
 
     def collecting(self, root):
         return file_collection.collector(root)

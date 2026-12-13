@@ -94,4 +94,4 @@ def test_raw_playlist_provenance_has_optional_verified_retained_membership(store
     store.history.record_play_event(account,'second','another-video',4000,playlist_ytm_id='outside')
     assert store.conn.execute("SELECT membership_ref_id FROM play_events WHERE playlist_ytm_id='outside'").fetchone()[0] is None
     with pytest.raises(sqlite3.IntegrityError,match='membership'):
-        store.conn.execute("UPDATE play_events SET membership_ref_id=? WHERE playlist_ytm_id='outside'",(playlist,))
+        listening.require_event_membership(store.conn, account, 'outside', playlist)

@@ -59,7 +59,7 @@ def test_sequential_replacements_share_one_draw_and_opening_groups(monkeypatch, 
         return lambda sequence, target, feedback, blocked, *_: s.candidates.next_track(sequence, blocked)
 
     monkeypatch.setattr('yt_playlist.rec.radio_directions.random.sample', sample)
-    s.candidates.stream_bridge = guide
+    s.candidates.streams = SimpleNamespace(stream_bridge=guide)
 
     def published_stream(current, slot):
         published.append(slot)

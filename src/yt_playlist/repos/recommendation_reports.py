@@ -82,7 +82,8 @@ def prepare(surface, raw, at):
 def publish(conn, prepared):
     if not conn.in_transaction or not isinstance(prepared, Prepared):
         raise ValueError('Report publication requires prepared output and an outer transaction')
-    durable = [(prepared.surface, str(position), *files.publish(files.directory(conn), encoded))
+    durable = [(prepared.surface, str(position),
+                *files.publish(conn, files.REPORT_OWNER, prepared.surface, str(position), encoded))
                for position, encoded in enumerate(prepared.parts)]
     return register(conn, prepared, durable)
 
@@ -106,13 +107,20 @@ def register(conn, prepared, durable):
 
 def manifest(conn, surface):
     """Capture the selected report's SQL references without opening files."""
-    row = publication_files.fields(conn, PREFIX + surface, 'content_digest', 'total_bytes', 'part_count', 'parts')
-    if row is None:
+    doc = publication_files.document(conn, PREFIX + surface)
+    if doc is None:
         return None
-    digest, size, count, raw = row
-    parts = [dict(chunk_key=str(position), filename=part[1], content_digest=part[2], byte_size=part[3])
-             for position, part in enumerate(json.loads(raw)) if part is not None]
-    return {'content_digest': digest, 'total_bytes': size, 'part_count': count, 'parts': parts}
+    parts = [
+        dict(chunk_key=str(position), filename=part[1], content_digest=part[2], byte_size=part[3])
+        for position, part in enumerate(doc.get('parts') or ())
+        if part is not None
+    ]
+    return {
+        'content_digest': doc.get('content_digest'),
+        'total_bytes': doc.get('total_bytes'),
+        'part_count': doc.get('part_count'),
+        'parts': parts,
+    }
 
 
 def checkpoint(conn, surface):
@@ -127,13 +135,14 @@ def present(conn, surface):
 
 
 def choice_usage(conn):
-    row = publication_files.fields(conn, PREFIX + 'listening_choices', 'format_usage', 'vibe_episodes', 'half_life_days')
-    if row is None:
+    doc = publication_files.document(conn, PREFIX + 'listening_choices')
+    if doc is None:
         return {}
     result = {'scores': {}, 'episodes': {}, 'days': {}}
-    for format, field, number in json.loads(row[0]):
+    for format, field, number in (doc.get('format_usage') or ()):
         result[field][format] = number
-    for field, number in zip(('vibe_episodes', 'half_life_days'), row[1:]):
+    for field in ('vibe_episodes', 'half_life_days'):
+        number = doc.get(field)
         if number is not None:
             result[field] = number
     return result

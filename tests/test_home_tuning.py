@@ -19,7 +19,7 @@ from tests.test_home_other_genres import (
     template_bytecode,
 )
 from tests.test_mode_cards_route import prepare_home
-from yt_playlist.rec import graduation, mix_tuning, rec_params, scoring, vibe_serving
+from yt_playlist.rec import graduation, mix_tuning, rec_params, score_weights, vibe_serving
 from yt_playlist.web.app import create_app
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls', 'tuning_routes', 'genre_http_inputs',
@@ -292,7 +292,7 @@ def test_ordinary_expiry_keeps_a_newer_vibe_and_clearing_vibe_keeps_newer_contro
     client.post('/home/vibe', data={'vibe': 'cruise'})
     clock[0] = 1000 + mix_tuning.TTL_S
     client.get('/home/cards')
-    assert scoring.facet_preferences(store, clock[0]).standing == {}
+    assert score_weights.facet_preferences(store, clock[0]).standing == {}
     assert store.rec_model.get_leans()  # A GET does not clean the writer's rows.
     assert store.settings.get_setting('home_mix_vibe') == 'cruise'
     assert mix_tuning.remaining(store, clock[0]) == mix_tuning.TTL_S // 2
@@ -354,12 +354,12 @@ def test_expired_biases_stop_affecting_recommendations_without_opening_controls(
     if consumer == "cards":
         client.get("/home/cards")
     elif consumer == "scoring":
-        assert scoring._axis_weights_for(store, [], now=clock[0]) is None
+        assert score_weights._axis_weights_for(store, [], now=clock[0]) is None
     elif consumer == "discovery":
-        assert scoring.discovery_facet_weight(store, "jazz", clock[0]) == 1
+        assert score_weights.discovery_facet_weight(store, "jazz", clock[0]) == 1
     else:
         graduation.graduate_slider_exposure(store, clock[0])
-    assert scoring.facet_preferences(store, clock[0]).standing == {}
+    assert score_weights.facet_preferences(store, clock[0]).standing == {}
     client.app.state.ctx.work.command(mix_tuning.expire, store, clock[0])
     assert_cleared(store)
     assert store.rec_model.get_weights(now=clock[0]) == {}

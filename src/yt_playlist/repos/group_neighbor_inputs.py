@@ -30,23 +30,21 @@ def current_membership(conn):
     return {key: group for key, group in conn.execute(
         f'SELECT l.identity_key,t.external_key FROM ({LIBRARY_RECORDINGS_SQL}) l '
         'JOIN group_members m ON m.recording_id=l.recording_id '
-        'JOIN taste_groups t ON t.id=m.group_id WHERE t.current_definition IS NOT NULL')}
+        'JOIN taste_groups t ON t.id=m.group_id WHERE t.name IS NOT NULL')}
 
 
 def flat_home_lane_recordings(conn, purposes):
     """Published Home candidate IDs for the flat-group capacity replay."""
-    generation = conn.execute('''SELECT id FROM recommendation_generations
-        WHERE status='published' ORDER BY id DESC LIMIT 1''').fetchone()[0]
     lanes = {}
     for purpose in purposes:
-        pool = conn.execute('''SELECT pool_id FROM recommendation_surface_pools
-            WHERE generation_id=? AND surface='home' AND mode_key='all' AND purpose=?''',
-            (generation, purpose)).fetchone()
+        pool = conn.execute('''SELECT id FROM recommendation_pools
+            WHERE surface='home' AND mode_key='all' AND pool_key=?''',
+            (purpose,)).fetchone()
         if pool is not None:
             lanes[purpose] = {row[0] for row in conn.execute(
                 'SELECT recording_id FROM recommendation_candidates WHERE pool_id=? '
                 'AND recording_id IS NOT NULL', (pool[0],))}
-    return generation, lanes
+    return lanes
 
 
 def recording_descriptions(conn, keys):

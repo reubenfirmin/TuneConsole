@@ -783,8 +783,9 @@ def test_singletons_are_skipped_and_pruned_from_stale_retries(store, monkeypatch
 
 
 @pytest.mark.parametrize('deferred', [False, True])
+@pytest.mark.parametrize('failed_search', ['recording_candidates', 'work_candidates'])
 def test_musicbrainz_host_outage_pauses_work_without_bloating_retries_or_starving_youtube_credits(
-        store, monkeypatch, deferred):
+        store, monkeypatch, deferred, failed_search):
     from yt_playlist.rec import catalog_artist_grooming, catalog_source_grooming
 
     first = source(store, 'first', 'First')
@@ -805,7 +806,8 @@ def test_musicbrainz_host_outage_pauses_work_without_bloating_retries_or_starvin
     def mb_outage(*_, **__):
         raise IntegrationUnavailable('musicbrainz', 'MusicBrainz HTTP 503', 500, outage=True, deferred=deferred)
 
-    monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_candidates', mb_outage)
+    search = getattr(catalog_work_grooming.musicbrainz, failed_search)
+    monkeypatch.setattr(catalog_work_grooming.musicbrainz, failed_search, mb_outage)
     # Independent YouTube songwriter-credit capture completes for both tracks despite MB outage.
     assert catalog_work_grooming.run_one(store, 30, clients=clients)
     assert credit_calls == ['first', 'second']
@@ -817,7 +819,7 @@ def test_musicbrainz_host_outage_pauses_work_without_bloating_retries_or_starvin
     with pytest.raises(IntegrationUnavailable):
         catalog_work_grooming.run_one(store, 31, clients=clients)
     # When MB recovers, work sweep reuses the fresh retained YouTube credits without re-calling YouTube.
-    monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_candidates', lambda *_, **__: [])
+    monkeypatch.setattr(catalog_work_grooming.musicbrainz, failed_search, search)
     assert catalog_work_grooming.run_one(store, 32, clients=clients)
     assert catalog_work_grooming.run_one(store, 33, clients=clients)
     assert credit_calls == ['first', 'second']

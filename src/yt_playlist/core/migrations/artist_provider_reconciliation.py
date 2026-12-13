@@ -27,5 +27,7 @@ def install(conn, _context):
 
 
 def validate(conn):
+    if 'redirect_source' not in {row[1] for row in conn.execute('PRAGMA table_info(artists)')}:
+        return  # catalog_redirect_files moves these guards to the repository.
     if definitions(conn, TRIGGERS) != TRIGGERS:
         raise MigrationError('Artist provider reconciliation guards are missing or incompatible')

@@ -65,14 +65,12 @@ def evidence(profile):
 
 def load(store, catalogs):
     """Project retained profiles in bounded pages without keeping their full lineage in memory."""
-    result = {}
     keys = sorted(catalogs)
-    for offset in range(0, len(keys), 64):
+    result = {key: evidence(None) for key in keys}
+    for page in store.musical_profiles.profile_pages(keys):
         check_stopping()
-        page = keys[offset:offset + 64]
-        profiles = store.musical_profiles.by_keys(page)
-        for key in page:
-            result[key] = evidence(profiles.get(key))
+        for key, profile in page.items():
+            result[key] = evidence(profile)
     return result
 
 

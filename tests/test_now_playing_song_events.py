@@ -161,7 +161,7 @@ def test_song_reports_present_exact_occurrences_and_only_app_rotation_advances_o
         assert started['ok'], started
         wait_for_preparation(radio)
         saved = store.playlists.device_playlist(started['local_id'])
-        assert settle_mirror(store.playlists, started['local_id'], {account: remote}) == 'confirmed'
+        assert settle_mirror(store.youtube, started['local_id'], {account: remote}) == 'confirmed'
         episode = started['episode_id']
 
         def rotate(index):
@@ -172,7 +172,7 @@ def test_song_reports_present_exact_occurrences_and_only_app_rotation_advances_o
             return result
 
         assert rotate(0)['changed']
-        provider = store.playlists.mirror_state(started['local_id'])['provider_playlist_id']
+        provider = store.youtube.mirror_state(started['local_id'])['provider_playlist_id']
         token = 'a' * 32
 
         def frame(index, *, kind='now-heartbeat', queue_index=None):

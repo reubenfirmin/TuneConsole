@@ -5,11 +5,11 @@ import pytest
 
 from tests.core.test_playlist_page_accounting import first
 from tests.providers.test_youtube_music_search import ARTIST, VIDEO, credit, renderer
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError
 from yt_playlist.integrations.youtube_music_sdk import BridgeClient, STUB_AUTH
-from yt_playlist.library.playlist_mutation import restore_playlist_sequence
-from yt_playlist.library.playlist_writes import add_items
+from yt_playlist.controllers.youtube.playlist_mutation import restore_playlist_sequence
+from yt_playlist.controllers.youtube.playlist_writes import add_items
 
 
 @pytest.mark.parametrize('endpoint', ['watchEndpoint', 'watchPlaylistEndpoint'])

@@ -106,7 +106,17 @@ def test_discovery_plot_preserves_gaps_zeros_and_isolated_activity():
     result = subprocess.run(['node', '-e', r"""
 const assert=require('node:assert/strict');
 global.window={}; global.document={currentScript:{src:'http://localhost/static/listening-analytics.js'}};
+require(process.argv[2]);
 require(process.argv[1]);
+const charts=window.tcSeries;
+const paired=charts.columnLayout(4, 8, {groups:2, left:60, bottom:190, height:160});
+assert.deepEqual([paired.bar, paired.x(0,.5), paired.x(0,1.5), paired.y(4)], [50,85,135,110]);
+const sparks=charts.alignedSparks([{values:[4]}, {values:[8]}]);
+assert.equal(sparks.maximum,8);
+assert.equal(sparks.plots[0].path,'M0,20.5 L600,20.5');
+assert.equal(sparks.plots[1].path,'M0,3 L600,3');
+assert.deepEqual(charts.historyAxis([]),[]);
+assert.equal(charts.stemTimeline([]),'');
 const view=window.listeningAnalytics('charts');
 const series=[
  {day:'2026-10-20',plays:1,artist_plays:1,new_tracks:1,new_artists:1},
@@ -141,7 +151,12 @@ assert.equal(view.discovery[0].path,'M300,81 L300,13');
 assert.equal(view.discoveryX,300);
 view.clearDiscovery();
 assert.equal(view.discoveryActive,null); assert.equal(view.discoveryDetail,'');
-""", str(component)], capture_output=True, text=True)
+view.result.series=[];
+view.draw();
+assert.equal(view.totalMarkup,'');
+assert.deepEqual(view.discovery,[]);
+assert.equal(view.returnMarkup,'');
+""", str(component), str(component.with_name('chart-series.js'))], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 

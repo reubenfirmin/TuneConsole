@@ -5,7 +5,7 @@ from yt_playlist.controllers.taste_readings import TasteReadings
 from yt_playlist.composition import listening_composition as layers
 from yt_playlist.library import listening_effect_inputs
 from yt_playlist.rec import (choice_bandit, embedding_training, embedding_vectors, group_learning, group_viz, mix_tuning,
-    rec_params, scoring, surfaces, taste_analysis, transient)
+    rec_params, score_weights, surfaces, taste_context, taste_analysis, transient)
 from yt_playlist.rec.eligibility import home_exclusions
 from yt_playlist.util.genre_catalog import family_labels
 
@@ -25,9 +25,9 @@ def readings(store):
         group_choices=lambda now, preview: group_choices(store, now, preview),
         group_layers=lambda now, preview, **kw: group_viz.mode_layers(store, now, preview, **kw),
         listening_windows=lambda now, preview, **kw: listening_effect_inputs.read(store, now, preview, **kw),
-        playlist_taste=lambda: scoring.playlist_taste(store), home_exclusions=lambda keys, now: home_exclusions(store, keys, now),
+        playlist_taste=lambda: taste_context.playlist_taste(store), home_exclusions=lambda keys, now: home_exclusions(store, keys, now),
         breadth=lambda: taste_analysis.taste_breadth(store), era_shares=lambda: taste_analysis.era_distribution(store),
-        facet_breakdown=lambda now, **kw: scoring.facet_breakdown(store, now, **kw),
+        facet_breakdown=lambda now, **kw: score_weights.facet_breakdown(store, now, **kw),
         today_coverage=lambda now: layers.today_coverage(store, now),
         recent_sources=lambda now: transient.recent_sources(store, now),
         recent_feedback=lambda now: transient.recent_feedback(store, now),

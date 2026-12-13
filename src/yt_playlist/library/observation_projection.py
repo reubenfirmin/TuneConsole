@@ -33,9 +33,10 @@ def apply(store, row):
         return result
     if kind == 'choice_response':
         from yt_playlist.composition.choice_composition import responses
+        from yt_playlist.core.work_errors import WorkBudgetExceeded
         result = responses(store).respond(now=now, synchronous=True, **data)
         if result is None:
-            raise RuntimeError('Listening response awaits its opportunity')
+            raise WorkBudgetExceeded('Listening response awaits its opportunity')
         return result
     return _apply(store, row)
 
@@ -80,7 +81,7 @@ def _apply(store, row):
             return False
         return store.history.record_local_listen(played_at=now, publish_progress=False, **captured)
     if kind == 'local_rating':
-        from yt_playlist.library import command_hooks, rating_projection
+        from yt_playlist.library import rating_projection
         repository = store.tracks.repository
         with repository.rating_transaction():
             if repository.recording_for_source(data['media_id']) != repository.resolve_recording(data['recording_id']):
@@ -91,25 +92,33 @@ def _apply(store, row):
                 return False  # The source was removed after capture.
             rating_projection.reconcile_recordings(store, {key})
         if data['emit'] and previous != data['status'] and data['status'] in {'LIKE', 'DISLIKE'}:
-            command_hooks.emit(store, data['status'].lower(), local_id=data['media_id'], at=now)
+            store.command_hooks.emit(data['status'].lower(), local_id=data['media_id'], at=now)
         return True
     raise ValueError(f'Unknown observation kind: {kind}')
 
 
 def _album_catalog(store, data):
     from yt_playlist.library.album_catalog import remember_album
-    from yt_playlist.util.music_catalog import is_owned_youtube_album
-    from yt_playlist.util.duration import parse_duration
+    from yt_playlist.util.music_catalog import is_owned_youtube_album, release_year, source_fields
     from yt_playlist.util.thumbnails import best_thumb
 
     browse, album = data['browse'], data['album']
     remember_album(store, browse, album)
     if is_owned_youtube_album(browse) or browse in store.collection.saved_album_ids():
-        artist = ', '.join(row.get('name', '') for row in album.get('artists') or [])
+        artist = ', '.join(row.get('name', '') for row in album.get('artists') or [] if row.get('name'))
+        title = album.get('title') or ''
         for track in album.get('tracks') or []:
             if track.get('videoId') and track.get('title'):
-                credit = ', '.join(row.get('name', '') for row in track.get('artists') or [])
-                store.tracks.upsert_track(track['videoId'], track['title'], credit or artist,
-                    album.get('title') or '', parse_duration(track.get('duration')),
-                    album_browse_id=browse, thumbnail=best_thumb(album.get('thumbnails')))
+                credit = ', '.join(row.get('name', '') for row in track.get('artists') or [] if row.get('name'))
+                store.tracks.upsert_track(
+                    track['videoId'], track['title'], credit or artist,
+                    **source_fields({
+                        **track,
+                        'album': {'name': title, 'id': browse},
+                        **({'year': album['year'], 'year_source': 'get_album.year'}
+                           if release_year(album.get('year')) else {}),
+                        'artists': track.get('artists') or album.get('artists'),
+                    }),
+                    thumbnail=best_thumb(track.get('thumbnails')) or best_thumb(album.get('thumbnails')),
+                )
     return True

@@ -3,6 +3,7 @@ import json
 
 from yt_playlist.repos import recommendation_outputs
 from yt_playlist.repos import album_note_requests
+from yt_playlist.repos.state_document_files import PROVIDERS
 
 MAX_NOTES = 128
 
@@ -15,13 +16,20 @@ def encode(browse, note):
 
 
 def read(conn):
-    return {browse: json.loads(raw) for browse, raw in conn.execute(
-        "SELECT provider_id,note_json FROM album_provider_ids "
-        "WHERE note_json IS NOT NULL ORDER BY note_output_order")}
+    return {browse: PROVIDERS.read(conn, f'note:{browse}') for browse, in conn.execute(
+        "SELECT provider_id FROM album_provider_ids "
+        "WHERE provider='youtube' AND note_output_order IS NOT NULL ORDER BY note_output_order")}
 
 
 def store(conn, browse, raw):
     album_note_requests.admit(conn, browse)
-    conn.execute("UPDATE album_provider_ids SET note_json=?,note_output_order="
+    conn.execute("UPDATE album_provider_ids SET note_output_order="
                  "(SELECT COALESCE(MAX(note_output_order),0)+1 FROM album_provider_ids) "
-                 "WHERE provider='youtube' AND provider_id=?", (raw, browse))
+                 "WHERE provider='youtube' AND provider_id=?", (browse,))
+    PROVIDERS.write(conn, f'note:{browse}', json.loads(raw))
+
+
+def clear(conn, browses):
+    for browse in browses:
+        conn.execute("UPDATE album_provider_ids SET note_output_order=NULL WHERE provider='youtube' AND provider_id=?", (browse,))
+        PROVIDERS.clear(conn, f'note:{browse}')

@@ -45,6 +45,11 @@ class RecWorker:
         self._scheduled = set()
         self._pending_steps = None
         self._catalog_groom_check = 0.
+        self._first_ranking_pass = True
+        from yt_playlist.rec.group_ranking import GroupPass
+        from yt_playlist.composition.vibe_readiness_pass import ReadinessPass
+        self._group_rankings = GroupPass()
+        self._vibe_readiness = ReadinessPass()
         self._mix_selection_prepared = False
         self.work = activity_for(ctx)
         limit_native_threads()
@@ -76,6 +81,7 @@ class RecWorker:
         self._periodic('catalog work', self._catalog_work_turn, 60, 2)
         self._periodic('history reconciliation', self._reconcile_history, 60, 2)
         self._periodic('recommendation grooming', self._groom, self.groom_interval_s, 0)
+        self._periodic('recording rankings', self._rank_recordings, 60, 1)
         for name, target in (
                 ('preparation expiry', self._release_idle_preparation),
                 ('maintenance diagnostics', self.ctx.store.maintenance_diagnostics.flush),
@@ -136,9 +142,27 @@ class RecWorker:
             return Again(delay)
         return Again(2 if worked else 60)
 
+    def _rank_recordings(self):
+        from yt_playlist.rec import recording_ranking
+        if self._accepting():
+            busy = self.work.run_worker(Job.BUNDLES, recording_ranking.run_batch,
+                                        self.ctx.store, self.ctx.now_fn(), skip_empty=True,
+                                        catch_up=self._first_ranking_pass)
+            if not busy:
+                self._first_ranking_pass = False
+            groups = self.work.run_worker(Job.BUNDLES, self._group_rankings.run,
+                                          self.ctx.store, self.ctx.now_fn(), skip_empty=True)
+            self.work.run_worker(Job.BUNDLES, self._vibe_readiness.run,
+                                 self.ctx.store, self.ctx.now_fn(), skip_empty=True)
+            pending = self.ctx.store.prepared_content.has_pending()
+            if pending and time.monotonic() >= self.jobs.retry[Job.PREPARE].retry_at:
+                self._schedule(full=False, prepare=True)
+            return Again(2 if busy or groups else 5 if pending else 60)
+
     def _reconcile_history(self):
         if self._accepting():
-            self.ctx.store.history.reconcile_spotify(self.ctx.store.tracks.recording_matcher)
+            changed = self.ctx.store.history.reconcile_spotify(self.ctx.store.tracks.recording_matcher)
+            return Again(60 if changed else 300)
 
     def _groom(self):
         """Read accumulated evidence on the clock, independently of request activity."""
@@ -155,8 +179,7 @@ class RecWorker:
             full=now >= retry[Job.FULL].retry_at and commands.full_due(retry[Job.FULL].dirty),
             prepare=now >= retry[Job.PREPARE].retry_at and self.preparation.due(self.ctx.now_fn()),
             groups=commands.groups_due(retry[Job.GROUPS].dirty, admitted=now >= retry[Job.GROUPS].retry_at),
-            bundles=now >= retry[Job.BUNDLES].retry_at and (
-                retry[Job.BUNDLES].dirty or commands.bundles_due()),
+            bundles=retry[Job.BUNDLES].dirty and now >= retry[Job.BUNDLES].retry_at,
             choices=now >= retry[Job.CHOICES].retry_at and commands.choices_due(),
             tv=now >= retry[Job.TV].retry_at and commands.tv_due(retry[Job.TV].dirty),
             stories=self.tasks.stories_due(), ratings=True, taste=True, home=True)
@@ -253,17 +276,16 @@ class RecWorker:
         with self._lock:
             self.jobs.cancel()
 
-    def join(self, timeout):
-        if not self.work.wait(timeout):
-            raise RuntimeError("Application work did not stop before recommendation cleanup")
+    def finish_shutdown(self):
+        """Release paused work and its readers after the application has drained."""
         if self._pending_steps is not None:
             self._pending_steps.close()
             self._pending_steps = None
+        self._model_active = self._running = False
         self.preparation.close()
         from yt_playlist.rec import group_roots
         group_roots.close_retention(self.ctx.store)
         self.ctx.store.retention.close()
-        self.ctx.store.__dict__.pop('_deferred_bundles', None)
         self._ticker_started = False
         self.ctx.store.maintenance_diagnostics.flush(force=True)
 
@@ -384,7 +406,7 @@ class RecWorker:
             self._running = False
             self._pending_steps = None
             self.shutdown()
-            return
+
     def _advance(self):
         try:
             limit_native_threads()
@@ -394,13 +416,11 @@ class RecWorker:
             return Again(0)
         except StopIteration:
             self._pending_steps = None
-            with self._lock:
-                self._model_active = False
-                self._running = False
         except WorkClosing:
             # Application admission may close before shutdown() is called.
             # Release arrivals and their pinned readers on either stop path.
             self.shutdown()
+            self._pending_steps = None
             with self._lock:
                 self._model_active = False
                 self._running = False
@@ -424,12 +444,29 @@ class RecWorker:
     def _run_pending(self):
         from yt_playlist.composition.worker_composition import pending_commands
         from yt_playlist.rec.worker_dispatch import PendingDispatch
-        return PendingDispatch(self.jobs, pending_commands(self), stop=self._stop,
-            lock=self._lock,
+        dispatch = PendingDispatch(self.jobs.retry, pending_commands(self), lock=self._lock,
             checkpoint=self.work.checkpoint, schedule=self._schedule,
-            active=lambda value: setattr(self, '_model_active', value),
-            running=lambda value: setattr(self, '_running', value),
-            clock=lambda: time.monotonic(), logger=self.ctx.logger, execute=self.work.run_worker).steps()
+            clock=time.monotonic, logger=self.ctx.logger, execute=self.work.run_worker)
+        return self._run_batches(dispatch)
+
+    def _run_batches(self, dispatch):
+        while True:
+            with self._lock:
+                if self._stop.is_set() or not self.jobs:
+                    # A later arrival starts its own loop. Do not reset its
+                    # running flag when this generator finishes unwinding.
+                    self._running = False
+                    return
+                self._model_active = self.jobs.visible
+                batch = self.jobs.drain()
+            try:
+                yield from dispatch.steps(batch)
+            finally:
+                with self._lock:
+                    self._model_active = False
+            if Job.GROUPS in batch and not self._stop.is_set():
+                dispatch.groups()
+                yield
 
     def rebuild(self):
         """Run maintenance directly for background callers and command-line tools.
@@ -438,7 +475,7 @@ class RecWorker:
         fitting a second model concurrently. Interactive handlers never call this.
         Successful publication may enqueue Home and shadow-group continuations;
         Activity owns those until completion even when model-facing busy is false.
-        Callers that own this worker must shut down and join it before disposal.
+        Drain admitted work before releasing this worker's resources.
         """
         with self._lock:
             if self._stop.is_set() or not self.work.accepting:
@@ -512,14 +549,12 @@ class RecWorker:
 
     def _prepare_bundles(self, execution):
         from yt_playlist.composition import mode_composition
-        from yt_playlist.rec import candidate_refresh
         store = self.ctx.store
         # Model fitting can succeed while ranking fails. Keep the pool's retry
         # clock separate so it cannot stall ratings or reset its own backoff.
         with self._lock:
             state = self.jobs.retry[Job.BUNDLES]
-            if (time.monotonic() < state.retry_at
-                    or not candidate_refresh.check_due(store, self.ctx.now_fn())):
+            if time.monotonic() < state.retry_at:
                 state.dirty = True
                 if execution is not None:
                     execution.record = False
@@ -528,7 +563,7 @@ class RecWorker:
             state.dirty = False
             state.started(time.monotonic())
         try:
-            result = self._stage("cluster surfaces and PPR", mode_composition.scheduled,
+            result = self._stage("recommendation maintenance", mode_composition.scheduled,
                                  store, self.ctx.now_fn(), checkpoint=self.work.checkpoint)
         except WorkClosing:
             raise
@@ -549,7 +584,7 @@ class RecWorker:
         else:
             with self._lock:
                 state.succeeded()
-            self.ctx.logger.debug("rec rebuild: mode bundles prepared")
+            self.ctx.logger.debug("rec recording rankings updated")
             # Assemble the captured output through Home's existing worker.
             self._schedule(full=False, home=True)
             self._schedule(full=False, groups=True)

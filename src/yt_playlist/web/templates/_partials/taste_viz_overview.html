@@ -1,3 +1,8 @@
+{% from "charts/distributions.html" import choice_tiles %}
+{% import "charts/bars.html" as bars %}
+{% from "charts/comparisons.html" import paired_shares %}
+{% from "charts/radial.html" import percentage_ring %}
+{% from "charts/meters.html" import transition_curve %}
 {% set refreshing_groups = mode_refreshing and (not viz.recent.has_styles or not viz.recent.styles_current) %}
 <div class="taste-overview-cards"{% if refreshing_groups %}
      hx-get="/taste/panels/overview" hx-trigger="every 3s"
@@ -11,12 +16,12 @@
     <div class="taste-genre-bars" aria-label="Listening-weighted genre shares">
       {% for g in viz.genres[:5] %}
       <div class="taste-genre-bar" style="--petal-c:{{ ROSE_PALETTE[loop.index0 % ROSE_PALETTE|length] }}">
-        <span>{{ g.name|family_label }}</span><span class="taste-share-track"><i style="width:{{ '%.2f'|format(g.share*100) }}%"></i></span><strong>{{ '%.1f'|format(g.share*100) }}%</strong>
+        <span>{{ g.name|family_label }}</span>{{ bars.share_bar(g.share) }}<strong>{{ '%.1f'|format(g.share*100) }}%</strong>
       </div>
       {% endfor %}
       {% set other = 1 - (viz.genres[:5]|sum(attribute='share')) %}
       {% if other > 0.0001 %}
-      <div class="taste-genre-bar taste-other"><span>Other genres</span><span class="taste-share-track"><i style="width:{{ '%.2f'|format(other*100) }}%"></i></span><strong>{{ '%.1f'|format(other*100) }}%</strong></div>
+      <div class="taste-genre-bar taste-other"><span>Other genres</span>{{ bars.share_bar(other) }}<strong>{{ '%.1f'|format(other*100) }}%</strong></div>
       {% endif %}
     </div>
     {% else %}<p class="taste-quiet">No genre information for your Library songs yet.</p>{% endif %}
@@ -44,13 +49,7 @@
               <div class="taste-preference-value taste-preference-before">
                 <span>Before</span><strong>{{ change.previous_weight_label }}</strong>
               </div>
-              {% set rising = change.direction == 'boost' %}
-              {% set falling = change.direction == 'reduction' %}
-              <svg class="taste-preference-path" viewBox="0 0 80 36" aria-hidden="true" focusable="false">
-                <path d="M6 {{ 29 if rising else 7 if falling else 18 }} C28 {{ 29 if rising else 7 if falling else 18 }}, 52 {{ 7 if rising else 29 if falling else 18 }}, 74 {{ 7 if rising else 29 if falling else 18 }}" />
-                <circle class="taste-preference-path-start" cx="6" cy="{{ 29 if rising else 7 if falling else 18 }}" r="5" />
-                <circle class="taste-preference-path-end" cx="74" cy="{{ 7 if rising else 29 if falling else 18 }}" r="5" />
-              </svg>
+              {{ transition_curve(change.direction) }}
               {% endif %}
               <div class="taste-preference-value taste-preference-after">
                 <span>{{ 'After' if change.previous_weight is not none else 'Saved' }}</span>
@@ -86,10 +85,7 @@
       {% for r in viz.recent.shifts %}
       <div class="taste-shift-row" role="row" style="--petal-c:{{ ROSE_PALETTE[r.color_idx % ROSE_PALETTE|length] }}">
         <strong role="rowheader">{{ r.label }}</strong>
-        <span class="taste-shift-plot" aria-hidden="true">
-          <i class="taste-shift-line" style="left:{{ [r.library, r.recent]|min * 100 }}%;width:{{ r.delta|abs * 100 }}%"></i>
-          <i class="taste-shift-library" style="left:{{ r.library * 100 }}%"></i><i class="taste-shift-recent" style="left:{{ r.recent * 100 }}%"></i>
-        </span>
+        {{ paired_shares(r.library, r.recent, r.delta) }}
         <span class="taste-shift-value" role="cell"><small>Library </small>{{ r.library_label }}</span>
         <span class="taste-shift-value" role="cell"><small>Today </small>{{ r.recent_label }}</span>
       </div>
@@ -124,14 +120,7 @@
       <div class="taste-choice-panel taste-choice-mixes">
         <h3>Mix Tapes picked</h3>
         <p class="taste-choice-caption">Share of {{ '{:,}'.format(patterns.mixes.total) }} recorded {{ 'pick' if patterns.mixes.total == 1 else 'picks' }}</p>
-        <ol class="taste-choice-heatmap" aria-label="Mix Tape selections by type">
-          {% for lane in patterns.mixes.lanes %}
-          <li style="--choice-heat:{{ 4 + lane.percent * 0.5 }}%">
-            <span>{{ lane.name }}</span>
-            <div><strong>{{ lane.percent }}%</strong><small>{{ lane.count }} {{ 'pick' if lane.count == 1 else 'picks' }}</small></div>
-          </li>
-          {% endfor %}
-        </ol>
+        {{ choice_tiles(patterns.mixes.lanes) }}
       </div>
       <div class="taste-choice-panel">
         <h3>Genres chosen in Mix Tapes</h3>
@@ -140,7 +129,7 @@
         <ol class="taste-choice-bars" aria-label="Most selected Mix Tape genres">
           {% for genre in patterns.mixes.genres %}
           <li style="--petal-c:{{ ROSE_PALETTE[(loop.index0 + 2) % ROSE_PALETTE|length] }}">
-            <span>{{ genre.name|family_label }}</span><span class="taste-share-track"><i style="width:{{ 100 * genre.count / patterns.mixes.genres[0].count }}%"></i></span>
+            <span>{{ genre.name|family_label }}</span>{{ bars.ranked_bar(genre.count, patterns.mixes.genres[0].count, hidden=false) }}
             <strong>{{ genre.count }}</strong>
           </li>
           {% endfor %}
@@ -153,7 +142,7 @@
         {% if radio.percent is not none %}
         <div class="taste-choice-radio-figure">
           <div class="taste-choice-radio-share">
-            <div class="taste-choice-dial" style="--share:{{ radio.percent }}%" role="img" aria-label="{{ radio.percent }} percent of On Air selections changed streams"><strong>{{ radio.percent }}%</strong></div>
+            {{ percentage_ring(radio.percent, 'percent of On Air selections changed streams') }}
             <p class="taste-choice-caption">of On Air selections changed streams</p>
           </div>
           <dl class="taste-choice-radio-totals">
@@ -175,7 +164,7 @@
             <ol class="taste-choice-directions" aria-label="Genres {{ label|lower }}">
               {% for genre in rows[:3] %}
               <li><span>{{ genre.name|family_label }}</span><strong>{{ genre.count }}</strong>
-                <span class="taste-share-track"><i style="width:{{ 100 * genre.count / rows[0].count }}%"></i></span></li>
+                {{ bars.ranked_bar(genre.count, rows[0].count, hidden=false) }}</li>
               {% endfor %}
             </ol>
           </div>
@@ -190,7 +179,7 @@
           {% for transition in (transitions[:3] if sources or destinations else transitions) %}
           <li><span><strong>{{ transition.source|family_label }}</strong><small>to</small><strong>{{ transition.destination|family_label }}</strong></span>
             {% if repeated %}
-            <span class="taste-share-track"><i style="width:{{ 100 * transition.count / patterns.radio.transitions[0].count }}%"></i></span>
+            {{ bars.ranked_bar(transition.count, patterns.radio.transitions[0].count, hidden=false) }}
             <b>{{ transition.count }}</b>
             {% endif %}
           </li>

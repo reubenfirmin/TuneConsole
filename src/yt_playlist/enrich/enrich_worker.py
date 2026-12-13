@@ -2,7 +2,8 @@
 import threading
 
 from yt_playlist.providers import enrichment
-from yt_playlist.providers.waterfall import run_waterfall, TrackSink, REGISTRY
+from yt_playlist.providers.enrichment_attempts import TrackSink
+from yt_playlist.providers.waterfall import run_waterfall, REGISTRY
 from yt_playlist.core.activity import activity_for, cancellable_work, WorkClosing
 from yt_playlist.controllers.enrichment_drain import EnrichmentDrain, EnrichmentBatch
 from yt_playlist.controllers.enrichment_conflicts import EnrichmentConflicts
@@ -88,12 +89,8 @@ class EnrichWorker:
 
     def shutdown(self):
         self._shutdown = True
-        self.work.coordinator.cancel('enrichment')
-
-    def join(self, timeout):
-        if self._busy and not self.work.wait(timeout):
-            raise RuntimeError("Enrichment worker did not stop")
         self._started = False
+        self.work.coordinator.cancel('enrichment')
 
     def _turn(self):
         if self._shutdown or not self._enabled():

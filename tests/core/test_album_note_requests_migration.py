@@ -48,7 +48,7 @@ def test_note_write_failure_does_not_acknowledge_request_or_erase_last_good(stor
     store.album_notes.publish(ALBUM['browse_id'], {'label': 'Last good'}, 100)
     store.album_notes.request([ALBUM], 101)
     _, token = store.album_notes.next_request()
-    store.conn.execute("CREATE TEMP TRIGGER fail_note BEFORE UPDATE OF note_json ON album_provider_ids "
+    store.conn.execute("CREATE TEMP TRIGGER fail_note BEFORE UPDATE OF note_output_order ON album_provider_ids "
                        "BEGIN SELECT RAISE(ABORT,'Interrupted output write'); END")
     with pytest.raises(sqlite3.IntegrityError, match='Interrupted'):
         store.album_notes.publish(ALBUM['browse_id'], {'label': 'Replacement'}, 102,
@@ -136,8 +136,9 @@ def test_sql_owner_shape_revision_and_retired_bucket_are_enforced(store):
 def test_canonical_metadata_edits_invalidate_pending_editorial_work(store):
     store.album_notes.request([ALBUM], 100)
     _, before = store.album_notes.next_request()
+    from yt_playlist.repos import album_catalog
     with store.conn:
-        store.conn.execute("UPDATE albums SET title='Corrected' WHERE title=?", (ALBUM['title'],))
+        album_catalog.observe(store.conn, ALBUM['browse_id'], title='Corrected', artist=ALBUM['artist'])
     album, after = store.album_notes.next_request()
     assert album['title'] == 'Corrected'
     assert after[0] == before[0] and after[1] > before[1]

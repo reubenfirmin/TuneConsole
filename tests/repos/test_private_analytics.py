@@ -191,11 +191,12 @@ def test_chart_sections_allow_commits_between_queries(library, monkeypatch, char
     monkeypatch.setattr(AnalyticsQueries, 'ticker', staticmethod(ticker))
     app = create_app(store, lambda: {}, now_fn=lambda: 3 * 86400, background_work=False)
     client = TestClient(app, base_url='http://127.0.0.1')
-    first = client.get('/charts?view=songs')
+    first = client.get('/charts?view=genres')
     assert first.status_code == 200
-    assert {song['title'] for song in first.context['songs']} == {'Song', 'Later'}
-    assert 'Later artist' in {row['label'] for row in first.context['tickers']['artist']['rows']}
-    following = client.get('/charts?view=songs')
+    assert changed and 'songs' not in first.context
+    artists = client.get('/charts/panel?view=artists')
+    assert 'Later artist' in {row['label'] for row in artists.context['chart']['rows']}
+    following = client.get('/charts/panel?view=songs')
     assert following.status_code == 200
     assert {song['title'] for song in following.context['songs']} == {'Song', 'Later'}
 

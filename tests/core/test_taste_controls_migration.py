@@ -8,6 +8,8 @@ from yt_playlist.repos import experiment_decision_state
 from yt_playlist.core.collection_owners import TASTE_CONTROLS
 from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos import taste_control_state
+from yt_playlist.repos import catalog_keys
+from yt_playlist.repos.state_document_files import TASTE
 from yt_playlist.core.migrations import current
 from yt_playlist.core.taste_settings import BASELINE, STATE_KEYS
 from yt_playlist.repos.collection_retention import OwnershipScan
@@ -44,14 +46,13 @@ def test_comparison_order_and_evidence_are_owned_and_retained(store):
     store.rec_model.save_taste_settings([], 3)
     store.settings.set_setting('ppr_experiment_decisions',json.dumps([decision(4)]))
     assert json.loads(store.settings.get_setting(taste_control_state.BASELINE))==baseline
-    captured_ids = [row[0] for row in store.conn.execute("""SELECT e.value->>'recording_id'
-        FROM settings s,json_each(s.value,'$.entries') e WHERE s.key=? ORDER BY e.key""", (STATE_KEYS[BASELINE],))]
+    captured_ids = [row['recording_id'] for row in TASTE.read(store.conn, STATE_KEYS[BASELINE])['entries']]
     assert captured_ids == [
         store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()[0] for key in reversed(keys)]
-    with pytest.raises(sqlite3.IntegrityError, match='saved mood or taste snapshot'), store.conn:
-        store.conn.execute('UPDATE recordings SET id=id+100 WHERE id=?', (captured_ids[0],))
-    refs = {owner: store.conn.execute("SELECT value->>'recovery_filename' FROM settings WHERE key=?",
-                                      (key,)).fetchone()[0] for owner, key in TASTE_CONTROLS.items()}
+    with pytest.raises(sqlite3.IntegrityError, match='saved taste comparison'), store.conn.atomic():
+        catalog_keys.delete_recording(store.conn, captured_ids[0])
+    refs = {owner: TASTE.read(store.conn, key)['recovery_filename'] for owner, key in TASTE_CONTROLS.items()}
+    assert not store.conn.execute('SELECT 1 FROM settings WHERE key IN (?,?)', tuple(TASTE_CONTROLS.values())).fetchone()
     assert set(refs) == {'taste_settings_checkpoints', 'taste_comparison_baselines'}
     assert all(refs.values())
     assert experiment_decision_state.records(store.conn) == [decision(4)]

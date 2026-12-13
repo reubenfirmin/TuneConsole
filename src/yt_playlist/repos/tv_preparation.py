@@ -3,6 +3,7 @@ import json
 
 from yt_playlist.repos import worker_settings
 from yt_playlist.repos import recommendation_work
+from yt_playlist.repos.state_document_files import TV
 from .base import Repo, lookup_read, synchronized
 
 
@@ -21,10 +22,9 @@ class TVPreparationRepo(Repo):
 
     @lookup_read
     def draw(self):
-        raw = worker_settings.read(self.conn, DRAW)
-        if raw is None:
+        value = TV.read(self.conn, 'draw')
+        if value is None:
             return 0, [], []
-        value = json.loads(raw)
         return value['number'], value['recent'], value['last']
 
     @synchronized
@@ -35,4 +35,4 @@ class TVPreparationRepo(Repo):
             history = [video for video in history if video not in videos]
             recent = recommendation_work.video_history(json.dumps(history + videos), recommendation_work.TV_POOL_LIMIT)
             last = recommendation_work.video_history(json.dumps(videos), recommendation_work.TV_QUEUE_LIMIT)
-            worker_settings.save(self.conn, DRAW, json.dumps(dict(number=number + 1, recent=recent, last=last)))
+            TV.write(self.conn, 'draw', dict(number=number + 1, recent=recent, last=last))

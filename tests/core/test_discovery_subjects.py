@@ -31,7 +31,7 @@ def test_fresh_typed_constraints_and_unknown_sources_admit_no_catalog_subjects(s
     for sql,args in (
         ("INSERT INTO discovery_origins(kind,resolution_status) VALUES ('radio','resolved')",()),
         ("INSERT INTO discovery_origins(kind,seed_video_id,resolution_status) VALUES ('album','song','resolved')",()),
-        ("UPDATE recordings SET discovery_views='[]' WHERE id=?", (source['recording_id'],)),
+        ("INSERT INTO discovery_impressions(kind,subject_id,view_id,shown_at) VALUES ('unknown',?,'v',1)", (source['recording_id'],)),
     ):
         with pytest.raises(sqlite3.IntegrityError):
             store.conn.execute(sql,args)

@@ -5,14 +5,15 @@ import math
 from functools import lru_cache
 from pathlib import Path
 
-from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE as SOURCE
+from yt_playlist.core.audio_vibe_contract import (
+    ACOUSTICBRAINZ_CLASSIFIER_FIELDS as FIELDS,
+    ACOUSTICBRAINZ_ESTIMATE as SOURCE,
+)
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.rec import audio_vibe_specialists
 
 INTERVAL = 86400
 VIBES = tuple(vibe for vibe, _module in audio_vibe_specialists.SPECIALISTS)
-FIELDS = ('danceability', 'mood_party', 'mood_aggressive', 'mood_happy', 'mood_sad',
-          'mood_relaxed', 'mood_acoustic', 'instrumental')
 ARTIFACT = Path(__file__).with_name('data') / 'acousticbrainz-vibes.json'
 
 

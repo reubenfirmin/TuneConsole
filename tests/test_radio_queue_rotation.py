@@ -202,7 +202,7 @@ def test_initial_launch_fills_and_publishes_between_stream_one_and_stream_two(qu
     monkeypatch.setattr('yt_playlist.web.radio_recording_playback.randrange', draw)
     events = []
     prepare = h.radio.listening.prepare_direction
-    sync_queue = h.radio._sync_recording_queue
+    sync_queue = h.radio.playback.sync
 
     def tracked_prepare(session, slot, **kwargs):
         if slot != session.directions.active:
@@ -217,7 +217,7 @@ def test_initial_launch_fills_and_publishes_between_stream_one_and_stream_two(qu
         return sync_queue(session)
 
     monkeypatch.setattr(h.radio.listening, 'prepare_direction', tracked_prepare)
-    monkeypatch.setattr(h.radio, '_sync_recording_queue', tracked_sync)
+    monkeypatch.setattr(h.radio.playback, 'sync', tracked_sync)
 
     _start(h)
 

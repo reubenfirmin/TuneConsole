@@ -43,7 +43,7 @@ class ServingTasks:
         self.stage("artist images", discover.repair_artist_images, self.ctx, artist_ids, self.ctx.now_fn())
 
     def tv(self):
-        from yt_playlist.core.accounts import catalog_client
+        from yt_playlist.controllers.youtube.accounts import catalog_client
         from yt_playlist.rec import tv, tv_artwork
         client = catalog_client(self.ctx.client_provider())
         if client is None:

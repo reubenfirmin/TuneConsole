@@ -44,6 +44,8 @@ def generated_board_template(_pristine_current_schema):
         with source.conn:
             source.conn.executemany('UPDATE recordings SET title=? WHERE identity_key=?', long_titles)
             source.conn.executemany('UPDATE track_sources SET title=? WHERE video_id=?', long_titles)
+            from yt_playlist.repos import source_metadata
+            source_metadata.refresh_range(source.conn)
         publish_bundles(source, bundles, 1)
         for key, value in (('last_sync_at', '1'), ('onboard_dismissed', '1'), ('home_format', 'mixes')):
             source.settings.set_setting(key, value)
@@ -178,12 +180,12 @@ def _published_queue(page, store, playlist, provider):
     expected = []
     while time.monotonic() < deadline:
         expected = [row['video_id'] for row in store.charts.playlist_tracks_detail(playlist)]
-        state = store.playlists.mirror_state(playlist)
+        state = store.youtube.mirror_state(playlist)
         remote = state['provider_playlist_id'] if state else None
         if remote:
             if state['mirror_baseline'] and not state['mirror_attempt']:
                 return remote
-            attempt = json.loads(state['mirror_attempt']) if state['mirror_attempt'] else {}
+            attempt = state['mirror_attempt'] or {}
             if (attempt.get('published_videos') == expected
                     and [track['videoId'] for track in provider._tracks.get(remote, ())] == expected):
                 return remote
@@ -295,15 +297,15 @@ def test_saved_mix_header_plays_while_repairing_an_interrupted_queue(
     account = store.accounts.get_master_account().id
     playlist = store.playlists.create_device_playlist('Chosen Mix Tape',
         [_video(store, video) for video in ('one', 'two', 'three')], account_id=account, generated=True)
-    assert settle_mirror(store.playlists, playlist, {account: provider}) == 'confirmed'
-    state = store.playlists.mirror_state(playlist)
+    assert settle_mirror(store.youtube, playlist, {account: provider}) == 'confirmed'
+    state = store.youtube.mirror_state(playlist)
     remote = state['provider_playlist_id']
     # Reproduce the saved initial interrupted_update, with only one song saved
     # remotely. Header Play must dispatch without waiting for its repair.
-    baseline = json.loads(state['mirror_baseline'])
+    baseline = state['mirror_baseline']
     baseline['items'] = []
-    assert store.playlists.repository.confirm_mirror(playlist, baseline)
-    assert store.playlists.repository.set_mirror_attempt(playlist, state['local_revision'],
+    assert store.youtube.repository.confirm_mirror(playlist, baseline)
+    assert store.youtube.repository.set_mirror_attempt(playlist, state['local_revision'],
         {'kind': 'conflict', 'reason': 'interrupted_update', 'observed_at': 1})
     provider._tracks[remote] = provider._tracks[remote][:1]
     saved = store.playlists.device_playlist(playlist)
@@ -328,8 +330,8 @@ def test_saved_mix_header_plays_while_repairing_an_interrupted_queue(
     # One-way playback ensures membership without running the periodic mirror
     # worker (disabled in this fixture). The next mirror pass confirms and clears
     # the saved conflict without altering the repaired queue.
-    assert settle_mirror(store.playlists, playlist, {account: provider}) == 'confirmed'
-    assert store.playlists.mirror_state(playlist)['mirror_attempt'] is None
+    assert settle_mirror(store.youtube, playlist, {account: provider}) == 'confirmed'
+    assert store.youtube.mirror_state(playlist)['mirror_attempt'] is None
     assert store.playlists.device_playlist(playlist) == saved
     expect(page.locator('#playlist-track-body > tr')).to_have_count(3)
     expect(page.locator('.pl-actions > .playlist-play')).to_have_attribute('aria-label', 'Pause')
@@ -351,6 +353,49 @@ def test_empty_retained_selection_cannot_replace_a_live_mix(generation_app, page
     assert _selected(card)
     assert selected
     assert page.evaluate("generationRetainedReturn(document.querySelector('#gen-wheelhouse'))") is None
+
+
+@pytest.mark.parametrize('width,height', [(1440, 1000), (1920, 1080)])
+def test_mix_card_descriptions_clear_regenerate_after_reload(
+        generation_transport, page, store, width, height, output_path):
+    from pathlib import Path
+    from tests.home_fixture_support import returning_listener
+    from tests.visual_support import capture
+
+    base, _, _, _ = generation_transport
+    returning_listener(store, 'radio')
+    page.set_viewport_size({'width': width, 'height': height})
+    page.goto(base + '/#radio')
+    page.get_by_role('tab', name='Mix tapes', exact=True).click()
+    cards = page.locator('#home-mode-cards > .gen-card')
+    expect(cards.locator('.gen-theme')).to_have_count(4)
+    page.reload()
+    expect(cards.locator('.gen-theme')).to_have_count(4)
+    page.evaluate('document.fonts.ready')
+    gaps = {}
+    for card in cards.all():
+        lane = card.get_attribute('id')
+        concept = card.locator('.gen-concept')
+        refresh = card.get_by_role('button', name='Regenerate this mix')
+        before = concept.bounding_box()['width']
+        card.hover()
+        expect(refresh).to_have_css('opacity', '1')
+        capture(card, path=Path(output_path) / f'mix-{width}-{lane}.png')
+        assert concept.bounding_box()['width'] == before
+        page.mouse.move(0, 0)
+        concept.focus()
+        page.keyboard.press('Tab')
+        expect(refresh).to_be_focused()
+        expect(refresh).to_have_css('opacity', '1')
+        box = concept.bounding_box()
+        assert box['width'] == before
+        gaps[lane] = refresh.bounding_box()['x'] - (box['x'] + box['width'])
+        assert card.locator('.gen-theme').evaluate('''el => {
+            const text = document.createRange();
+            text.selectNodeContents(el);
+            return text.getClientRects().length <= 2;
+        }''')
+    assert min(gaps.values()) > 0, gaps
 
 
 def test_restored_mix_recovers_expired_artwork(generation_app, page, pytestconfig):
@@ -442,7 +487,7 @@ def _mix_replaces_on_air_and_returns_to_chooser(
         # The mirror worker may claim On Air's app playlist before a Mix Tape
         # replaces it. Its Radio checkpoint still belongs to the same episode.
         account = store.accounts.get_master_account().id
-        assert store.playlists.repository.choose_mirror_account(started['local_id'], account)
+        assert store.youtube.repository.choose_mirror_account(started['local_id'], account)
     if paused:
         page.evaluate("window.playbackController.command('pause')")
         page.wait_for_function('window.playbackController.state()?.paused === true')
@@ -496,7 +541,7 @@ def _mix_replaces_on_air_and_returns_to_chooser(
                     full_page=True)
     if not (paused or renamed or reload_session):
         second_radio = restarted.value.json()
-        assert store.playlists.repository.choose_mirror_account(second_radio['local_id'], account)
+        assert store.youtube.repository.choose_mirror_account(second_radio['local_id'], account)
         # Play from a new tab with no remembered queue. The server still owns
         # the active episode, so the handoff must discover and stop it.
         playlist_url = saved.value.json()['playlist_url']
@@ -797,24 +842,65 @@ def test_on_air_continues_and_can_change_songs_after_first_end(
                         full_page=True)
 
 
-def test_stream_song_click_hands_playback_from_another_app_tab(
-        generation_app, generated_board_app, page, store):
+@pytest.mark.parametrize('already_playing', [False, True], ids=['idle', 'replace-session'])
+def test_playlist_radio_launch_survives_initial_status(
+        generation_transport, generated_board_app, page, store, already_playing):
     from tests.home_fixture_support import returning_listener
+    from tests.test_playlist_mirroring import _playlist
 
-    base, _, bridge, _ = generation_app
+    base, _, bridge, _ = generation_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio')
-    selected = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))
-    started = ctx.radio.start(recording_key=selected[0]['key'])
+    playlist = _playlist(store, store.accounts.get_master_account().id, 'one', 'two', 'three', 'v')
+    page.goto(f'{base}/playlist/{playlist}')
+    if already_playing:
+        started = ctx.radio.start(recording_key=ctx._test_wheelhouse[0]['key'])
+        page.evaluate('entries => window.playbackController.play(entries)', started['entries'])
+        page.wait_for_function('window.playbackController.state()?.paused === false')
+        assert bridge.now_playing['video_id'] != 'one'
+
+    # Deliver the current session after On Air mounts but before its deferred start.
+    page.evaluate('''state => {
+      document.addEventListener('radio-session-state', () => queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('radio-live-update', {detail: state}));
+      }), {once: true});
+    }''', ctx.radio.status())
+    starts = []
+    page.on('request', lambda request: starts.append(request.post_data_json)
+            if request.url.endswith('/radio/start') else None)
+    page.get_by_role('link', name='Start radio from this playlist').click()
+    page.wait_for_function('''() => {
+      const state = window.playbackController.state();
+      return state?.entry.videoId === 'one' && !state.paused && !state.starting;
+    }''', timeout=15000)
+    assert [request['playlist_id'] for request in starts] == [playlist]
+    assert bridge.now_playing['video_id'] == 'one'
+    expect(page.locator('.radio-session')).to_be_visible(timeout=15000)
+
+
+def test_stream_song_click_hands_playback_from_another_app_tab(
+        generation_transport, generated_board_app, page, store):
+    from tests.home_fixture_support import returning_listener
+
+    base, _, bridge, _ = generation_transport
+    _, ctx, _ = generated_board_app
+    returning_listener(store, 'radio')
+    started = ctx.radio.start(recording_key=ctx._test_wheelhouse[0]['key'])
+    page.goto(base)
     page.evaluate('entries => window.playbackController.play(entries)', started['entries'])
-    page.wait_for_function('window.playbackController.state()?.paused === false')
+    page.wait_for_function('''() => {
+      const state = window.playbackController.state();
+      return state?.paused === false && !state.starting && !state.restored;
+    }''')
 
     clicked = page.context.new_page()
     try:
         clicked.goto(base + '/#radio')
-        song = clicked.locator('.radio-proposed-track').first
-        expect(song).to_be_visible(timeout=15000)
-        target = song.get_attribute('data-video-id')
+        # A stream can refill between reading the first row and clicking its artwork.
+        first = clicked.locator('.radio-proposed-track[data-video-id]').first
+        expect(first.locator('.radio-proposed-art')).to_be_enabled(timeout=15000)
+        target = first.get_attribute('data-video-id')
+        song = clicked.locator(f'.radio-proposed-track[data-video-id="{target}"]').first
         target_title = song.locator('.radio-proposed-song').inner_text()
         assert target != bridge.now_playing['video_id']
         assert clicked.evaluate('window.playbackController.state()?.restored')
@@ -1291,15 +1377,15 @@ def test_rejected_mix_keeps_the_offer_available_without_a_result_screen(generati
 
 
 def test_mix_card_over_active_on_air_issues_its_save_and_opens_the_playlist_quickly(
-        generation_app, generated_board_app, page, store):
+        generation_transport, generated_board_app, page, store):
     """The save is simple CRUD, issued with the first song and never gated on it."""
     from tests.home_fixture_support import returning_listener
 
-    base, provider, bridge, frames = generation_app
+    base, provider, bridge, frames = generation_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio')
-    selected = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))
-    started = ctx.radio.start(recording_key=selected[0]['key'])
+    started = ctx.radio.start(recording_key=ctx._test_wheelhouse[0]['key'])
+    page.goto(base)
     page.evaluate('entries => window.playbackController.play(entries)', started['entries'])
     page.wait_for_function('window.playbackController.state()?.paused === false')
     page.get_by_role('tab', name='On air', exact=True).click()

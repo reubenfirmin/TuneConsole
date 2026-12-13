@@ -6,6 +6,7 @@ their display, restoration, and prospective forecast measurements.
 from datetime import datetime, timezone
 
 from yt_playlist.rec import embedding_training as training
+from yt_playlist.rec.chart_series import comparison_paths
 from yt_playlist.rec.model_setup import current_setup
 from yt_playlist.rec.model_forecasts import forecast, forecast_vectors, followup_intervals, followup_facts, Followup
 
@@ -67,14 +68,11 @@ def view(store, now, *, limit=6):
         for candidate in run.get("grid", []):
             candidate["label"] = METHODS.get(candidate["method"], candidate["method"])
         followup["enough"] = followup.get("trials", 0) >= MIN_TRIALS
-        # Both lines share a fixed 0–100% scale. Preserve true zero rather than hiding it.
-        for key, score_key in (("previous_path", "previous_score"), ("selected_path", "score")):
-            points = followup.get("points", [])
-            for point in points:
-                point["date"] = date(point["at"])
-            start = run["ran_at"]
-            end = max(start + 1, followup.get("updated_at", start))
-            followup[key] = " ".join(f"{40 + 620 * (p['at'] - start) / (end - start):.2f},{160 - 140 * p[score_key]:.2f}" for p in points)
+        points = followup.get("points", [])
+        for point in points:
+            point["date"] = date(point["at"])
+        start = run["ran_at"]
+        followup.update(comparison_paths(points, start, followup.get("updated_at", start)))
         run["followup"] = followup
     if state.get("next_at"):
         state["next_date"] = date(state["next_at"])

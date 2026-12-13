@@ -4,7 +4,7 @@
 def members_sql(conn=None):
     return '''SELECT m.recording_id FROM group_members m
         JOIN taste_groups g ON g.id=m.group_id
-        WHERE g.current_definition IS NOT NULL'''
+        WHERE g.name IS NOT NULL'''
 
 
 def endpoints_sql():

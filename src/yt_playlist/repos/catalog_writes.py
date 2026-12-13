@@ -23,6 +23,7 @@ from yt_playlist.repos import (
 from yt_playlist.repos import mood
 from yt_playlist.repos import track_sources
 from yt_playlist.repos import recommendation_impressions
+from yt_playlist.repos import feedback_writes
 from yt_playlist.repos import provider_query_state as provider_queries
 from yt_playlist.core.track_policy import artwork_update
 
@@ -106,16 +107,22 @@ def rekey_state(conn, old_key, new_key, recording_id, *, previous_recording_id=N
                      (recording_id,subject))
     if reconcile_calendar:
         from yt_playlist.repos.listening_calendar_storage import reconcile_recordings
-        reconcile_recordings(conn, {subject, recording_id})
+        reconcile_recordings(conn, {subject, recording_id}, notify=False)
     for row in conn.execute('SELECT rowid,* FROM rec_feedback WHERE recording_id=?', (subject,)).fetchall():
-        conn.execute('DELETE FROM rec_feedback WHERE rowid=?', (row['rowid'],))
+        feedback_writes.delete(conn, 'rowid=?', (row['rowid'],))
         if previous_recording_id is not None and row['kind'] in ('like', 'dislike', 'like_grad'):
             # Association rating feedback and guards have one owner: the projector
             # below reconciles the retained contributions using the pre-merge rows.
             continue
-        conn.execute('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at,target_type,recording_id) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(surface,item_key,scope) DO UPDATE SET kind=excluded.kind,reason=excluded.reason,until=excluded.until,created_at=excluded.created_at,target_type=excluded.target_type,recording_id=excluded.recording_id WHERE excluded.created_at>=COALESCE(rec_feedback.created_at,0)', (row['surface'],new_key,row['kind'],row['reason'],row['scope'],row['until'],row['created_at'],row['target_type'],recording_id))
+        feedback_writes.write(conn, dict(surface=row['surface'], item_key=new_key, kind=row['kind'],
+            reason=row['reason'], scope=row['scope'], until=row['until'], created_at=row['created_at'],
+            target_type=row['target_type'], recording_id=recording_id), age='newer')
     rekey_impressions(conn, old_key, new_key)
     mood.reassociate(conn, old_key, recording_id, previous_recording_id=previous_recording_id)
+    from yt_playlist.repos import recording_library
+    recording_library.refresh(conn, (subject, recording_id), keys=(old_key, new_key))
+    from yt_playlist.repos import recommendation_invalidation
+    recommendation_invalidation.queue_refresh(conn)
     from yt_playlist.repos import road_trip_draft_documents
     road_trip_draft_documents.rekey(conn, {old_key: new_key})
     from yt_playlist.repos import playlist_recipe_state
@@ -151,6 +158,8 @@ def add_alias(conn, alias, recording_id, source):
             continue
         key = f"@recording:{row['id']}|" + normalize(row['artist'] or '')
         conn.execute('UPDATE recordings SET identity_key=? WHERE id=?', (key,row['id']))
+        from yt_playlist.repos import content_work
+        content_work.enqueue(conn, (row['identity_key'], key))
         rekey_state(conn,alias,key,row['id'])
         renamed = True
     mood.resolve_pending(conn, alias)
@@ -162,22 +171,30 @@ def add_alias(conn, alias, recording_id, source):
 def upsert(conn, video_id, title, artist, album=None, duration_s=None, available=None,
            video_type=None, artist_browse_id=None, album_browse_id=None, thumbnail=None,
            created_at=None, *, library=False, source_ref=None, preferred_key=None, credits=None):
+    from yt_playlist.repos import recording_library
     if available is not None and (type(available) not in (bool,int) or available not in (0,1)):
         raise ValueError('Availability must be a boolean or integer 0/1')
     video_id = video_id if video_id and video_id.strip() else None
     source_ref = None if video_id else (source_ref or unresolved_ref(album_browse_id or album,title,artist))
     column = 'video_id' if video_id else 'source_ref'
     row = conn.execute('SELECT id,recording_id FROM track_sources WHERE ' + column + '=?', (video_id or source_ref,)).fetchone()
+    from yt_playlist.repos import recommendation_invalidation
+    before = _refresh_inputs(conn, row['id']) if row else None
     now = time.time() if created_at is None else created_at
+    previous = []
     if row is None:
         alias = preferred_key or identity_key(title,artist)
         rid = conn.execute('INSERT INTO recordings(identity_key,title,artist,created_at) VALUES (?,?,?,?)', ('@new:'+str(time.time_ns()),title,artist,now)).lastrowid
         existing = conn.execute('SELECT 1 FROM recording_aliases WHERE alias=? LIMIT 1', (alias,)).fetchone()
         key = f'@recording:{rid}|' + normalize(artist or '') if existing else alias
         conn.execute('UPDATE recordings SET identity_key=? WHERE id=?', (key,rid))
-        entry_id = track_sources.create(conn, rid, video_id, source_ref, title, artist)
+        from yt_playlist.repos import content_work
+        content_work.enqueue(conn, (key,))
+        entry_id = track_sources.create(conn, rid, video_id, source_ref, title, artist, notify=False)
         add_alias(conn,alias,rid,'youtube' if video_id else 'source_entry')
         add_alias(conn,identity_key(title,artist),rid,'youtube' if video_id else 'source_entry')
+        previous = conn.execute('SELECT recording_id,unresolved_subject_key FROM play_events '
+            'WHERE recording_id IS NULL AND (video_id=? OR unresolved_subject_key=?)', (video_id, key)).fetchall()
         if video_id:
             association_work.admit(conn, video_id, rid, now)
             conn.execute('UPDATE main.play_events SET recording_id=?,unresolved_subject_key=NULL '
@@ -197,10 +214,10 @@ def upsert(conn, video_id, title, artist, album=None, duration_s=None, available
         if value is not None:
             selected = metadata.selected_source(conn,entry_id,field)
             if selected in (None,'youtube','legacy_unknown'):
-                metadata.select(conn,entry_id,field,value,'youtube',now=now)
+                metadata.select(conn,entry_id,field,value,'youtube',now=now,notify=False)
     for field,value in (('title',title),('artist',artist),('orig_title',title),('orig_artist',artist)):
         if metadata.selected_source(conn,entry_id,field) is None:
-            metadata.select(conn,entry_id,field,value,'youtube',now=now)
+            metadata.select(conn,entry_id,field,value,'youtube',now=now,notify=False)
     artists.observe(conn,entry_id,artist,credits,browse_id=artist_browse_id,now=now)
     update_artwork(conn, entry_id, thumbnail, source='youtube')
     if library:
@@ -208,5 +225,18 @@ def upsert(conn, video_id, title, artist, album=None, duration_s=None, available
     if album_browse_id or album:
         albums.link(conn,entry_id,album_browse_id,title=album,artist=artist)
     from yt_playlist.repos import listening_writes as listening
-    listening.resolve_pending(conn,rid)
+    resolved = listening.resolve_pending(conn,rid, notify=False)
+    recording_library.refresh(conn, recording_library.affected(conn, entries=(entry_id,)) |
+        {row[0] for row in previous}, keys={row[1] for row in previous if row[1] is not None})
+    if previous or resolved or before != _refresh_inputs(conn, entry_id):
+        recommendation_invalidation.queue_refresh(conn)
     return entry_id
+
+
+def _refresh_inputs(conn, entry):
+    from yt_playlist.repos import recommendation_invalidation
+    fields = ','.join('s.'+field for field in sorted(recommendation_invalidation.SOURCE_INPUTS)) + ',' + ','.join(
+        'r.'+field for field in sorted(recommendation_invalidation.RECORDING_INPUTS))
+    row = conn.execute(f'SELECT {fields} FROM track_sources s JOIN recordings r ON r.id=s.recording_id WHERE s.id=?',
+                       (entry,)).fetchone()
+    return tuple(row) if row else None

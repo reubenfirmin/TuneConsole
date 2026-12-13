@@ -73,14 +73,14 @@ def assert_saved_radio(controller, provider):
     session = controller.session
     saved = controller.ctx.store.playlists.device_playlist(session.local_id)['entries']
     assert [row['identity_key'] for row in saved] == [track['key'] for track in session.tracks]
-    mirror = controller.ctx.store.playlists.mirror_state(session.local_id)
+    mirror = controller.ctx.store.youtube.mirror_state(session.local_id)
     desired = [track['video_id'] for track in session.tracks]
     projected = provider.playlists[mirror['provider_playlist_id']]['tracks']
     assert set(desired).issubset({row['videoId'] for row in projected})
     if provider.requirements:
         assert [item['videoId'] for item in provider.requirements[-1]] == desired
     assert controller.work.start_worker(settle_mirror,
-        args=(controller.ctx.store.playlists, session.local_id,
+        args=(controller.ctx.store.youtube, session.local_id,
               controller.ctx.client_provider())).result(10) == 'confirmed'
     projected = provider.playlists[mirror['provider_playlist_id']]['tracks']
     assert [row['videoId'] for row in projected] == desired
@@ -752,8 +752,9 @@ def test_partly_refreshed_stream_menu_keeps_choice_without_mixing_scores(memory_
     candidates = menu.candidates
     candidates.prepared_streams = True
     candidates.refresh_exclusions = lambda: None
-    candidates.stream_picker = lambda group, **_kwargs: lambda *args: None
-    candidates.alternative_pools = lambda history, active, retained, count, *args, **kwargs: [[] for _ in range(count)]
+    candidates.streams = SimpleNamespace()
+    candidates.streams.stream_picker = lambda group, **_kwargs: lambda *args: None
+    candidates.streams.alternative_pools = lambda history, active, retained, count, *args, **kwargs: [[] for _ in range(count)]
     candidates.tuning, candidates.now_posterior = {}, {}
     candidates.now_sampled_at = 0
     monkeypatch.setattr(recurring_choices, 'track_cues', lambda track, axes: {f"genre:{track['key']}": 1.})
@@ -775,7 +776,7 @@ def test_partly_refreshed_stream_menu_keeps_choice_without_mixing_scores(memory_
         return track
 
     candidates.recurring_now = fit
-    candidates.next_in_pool = next_in_pool
+    candidates.streams.next_in_pool = next_in_pool
 
     def capture():
         listening.capture_menu(session)
@@ -979,7 +980,7 @@ def test_radio_replans_for_membership_changes(store):
                 for i in sorted({1, 2, 3, 4, 5} -
                                 {int(video) for video in excluded if str(video).isdecimal()})[:4]]
 
-    menu.candidates.tuned_heads = tuned_heads
+    menu.candidates.streams = SimpleNamespace(tuned_heads=tuned_heads)
 
     def load_menu():
         assert menu.update(history, [], 0, depth=1)
@@ -1029,7 +1030,7 @@ def test_fast_retuning_only_renews_an_already_expired_deadline(transition):
             heads.append(menu.candidates.next_track(heard + heads, excluded))
         return heads
 
-    menu.candidates.tuned_heads = tuned_heads
+    menu.candidates.streams = SimpleNamespace(tuned_heads=tuned_heads)
     assert menu.update(history, [], transition, force=True, depth=1)
     assert menu.filling
     assert menu.decay[1] == original[1] and menu.decay[2] == original[2]
@@ -1118,8 +1119,8 @@ def test_retune_does_not_requeue_discarded_tracks_before_active_rebuild(store, m
             assert [t['video_id'] for t in c.session.tracks] == ['v1']
             # A leftover queue fill running before the forced active stream
             # publishes must not resurrect discarded pre-tuning preview tracks.
-            c._fill_recording_queue(c.session)
-            c._schedule_recording_fill(c.session)
+            c.queue._refill(c.session)
+            c.queue.schedule_fill(c.session)
             assert [t['video_id'] for t in c.session.tracks] == ['v1']
             release.set()
             wait_for_preparation(c)

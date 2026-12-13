@@ -2,7 +2,7 @@
 import logging
 from datetime import datetime, timezone
 
-from yt_playlist.library.playlist_snapshot import http_status
+from yt_playlist.controllers.youtube.playlist_snapshot import http_status
 from yt_playlist.util.retry import error_summary
 from yt_playlist.library.playlist_policy import retry_state
 

@@ -217,10 +217,10 @@ def app_for(store, clients):
     return create_app(store, lambda: clients, now_fn=lambda: 1000., background_work=False)
 
 
-def wait_for_projection(read, expected, store=None):
+def wait_for_projection(read, expected, store=None, *, timeout=5):
     """Run the observation worker's turns (the app here has no background jobs) until the read matches."""
     from yt_playlist.composition import playback_feedback
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + timeout
     while True:
         if store is not None:
             playback_feedback.drain(store)

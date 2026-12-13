@@ -114,8 +114,11 @@ def test_native_current_file_retains_source_of_each_field_after_partial_updates(
     record('first', 100, 120, .3)
     record('second', 200, 130, .3)
     record('third', 300, 130, .7)
-    source, revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
-    document = files.read(store.conn, 'native', (source,), revision)
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
+    provider, scope, entity, revision = store.conn.execute(
+        'SELECT provider,scope,entity_id,revision FROM rec_musical_sources'
+    ).fetchone()
+    document = files.read(store.conn, 'native', (native_source_key(provider, scope, entity),), revision)
     assert document['field_sources'] == {'bpm': ['second', 200], 'mood_party': ['third', 300]}
     assert [item[:9] for item in document['history']] == [
         ['bpm', 120, 'measurement', 'beats_per_minute', 'first', 100, 'first', 100, 1],
@@ -209,7 +212,7 @@ def test_old_provider_answer_and_model_inputs_survive_collection(runtime_store):
     store.enrichment.refresh_genre(recording, {'a': 'Jazz'}, ('a',), source_tag='Jazz')
     observation = MetadataObservation('mood_party', .8, 'recording', 'native-id', 'prediction', unit='classifier_probability')
     store.enrichment_state.record_metadata_observations(track, 'native', [observation], run_id='native', now=old)
-    key = store.conn.execute('SELECT source_key FROM rec_musical_sources').fetchone()[0]
+    key = store.conn.execute('SELECT id FROM rec_musical_sources').fetchone()[0]
     before = metadata_native.source_values(store.conn, key)
     with store.conn:
         assert store.enrichment_state.expire_provider_alternatives(now) == 0
@@ -341,9 +344,9 @@ def test_file_integrity_failure_and_reader_fence(runtime_store):
     with store.conn:
         catalog.choose_field(store.conn, track, 'genre', 'Jazz')
     head = store.conn.execute('SELECT id,revision FROM current_runtime_choices').fetchone()
-    path = files.directory(store.conn)/files.relative('choices', (head['id'],), head['revision'])
-    path.write_text('{}')
-    with pytest.raises(ValueError, match='checksum'):
+    path = files.reference_path(store.conn, 'choices', (head['id'],), head['revision'])
+    fao.write(path, b'{}')
+    with pytest.raises(ValueError, match='SQL receipt'):
         metadata_provenance(store, track)
 
 
@@ -375,26 +378,28 @@ def test_invalid_provider_capture_does_not_mark_work_complete(runtime_store, fie
     assert not list(files.directory(store.conn).rglob('*.json'))
 
 
-def test_expiry_collects_deleted_subjects_and_is_bounded(runtime_store):
+def test_expiry_collects_deleted_subjects_and_is_bounded(runtime_store, monkeypatch):
+    from types import SimpleNamespace
+    from yt_playlist.controllers import enrichment_state
+
     store = runtime_store
     track, recording = entry(store)
     now = time.time()
     with store.conn:
         store.conn.execute('BEGIN IMMEDIATE')
-        # Cross the 128-entry traversal budget by one document. Publication is
-        # setup here; keep real durable writes while using the bounded batch API.
-        for start in (0, 128):
-            files.publish_many(store.conn, (
-                ('alternatives', (recording, 999), float(now-revision), {'fields':{}})
-                for revision in range(start, min(start+128, 129))))
+        for revision in range(257):
+            files.publish(store.conn, 'alternatives', (recording, 999), float(now+revision), {'fields':{}})
+        store.conn.execute("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata'")
     root = files.directory(store.conn)
     before = len(list(root.rglob('*.json')))
-    assert before == 129
+    assert before == 257
     # No SQL provider owns these files: failed publications/configuration changes
     # and deleted inputs must not leave expired alternatives indefinitely.
-    with store.conn:
+    with store.conn, monkeypatch.context() as patch:
+        # Exhaust the time slice after the first page of expired receipts.
+        patch.setattr(enrichment_state, 'time', SimpleNamespace(monotonic=iter((0, 1)).__next__))
         removed = store.enrichment_state.expire_provider_alternatives(now+9*86400)
-    assert 0 < removed <= 128 < before
+    assert removed == 256 and store.enrichment_state.pending_expiry
     for _ in range(4):
         with store.conn:
             store.enrichment_state.expire_provider_alternatives(now+9*86400)
@@ -410,7 +415,11 @@ def test_reopen_reads_current_native_inputs_alternatives_and_conflicts(runtime_s
     store.enrichment.upsert_conflict(track,'genre',[{'provider':'a','value':'Jazz'},{'provider':'b','value':'Rock'}])
     store.enrichment_state.record_metadata_observations(track, 'native', [MetadataObservation('mood_party', .8,
         'recording', 'native-id', 'prediction', unit='classifier_probability')], run_id='native', now=now)
-    source = store.conn.execute('SELECT source_key FROM rec_musical_sources').fetchone()[0]
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
+    source, provider, scope, entity = store.conn.execute(
+        'SELECT id,provider,scope,entity_id FROM rec_musical_sources'
+    ).fetchone()
+    file_key = native_source_key(provider, scope, entity)
     native = metadata_native.source_values(store.conn, source)
     with store.conn:
         catalog.choose_field(store.conn, track, 'bpm', None)
@@ -427,8 +436,8 @@ def test_reopen_reads_current_native_inputs_alternatives_and_conflicts(runtime_s
         assert metadata_provenance(moved, track)['decisions'] == decisions
         assert moved.enrichment.resolve_enrichment_candidate(track,'genre','Rock')
         assert moved.tracks.get_track_enrichment(track)[0] == 'Rock'
-        row = moved.conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?',(source,)).fetchone()
-        path = files.reference_path(moved.conn, 'native', (source,), row[0])
+        row = moved.conn.execute('SELECT revision FROM rec_musical_sources WHERE id=?',(source,)).fetchone()
+        path = files.reference_path(moved.conn, 'native', (file_key,), row[0])
         path.unlink()
         with pytest.raises(ValueError, match='Missing runtime metadata document'):
             metadata_native.source_values(moved.conn, source)

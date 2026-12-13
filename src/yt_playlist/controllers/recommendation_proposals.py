@@ -204,9 +204,6 @@ class RecommendationProposals:
     def group_checkpoint(self):
         return self.repository.group_checkpoint()
 
-    def preview_recommendations(self, generation, schema):
-        return self.repository.preview_recommendations(generation, schema)
-
     def cache_rows(self):
         return self.repository.cache_rows()
 

@@ -1,4 +1,6 @@
 """Read verified import coverage and remove contradicted observations."""
+from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.repos import recording_library, recommendation_invalidation
 
 
 def verified_imports(conn):
@@ -26,4 +28,12 @@ def phantom_rows(conn, account_id, lo, hi, *, tolerance):
 
 
 def delete_observations(conn, identities):
+    identities = list(identities)
+    subjects = []
+    for page in chunked(identities):
+        subjects.extend(conn.execute('SELECT recording_id,unresolved_subject_key FROM listening_observations '
+                                     f'WHERE id IN ({in_placeholders(page)})', page).fetchall())
     conn.executemany('DELETE FROM listening_observations WHERE id=?', [(identity,) for identity in identities])
+    recording_library.refresh_listening(conn, subjects)
+    if subjects:
+        recommendation_invalidation.queue_refresh(conn)

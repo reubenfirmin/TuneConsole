@@ -112,7 +112,7 @@ def test_recurring_skip_feedback_uses_app_recording_starts_and_saved_account(que
     s = h.radio.session
     s.candidates_checked_at = float('inf')
     saved = h.store.playlists.device_playlist(s.local_id)
-    mirror = h.store.playlists.mirror_state(s.local_id)
+    mirror = h.store.youtube.mirror_state(s.local_id)
     clock = [s.started_at + 1]
     h.radio.ctx.now_fn = lambda: clock[0]
     for index in (0, 1):

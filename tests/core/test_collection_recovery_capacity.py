@@ -8,7 +8,9 @@ import pytest
 
 from tests.prepared_fixture_support import capture_template, prepared_template, roots
 from tests.store_fixture_support import bounded_consumer_schema
+from tests.file_custody_support import expire_file
 from yt_playlist.core import collection_recovery as recovery
+from yt_playlist.repos import collection_documents
 from yt_playlist.controllers.collection_retention import CollectionCollector
 
 
@@ -49,15 +51,15 @@ def recipe_documents(recipe_schema, tmp_path_factory):
         # These consumers receive completed lower producer input. Publish every
         # real FAO document and batch only its completed relational coordinates;
         # ordinary recipe mutations have separate controller/publication owners.
-        rows = [(index + 1, f'owned-{index}', f'{index:032x}', 1, 'fixture',
-                 *recovery.publish(store.conn, 'playlist-recipe', index + 1,
-                                   {'model': 'fixture', 'value': index}))
-                for index in range(1024)]
         with store.conn.atomic():
+            rows = [(index + 1, f'owned-{index}', f'{index:032x}', 1, 'fixture',
+                     *collection_documents.publish(store.conn, 'playlist-recipe', index + 1,
+                                                   {'model': 'fixture', 'value': index}))
+                    for index in range(1024)]
             store.conn.executemany("INSERT INTO playlist_scopes(id,provider_playlist_id,kind) VALUES (?,?,'shared')",
                                    [(row[1], row[1]) for row in rows])
             store.conn.executemany('UPDATE playlist_scopes SET recipe_id=?,recipe_revision=?,recipe_created_at=?,'
-                "recipe_model=?,recipe_recovery_filename=?,recipe_recovery_digest=?,recipe_recovery_bytes=?,recipe_facets='[]' "
+                "recipe_model=?,recipe_recovery_filename=?,recipe_recovery_digest=?,recipe_recovery_bytes=? "
                 'WHERE id=?', [(row[0], *row[2:], row[1]) for row in rows])
         yield capture_template(store, 1024)
 
@@ -147,8 +149,11 @@ def recipe_collection(recipe_documents, tmp_path_factory):
         with closing(sqlite3.connect(store._db_path, timeout=0)) as other, pytest.MonkeyPatch.context() as patch:
             patch.setattr(CollectionCollector, 'LIMIT', 8)
             held = {Path(row['filename']) for row in recipe_references(store.conn)}
-            orphaned = {Path(recovery.publish(store.conn, 'playlist-recipe', f'orphan-{index}', {'value': index})[0])
-                        for index in range(45)}
+            with store.conn.atomic():
+                orphaned = {Path(collection_documents.publish(
+                    store.conn, 'playlist-recipe', f'orphan-{index}', {'value': index})[0]) for index in range(45)}
+            for path in orphaned:
+                expire_file(path)
             state = {'store': store, 'other': other, 'held': held, 'orphaned': orphaned, 'queries': [], 'elapsed': []}
             store.conn.set_trace_callback(state['queries'].append)
             try:
@@ -206,4 +211,4 @@ def test_recipe_capacity_collection_keeps_all_1024_owned_files_and_removes_all_o
 
 def test_recipe_capacity_collection_scans_only_bounded_keyset_pages(recipe_collected):
     ownership = [sql for sql in recipe_collected['queries'] if sql.startswith('WITH page AS MATERIALIZED')]
-    assert ownership and all(' IN (' in sql and ' LIMIT 2048)' in sql for sql in ownership)
+    assert ownership and all(' LIMIT 2048)' in sql for sql in ownership)

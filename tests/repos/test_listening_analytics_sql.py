@@ -62,6 +62,6 @@ def test_native_generation_performs_file_work_before_guarded_sql(store, monkeypa
         monkeypatch.setattr(store.listening_analytics.files, 'publish_reserved', forbidden)
         monkeypatch.setattr(files, 'read', forbidden)
         assert snapshot.publish(lambda: store.listening_analytics.publish_generation(generation, 'UTC'))
-    assert store.conn.execute("SELECT json_array_length(value,'$.files') FROM prepared_display_manifests "
-                              "WHERE key='prepared_listening:current'").fetchone()[0] == 3
+    from yt_playlist.repos.state_document_files import PREPARATION
+    assert len(PREPARATION.read(store.conn, 'prepared_listening:current')['files']) == 3
     assert store.settings.get_setting('listening_timezone') == 'UTC'

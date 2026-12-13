@@ -1,4 +1,5 @@
 """Summary dependencies and configuration composed from database facts."""
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos.rating_actions import KIND as CONFIRMED_RATING
 from yt_playlist.rec.listening_policy import PLAYER_KINDS
 
@@ -15,14 +16,14 @@ SOURCES = {
         'album_provider_ids'},
     'cleanup': CATALOG | PLAYLISTS | {'playlist_overlap_decisions',
                                     'playlist_merge_dismissals', 'playlist_merge_dismissal_members'},
-    'analytics': CATALOG | PLAYLISTS | {'play_events', 'listening_observations', 'rec_feedback', 'item_ratings',
+    'analytics': CATALOG | PLAYLISTS | {'play_events', 'play_event_sources', 'listening_observations', 'rec_feedback', 'item_ratings',
                                       'discovery_sources', 'discovery_origins'},
     'model_health': CATALOG | PLAYLISTS | {'recording_embedding_files',
         'play_events', 'play_event_calendar', 'play_event_sources', 'listening_observations'},
     'library_taste': CATALOG | {'play_events', 'play_event_calendar', 'play_event_sources', 'listening_observations',
         'genre_family', 'genre_catalog', 'genre_alias',
-        'recommendation_generation_surfaces'},
-    'eclecticism': CATALOG | {'play_events', 'listening_observations', 'accounts', 'rec_feedback',
+        'recommendation_pools', 'recommendation_candidates'},
+    'eclecticism': CATALOG | {'play_events', 'play_event_sources', 'listening_observations', 'accounts', 'rec_feedback',
         'albums', 'album_tracklists', 'album_item_observations', 'album_track_occurrences',
         'album_occurrence_sources', 'account_albums', 'album_provider_ids',
         'discovery_sources', 'discovery_origins',
@@ -56,6 +57,7 @@ class SummaryInputs:
     def __init__(self, repository, settings):
         self.repository, self.settings = repository, settings
 
+    @finalizer
     def capture(self, kinds):
         kinds = tuple(kinds)
         dependencies = set().union(*(DEPENDENCIES[kind] for kind in kinds))

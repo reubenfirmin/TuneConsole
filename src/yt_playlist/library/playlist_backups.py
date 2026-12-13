@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 
 from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
-from yt_playlist.library.playlist_snapshot import validate_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import validate_playlist
 from yt_playlist.util.matching import track_artist
 from yt_playlist.util.retry import with_retry
 
@@ -21,10 +21,10 @@ def backup_playlist_local(store, playlist_id, now) -> str:
     scope = pl.playlist_scope_id
     provenance = store.playlists.playlist_provenance(scope)
     group = store.playlists.get_playlist_groups().get(scope)
-    state = store.playlists.mirror_state(playlist_id)
+    state = store.youtube.mirror_state(playlist_id)
     handles = {}
     if state and state['mirror_baseline']:
-        baseline = json.loads(state['mirror_baseline'])
+        baseline = state['mirror_baseline']
         handles = {item['local_id']: item.get('handle') for item in baseline.get('items', [])
                    if item.get('local_id') is not None}
     tracks = [
@@ -39,7 +39,7 @@ def backup_playlist_local(store, playlist_id, now) -> str:
         for pos, entry in enumerate(saved['entries'])
         if entry.get('primary_video_id')
     ]
-    projected = {item['local_id']: item for item in store.playlists.transfer_projection(playlist_id)[0]}
+    projected = {item['local_id']: item for item in store.youtube.transfer_projection(playlist_id)[0]}
     projected.update({entry['id']: {'local_id': entry['id'], 'video_id': entry['primary_video_id']}
                       for entry in saved['entries'] if entry.get('primary_video_id')})
     local_projection = [projected[entry['id']] for entry in saved['entries'] if entry['id'] in projected]
@@ -122,7 +122,7 @@ def _capture_backup(store, pl, now, detail, *, files=None):
     payload = backup_payload(pl, now, detail, store.playlists.get_playlist_groups().get(scope),
                              store.playlists.playlist_provenance(scope))
     if pl.id is not None and (saved := store.playlists.device_playlist(pl.id)) is not None:
-        projected = {item['local_id']: item for item in store.playlists.transfer_projection(pl.id)[0]}
+        projected = {item['local_id']: item for item in store.youtube.transfer_projection(pl.id)[0]}
         # A saved upload remains the same occurrence if it is currently unavailable.
         # Live playback eligibility must not turn it into an extra song during Undo.
         projected.update({entry['id']: {'local_id': entry['id'], 'video_id': entry['primary_video_id']}

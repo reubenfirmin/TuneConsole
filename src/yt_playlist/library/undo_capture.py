@@ -2,7 +2,7 @@
 import logging
 import time
 
-from yt_playlist.library.playlist_snapshot import validate_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import validate_playlist
 from yt_playlist.library.undo_conflicts import playlist_state
 
 logger = logging.getLogger(__name__)

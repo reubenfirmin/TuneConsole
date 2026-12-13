@@ -5,7 +5,7 @@ request-time refresh or callback here; RecWorker reads it on its fixed cadence.
 """
 from yt_playlist.repos.content_preparation_state import ACKNOWLEDGED, FIT_VERSION, REFRESH_REVISION
 from yt_playlist.repos.recommendation_invalidation import queue_refresh
-from yt_playlist.repos.worker_settings import number, numbers, read, save
+from yt_playlist.repos.worker_settings import numbers, read, save
 from yt_playlist.repos.base import Repo, synchronized
 
 
@@ -53,5 +53,10 @@ class RecRefreshRepo(Repo):
             self._acknowledge(revision)
 
     def _acknowledge(self, revision):
-        if revision is not None and number(self.conn, REFRESH_REVISION) == revision:
+        if revision is None:
+            return
+        # Retire the captured batch even if more requests arrived during the
+        # fit. Counting that batch again would immediately admit another fit.
+        current, acknowledged = numbers(self.conn, REFRESH_REVISION, ACKNOWLEDGED)
+        if acknowledged < revision <= current:
             save(self.conn, ACKNOWLEDGED, revision)

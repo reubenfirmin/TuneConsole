@@ -48,7 +48,8 @@ def test_recap_refresh_is_owned_by_monthly_projection_and_coalesces(_client, mon
         assert not worker.jobs.has(Job.STORIES)
     finally:
         worker.shutdown()
-        worker.join(1)
+        assert worker.work.wait(1)
+        worker.finish_shutdown()
 
 
 @pytest.mark.parametrize('availability', ['absent', 'disabled', 'stopping'])
@@ -72,7 +73,8 @@ def test_cached_recap_still_renders_when_worker_cannot_accept(_client, availabil
         assert not worker.jobs.pending
     finally:
         worker.shutdown()
-        worker.join(1)
+        assert worker.work.wait(1)
+        worker.finish_shutdown()
 
 
 def test_cached_recap_requests_energy_evidence_without_showing_old_claim(_client, monkeypatch):
@@ -97,4 +99,5 @@ def test_cached_recap_requests_energy_evidence_without_showing_old_claim(_client
         assert store.rec_proposals.get_proposals('trend_rollups')['story'] == story
     finally:
         worker.shutdown()
-        worker.join(1)
+        assert worker.work.wait(1)
+        worker.finish_shutdown()

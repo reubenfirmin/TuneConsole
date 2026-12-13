@@ -28,6 +28,7 @@ class History:
         self.progress = progress
         self.listened = listened
         self._bucket_warnings = OrderedDict()
+        self._last_spotify_reconcile_inputs = None
 
     @finalizer
     def _calendar(self, account_id, source_timezone=None):
@@ -171,6 +172,7 @@ class History:
                 if browser_listen_id:
                     self.repository.bind_browser_listen(event, browser_listen_id)
                 self.discovery.record_track_played(recording, event, timestamp)
+                self.repository.refresh_library((subject,))
             self.calendar.reconcile(account_id, events={(subject, timestamp)})
             if publish_progress:
                 self.publish_listen_progress(played_at, timestamp, live=True)
@@ -226,6 +228,7 @@ class History:
                     event, timestamp, new = self._import_event(account_id, key, subject, recording, video, timestamp, source, calendar)
                     added += new
                     affected.add((subject, timestamp))
+                self.repository.refresh_library({key for key, _ in affected})
             self.calendar.reconcile(account_id, events=affected)
             if self.progress is not None and source == 'takeout' and added:
                 count = self.progress.read()['facts'].get('takeout', 0)
@@ -282,6 +285,7 @@ class History:
                         added += new
                         affected.add((subject, timestamp))
                     self.repository.store_spotify_receipt(account_id, uri, at, event, artist)
+                self.repository.refresh_library({key for key, _ in affected})
             self.calendar.reconcile(account_id, events=affected)
             return max(0, self.repository.day_count(account_id) - before), added, listens_added
 
@@ -311,8 +315,12 @@ class History:
 
     def reconcile_spotify(self, matcher_factory):
         """Attach newly identifiable receipts through the original dated event path."""
+        signature = self.repository.spotify_reconcile_inputs()
+        if isinstance(signature, tuple) and self._last_spotify_reconcile_inputs == (matcher_factory, signature):
+            return 0
         added = 0
         matcher = None
+        lookup_failed = False
         with self.source_files.retained():
             for document in self.repository.spotify_source_documents():
                 sources = self._spotify_sources(document)
@@ -325,13 +333,22 @@ class History:
                     if uri not in matches:
                         if matcher is None:
                             matcher = matcher_factory()
-                        result = matcher.catalog(source)['match']
+                        outcome = matcher.catalog(source)
+                        if outcome.get('status') == 'lookup_failed':
+                            lookup_failed = True
+                        result = outcome['match']
                         matches[uri] = result['identity_key'] if result else None
                     if matches[uri]:
                         listens.append((uri, row['ended_at'], source['artist'], matches[uri]))
                 if listens:
                     _, events, _ = self.import_spotify_listens(document['id'], listens)
                     added += events
+        if lookup_failed:
+            self._last_spotify_reconcile_inputs = None
+        elif isinstance(signature, tuple):
+            settled = self.repository.spotify_reconcile_inputs() if added else signature
+            if isinstance(settled, tuple):
+                self._last_spotify_reconcile_inputs = (matcher_factory, settled)
         return added
 
     def remove_listening_source(self, source, account_id=None):

@@ -111,7 +111,7 @@ def test_local_copy_remains_recorded_when_its_mirror_readback_fails(store, monke
     with monkeypatch.context() as failure:
         failure.setattr(client, 'get_playlist', lambda *args, **kwargs: {'tracks': [], 'trackCount': 1})
         with pytest.raises(ValueError):
-            store.playlists.reconcile_mirror(result['db_pid'], {identity: client})
+            store.youtube.reconcile_mirror(result['db_pid'], {identity: client})
     writes = client.writes
     with pytest.raises(ValueError, match='snapshot could not be verified'):
         playlist_undo.undo_action(store, action.id, {identity: client}, 3)

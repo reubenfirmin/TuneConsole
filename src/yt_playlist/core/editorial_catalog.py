@@ -7,7 +7,7 @@ from yt_playlist.core import fao
 
 
 class EditorialCatalog:
-    def __init__(self, path=None, *, read=fao.read):
+    def __init__(self, path=None, *, read=fao.read_asset):
         self.path = path or Path(__file__).parent.parent / 'data' / 'album_editorial.json'
         self.read = read
 

@@ -1,17 +1,10 @@
 """Publication projection and ordering checks without a database."""
 from unittest.mock import Mock
-from contextlib import contextmanager, nullcontext
-import hashlib
-import json
-from itertools import count
 
 import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.recommendation_publications import RecommendationPublications
-from yt_playlist.core.recommendation_files import RecommendationFiles
-from yt_playlist.core import recommendation_plan, recommendation_pools
-from yt_playlist.repos import recommendation_outputs
 from yt_playlist.repos.recommendation_publications import RecommendationPublicationsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -19,20 +12,14 @@ pytestmark = pytest.mark.usefixtures('no_database')
 
 @pytest.fixture
 def publications():
-    service = RecommendationPublications(Mock(spec=RecommendationPublicationsRepo), Mock(), Mock(),
-                                        Mock(spec=RecommendationFiles))
+    service = RecommendationPublications(Mock(spec=RecommendationPublicationsRepo), Mock(), Mock())
     service.query.group_candidates.return_value = {}
     service.query.artist_memberships.return_value = {}
     service.query.years_for.return_value = {}
     service.discovery.candidate_tracks_by_keys.return_value = {}
     service.repository.candidate_details.return_value = {}
     service.repository.candidate_play_counts.return_value = {}
-    service.files.display.return_value = {}
-    service.files.retained.side_effect = nullcontext
-    service.files.describe.side_effect = lambda raw: (hashlib.sha256(raw).hexdigest(), len(raw))
-    service.files.publish_reserved.side_effect = lambda identity, raw, **kwargs: ('path', *kwargs['expected'])
-    service.repository.reserve_file.side_effect = count(1)
-    service.repository.attach_pool.side_effect = lambda build, slot, identity, digest: identity
+    service.repository.explanations.return_value = {}
     return service
 
 
@@ -41,23 +28,23 @@ def row(key, rank=0):
 
 
 def test_missing_video_advances_cursor_before_hydration(publications):
-    publications.repository.candidate_rows.return_value = (7, [
-        ('all', 'fresh', {'id': 8, 'eligible_count': 3}, [row('missing', 1)])])
+    publications.repository.candidate_rows.return_value = [
+        ('all', 'fresh', {'id': 8, 'eligible_count': 3}, [row('missing', 1)])]
     page = publications.candidate_page('home', 'all', 'fresh', after=0, limit=1, include_display=False)
-    assert page == {'generation': 7, 'after': 1, 'exhausted': False, 'tracks': []}
-    publications.files.display.assert_not_called()
+    assert page == {'after': 1, 'exhausted': False, 'tracks': []}
+    publications.repository.explanations.assert_not_called()
 
 
 def test_overlapping_pages_share_catalog_reads_and_keep_separate_attribution(publications):
-    publications.repository.candidate_rows.return_value = (7, [
+    publications.repository.candidate_rows.return_value = [
         ('all', 'fresh', {'id': 8, 'eligible_count': 1}, [row('one')]),
-        ('rock', 'wheelhouse', {'id': 9, 'eligible_count': 1}, [row('one')])])
+        ('rock', 'wheelhouse', {'id': 9, 'eligible_count': 1}, [row('one')])]
     publications.query.group_candidates.return_value = {'one': {'video_id': 'video', 'title': 'Current'}}
     publications.discovery.candidate_tracks_by_keys.return_value = {'one': {'video_id': 'other'}}
     publications.repository.candidate_details.return_value = {'video': {'duration': 123}}
     publications.repository.candidate_play_counts.return_value = {'one': 3}
     publications.query.years_for.return_value = {'one': '2001-09'}
-    publications.files.display.side_effect = [{0: {'reason': 'First', 'lane': 'owned'}}, {}]
+    publications.repository.explanations.return_value = {(8, 1): ('First', 'owned')}
     pages = publications.candidate_pages('home', [('all', 'fresh', -1), ('rock', 'wheelhouse', -1)])
     publications.query.group_candidates.assert_called_once_with(['one'])
     publications.repository.candidate_details.assert_called_once_with(['video'])
@@ -92,45 +79,30 @@ def test_cached_missing_candidate_is_rechecked_in_next_pass(publications):
 
 
 def test_metadata_cursor_covers_missing_recordings(publications):
-    publications.repository.recording_metadata_rows.return_value = (7, [
-        {'id': 5, 'identity_key': 'missing'}, {'id': 8, 'identity_key': 'new'}])
+    publications.repository.recording_metadata_rows.return_value = [
+        {'id': 5, 'identity_key': 'missing'}, {'id': 8, 'identity_key': 'new'}]
     publications.query.group_candidates.return_value = {}
     publications.query.artist_memberships.return_value = {'new': {21, 12}}
     publications.discovery.discovered_tracks_by_keys.return_value = {'new': {'video_id': 'video'}}
     page = publications.recording_metadata_page('home', after=2, limit=2)
     assert page['after'] == 8 and not page['exhausted']
     assert page['tracks'] == [{'key': 'new', 'recording_id': 8, 'video_id': 'video',
-                              'artist_ids': [12, 21],
-                              'serving_context': {'recommendation_generation_id': 7}}]
+                              'artist_ids': [12, 21]}]
     publications.query.artist_memberships.assert_called_once_with(['new'])
     publications.discovery.discovered_tracks_by_keys.assert_called_once_with(['missing', 'new'], available_only=True)
 
 
 def test_empty_metadata_page_does_not_query_catalog(publications):
-    publications.repository.recording_metadata_rows.return_value = (None, [])
+    publications.repository.recording_metadata_rows.return_value = []
     assert publications.recording_metadata_page('home', after=12) == {
-        'generation': None, 'after': 12, 'exhausted': True, 'tracks': []}
+        'after': 12, 'exhausted': True, 'tracks': []}
     publications.query.group_candidates.assert_not_called()
     publications.discovery.discovered_tracks_by_keys.assert_not_called()
 
 
-def test_output_files_are_read_after_capturing_owner(publications):
-    events = []
-    reference = {'filename': 'opaque', 'content_digest': 'digest', 'byte_size': 10}
-    publications.repository.output_reference.side_effect = lambda *args, **kwargs: events.append('sql') or reference
-    publications.files.read.side_effect = lambda *args, **kwargs: events.append('file') or {'result': True}
-    assert publications.output('home', 'chunk', generation=7) == {'result': True}
-    assert events == ['sql', 'file']
-    publications.files.read.assert_called_once_with(reference, surface='home', chunk_key='chunk')
-    publications.repository.output_reference.side_effect = None
-    publications.repository.output_reference.return_value = None
-    assert publications.output('home', 'missing') is None
-    assert publications.files.read.call_count == 1
-
-
 def test_exact_selection_reuses_projection_without_reordering_ranks(publications):
-    publications.repository.selected_rows.return_value = (7, [
-        ('all', 'fresh', {'id': 8}, [row('two', 2), row('one', 4)])])
+    publications.repository.selected_rows.return_value = [
+        ('all', 'fresh', {'id': 8}, [row('two', 2), row('one', 4)])]
     publications.discovery.candidate_tracks_by_keys.return_value = {
         'one': {'video_id': 'one'}, 'two': {'video_id': 'two'}}
     selected = publications.selected_candidates('home', [('all', 'fresh', ['one', 'two'])])
@@ -146,213 +118,3 @@ def test_page_budget_rejects_before_catalog_or_repository(publications):
     publications.repository.candidate_rows.assert_not_called()
     publications.repository.selected_rows.assert_not_called()
     publications.query.group_candidates.assert_not_called()
-
-
-def output_plan(count=1):
-    return recommendation_plan.Plan('test', 0, 100, outputs=tuple(
-        recommendation_plan.Output('home', str(index), recommendation_outputs.encode('home', str(index), {'n': index}))
-        for index in range(count)))
-
-
-def build(plan):
-    return recommendation_plan.Build(7, recommendation_plan.validate(plan))
-
-
-def test_output_batches_publish_before_owners_with_file_lifetime_through_commit(publications):
-    plan = output_plan(17)
-    events, retained = [], False
-
-    @contextmanager
-    def lease():
-        nonlocal retained
-        retained = True
-        try:
-            yield
-        finally:
-            retained = False
-
-    def publish(identity, encoded, *, expected):
-        assert retained
-        events.append('file')
-        return ('path', hashlib.sha256(encoded).hexdigest(), len(encoded))
-
-    def commit(plan, build, files):
-        assert retained
-        events.append(('owners', len(files)))
-
-    publications.files.retained.side_effect = lease
-    publications.files.publish_reserved.side_effect = publish
-    publications.repository.record_outputs.side_effect = commit
-    assert publications.stage(plan, build(plan))
-    assert events == ['file'] * 16 + [('owners', 16), 'file', ('owners', 1)]
-    assert not retained
-
-
-def test_cancelled_staging_stops_after_current_output_batch(publications):
-    plan = output_plan(17)
-    current = Mock(side_effect=[True, False])
-    assert not publications.stage(plan, build(plan), still_current=current)
-    assert publications.files.publish_reserved.call_count == 16
-    assert publications.repository.record_outputs.call_count == 1
-
-
-def test_file_failure_leaves_manifest_unwritten(publications):
-    plan = output_plan()
-    publications.files.publish_reserved.side_effect = OSError('disk full')
-    with pytest.raises(OSError, match='disk full'):
-        publications.stage(plan, build(plan))
-    publications.repository.record_outputs.assert_not_called()
-
-
-def test_failed_manifest_keeps_head_unacknowledged(publications):
-    plan = output_plan()
-    publications.repository.record_outputs.side_effect = RuntimeError('write failed')
-    with pytest.raises(RuntimeError, match='write failed'):
-        publications.stage(plan, build(plan))
-    publications.files.publish_reserved.assert_called_once_with(1, plan.outputs[0].encoded,
-        expected=(hashlib.sha256(plan.outputs[0].encoded).hexdigest(), len(plan.outputs[0].encoded)))
-    publications.repository.publish.assert_not_called()
-
-
-def test_pool_staging_appends_bounded_batches_then_verifies_before_attachment(publications):
-    pool = recommendation_pools.prepare('fresh', '1' * 64, 'fresh',
-        tuple(recommendation_pools.Candidate(index + 1, .5) for index in range(300)))
-    plan = recommendation_plan.Plan('test', 0, 100,
-        slots=(recommendation_plan.Slot('home', 'all', 'fresh', pool),))
-    publications.repository.begin_pool.return_value = (9, False, 128)
-    events = []
-    publications.repository.append_pool.side_effect = lambda *args: events.append(('append', len(args[2]), args[3]))
-    publications.repository.verify_pool.side_effect = lambda *args: events.append('verify')
-    publications.repository.attach_pool.side_effect = lambda *args: events.append('attach') or 9
-    assert publications.stage(plan, build(plan))
-    assert events == [('append', 128, 128), ('append', 44, 256), 'verify', 'attach']
-
-
-def test_failed_pool_verification_does_not_attach(publications):
-    pool = recommendation_pools.prepare('fresh', '1' * 64, 'fresh', [])
-    plan = recommendation_plan.Plan('test', 0, 100,
-        slots=(recommendation_plan.Slot('home', 'all', 'fresh', pool),))
-    publications.repository.begin_pool.return_value = (9, True, None)
-    publications.repository.verify_pool.side_effect = ValueError('incomplete membership')
-    with pytest.raises(ValueError, match='incomplete membership'):
-        publications.stage(plan, build(plan))
-    publications.repository.attach_pool.assert_not_called()
-
-
-def test_shared_pool_is_verified_once_across_slot_batches_and_again_on_fresh_stage(publications):
-    pool = recommendation_pools.prepare('fresh', '1' * 64, 'fresh',
-        (recommendation_pools.Candidate(1, .5),))
-    plan = recommendation_plan.Plan('test', 0, 100, slots=tuple(
-        recommendation_plan.Slot('home', f'mode-{index}', 'fresh', pool)
-        for index in range(recommendation_plan.SLOT_BATCH_ROWS + 2)))
-    repository = publications.repository
-    repository.begin_pool.return_value = (9, True, None)
-    assert publications.stage(plan, build(plan))
-    repository.verify_pool.assert_called_once_with(9, pool)
-    assert [call.args[1] for call in repository.attach_pool.call_args_list] == list(plan.slots)
-
-    # A later stage call verifies anew before attaching any slot.
-    repository.attach_pool.reset_mock()
-    repository.verify_pool.side_effect = ValueError('incomplete membership')
-    with pytest.raises(ValueError, match='incomplete membership'):
-        publications.stage(plan, build(plan))
-    assert repository.verify_pool.call_count == 2
-    repository.attach_pool.assert_not_called()
-
-
-def test_changed_plan_is_rejected_before_any_staging_write(publications):
-    plan = output_plan()
-    with pytest.raises(ValueError, match='staged plan changed'):
-        publications.stage(plan, recommendation_plan.Build(7, 'different'))
-    publications.repository.reserve_file.assert_not_called()
-    publications.files.publish_reserved.assert_not_called()
-
-
-def test_bundle_preparation_does_not_reuse_a_different_input_fingerprint(publications):
-    repository = publications.repository
-    repository.is_private_reader.return_value = True
-    repository.recording_ids.return_value = {'one': 1}
-    repository.recent_pools.return_value = {}
-    value = {'all': {'fresh': [{'key': 'one', 'score': .5, 'reason': 'Captured'}]}}
-    options = dict(external_key='prepared', input_revision=2, created_at=100)
-    first = publications.prepare_bundles(value, None, previous=publications, **options)
-    original = first.slots[0].pool
-    old = recommendation_pools.prepare(original.pool_key, '0' * 64,
-        original.purpose, original.candidates)
-    repository.recent_pools.return_value = {('home', 'all', 'fresh'): [
-        (9, old.pool_key, old.input_fingerprint,
-         old.purpose, len(old.candidates), old.content_digest)]}
-    prepared = publications.prepare_bundles(value, None, previous=publications, **options)
-    repository.recording_ids.assert_called_with(['one'])
-    assert prepared.slots[0].pool == original
-    assert prepared.outputs[0].pool_digest == original.content_digest
-    assert recommendation_outputs._decode(prepared.outputs[0].encoded)['output']['rows'][0][2] == {'reason': 'Captured'}
-    assert prepared.outputs[0].chunk_key == first.outputs[0].chunk_key
-    repository.pool_matches.assert_not_called()
-    publications.files.publish_reserved.assert_not_called()
-
-
-def test_bundle_preparation_rejects_retired_candidate_fields_before_publication(publications):
-    repository = publications.repository
-    repository.is_private_reader.return_value = True
-    repository.recording_ids.return_value = {'one': 1}
-    with pytest.raises(ValueError, match='Unsupported candidate fields'):
-        publications.prepare_bundles({'all': {'fresh': [{'key': 'one', 'pool_policy': 'foreign'}]}},
-            None, previous=publications, external_key='prepared', input_revision=2, created_at=100)
-    repository.start_build.assert_not_called()
-    publications.files.publish_reserved.assert_not_called()
-
-
-def test_bundle_preparation_requires_private_readers(publications):
-    publications.repository.is_private_reader.return_value = False
-    with pytest.raises(ValueError, match='private readers'):
-        publications.prepare_bundles({}, None, previous=publications)
-    publications.repository.recording_ids.assert_not_called()
-
-
-def test_empty_clicked_pool_without_policy_has_no_publication(publications):
-    value = {'parameters': {'lane': 'comfort', 'epoch': 0, 'include_genres': [], 'avoid_genres': []}, 'tracks': []}
-    assert publications.prepare_clicked_pool('home_pool:comfort', value, 100) is None
-    publications.repository.recording_ids.assert_not_called()
-
-
-def test_empty_clicked_pool_clears_only_its_head(publications):
-    value = {'parameters': {'lane': 'comfort', 'epoch': 0, 'include_genres': [], 'avoid_genres': []}, 'tracks': []}
-    publications.put_clicked_pool('home_pool:comfort', json.dumps(value), 100)
-    publications.repository.clear_surface.assert_called_once_with('home_pool:comfort')
-    publications.repository.start_build.assert_not_called()
-
-
-def test_clicked_pool_uses_pinned_generation_across_missing_candidate_pages(publications):
-    parameters = {'lane': 'comfort', 'epoch': 0, 'include_genres': [], 'avoid_genres': []}
-    publications.repository.clicked_pool_header.return_value = {'generation': 7, 'parameters': parameters}
-    publications.candidate_page = Mock(side_effect=[
-        {'tracks': [], 'after': 511, 'exhausted': False},
-        {'tracks': [{'key': 'one'}], 'after': 512, 'exhausted': True}])
-    assert publications.clicked_pool('home_pool:comfort') == {'parameters': parameters, 'tracks': [{'key': 'one'}]}
-    assert [call.kwargs for call in publications.candidate_page.call_args_list] == [
-        {'generation': 7, 'after': -1, 'limit': 512}, {'generation': 7, 'after': 511, 'limit': 512}]
-
-
-def test_clicked_pool_presence_does_not_read_candidates_or_files(publications):
-    publications.repository.clicked_pool_header.return_value = {'generation': 7, 'parameters': {}}
-    assert publications.clicked_pool_present('home_pool:comfort')
-    publications.repository.candidate_rows.assert_not_called()
-    publications.files.read.assert_not_called()
-    publications.repository.clicked_pool_header.return_value = None
-    assert not publications.clicked_pool_present('home_pool:comfort')
-    assert publications.clicked_pool('home_pool:comfort') is None
-
-
-def test_clicked_pool_stage_failure_keeps_existing_head(publications):
-    value = {'parameters': {'lane': 'comfort', 'epoch': 0, 'include_genres': [], 'avoid_genres': []},
-             'tracks': [{'key': 'one'}]}
-    publications.repository.recording_ids.return_value = {'one': 1}
-    publications.repository.start_build.return_value = Mock(generation_id=7)
-    publications.stage = Mock(side_effect=OSError('disk full'))
-    with pytest.raises(OSError, match='disk full'):
-        publications.put_clicked_pool('home_pool:comfort', json.dumps(value), 100)
-    publications.repository.remember_clicked_pool_parameters.assert_called_once_with(7, value['parameters'], 100)
-    publications.repository.release_build.assert_called_once_with(publications.repository.start_build.return_value)
-    publications.repository.publish.assert_not_called()
-    publications.repository.clear_surface.assert_not_called()

@@ -1,3 +1,4 @@
+{% from "charts/meters.html" import coverage_meter %}
 <div id="model-health-checks"{% if health_pending %} hx-get="/taste/recall" hx-trigger="every 10s" hx-swap="outerHTML"{% endif %}>
   {% if health_pending %}
   <p role="status">{% if health_failed %}Prediction checks couldn't finish. They will retry in the background.{% else %}Preparing prediction checks in the background.{% endif %}{% if health_ready %} Showing the last prepared results while they update.{% endif %}</p>
@@ -13,7 +14,7 @@
         <div class="model-health-metric-head"><h3>Future listening</h3><span class="model-health-tag">Looking ahead</span></div>
         {% if temporal.recall is not none %}
         <p class="model-health-reading">{{ '%.0f'|format(temporal.recall * 100) }}%</p>
-        <span class="model-health-meter" aria-hidden="true"><i style="width: {{ '%.1f'|format(temporal.recall * 100) }}%"></i></span>
+        {{ coverage_meter(temporal.recall) }}
         {% else %}<p class="model-health-unavailable">Not enough history</p>{% endif %}
         <p>Uses earlier library and listening data to predict tracks you played later.</p>
         {% if temporal.recall is not none %}
@@ -27,7 +28,7 @@
         <div class="model-health-metric-head"><h3>Playlist matches</h3><span class="model-health-tag">Library check</span></div>
         {% if recall.recall_at_k is not none %}
         <p class="model-health-reading">{{ '%.0f'|format(recall.recall_at_k * 100) }}%</p>
-        <span class="model-health-meter" aria-hidden="true"><i style="width: {{ '%.1f'|format(recall.recall_at_k * 100) }}%"></i></span>
+        {{ coverage_meter(recall.recall_at_k) }}
         {% else %}<p class="model-health-unavailable">Not enough playlist data</p>{% endif %}
         <p>Hides one track from each eligible playlist, then tries to find it using the remaining songs.</p>
         {% if recall.recall_at_k is not none %}
@@ -41,7 +42,7 @@
         <div class="model-health-metric-head"><h3>Matches from track details</h3><span class="model-health-tag">Track information</span></div>
         {% if proj.recall is not none %}
         <p class="model-health-reading">{{ '%.0f'|format(proj.recall * 100) }}%</p>
-        <span class="model-health-meter" aria-hidden="true"><i style="width: {{ '%.1f'|format(proj.recall * 100) }}%"></i></span>
+        {{ coverage_meter(proj.recall) }}
         {% else %}<p class="model-health-unavailable">Not enough track details</p>{% endif %}
         <p>Predicts held-out tracks from genre, year, and available audio features using five training splits.{% if proj.sampled %} Uses a fixed random sample of {{ proj.sample_size }} eligible tracks.{% endif %}</p>
         {% if proj.recall is not none %}

@@ -37,10 +37,12 @@ def test_publication_rejects_changed_bytes_before_creating_a_file(tmp_path):
     assert not list(tmp_path.rglob('*.json'))
 
 
-def test_installed_files_and_native_files_can_be_read_together(tmp_path):
+def test_missing_receipt_never_falls_back_to_a_revision_file(tmp_path):
     files = RuntimeMetadataFiles(tmp_path)
-    files.publish('choices', (1,), 1, {'value': 'old'})
+    fao.write(tmp_path / 'choices/01/1/1.json', contract.encode('choices', (1,), 1, {'value': 'old'}))
     record = dict(contract.describe('choices', (1,), 2, {'value': 'new'}), file_id=2)
     with files.write_reserved([record]):
-        assert files.read('choices', (1,), 1) == {'value': 'old'}
+        with pytest.raises(ValueError, match='receipt'):
+            files.read('choices', (1,), 1)
+        assert files.read('choices', (1,), 1, missing=True) is None
         assert files.read('choices', (1,), 2, reference=(2, record['digest'], record['size'])) == {'value': 'new'}

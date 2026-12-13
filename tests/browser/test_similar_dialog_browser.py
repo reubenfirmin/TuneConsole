@@ -62,6 +62,8 @@ def similar_dialog(similar_app, store, page, request, similar_catalog_template, 
     if not artwork:
         with store.conn:
             store.conn.execute('UPDATE track_sources SET thumbnail=NULL')
+            from yt_playlist.repos import source_metadata
+            source_metadata.refresh_range(store.conn)
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_viewport_size({"width": width, "height": 600})

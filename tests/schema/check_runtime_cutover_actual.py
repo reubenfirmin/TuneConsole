@@ -8,6 +8,7 @@ import pytest
 from tests.library_image.fixtures import managed_database
 from yt_playlist.composition.store import Store
 from yt_playlist.repos import radio_provenance, served_facts
+from yt_playlist.repos.state_document_files import RECIPES, PROVIDERS
 
 
 def test_installed_cutovers_and_restart():
@@ -44,10 +45,13 @@ def test_installed_cutovers_and_restart():
                 row = conn.execute('SELECT * FROM rec_served_impressions WHERE id=?', (identity,)).fetchone()
                 diagnostic = served_facts.diagnostic(conn, row)
                 assert all(diagnostic.get(key) == value for key, value in json.loads(raw).items())
-            assert [tuple(r) for r in conn.execute(
-                'SELECT id,draft_selections FROM road_trip_recipes ORDER BY id')] == drafts
-            assert [tuple(r) for r in conn.execute(
-                'SELECT id,status,outcome_json,units FROM album_description_requests ORDER BY id')] == paid
+            assert [(r[0], json.dumps(value) if (value := RECIPES.read(conn, f'draft:{r[0]}')) is not None else None)
+                    for r in conn.execute('SELECT id FROM road_trip_recipes ORDER BY id')] == [
+                        (identity, json.dumps(json.loads(raw)) if raw is not None else None) for identity, raw in drafts]
+            assert [(r[0], r[1], PROVIDERS.read(conn, f'description:{r[0]}'), r[2]) for r in conn.execute(
+                'SELECT id,status,units FROM album_description_requests ORDER BY id')] == [
+                    (identity, status, json.loads(raw) if raw is not None else None, units)
+                    for identity, status, raw, units in paid]
             if keys[1] in old:
                 expected = json.loads(old[keys[1]])
                 expected.pop('evidence', None)

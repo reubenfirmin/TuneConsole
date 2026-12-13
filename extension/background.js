@@ -24,7 +24,7 @@ const tuneConsole = (() => {
   playlists = createPlaylistRequirements({requests, origin: TC_CONFIG.musicOrigin, warn,
     report: frame => transport.send(frame),
     onReconciled: playlist => { void radio.reconciled(playlist); },
-    onSettled: () => { void radio.tick({resetBackoff: true}); }});
+    onSettled: playlist => { void radio.settled(playlist); }});
   const songRatings = createSongRatings({requests, origin: TC_CONFIG.musicOrigin, warn, report: frame => transport.send(frame)});
   const site = createSiteIntegration({appOrigin: TC_CONFIG.appOrigin, connected: () => transport.connected});
   const setup = createSetupIntegration({musicOrigin: TC_CONFIG.musicOrigin,

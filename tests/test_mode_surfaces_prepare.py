@@ -3,11 +3,10 @@ from dataclasses import replace
 import pytest
 from tests.derived_rating_support import seed_dislike
 from tests.group_support import publish_current as publish, publish_keyed, recordings
-from yt_playlist.rec import home_vibe, surfaces, vibe_pools
+from yt_playlist.rec import home_vibe, surfaces
 from yt_playlist.composition import mode_composition as ms, pool_composition
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_tuning import DEFAULTS
-from yt_playlist.rec.vibe_pool_contract import GENRE_RESERVE, POOL_LIMIT
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, uncontended_file_consumer_store as store,
@@ -29,33 +28,30 @@ def seed_items(store, keys, genre='House'):
         video_id='v' + key, genre=genre, year='2000') for key in keys])
 
 
-class _Item:
-    def __init__(self, key, score):
-        self.key = key; self.video_id = "v"+key; self.title = "T"+key; self.artist = "A"
-        self.album = ""; self.thumbnail = None; self.plays = 0; self.reason = ""; self.lane = ""
-        self.genre = "house"; self._score = score
+from yt_playlist.rec import recording_ranking
+
+
+def finish(store, now):
+    ms.scheduled(store, now)
+    while store.recommendations.repository.sweep_underway():
+        recording_ranking.run_batch(store, now)
 
 
 def test_prepare_buckets_by_published_membership(monkeypatch, store):
     seed_items(store, ['k1'])
     seed_items(store, ['k2'], 'Techno')
     membership = publish_keyed(store, [('House', ['k1'], .1), ('Techno', ['k2'], .9)])
-    pool = [_Item("k1", 0.9), _Item("k2", 0.8)]
-    for fn in ("for_you", "explore_for_you", "comfort_listening"):
-        monkeypatch.setattr(surfaces, fn, lambda s, n, limit=0, _p=pool, **kw: list(_p))
     fresh = surfaces.ForYouItem("New song", "New artist", "", "new", None, 0, "", key="new|artist",
                                 genre="house", year=2026)
-    monkeypatch.setattr(surfaces, "cold_candidates", lambda s, n, limit=None, **kw: [fresh])
     store.discovery.upsert_discovered_track(fresh.key, fresh.video_id, fresh.title, fresh.artist,
                                             '', None, 'House', '2026', None, 1)
     store.tracks.set_track_genre(store.tracks.track_ids_for_videos(['new'])['new'], 'House')
     publish_bundles(store, {}, 1, fresh=[{'key': 'stale|artist', 'genre': 'Techno'}])
 
-    payload = ms.prepare_bundles(store, now=10.0)
+    finish(store, 10)
     assert membership['k1'] != membership['k2']
-    assert [d['key'] for d in payload['all']['wheelhouse']] == ['k1', 'k2']
-    assert payload["all"]["fresh"][0]["year"] == 2026
-    assert store.recommendations.head('home') is not None
+    assert [d['key'] for d in store.recommendations.page('home', 'all', 'wheelhouse')] == ['k1', 'k2']
+    assert store.recommendations.available('home')
     refreshed = store.recommendations.candidate_page('fresh', 'all', 'fresh')['tracks']
     assert len(refreshed) == 1 and refreshed[0]["key"] == "new|artist"
     assert refreshed[0]["genre"] == "House" and refreshed[0]["year"] == 2026
@@ -76,9 +72,7 @@ def test_worker_publication_keeps_discoveries_in_grouped_on_air_rotation(store, 
                        ('new-techno', 'Techno'))]
     seed_publication_subjects(store, tracks, discoveries={'blocked', 'new-one', 'new-two', 'new-techno'}, now=now)
     publish_keyed(store, [('House', ['seed', 'owned'], .1), ('Techno', ['owned-techno'], .9)])
-    payload = ms.prepare_bundles(store, now)
-    assert {track['key'] for track in payload['all']['fresh']} == {
-        'blocked', 'new-one', 'new-two', 'new-techno'}
+    finish(store, now)
     assert {t['key'] for t in store.recommendations.candidate_page('fresh', 'all', 'fresh')['tracks']} == {
         'blocked', 'new-one', 'new-two', 'new-techno'}
 
@@ -127,7 +121,7 @@ def test_worker_publication_continues_themed_from_singleton_into_same_genre(stor
     music = recordings([('House', 1, 0.), ('House', 2, 1.), ('Techno', 1, 0.)])
     publish(store, [replace(track, key=row['key'], year=2024)
                     for track, row in zip(music, tracks, strict=True)])
-    ms.prepare_bundles(store, now)
+    finish(store, now)
 
     candidates = RadioCandidates(store, now + 1, {**DEFAULTS, 'theme': 1.})
     try:
@@ -144,11 +138,9 @@ def test_worker_publication_continues_themed_from_singleton_into_same_genre(stor
 
 
 def test_prepare_empty_when_no_modes(store):
-    assert store.recommendations.head('home') is None  # Unprepared is distinct from a completed empty output.
-    assert ms.prepare_bundles(store, now=10.0) == {}
-    assert store.recommendations.head('home') is not None
-    assert store.recommendations.framing('home')['presence'] == 0
-    assert store.recommendations.selections('home', 'wheelhouse') == []
+    finish(store, 10)
+    assert not store.recommendations.available('home')
+    assert store.recommendations.page('home', 'all', 'wheelhouse') == []
 
 
 def test_fresh_refresh_discards_pools_without_live_models_or_candidates(store):
@@ -165,7 +157,6 @@ def test_fresh_refresh_discards_pools_without_live_models_or_candidates(store):
     pool_composition.prepare_fresh(store, 10)  # No discoveries remain.
 
     assert fresh_pool.pick(store, 10) == []
-    assert store.recommendations.framing('home')['presence'] == 0
     assert store.recommendations.candidate_page('fresh', 'all', 'fresh')['tracks'] == []
 
 
@@ -175,35 +166,18 @@ def large_ranked_catalog(monkeypatch, store):
     seed_items(store, keys[:450])
     seed_items(store, keys[450:], 'Techno')
     membership = publish_keyed(store, [('House', keys[:450], .1), ('Techno', keys[450:], .9)])
-    pool = [_Item(key, 1.0) for key in keys]
-    for track in pool[450:]:
-        track.genre = 'techno'
-    for fn in ("for_you", "explore_for_you", "comfort_listening"):
-        monkeypatch.setattr(surfaces, fn, lambda s, n, limit, **kw: pool[:limit])
-    monkeypatch.setattr(surfaces, "cold_candidates", lambda s, n, limit=None, **kw: [])
     return membership[keys[-1]]
 
 
 def test_prepare_reaches_genres_below_the_old_global_pool_cutoff(
         monkeypatch, store, large_ranked_catalog):
-    # Imported songs have no prepared musical profiles. Keep every genre
-    # reserve and typed publication while supplying this lower input directly.
-    monkeypatch.setattr(vibe_pools.musical_character, 'load', lambda reader, keys: {})
-
-    payload = ms.prepare_bundles(store, now=10.0)
-
+    finish(store, 10)
     assert large_ranked_catalog
-    assert len(payload["all"]["wheelhouse"]) == 500
-    assert len(store.recommendations.page('home', 'all', 'explore', limit=600)) == 500
-    assert {item['genre'] for item in payload['all']['wheelhouse']} == {'house', 'techno'}
-
-
+    rows = store.recommendations.candidate_page('home', 'all', 'wheelhouse', limit=600)['tracks']
+    assert len(rows) == 500
+    assert {row['genre'] for row in rows} == {'House', 'Techno'}
     for preset in home_vibe.PRESETS:
-        for lane, label in (('wheelhouse', 'house'), ('explore', 'house'),
-                            ('comfort', 'house'), ('temporal:0', 'House')):
-            reserve = payload['_vibes']['genres'][preset][lane]['house']
-            assert 0 < len(reserve) <= GENRE_RESERVE
-            assert len({item['key'] for item in reserve}) == len(reserve)
-            assert all(item['genre'] == label for item in reserve)
-            assert len(payload['_vibes']['pools'][preset][lane]) <= POOL_LIMIT
-            assert store.recommendations.pool('vibe:' + preset, 'house', lane) is not None
+        for lane in ('wheelhouse', 'explore'):
+            members = store.recommendations.candidate_page('vibe:' + preset, '', lane, limit=600)['tracks']
+            assert len({row['key'] for row in members}) == 500
+            assert sum(row['genre'] == 'Techno' for row in members) == 50

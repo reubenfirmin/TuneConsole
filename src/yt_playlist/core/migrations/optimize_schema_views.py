@@ -248,8 +248,12 @@ def install(conn, _context):
 
 
 def validate(conn):
+    retired_indexes = set()
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_changes'").fetchone():
+        if conn.execute("SELECT 1 FROM schema_changes WHERE name='catalog_metadata_storage_cutover'").fetchone():
+            retired_indexes = {'ix_track_sources_metadata_selections', 'ix_recordings_metadata_selections'}
     installed = definitions(conn, (*INDEXES, *VIEWS, 'served_vibe_fits'))
-    missing_indexes = [name for name in INDEXES if name not in installed]
+    missing_indexes = [name for name in INDEXES if name not in installed and name not in retired_indexes]
     if missing_indexes:
         raise MigrationError('View optimization index is missing: ' + missing_indexes[0])
     for name in ('served_vibe_fits', 'recording_listening_summary', 'artist_listening_summary'):

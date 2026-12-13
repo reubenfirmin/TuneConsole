@@ -197,8 +197,9 @@ def test_collection_artists_does_not_cross_scan_recordings_and_credits(store):
             [(entry, f'song {entry}|artist', f'Song {entry}', 'Artist') for entry in entries])
         store.conn.executemany("INSERT INTO track_sources(id,recording_id,video_id,title,artist,source_type) VALUES (?,?,?,?,?,'youtube')",
             [(entry, entry, f'v{entry}', f'Song {entry}', 'Artist') for entry in entries])
-        store.conn.executemany("UPDATE track_sources SET library_origin='fixture' WHERE id=?",
-            [(entry,) for entry in entries])
+        from yt_playlist.repos import source_metadata, track_sources
+        source_metadata.refresh_entries(store.conn, entries)
+        track_sources.save_to_library(store.conn, entries, 1, origin='fixture')
         store.conn.executemany("INSERT INTO entry_artists VALUES (?,0,?,'Artist','fixture')",
             [(entry, artist) for entry in entries])
         album = observe(store.conn, 'B', title='Library album', artist='Artist', rank=1)

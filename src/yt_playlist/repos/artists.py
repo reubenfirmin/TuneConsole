@@ -2,9 +2,11 @@
 from contextlib import contextmanager
 import json
 
+from yt_playlist.core import artist_policy
 from yt_playlist.repos import artist_credit_storage as artist_credits
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.repos.artist_keys import canonical_id
+from yt_playlist.repos.state_document_files import REDIRECTS
 from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL, enrichment_recordings_sql
 from yt_playlist.repos import worker_settings
 from yt_playlist.repos import catalog_grooming
@@ -142,9 +144,16 @@ class ArtistRepo(Repo):
 
     @snapshot_read
     def alias_rows(self):
-        return [dict(row) for row in self.conn.execute(
-            'SELECT COALESCE(a.redirect_artist_id,a.id) artist_id,l.alias '
-            'FROM artist_aliases l JOIN artists a ON a.id=l.artist_id')]
+        return self._epoch_cached(
+            '_artist_alias_index_cache',
+            ('artist_aliases', 'artists'),
+            lambda: artist_policy.AliasIndex(
+                self.conn.execute(
+                    'SELECT COALESCE(a.redirect_artist_id,a.id) artist_id,l.alias '
+                    'FROM artist_aliases l JOIN artists a ON a.id=l.artist_id'
+                )
+            ),
+        )
 
     @snapshot_read
     def public_key_inputs(self, identities):
@@ -241,11 +250,12 @@ class ArtistRepo(Repo):
     def reconcile_identity(self, previous, target, source, now, *, redirect_source=None):
         with self.conn.atomic(join=True):
             artists.redirect(self.conn, previous, target, redirect_source or source, now)
-            artist_credits.reconcile_current(self.conn, previous, target, source, now)
+            changes = artist_credits.reconcile_current(self.conn, previous, target, source, now)
             self.conn.execute('UPDATE album_artists SET artist_id=? WHERE artist_id=?', (target, previous))
             self.conn.execute('INSERT OR IGNORE INTO artist_aliases SELECT ?,alias,source FROM artist_aliases WHERE artist_id=?',
                               (target, previous))
             self.conn.execute('UPDATE main.spotify_history_listens SET artist_id=? WHERE artist_id=?', (target, previous))
+            artist_credits.publish(self.conn, changes)
 
     @snapshot_read
     def credit_inputs(self, entry_id):
@@ -264,13 +274,16 @@ class ArtistRepo(Repo):
             'SELECT count(*) FROM artist_credit_observations WHERE entry_id=?', (entry_id,)).fetchone()[0]
 
     @synchronized
-    def store_credit(self, entry_id, credit, source, now, *, delivery_key=None):
+    def store_credit(self, entry_id, credit, source, now, *, delivery_key=None, proof=None):
         with self.conn.atomic(join=True):
             version = artist_credits.intern(self.conn, credit)
             observation, select = artist_credits.capture(self.conn, entry_id, version, source, now,
                 delivery_key=delivery_key)
+            if proof is not None:
+                REDIRECTS.write(self.conn, f'credit-observation:{observation}', proof)
             if select:
-                artist_credits.select(self.conn, entry_id, observation)
+                change = artist_credits.select(self.conn, entry_id, observation)
+                artist_credits.publish(self.conn, (change,))
 
     @synchronized
     def artist_row(self, identity):

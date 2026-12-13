@@ -21,6 +21,7 @@
   {# d3-force graph layout for the Clusters canvas and Taste map. Order matters: d3-force reads its deps off the
      global `d3`, so dispatch/quadtree/timer must load first. #}
   {% if path.startswith(('/clusters', '/model-admin', '/taste')) %}
+  <script defer src="/static/chart-canvas.js?v={{ asset_v }}"></script>
   <script defer src="/static/vendor/d3-dispatch.min.js"></script>
   <script defer src="/static/vendor/d3-quadtree.min.js"></script>
   <script defer src="/static/vendor/d3-timer.min.js"></script>
@@ -84,6 +85,7 @@
   {% if path.startswith('/taste') %}
   <script defer data-page-script src="/static/taste-page.js?v={{ asset_v }}"></script>
   <script defer data-page-script src="/static/taste-eclecticism.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/chart-matrix.js?v={{ asset_v }}"></script>
   <script defer data-page-script src="/static/taste-liked-heatmap.js?v={{ asset_v }}"></script>
   {% endif %}
   {% endif %}

@@ -8,14 +8,14 @@ from yt_playlist.composition.store import Store
 
 
 @pytest.mark.parametrize(('partial', 'owner', 'method'), [
-    (True, 'tracks.repository', 'assign_recording'),
+    (True, 'recording_associations.repository', 'assign_recording'),
     (True, 'discovery', 'finish_track_reassociation'),
     (True, 'rec_model', 'reassociate_rating_feedback'),
     (True, 'recording_keys', 'invalidate_catalog'),
-    (False, 'tracks.repository', 'assign_recording'),
+    (False, 'recording_associations.repository', 'assign_recording'),
     (False, 'discovery', 'finish_track_reassociation'),
     (False, 'recording_keys', 'finish_reassociation'),
-    (False, 'tracks.repository', 'redirect_recording'),
+    (False, 'recording_associations.repository', 'redirect_recording'),
     (False, 'rec_model', 'reassociate_rating_feedback'),
     (False, 'recording_keys', 'invalidate_catalog'),
 ])
@@ -39,12 +39,13 @@ def test_retry_after_reopen_completes_discovery_without_replaying_counts(
         old_key = subject(store, a)['identity_key']
         new_key = subject(store, target)['identity_key']
         with store.conn:
-            recommendation_impressions.save(store.conn, 'home', {old_key: [3, 1], new_key: [5, 2]})
+            recommendation_impressions.record(store.conn, 'home', old_key, 3, 1)
+            recommendation_impressions.record(store.conn, 'home', new_key, 5, 2)
             store.conn.execute('INSERT INTO rec_feedback(surface,item_key,kind,reason,created_at,until,'
                 'target_type,recording_id) VALUES (?,?,?,?,?,?,?,?)',
                 ('home', old_key, 'dismiss', 'reviewed', 1, 50, 'recording', previous))
         store.discovery.mark_offered('track', [subject(store, a)['identity_key']], 3)
-        history_count = 'SELECT sum(json_array_length(association_history)) FROM track_sources'
+        history_count = 'SELECT count(*) FROM source_association_events'
         receipts = store.conn.execute(history_count).fetchone()[0]
         collaborator = store
         for name in owner.split('.'):
@@ -81,7 +82,7 @@ def test_retry_after_reopen_completes_discovery_without_replaying_counts(
         feedback = [tuple(row) for row in store.conn.execute(
             "SELECT item_key,kind,reason,created_at,until FROM rec_feedback WHERE surface='home'")]
         assert feedback == [(old_key if partial else new_key, 'dismiss', 'reviewed', 1, 50)]
-        assert not store.conn.execute('SELECT 1 FROM track_sources WHERE association_work IS NOT NULL').fetchone()
+        assert not store.conn.execute('SELECT 1 FROM track_sources WHERE association_work_id IS NOT NULL').fetchone()
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
     finally:
         store.conn.close()

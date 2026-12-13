@@ -85,5 +85,10 @@ function createRetainedIntent({key, apply, warn = () => {}, lifetimeMs = 120000,
     return tick();
   }
 
-  return {set, stage, tick, cancel};
+  async function activeFrame() {
+    await load();
+    return desired && Date.now() < desired.expiresAt ? desired.frame : null;
+  }
+
+  return {set, stage, tick, cancel, activeFrame};
 }

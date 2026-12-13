@@ -1,4 +1,4 @@
-"""A live Radio reader over one retained, immutable recommendation publication."""
+"""Read current recommendations for each On Air planning pass."""
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -6,16 +6,14 @@ from copy import copy, deepcopy
 from itertools import islice, zip_longest
 import hashlib
 import math
-import weakref
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.rec import group_roots, musical_character, radio_intensity, radio_rotation, vibe_intensity
+from yt_playlist.rec import radio_intensity, radio_rotation, vibe_intensity
 from yt_playlist.rec.radio_identity import excluded as track_excluded
 
 ROTATION_RESERVE = 384
 LOOKAHEAD = 96
 HOME_LANES = ('wheelhouse', 'explore', 'comfort', 'temporal', 'fresh')
-PUBLICATION_SURFACES = ('radio', 'home', 'fresh')
 _planning_read = ContextVar('radio_planning_read', default=None)
 
 
@@ -50,53 +48,32 @@ def initial_pool(bucket, mid, blocked, muted, comfort):
 
 
 class PreparedRadio:
-    def __init__(self, store, at, *, generation=None):
+    def __init__(self, store, at):
         self.store = store
         self.rotation_seed = str(at)
         self.comfort = .5
         self.member_counts = {}
         self.rotation_cursors = {}
-        self._intensity_headings = None
-        # Membership is read afresh for each planning pass. The ranked
-        # publication still needs a session lifetime while it is serving.
-        private_reader = getattr(store, '_is_private_reader', getattr(store, '_read_only', False))
-        if not private_reader and store.activity_paused:
-            # Select the published generation during cleanup. The live session
-            # saves its lease when library writes resume.
-            with store.read_view() as reader:
-                selected, _ = group_roots.pending_head(reader, PUBLICATION_SURFACES, at)
-            self.generation, close = generation if generation is not None else selected, None
-        elif generation is None:
-            self.generation, close = group_roots.pending_head(store, PUBLICATION_SURFACES, at)
-        else:
-            self.generation = generation
-            close = None if private_reader else group_roots.pending(
-                store, {'recommendation_generations': [generation]}, at)
-        self._lifetime = weakref.finalize(self, close) if close is not None else None
-        self.has_intensity = False
 
     def close(self):
-        owner = getattr(self, '_lease_owner', self)
-        if owner._lifetime is not None:
-            owner._lifetime()
+        self.rotation_cursors.clear()
 
     def for_tuning(self, comfort):
         reader = copy(self)
         reader.comfort = comfort
         reader.rotation_cursors = dict(self.rotation_cursors)
-        # Keep the original retain marker alive for all plans on this publication.
-        reader._lease_owner = getattr(self, '_lease_owner', self)
         return reader
 
-    def retain(self, at):
-        """Retain the selected generation once library writes resume."""
-        owner = getattr(self, '_lease_owner', self)
-        private_reader = getattr(self.store, '_is_private_reader', getattr(self.store, '_read_only', False))
-        if (owner._lifetime is None and self.generation is not None
-                and not private_reader and not self.store.activity_paused):
-            close = group_roots.pending(self.store, {'recommendation_generations': [self.generation]}, at)
-            if close is not None:
-                owner._lifetime = weakref.finalize(owner, close)
+    @property
+    def fresh_surface(self):
+        def current():
+            with self._reader() as reader:
+                return 'fresh' if reader.recommendations.pool('fresh', 'all', 'fresh') else 'home'
+        return self.planning_fact('fresh-surface', current)
+
+    @property
+    def has_intensity(self):
+        return bool(self.intensity_headings())
 
     def _reader(self):
         if self.current_reader is not None:
@@ -120,7 +97,7 @@ class PreparedRadio:
             yield
             return
         with (nullcontext(self.store) if getattr(self.store, '_read_only', False)
-              else self.store.read_view(seconds=None)) as reader:
+              else self.store.read_view(pinned=True, seconds=None)) as reader:
             with reader.recommendations.planning_read():
                 token = _planning_read.set(dict(owner=self, reader=reader, pages=OrderedDict(),
                                                headings=OrderedDict(), axes=OrderedDict(), facts={}))
@@ -165,8 +142,6 @@ class PreparedRadio:
                 lambda: reader.genres.feature_axes([label]).get(label, (None, None)), 512)
 
     def tuning_ranks(self, purpose, *, energy, include_fresh=False, pinned_genre=None, maximum_duration=None):
-        if self.generation is None:
-            return None
         surface = self.fresh_surface if purpose == 'fresh' else 'radio'
         with self._reader() as reader:
             intensity = None
@@ -175,13 +150,13 @@ class PreparedRadio:
             fresh_surface = self.fresh_surface if include_fresh else None
             return self.planning_fact(('tuning-ranks', purpose, energy, include_fresh, pinned_genre, maximum_duration),
                 lambda: reader.radio_catalog.tuning_ranks(
-                    self.generation, surface, purpose, intensity=intensity,
+                    surface, purpose, intensity=intensity,
                     fresh_surface=fresh_surface, pinned_genre=pinned_genre,
                     maximum_duration=maximum_duration))
 
     def hydrate_tuning_ranks(self, rows):
         with self._reader() as reader:
-            return reader.recommendations.hydrate_radio_ranks(rows, self.generation)
+            return reader.recommendations.hydrate_radio_ranks(rows)
 
     def tracks(self, surface, mode, purpose, *, allowed, excluded=(), used=(), limit=LOOKAHEAD,
                band=None, genres=None, reader=None, include_display=True, unheard_discoveries=False,
@@ -189,8 +164,6 @@ class PreparedRadio:
         """Read a pool once, then select eligible recordings in memory."""
         if type(limit) is not int or not 1 <= limit <= LOOKAHEAD:
             raise ValueError('Invalid Radio lookahead limit')
-        if self.generation is None:
-            return []
         membership = surface == 'radio' and purpose == 'membership'
         group = mode if membership and mode is not None else None
         pool_mode = 'all' if membership else mode
@@ -211,16 +184,11 @@ class PreparedRadio:
                 # lookahead. Detach nested metadata only for issued choices.
                 selected = [deepcopy(track) for track in selected]
                 if include_display and selected:
-                    display = current.recommendations.display(surface, pool_mode, purpose,
-                        [track['pool_rank'] for track in selected], generation=self.generation)
-                    for track in selected:
-                        explanation = display.get(track['pool_rank'], {})
-                        track['reason'] = explanation.get('reason', '')
-                        track['lane'] = explanation.get('lane', purpose)
+                    current.recommendations.explain_candidates((surface, pool_mode, purpose), selected)
                 return selected
 
             pool = self._cached_read('headings', (surface, pool_mode, purpose), lambda: current.recommendations.pool(
-                surface, pool_mode, purpose, generation=self.generation), 128)
+                surface, pool_mode, purpose), 128)
             count = pool['eligible_count'] if pool else 0
             if not count:
                 return []
@@ -232,7 +200,7 @@ class PreparedRadio:
                         start = self.rotation_cursors.get((mode, band, tuple(genres or ())), start)
             key = (surface, mode, purpose, band, tuple(genres) if genres is not None else None)
             page = self._cached_read('pages', key, lambda: current.recommendations.candidate_page(
-                surface, pool_mode, purpose, generation=self.generation, limit=count,
+                surface, pool_mode, purpose, limit=count,
                 band=band, genres=genres, group_key=group, include_display=False), 256)
             rows = page['tracks']
             if prepare_page is not None:
@@ -262,39 +230,31 @@ class PreparedRadio:
     def capture_inputs(self, reader, modes, blocked, muted, comfort):
         """Bind the current partition to the shared ranks for this session."""
         self.comfort = comfort
-        if self.generation is None:
-            return {}
         repo = reader.recommendations
-        framing = (repo.framing('home', generation=self.generation)
-                   or repo.framing('radio', generation=self.generation) or {})
-        members = reader.radio_catalog.grouped_pool_counts(self.generation)
+        members = reader.radio_catalog.grouped_pool_counts()
         self.member_counts = members
-        self.has_intensity = bool(members and framing.get('intensity_version') == radio_intensity.VERSION
-                                  and framing.get('radio_profile_version') == musical_character.VERSION)
-        result = {'_meta': {'musical_generation': framing.get('musical_generation')},
-                  '_radio': {'generation': framing.get('radio_generation'), 'space': framing.get('radio_space'),
-                             'members': members}}
-        self.fresh_surface = 'fresh' if repo.pool('fresh', 'all', 'fresh', generation=self.generation) else 'home'
-        eligible = members or reader.radio_catalog.grouped_pool_counts(self.generation, home=True)
+        result = {'_radio': {'members': members}}
+        fresh_surface = 'fresh' if repo.pool('fresh', 'all', 'fresh') else 'home'
+        eligible = members or reader.radio_catalog.grouped_pool_counts(home=True)
         if eligible:
             result['_lazy_modes'] = eligible.keys() & modes.keys()
             return result
 
         allowed = lambda track: track['key'] not in blocked and (track.get('artist') or '').casefold() not in muted
         result['all'] = {lane: self.tracks(surface, 'all', lane, reader=reader, allowed=allowed)
-                         for lane, surface in (('fresh', self.fresh_surface), ('wheelhouse', 'home'))}
+                         for lane, surface in (('fresh', fresh_surface), ('wheelhouse', 'home'))}
         return result
 
     def _home_lanes(self, reader, group, allowed):
         # The shared Catalog reserve includes the release-year candidates.
         lanes = ('wheelhouse', 'explore', 'comfort', 'fresh')
         selected = {lane: [] for lane in lanes}
-        pools = [reader.recommendations.pool('home', 'all', lane, generation=self.generation) for lane in lanes]
+        pools = [reader.recommendations.pool('home', 'all', lane) for lane in lanes]
         count = max((pool['eligible_count'] for pool in pools if pool), default=0)
         if not count:
             return selected
         pages = reader.recommendations.candidate_pages('home', [('all', lane, -1) for lane in lanes],
-            generation=self.generation, limit=count, group_key=group, include_display=False)
+            limit=count, group_key=group, include_display=False)
         for lane, page in zip(lanes, pages, strict=True):
             check_cancellable_work()
             selected[lane] = list(islice((track for track in page['tracks'] if allowed(track)), LOOKAHEAD))
@@ -311,31 +271,27 @@ class PreparedRadio:
                 tracks = [track for track in pool if track['lane'] == lane]
                 if not tracks:
                     continue
-                display = self.current_reader.recommendations.display('home', 'all', lane,
-                    [track['pool_rank'] for track in tracks], generation=self.generation)
-                for track in tracks:
-                    explanation = display.get(track['pool_rank'], {})
-                    track['reason'] = explanation.get('reason', '')
-                    track['lane'] = explanation.get('lane', lane)
+                self.current_reader.recommendations.explain_candidates(('home', 'all', lane), tracks)
             return pool
 
     def positions(self, mode, keys):
-        if self.generation is None or not keys:
+        if not keys:
             return {}
         reader = self.current_reader if self.current_reader is not None else self.store
         return {key: row['rank'] for key, row in reader.recommendations.ranks(
-            'radio', mode, 'ppr', keys, generation=self.generation).items()}
+            'radio', mode, 'ppr', keys).items()}
 
     def intensity_headings(self):
-        if not self.has_intensity:
-            return {}
-        if self._intensity_headings is None:
+        def current():
             with self._reader() as reader:
-                self._intensity_headings = reader.radio_catalog.grouped_intensity_headings(self.generation)
-        return self._intensity_headings
+                pool = reader.recommendations.pool('radio', 'all', 'membership')
+                if not pool:
+                    return {}
+                return reader.radio_catalog.grouped_intensity_headings()
+        return self.planning_fact('intensity-headings', current)
 
     def regions(self, mode, preference, genre_allowed, *, max_priority=None):
-        """Order the immutable band headings before reading any member tracks."""
+        """Order the current band headings before reading any member tracks."""
         bands = self.intensity_headings().get(mode, {})
         bounds = sorted((radio_intensity.band_priority(band, preference), band) for band in bands)
         for priority, band in bounds:

@@ -1,5 +1,5 @@
 """Canonical releases and their track occurrences. Callers own transactions and locks."""
-from yt_playlist.repos import artist_catalog as artists, album_tracklists
+from yt_playlist.repos import artist_catalog as artists, album_tracklists, album_note_requests
 from yt_playlist.core.sql import in_placeholders
 
 
@@ -50,9 +50,11 @@ def observe(conn, browse_id, *, title=None, artist=None, year=None, type=None,
         aid = conn.execute(f'INSERT INTO albums({",".join(fields)},metadata_rank) VALUES (' + in_placeholders(len(fields) + 1) + ')', (*values,rank)).lastrowid
         conn.execute("INSERT INTO album_provider_ids(provider,provider_id,album_id) VALUES ('youtube',?,?)", (browse_id,aid))
     else:
+        previous = album_note_requests.inputs(conn, aid)
         previous_rank = conn.execute('SELECT metadata_rank FROM albums WHERE id=?', (aid,)).fetchone()[0]
         assignments = ','.join(f'{f}=COALESCE(?,{f})' if rank>=previous_rank else f'{f}=COALESCE({f},?)' for f in fields)
         conn.execute(f'UPDATE albums SET {assignments},metadata_rank=MAX(metadata_rank,?) WHERE id=?', (*values,rank,aid))
+        album_note_requests.refresh_inputs(conn, aid, previous)
     if genre not in (None, '') and (previous_rank is None or rank >= previous_rank
             or genre_classifications.read(conn, 'albums', aid) in (None, '')):
         genre_classifications.write(conn, 'albums', aid, genre)

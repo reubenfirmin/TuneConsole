@@ -22,15 +22,21 @@ def test_exact_round_trip_and_bounded_stream(tmp_path, data):
         assert stream.read(3) + stream.read() == data
 
 
-def test_installed_plain_and_compressed_files_remain_readable_and_writable(tmp_path):
+def test_plain_bodies_require_upgrade_and_preserve_age(tmp_path):
+    from yt_playlist.core.migrations import plain_files
     path = tmp_path / 'installed.json'
     data = b'{"original": 1.000001}\n'
     path.write_bytes(data)
-    content = fao.read(path)
-    before = content.info
-    assert content.bytes == data
-    fao.write(path, content)
+    before = fao.read_asset(path).info
+    with pytest.raises(fao.CorruptFile):
+        fao.read(path).bytes
+    with pytest.raises(fao.CorruptFile):
+        fao.read_cache(path, max_bytes=1024)
+    plain_files.convert(path)
+    assert fao.read(path).bytes == data
     after = fao.read(path).info
+    plain_files.convert(path)
+    assert fao.read(path).info == after
     assert after.compressed and after.logical_bytes == len(data)
     assert (after.mtime_ns, after.ctime_ns) == (before.mtime_ns, before.ctime_ns)
     fao.write(path, b'continuing write')
@@ -228,7 +234,7 @@ def test_http_original_type_ranges_cache_and_conversion(tmp_path):
     app = Starlette(routes=[Mount('/assets', ManagedStaticFiles(directory=tmp_path))])
     with TestClient(app) as client:
         original = client.get('/assets/image.png')
-        fao.write(path, fao.read(path))
+        fao.write(path, fao.read_asset(path))
         compressed = client.get('/assets/image.png')
         assert compressed.content == original.content == data
         assert compressed.headers['content-type'] == 'image/png'

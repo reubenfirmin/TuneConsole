@@ -1,10 +1,84 @@
-"""Controlled current recommendation publications, without retired cache writes."""
-from dataclasses import replace
-
-from yt_playlist.core import recommendation_pools as pools
-from yt_playlist.repos import recommendation_outputs as outputs
+"""Controlled list fixtures and historical migration values."""
+from dataclasses import dataclass
+from hashlib import sha256
+from yt_playlist.repos import recommendation_outputs as outputs, individual_rankings
 from yt_playlist.repos.track_sources import save_to_library
-from yt_playlist.repos import recommendation_publication as publication
+
+@dataclass(frozen=True)
+class Candidate:
+    recording_id: int
+    score: float | None = None
+    intensity_band: int | None = None
+    genre_key: str | None = None
+    reason: str | None = None
+    lane: str | None = None
+
+
+@dataclass(frozen=True)
+class UnresolvedCandidate:
+    raw_key: str
+    score: float | None = None
+    intensity_band: int | None = None
+    genre_key: str | None = None
+    original: dict | None = None
+
+
+@dataclass(frozen=True)
+class Pool:
+    pool_key: str
+    input_fingerprint: str
+    purpose: str
+    candidates: tuple[Candidate | UnresolvedCandidate, ...]
+    content_digest: str
+
+
+@dataclass(frozen=True)
+class Slot:
+    surface: str
+    mode_key: str
+    purpose: str
+    pool: Pool
+
+
+@dataclass(frozen=True)
+class Output:
+    surface: str
+    chunk_key: str
+    encoded: bytes
+    expires_at: float | None = None
+
+
+@dataclass(frozen=True)
+class Framing:
+    presence: int = 0
+    comfort_pool: int | None = None
+    year_low: int | None = None
+    year_high: int | None = None
+    full_pools: bool | None = None
+    unmodeled: bool | None = None
+    musical_generation: str | None = None
+    radio_generation: str | None = None
+    radio_space: str | None = None
+    intensity_version: int | None = None
+    radio_profile_version: str | None = None
+    vibe_version: str | None = None
+    vibe_profile_version: str | None = None
+
+
+@dataclass(frozen=True)
+class Plan:
+    external_key: str
+    input_revision: int | None
+    created_at: float | None
+    slots: tuple[Slot, ...] = ()
+    outputs: tuple[Output, ...] = ()
+    framing: Framing | None = None
+
+
+
+def prepare(lane, fingerprint, purpose, candidates):
+    rows = tuple(candidates)
+    return Pool(lane, fingerprint, purpose, rows, sha256(repr(rows).encode()).hexdigest())
 
 
 def _subjects(store, count):
@@ -28,40 +102,40 @@ def _subjects(store, count):
         sources = [(video, rid, title, artist, title, artist, 'youtube') for rid, _, _, video, title, artist in rows]
         store.conn.executemany(f'INSERT INTO track_sources(id,{columns}) VALUES (?,?,?,?,?,?,?,?)',
             [(row[1], *source) for row, source in zip(rows, sources)])
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, [entry for _, entry, _, _, _, _ in rows])
         save_to_library(store.conn, (entry for _, entry, _, _, _, _ in rows), None, origin='fixture')
     existing.update((key, rid) for rid, _, key, _, _, _ in rows)
-    return [pools.Candidate(existing[f'staged-{n}'], n / max(count, 1)) for n in range(count)]
+    return [Candidate(existing[f'staged-{n}'], n / max(count, 1)) for n in range(count)]
 
 
 def plan(store, key, *, count=2, value=None):
     subjects = _subjects(store, count)
-    pool = pools.prepare('fixture', 'a' * 64, 'card', subjects)
+    pool = prepare('fixture', 'a' * 64, 'card', subjects)
     body = {'title': key} if value is None else value
-    return publication.Plan(key, 1, 10,
-        (publication.Slot('home', 'all', 'wheelhouse', pool),
-         publication.Slot('fresh', 'all', 'fresh', pool)),
-        (publication.Output('home', 'fixture', outputs.encode('home', 'fixture', body)),),
-        publication.Framing(presence=1))
+    return Plan(key, 1, 10,
+        (Slot('home', 'all', 'wheelhouse', pool),
+         Slot('fresh', 'all', 'fresh', pool)),
+        (Output('home', 'fixture', outputs.encode('home', 'fixture', body)),),
+        Framing(presence=1))
 
 
-def stage(store, prepared):
-    with store.recommendations.build(prepared) as build:
-        store.recommendations.stage(prepared, build)
-        return build
+def ranked_plan(store, key='one'):
+    pool = prepare('wheelhouse', 'a' * 64, 'card', [Candidate(1, .9), Candidate(2, .7)])
+    return Plan(key, 1, 10, (Slot('home', 'all', 'wheelhouse', pool),))
 
 
 def publish(store, prepared):
-    with store.recommendations.build(prepared) as build:
-        store.recommendations.stage(prepared, build)
-        store.recommendations.publish(prepared, build, 11)
-        return build
-
-
-def prepared_output(index):
-    key = f'chunk-{index:02d}'
-    return publication.Output('home', key, outputs.encode('home', key, {'title': f'Output {index}'}))
-
-
-def output_plan(store, key, count):
-    return replace(plan(store, key, count=3), outputs=tuple(
-        prepared_output(index) for index in range(count)))
+    with store.conn.atomic():
+        for surface in {slot.surface for slot in prepared.slots}:
+            for identity, in store.conn.execute('SELECT id FROM recommendation_pools WHERE surface=?', (surface,)).fetchall():
+                individual_rankings.remove(store.conn, identity)
+        for slot in prepared.slots:
+            pool = individual_rankings.ensure(store.conn, slot.surface, slot.mode_key, slot.purpose)
+            store.conn.executemany("""INSERT INTO recommendation_candidates
+                (pool_id,recording_id,order_key,score,intensity_band,genre_key) VALUES (?,?,?,?,?,?)""",
+                ((pool, item.recording_id, rank, item.score, item.intensity_band, item.genre_key)
+                 for rank, item in enumerate(slot.pool.candidates)))
+            store.conn.execute('UPDATE recommendation_pools SET eligible_count=? WHERE id=?',
+                               (len(slot.pool.candidates), pool))
+    return pool

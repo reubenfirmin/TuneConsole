@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient, _track
 from tests.web_support import complete_merge_update
 from yt_playlist.library import executor
-from yt_playlist.library.playlist_deletion import (
+from yt_playlist.controllers.youtube.playlist_deletion import (
     queued_playlist_deletions, reconcile_deletion, run_playlist_delete,
 )
 from yt_playlist.library.playlist_undo import undo_action
@@ -108,7 +108,7 @@ def test_merge_undo_preserves_a_later_local_keeper_edit(merge, store):
     with pytest.raises(ValueError, match="local edits were preserved"):
         undo_action(store, action.id, {iid: client}, 3)
     assert [item['video_id'] for item in
-            store.playlists.repository.mirror_state(keep)['entries']] == ["a", "b", "c"]
+            store.youtube.mirror_state(keep)['entries']] == ["a", "b", "c"]
     assert len(client.created) == 1
     # Retrying Undo does not create a second duplicate of SOURCE.
     with pytest.raises(ValueError, match="local edits were preserved"):

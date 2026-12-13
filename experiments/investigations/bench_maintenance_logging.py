@@ -13,11 +13,14 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 from yt_playlist.core.numerics import limit_native_threads
 from yt_playlist.composition.store import Store
 from yt_playlist.core.work_diagnostics import work_span
-from yt_playlist.rec import home_prepared, model_refresh, mode_surfaces, rec_params
+from yt_playlist.composition import mode_composition, model_composition
+from yt_playlist.core.activity import WorkBudgetExceeded
+from yt_playlist.rec import home_prepared
 
 
 def measure(directory):
@@ -36,12 +39,8 @@ def measure(directory):
         pid = store.playlists.upsert_playlist(identity, f'playlist-{i}', f'Playlist {i}', 16, '', 1)
         store.playlists.set_playlist_tracks(pid, (tracks + tracks)[i * 8:i * 8 + 16])
     store.settings.set_setting('rec_dim', '16')
-    rec_params.set_param(store, 'modes_k', 3)
-    rec_params.set_param(store, 'modes_min_members', 8)
-    store.rec_proposals.put_proposals('home_prepared', {'last-good': True}, time.time())
-    # Exercise the real cooperative budget boundary without a two-second wait
-    # on each pass. The normal configured budget is unchanged in the application.
-    home_prepared.PREPARE_BUDGET_S = 0
+    store.rec_proposals.put_proposals(home_prepared.REVISIT_SURFACE,
+                                      {'rediscover': [{'id': 1, 'name': 'Last good playlist'}]}, time.time())
     records = []
 
     class Capture(logging.Handler):
@@ -63,19 +62,23 @@ def measure(directory):
             now = time.time()
             store.tracks.set_track_year(tracks[0], str(1980 + attempt))
             with work_span('rec: recommendation models', announce=True, level=logging.DEBUG):
-                prepared = model_refresh.rebuild(store, now)
+                prepared = model_composition.preparation(store).rebuild(now)
                 assert prepared is not None and 'rec_content_vectors' in prepared['vectors']
                 fits += 1
-            with work_span('rec: cluster surfaces and PPR', announce=True, level=logging.DEBUG):
-                assert mode_surfaces.prepare_bundles(store, now) is not None
+            with work_span('rec: recording rankings', announce=True, level=logging.DEBUG):
+                mode_composition.scheduled(store, now)
+                assert store.recommendations.available('home')
                 bundles += 1
                 with store.read_snapshot() as snapshot:
-                    snapshot.store.settings.get_setting('probe')
-                    store.settings.set_setting('probe', str(attempt))
-                    assert not snapshot.publish(lambda: None)
+                    dimension = snapshot.store.settings.get_setting('rec_dim')
+                    store.settings.set_setting('rec_dim', '17' if dimension == '16' else '16')
+                    assert not snapshot.publish(lambda: None, validate_inputs=True)
                     guarded += 1
             with work_span('rec: Home collections', announce=True, level=logging.DEBUG):
-                assert home_prepared.prepare(store, now) is None
+                # Expire the first component inside the Home budget handler.
+                with patch.object(home_prepared.surfaces, 'rediscover_playlists',
+                                  side_effect=WorkBudgetExceeded('budget exhausted')):
+                    assert home_prepared.prepare_revisit(store, now) is False
                 budget += 1
             store.maintenance_diagnostics.flush()
             attempt += 1
@@ -90,19 +93,19 @@ def measure(directory):
         (directory / 'maintenance-info.log').write_text('\n'.join(
             f'{datetime.fromtimestamp(r.created, timezone.utc).isoformat()} '
             f'{r.levelname} {r.name} {r.getMessage()}' for r in info) + '\n')
-        prepared_bundles = store.rec_proposals.get_proposals('mode_bundles') or {}
-        mode_bundles = [bucket for mode, bucket in prepared_bundles.items() if mode.isdigit()]
-        bundled_tracks = {item['key'] for bucket in mode_bundles
-                          for items in bucket.values() for item in items}
+        pools = [store.recommendations.page('home', 'all', purpose)
+                 for purpose in ('wheelhouse', 'explore', 'comfort', 'fresh')]
+        bundled_tracks = {item['key'] for pool in pools for item in pool}
         return {'start_utc': start_utc, 'end_utc': datetime.now(timezone.utc).isoformat(),
                 'elapsed_s': elapsed, 'levels': dict(Counter(r.levelname for r in records)),
                 'summary_count': len(summaries), 'summaries': [r.getMessage() for r in summaries],
+                'other_messages': [r.getMessage() for r in info if r not in summaries],
                 'model_publications': fits, 'bundle_publications': bundles,
                 'source_deferrals': guarded, 'home_budget_deferrals': budget,
                 'modeled_tracks': store.rec_model.rec_vectors_count(),
-                'prepared_bundle_modes': len(mode_bundles),
+                'prepared_pools': sum(bool(pool) for pool in pools),
                 'prepared_bundle_tracks': len(bundled_tracks),
-                'last_good_home': store.rec_proposals.get_proposals('home_prepared')}
+                'last_good_home': store.rec_proposals.get_proposals(home_prepared.REVISIT_SURFACE)}
     finally:
         log.removeHandler(handler)
         log.setLevel(previous_level)
@@ -111,21 +114,22 @@ def measure(directory):
 
 def test_fresh_process_live_log_window(tmp_path):
     child = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(tmp_path)],
-                           capture_output=True, text=True, check=True, timeout=90)
+                           capture_output=True, text=True, timeout=90)
+    assert child.returncode == 0, child.stderr
     result = json.loads(child.stdout)
     report = Path(os.environ.get('TUNECONSOLE_LOG_REPORT', str(tmp_path / 'maintenance.json')))
     report.write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps({'report': str(report), 'logs': str(tmp_path), **result}), flush=True)
     assert result['elapsed_s'] >= 61
     assert result['summary_count'] == 1
-    assert result['levels'].get('INFO') == 1
+    assert result['levels'].get('INFO') == 1, result['other_messages']
     assert result['model_publications'] >= 20
     assert result['bundle_publications'] == result['model_publications']
     assert result['source_deferrals'] == result['home_budget_deferrals'] == result['bundle_publications']
     assert result['modeled_tracks'] == 96
-    assert result['prepared_bundle_modes'] > 0
+    assert result['prepared_pools'] > 0
     assert result['prepared_bundle_tracks'] > 0
-    assert result['last_good_home'] == {'last-good': True}
+    assert result['last_good_home'] == {'rediscover': [{'id': 1, 'name': 'Last good playlist'}]}
 
 
 if __name__ == '__main__':

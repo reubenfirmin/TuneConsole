@@ -24,7 +24,7 @@ def test_saved_radio_survives_browser_restart_and_reclaims_playback(live_app, st
     local_id = store.playlists.create_device_playlist(
         'Radio Session · Saved', [(tid, rec, None)], account_id=identity, generated=True, now=1)
     mirror = MirrorClient()
-    assert settle_mirror(store.playlists, local_id, {identity: mirror}) == 'confirmed'
+    assert settle_mirror(store.youtube, local_id, {identity: mirror}) == 'confirmed'
     remote_id = store.playlists.get_playlist(local_id).provider_playlist_id
     state = dict(version=2, phase='playing', playlist=None, local_id=local_id, app_owned=True,
         identity=None, title='Radio Session · Saved', episode_id='recovery-episode', started_at=1,
@@ -38,6 +38,10 @@ def test_saved_radio_survives_browser_restart_and_reclaims_playback(live_app, st
     expect(history_play).to_be_visible(timeout=8000)
     page.reload()  # Discard the entire document's status cache.
     expect(history_play).to_be_visible(timeout=8000)
+    album = page.locator('.radio-history tr[data-vid="saved-video"] td').nth(5)
+    expect(album).to_have_text('—')
+    expect(album).to_have_attribute('title', '')
+    expect(album.locator('a')).to_have_count(0)
 
     player = page.locator('.global-now-playing')
     with connect(live_app.replace('http://', 'ws://') + '/bridge/ws',

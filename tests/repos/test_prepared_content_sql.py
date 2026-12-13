@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from yt_playlist.repos import prepared_inputs
+from yt_playlist.repos import prepared_inputs, recording_library
 from yt_playlist.repos import content_work
 from yt_playlist.repos.catalog_query import ENRICHMENT_TRACKS_SQL, PLAYABLE_LIBRARY_SQL
 from yt_playlist.rec.progressive import Preparation
@@ -56,6 +56,7 @@ def test_library_preparation_tracks_the_last_collection_or_listening_reason(stor
     revision = dict(repository.pending())[key]
     with store.conn:
         store.conn.execute('DELETE FROM play_events WHERE recording_id=?', (recording,))
+        recording_library.refresh_listening(store.conn, [(recording, key)])
     assert dict(repository.pending())[key] > revision
     assert library() is None
     assert not store.conn.execute('SELECT 1 FROM track_sources WHERE library_origin IS NOT NULL').fetchone()
@@ -93,6 +94,7 @@ def test_acknowledgement_preserves_a_later_arrival(store):
     repository = store.prepared_content.repository
     with store.conn:
         store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('first')")
+        content_work.enqueue(store.conn, ('first',))
         content_work.enqueue(store.conn, ('second',))
     first, second = repository.pending()
     with store.conn:
@@ -110,28 +112,33 @@ def test_acknowledgement_preserves_a_later_arrival(store):
 
 
 def test_recording_rename_and_delete_retract_the_previous_identity_in_order(store):
+    from yt_playlist.repos import catalog_keys
+
     repository = store.prepared_content.repository
     with store.conn:
-        store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('before'),('unrelated')")
+        rec_id = store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('before')").lastrowid
+        store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('unrelated')")
+        content_work.enqueue(store.conn, ('before', 'unrelated'))
     old, unrelated = repository.pending()
-    with store.conn:
-        store.conn.execute("UPDATE recordings SET identity_key='after' WHERE identity_key='before'")
+    store.recording_keys.repository.apply_rekey('before', 'after', rec_id, [])
     retraction, unchanged, current = repository.pending()
     assert retraction[0] == old[0] and retraction[1] > old[1]
     assert unchanged == unrelated
     assert current[0] == 'after'
-    assert store.conn.execute(f'SELECT key FROM settings WHERE {content_work.PENDING}').fetchone()[0] == (
-        content_work.PREFIX + 'before')
+    assert not store.conn.execute("SELECT key FROM settings WHERE key GLOB 'content_pending:*'").fetchone()
     with store.conn:
-        store.conn.execute("DELETE FROM recordings WHERE identity_key='after'")
+        catalog_keys.delete_recording(store.conn, rec_id)
     repository.acknowledge([old, current])
     assert repository.pending()[:2] == [retraction, unchanged]
     new_retraction = repository.pending()[2]
     assert new_retraction[0] == current[0] and new_retraction[1] > current[1]
     with store.conn:
         store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('after')")
+        content_work.enqueue(store.conn, ('after',))
     assert repository.pending()[2][0] == 'after'
-    assert not store.conn.execute('SELECT 1 FROM settings WHERE key=?', (content_work.PREFIX + 'after',)).fetchone()
+    assert content_work.count(store.conn) == 3
+    repository.acknowledge(repository.pending())
+    assert not content_work.count(store.conn)
 
 
 def test_late_acknowledgement_failure_keeps_inputs_and_notification_for_retry(store, monkeypatch):

@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from yt_playlist.repos import metadata_writes as metadata
-from yt_playlist.repos import catalog_writes as catalog, genre_classifications
+from yt_playlist.repos import catalog_writes as catalog, genre_classifications, metadata_history
 
 
 def pair(store):
@@ -36,8 +36,8 @@ def test_title_correction_is_recording_owned_and_reset_restores_provider_value(s
         metadata.select(conn, first, 'title', 'Updated by provider', 'musicbrainz', now=102)
     assert titles()[0] == 'Corrected'
 
-    conn.execute("CREATE TEMP TRIGGER reject_edit_history BEFORE UPDATE OF metadata_corrections ON recordings "
-                 "WHEN (NEW.metadata_corrections->'$[#-1]')->>4='edit' "
+    conn.execute("CREATE TEMP TRIGGER reject_edit_history BEFORE INSERT ON recording_metadata_events "
+                 "WHEN NEW.operation='edit' "
                  "BEGIN SELECT RAISE(ABORT,'unavailable audit'); END")
     with pytest.raises(sqlite3.IntegrityError, match='unavailable audit'):
         store.metadata_choices.choose(first, 'title', 'Unrecorded', now=103)
@@ -67,8 +67,7 @@ def test_equivalent_recording_copies_selected_value_source_and_time(store):
     assert metadata.selected_source(store.conn,target,'genre')=='first'
     assert tuple(store.conn.execute("SELECT value,source,changed_at FROM recording_metadata_history "
         "WHERE recording_id=? AND field='genre' ORDER BY id DESC LIMIT 1", (recording,)).fetchone()) == ('House', 'first', 42)
-    assert store.conn.execute("SELECT metadata_provider_history->'$[#-1][8]'->>'selection_id' "
-                              'FROM recordings WHERE id=?', (recording,)).fetchone()[0] == supplied
+    assert metadata_history.event_tuples(store.conn, recording, operation='select')[-1][8]['selection_id'] == supplied
     with store.conn:
         metadata.apply_provider(store.conn, target, 'second', {'genre': 'Jazz'}, ['first', 'second'])
     assert store.tracks.get_track_enrichment(target)[0] == 'House'
@@ -124,7 +123,7 @@ def test_completed_metadata_reuse_survives_a_later_failure_and_association_can_r
         raise RuntimeError('after selection copy')
 
     monkeypatch.setattr(store.metadata_choices, 'reuse_recording_selections', fail)
-    history = 'SELECT id,association_history FROM track_sources ORDER BY id'
+    history = 'SELECT id,entry_id,recording_id,previous_recording_id,source,changed_at FROM source_association_events ORDER BY id'
     associations = list(map(tuple, store.conn.execute(history)))
     with pytest.raises(RuntimeError, match='after selection copy'):
         associate(store, recording)
@@ -133,11 +132,9 @@ def test_completed_metadata_reuse_survives_a_later_failure_and_association_can_r
     assert metadata.selected_source(store.conn, target, 'genre') == 'first'
     assert metadata.selected_source(store.conn, old, 'genre') == 'first'
     assert list(map(tuple, store.conn.execute(history))) == associations
-    selection = store.conn.execute("SELECT metadata_provider_history FROM recordings WHERE id=?",
-        (recording,)).fetchone()[0]
+    selection = metadata_history.event_tuples(store.conn, recording, operation='select')
     monkeypatch.setattr(store.metadata_choices, 'reuse_recording_selections', original)
     associate(store, recording)
     assert store.tracks.catalog_subject(old)['recording_id'] == recording
-    assert store.conn.execute("SELECT metadata_provider_history FROM recordings WHERE id=?",
-        (recording,)).fetchone()[0] == selection
+    assert metadata_history.event_tuples(store.conn, recording, operation='select') == selection
     assert not store.conn.in_transaction

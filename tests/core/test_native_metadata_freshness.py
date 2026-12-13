@@ -25,7 +25,14 @@ def record(store, track, values, run, at, provider='native'):
 
 
 def source(provider='native', scope='recording', entity='native-id'):
-    return json.dumps([provider, scope, entity], separators=(',', ':'))
+    return (provider, scope, entity)
+
+
+def source_id(store, provider='native', scope='recording', entity='native-id'):
+    return store.conn.execute(
+        'SELECT id FROM rec_musical_sources WHERE provider=? AND scope=? AND entity_id=?',
+        (provider, scope, entity),
+    ).fetchone()[0]
 
 
 def inputs(store, key=None):
@@ -67,7 +74,7 @@ def test_identical_deliveries_keep_input_revision_files_and_work_unchanged(runti
     track, _ = entry(store)
     record(store, track, [observation()], 'first', 10)
     before = inputs(store)
-    work = ('SELECT source_key,pending_position,pending_cursor FROM rec_musical_sources ORDER BY source_key',
+    work = ('SELECT id,pending_position,pending_cursor FROM rec_musical_sources ORDER BY id',
             'SELECT identity_key,position,revision FROM content_refreshes ORDER BY identity_key')
     rows = [list(map(tuple, store.conn.execute(sql))) for sql in work]
     revision = store.conn.execute('SELECT revision FROM rec_musical_sources').fetchone()[0]
@@ -135,8 +142,9 @@ def test_new_model_provenance_is_a_real_input_change(runtime_store):
     with store.conn:
         store.conn.execute('UPDATE rec_musical_sources SET pending_position=NULL,pending_cursor=NULL')
     record(store, track, [observation(model_version='classifier-2')], 'new-model', 30)
-    dependencies, references = store.musical_profiles.source_dependencies(source())
-    values, pending, _ = store.musical_profiles.source_input(source(), observation_ids=references)
+    sid = source_id(store)
+    dependencies, references = store.musical_profiles.source_dependencies(sid)
+    values, pending, _ = store.musical_profiles.source_input(sid, observation_ids=references)
     assert values['observations']['mood_party']['value'] == .8
     assert values['observations']['mood_party']['provenance']['model_version'] == 'classifier-2'
     assert pending[0] == revision+1
@@ -194,10 +202,11 @@ def test_a_reader_consuming_the_delivery_token_still_guards_it(runtime_store):
     store = runtime_store
     track, _ = entry(store)
     record(store, track, [observation()], 'first', 10)
+    sid = source_id(store)
     with store.read_snapshot() as snapshot:
-        with keyed_reads(snapshot.store, 'rec_musical_links', [source()]):
-            row = snapshot.store.conn.execute('SELECT delivery_id FROM rec_musical_links WHERE source_key=?',
-                                              (source(),)).fetchone()
+        with keyed_reads(snapshot.store, 'rec_musical_links', [sid], column='source_id'):
+            row = snapshot.store.conn.execute('SELECT delivery_id FROM rec_musical_links WHERE source_id=?',
+                                              (sid,)).fetchone()
         assert row[0] == 'first'
         record(store, track, [observation()], 'newest', 30)
         assert not snapshot.publish(lambda: pytest.fail('Published stale delivery bookkeeping'), validate_inputs=True)

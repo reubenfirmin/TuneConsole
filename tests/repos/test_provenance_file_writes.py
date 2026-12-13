@@ -18,7 +18,7 @@ def conn(tmp_path):
     with closing(sqlite3.connect(tmp_path / 'predictions.db', factory=DiagnosticConnection)) as conn:
         install_file_receipts(conn)
         for sql in destination_schema.statements():
-            if sql.startswith(('CREATE TABLE "predictions" ', 'CREATE TRIGGER predictions_provenance_immutable ')):
+            if sql.startswith('CREATE TABLE "predictions" '):
                 conn.execute(sql)
         yield conn
 
@@ -51,7 +51,6 @@ def test_reservation_commits_before_files_and_completion_rolls_back_with_its_hea
         conn.execute("INSERT INTO predictions(id,recording_id,vibe,score,support,kind,"
                      "provenance_fingerprint,provenance_bytes,provenance_state,provenance_file_id) "
                      "VALUES (1,1,'relax',.5,1,'artist',?,2,'ready',?)", (b'y' * 32, identity))
-    assert repo.provenance_owners(identity, None) == (True, None)
-    assert repo.provenance_owners(None, 0) == (set(), set())
-    with pytest.raises(sqlite3.IntegrityError, match='immutable'), conn:
-        conn.execute('UPDATE predictions SET provenance_file_id=NULL')
+    assert repo.provenance_referenced(identity)
+    assert not repo.provenance_referenced(identity + 1)
+    assert tuple(writes.provenance_head(conn, 1)) == (b'y' * 32, 2, 'ready', identity, None)

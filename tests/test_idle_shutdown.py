@@ -202,17 +202,18 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
             return pending
 
         monkeypatch.setattr(enrichment, "load_config", lambda store: {})
-        monkeypatch.setattr(jobs.waterfall, "run_waterfall", blocking)
+        from yt_playlist.providers import waterfall
+        monkeypatch.setattr(waterfall, "run_waterfall", blocking)
         if kind == "playlist_enrichment":
             ctx.store.tracks.tracks_for_waterfall = pending_for
             job = jobs.start_playlist_enrichment(ctx, 1)
             assert job.playlist_id == 1
         else:
-            from yt_playlist.controllers.enrichment import EnrichmentCommands
+            from yt_playlist.controllers.enrichment import EnrichmentCommands, start_or_rejoin_enrichment
             from yt_playlist.web.routes import album
             ctx.store.tracks.entries_for_waterfall = lambda entries: pending_for('BID')
             commands = EnrichmentCommands(None, None, None, None, ctx.store.tracks, None,
-                now=lambda: clock[0], start_enrichment=lambda **scope: jobs.waterfall.start_or_rejoin_enrichment(
+                now=lambda: clock[0], start_enrichment=lambda **scope: start_or_rejoin_enrichment(
                     ctx.jobs, ctx.store, ctx.logger, ctx.work.start_worker,
                     album_entries=lambda browse: [track['id'] for track in pending_for(browse)], **scope))
             # This resource only starts enrichment; album landing queries are unrelated.
@@ -226,29 +227,16 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
     elif kind == "fresh_pool":
         from yt_playlist.composition import mode_composition, pool_composition
 
-        def head(kind):
-            assert kind == 'fresh' and stages == ["populating", "populated"]
-            assert ctx.work.active and not ctx.work.accepting
-            return {'id': 'published-fresh'}
-
         def prepare(store, now):
             assert store is ctx.store and now == 1000
             assert stages == ["populating", "populated"]
             assert ctx.work.active and not ctx.work.accepting
             stages.append("prepared")
-            return {}  # A controlled successful, empty bundle publication.
-
-        def refresh(**kwargs):
-            assert kwargs == {"force": True}
-            assert stages == ["populating", "populated", "prepared"]
-            assert ctx.work.active and not ctx.work.accepting
-            stages.append("refreshed")
+            return False
 
         monkeypatch.setattr(pool_composition, "fresh", lambda owner:
             SimpleNamespace(populate=blocking))
         monkeypatch.setattr(mode_composition, "scheduled", prepare)
-        ctx.store.recommendations = SimpleNamespace(head=head)
-        ctx.rec_worker = SimpleNamespace(trigger_home_refresh=refresh)
         ctx.now_fn = lambda: 1000
         job = jobs.start_fresh_pool(ctx, {})
     else:
@@ -285,7 +273,7 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
         assert kills == [(203, signal.SIGTERM)]
         if kind == "fresh_pool":
             assert stages == ["populating", "populated", "prepared"]
-            assert job.result == {'generation': 'published-fresh', 'requested_at': 1000}
+            assert job.done and job.error is None
     finally:
         finish.set()
         assert ctx.work.wait(5)

@@ -9,7 +9,7 @@ from threading import RLock
 import time
 import weakref
 
-from . import fao, file_paths
+from . import fao
 from .activity import check_cancellable_work
 from .db_context import release_request_read, sql_only_request_read
 from .evidence_ledger import _mkdir, canonical
@@ -276,23 +276,6 @@ def read_aged_info(path, before, *, max_bytes=fao.MAX_BYTES):
     except (FileNotFoundError, fao.FileChanged, fao.CorruptFile):
         return None
     return info if info.mtime_ns / 1e9 <= before else None
-
-
-def classify_sharded_record(root, path, *, before, max_bytes, suffix, record_id):
-    """Classify a `kind/by-id/<shard>/<id><suffix>` or `kind/<shard>/<sha256><suffix>` file."""
-    identity = record_id(path)
-    parts = path.relative_to(root).parts
-    if identity is not None:
-        reference = identity
-    elif (len(parts) == 3 and path.suffix == suffix
-            and file_paths.is_shard_dir(path.parent.name)
-            and file_paths.is_hex_id(path.stem, 64)
-            and path.stem[:2] == path.parent.name):
-        reference = bytes.fromhex(path.stem)
-    else:
-        return None
-    info = read_aged_info(path, before, max_bytes=max_bytes)
-    return (parts[0], reference, path, info) if info is not None else None
 
 
 @contextmanager

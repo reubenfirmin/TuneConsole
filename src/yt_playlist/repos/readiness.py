@@ -73,7 +73,7 @@ class ReadinessRepo(Repo):
     @snapshot_read
     def coverage(self):
         return tuple(self.conn.execute(_SCOPE +
-            "SELECT COUNT(*),COALESCE(SUM(r.enrichment_run_history<>'[]' AND NOT " +
+            'SELECT COUNT(*),COALESCE(SUM(r.first_enriched_at IS NOT NULL AND NOT ' +
             pending_coverage('r.id') + '),0) FROM scope s JOIN recordings r ON r.id=s.recording_id').fetchone())
 
     @lookup_read

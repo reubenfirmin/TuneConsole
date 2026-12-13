@@ -1,7 +1,5 @@
 """Track query controller: local facts with a live-fallback acquisition for unknown videos."""
-import json
-
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import catalog_client
 from yt_playlist.core.local_source_policy import confirmed_source, verified_identification
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.thumbnails import best_thumb
@@ -31,16 +29,16 @@ def variants(store, track, relationships):
                'plays': None, 'liked': bool(source['liked']),
                'can_like': not source['identity_key'].startswith('@local-recording:')}
         if source['source_type'] == 'local':
-            details = json.loads(source['local_details'] or '{}')
+            details = source['local_file']['details']
             identification = verified_identification(details)
             # The decision separates storage sources; the file's own audio
             # identification remains intact.
-            association = confirmed_source({**details, 'revision': json.loads(source['local_revision'])})
+            association = confirmed_source({**details, 'revision': source['local_file']['revision']})
             prior = details.get('identity_review', {}).get('source_association')
             if association or prior:
                 row['source_link'] = {
                     'action': 'unlink' if association else 'undo', 'kind': 'local',
-                    'token': details.get('review_token', str(json.loads(source['local_revision'])[-1])),
+                    'token': details.get('review_token', str(source['local_file']['revision'][-1])),
                     'video': (association or prior)['video_id'],
                 }
             row.update(variant_source='Local',

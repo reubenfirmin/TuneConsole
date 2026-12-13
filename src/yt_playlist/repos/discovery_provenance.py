@@ -1,12 +1,12 @@
 """Typed discovery inputs and retained exposure facts. Callers own transactions."""
-import json
 import math
 
-from yt_playlist.core import collection_recovery
+from yt_playlist.repos import collection_documents
 from yt_playlist.repos import artist_keys, catalog_keys, genre_identity
 from yt_playlist.core.artist_reconciliation import candidate
 from yt_playlist.repos.artist_reconciliation import move_image_retry, move_scan_time
 from . import discovery_candidates
+from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.core.sql import in_placeholders
 
 
@@ -110,14 +110,15 @@ def retain_artist(conn, artist_id, origin_id, score):
 
 
 def explain(conn, artist_id, because, fits):
-    reference = collection_recovery.publish(conn,'discovery-candidate',artist_id,
-        {'because':because or [],'fits':fits or []})
+    reference = collection_documents.publish(conn, 'discovery-candidate', artist_id,
+        {'because': because or [], 'fits': fits or []})
     write_explanation_reference(conn, artist_id, reference)
 
 
 def write_explanation_reference(conn, artist_id, reference):
-    conn.execute('UPDATE artists SET discovery_recovery_filename=?,discovery_recovery_digest=?,'
-                 'discovery_recovery_bytes=? WHERE id=? AND discovery_candidate=1', (*reference, artist_id))
+    with collection_recovery_epoch.changing(conn, 'artists', 'id=?', (artist_id,)):
+        conn.execute('UPDATE artists SET discovery_recovery_filename=?,discovery_recovery_digest=?,'
+                     'discovery_recovery_bytes=? WHERE id=? AND discovery_candidate=1', (*reference, artist_id))
 
 
 def invalidate_explanation(conn, artist_id):
@@ -143,40 +144,45 @@ def subject(conn, kind, value):
 
 
 def offer_views(conn, kind, identifier):
-    row = conn.execute(f'SELECT discovery_views FROM {OFFER_OWNERS[kind]} WHERE id=?', (identifier,)).fetchone()
-    return json.loads(row[0]) if row else {}
+    return dict(conn.execute(
+        'SELECT view_id,shown_at FROM discovery_impressions WHERE kind=? AND subject_id=?',
+        (kind, identifier),
+    ))
 
 
 def refresh_counts(conn, kind, identifier, views=None):
-    if kind == 'album':
-        return
     if views is None:
-        views = offer_views(conn, kind, identifier)
-    times = views.values()
+        offered, first, last = conn.execute(
+            "SELECT COALESCE(SUM(substr(view_id,1,5)<>'play:'),0),MIN(shown_at),MAX(shown_at) "
+            'FROM discovery_impressions WHERE kind=? AND subject_id=?',
+            (kind, identifier),
+        ).fetchone()
+    else:
+        times = views.values()
+        offered = sum(not view.startswith('play:') for view in views)
+        first = min(times, default=None)
+        last = max(times, default=None)
     # Playback is exposure for expiry, not another recommendation shown.
     conn.execute(f'UPDATE {OFFER_OWNERS[kind]} SET discovery_offered_count=?,discovery_first_shown=?,'
                  f'discovery_last_shown=? WHERE id=? AND {CANDIDATE_FILTERS[kind]}',
-                 (sum(not view.startswith('play:') for view in views),
-                  min(times, default=None), max(times, default=None), identifier))
-
-
-def _save_views(conn, kind, identifier, views):
-    conn.execute(f'UPDATE {OFFER_OWNERS[kind]} SET discovery_views=? WHERE id=?',
-                 (json.dumps(views, separators=(',', ':')), identifier))
-    refresh_counts(conn, kind, identifier, views)
+                 (offered, first, last, identifier))
 
 
 def impression(conn, kind, identifier, view_id, now):
-    row = conn.execute(f'SELECT discovery_views FROM {OFFER_OWNERS[kind]} '
-                       f'WHERE id=? AND {CANDIDATE_FILTERS[kind]}', (identifier,)).fetchone()
-    if row is None or view_id is None or not isinstance(now, (int, float)) or not math.isfinite(now):
+    if (view_id is None or not isinstance(now, (int, float)) or not math.isfinite(now)
+            or not conn.execute(f'SELECT 1 FROM {OFFER_OWNERS[kind]} WHERE id=? AND {CANDIDATE_FILTERS[kind]}',
+                                (identifier,)).fetchone()):
         return False
-    views = json.loads(row[0])
     view_id = str(view_id)
-    if view_id in views:
+    if not view_id:
         return False
-    views[view_id] = now
-    _save_views(conn, kind, identifier, views)
+    added = conn.execute(
+        'INSERT OR IGNORE INTO discovery_impressions(kind,subject_id,view_id,shown_at) VALUES (?,?,?,?)',
+        (kind, identifier, view_id, float(now)),
+    ).rowcount
+    if not added:
+        return False
+    refresh_counts(conn, kind, identifier)
     return True
 
 
@@ -200,24 +206,25 @@ def merge_subject(conn, kind, previous, target):
     """Fold visible impressions and legacy offer counts into the surviving subject."""
     if previous == target:
         return
-    old = offer_views(conn, kind, previous)
-    if old:
-        views = offer_views(conn, kind, target)
-        for view, shown in old.items():
-            views[view] = min(shown, views.get(view, shown))
-        _save_views(conn, kind, target, views)
-        _save_views(conn, kind, previous, {})
-    else:
-        refresh_counts(conn, kind, target)
+    moved = conn.execute('''INSERT INTO discovery_impressions(kind,subject_id,view_id,shown_at)
+        SELECT kind,?,view_id,shown_at FROM discovery_impressions WHERE kind=? AND subject_id=?
+        ON CONFLICT(kind,subject_id,view_id) DO UPDATE SET shown_at=min(shown_at,excluded.shown_at)''',
+        (target, kind, previous)).rowcount
+    if moved:
+        conn.execute('DELETE FROM discovery_impressions WHERE kind=? AND subject_id=?', (kind, previous))
+        conn.execute(f'UPDATE {OFFER_OWNERS[kind]} SET discovery_offered_count=0,'
+                     'discovery_first_shown=NULL,discovery_last_shown=NULL WHERE id=?', (previous,))
+    refresh_counts(conn, kind, target)
     merge_earlier_offers(conn, kind, previous, target)
 
 
 def merge_fetches(conn, previous, target):
-    conn.execute('''UPDATE discovery_origins SET fetch_sources=(SELECT json_group_array(json(value)) FROM (
-        SELECT value FROM json_each(fetch_sources) UNION
-        SELECT value FROM json_each((SELECT fetch_sources FROM discovery_origins WHERE id=?))))
-        WHERE id=? AND EXISTS(SELECT 1 FROM discovery_origins WHERE id=? AND fetch_sources<>'[]')''',
-        (previous, target, previous))
+    conn.execute(
+        'INSERT OR IGNORE INTO discovery_origin_fetches(origin_id,source_kind,source_identifier) '
+        'SELECT ?,source_kind,source_identifier FROM discovery_origin_fetches WHERE origin_id=?',
+        (target, previous),
+    )
+    conn.execute('DELETE FROM discovery_origin_fetches WHERE origin_id=?', (previous,))
 
 
 def merge_origins(conn, column, previous, target, *, reason):

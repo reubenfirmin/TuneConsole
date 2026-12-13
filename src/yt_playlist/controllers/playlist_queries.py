@@ -6,7 +6,7 @@ from datetime import datetime
 
 from yt_playlist.controllers.charts import _PLAYLIST_SESSION_GAP_SECONDS
 from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.accounts import account_access
 from yt_playlist.repos.base import GENERATED_GROUP
 from yt_playlist.util.navigation import artist_credit_links
 
@@ -165,4 +165,4 @@ class PlaylistQueries:
             account, client = self.access.resolve(account_id=account)
             remote = 'LM'
         return dict(account_id=account, **({'playlist_id': pid} if pid is not None else {}),
-                    reads=YouTubeMusicAccess.for_client(client).playlist_read_report(remote))
+                    reads=account_access(client).playlist_read_report(remote))

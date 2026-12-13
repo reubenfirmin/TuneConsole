@@ -6,12 +6,13 @@ influence. The reference is shared by all layers, never fitted to their range.
 """
 from collections import defaultdict
 from dataclasses import dataclass, field
+import time
 
 import numpy as np
 
 from yt_playlist.core.history_policy import EXACT_TOLERANCE_S
 from yt_playlist.rec import musical_profiles, vibe_intensity
-from yt_playlist.rec.listening_calculations import document, number
+from yt_playlist.rec.listening_calculations import number
 from yt_playlist.rec.listening_dates import day, midnight, timezone_name
 from yt_playlist.util import genre_map
 
@@ -39,7 +40,7 @@ class _Progress:
     spans: dict = field(default_factory=lambda: defaultdict(list))
 
     def observe(self, event, zone, since):
-        payload, position = document(event.get('payload')), event.get('position')
+        position = event.get('position')
         at, before = event['at'], self.before
         if number(position) and position >= 0:
             if before is not None and not self.paused and not self.muted:
@@ -61,10 +62,10 @@ class _Progress:
         else:
             self.before = None
         if event['kind'] == 'state':
-            if 'state' in payload or 'paused' in payload:
-                self.paused = payload.get('state') == 'paused' or payload.get('paused') is True
+            if event.get('playback_state') is not None or event.get('paused') is not None:
+                self.paused = event.get('playback_state') == 'paused' or event.get('paused') == 1
         if event['kind'] == 'volume':
-            self.muted = payload.get('volume', 1) == 0
+            self.muted = event.get('volume') == 0
 
     def seconds(self):
         result = {}
@@ -125,7 +126,9 @@ def listening_weights(plays, events, now, *, zone='UTC', durations=None):
             ticks.pop(signature, None)
 
     daily, qualified, measured = defaultdict(float), set(), 0
-    for play in plays:
+    for idx, play in enumerate(plays):
+        if idx and idx % 512 == 0:
+            time.sleep(0)
         duration = play.get('track_duration') or (durations or {}).get(play['identity_key'])
         if not number(duration) or duration <= 0:
             continue
@@ -401,7 +404,11 @@ def _fingerprint(weights, genres, reference, scales):
 
 
 def calculate(likes, listening, genres, profiles, *, evidence=None):
-    features = {key: sound(profile) for key, profile in profiles.items()}
+    features = {}
+    for idx, (key, profile) in enumerate(profiles.items()):
+        if idx and idx % 512 == 0:
+            time.sleep(0)
+        features[key] = sound(profile)
     reference = _reference(features)
     scales = _scales(genres, reference)
     combined = interests(likes, listening)

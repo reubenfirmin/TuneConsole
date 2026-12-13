@@ -2,7 +2,7 @@
 import pytest
 
 from yt_playlist.providers import musicbrainz, lastfm, discogs, deezer
-from yt_playlist.providers.waterfall import TrackSink
+from yt_playlist.providers.enrichment_attempts import TrackSink
 from yt_playlist.util import artist_credits
 
 

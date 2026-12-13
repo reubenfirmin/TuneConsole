@@ -2,8 +2,9 @@
 
 import re
 
+from yt_playlist.core import metadata_values
 from yt_playlist.core.schema_contract import MigrationError
-from yt_playlist.repos import recording_metadata, source_metadata
+from yt_playlist.repos import catalog_metadata, recording_metadata
 
 from . import metadata_runtime_cutover
 
@@ -129,6 +130,105 @@ def _conflicts(conn):
         BEGIN SELECT RAISE(ABORT,'Metadata conflict subject is immutable'); END''')
 
 
+def _legacy_source_refresh(entry):
+    values = catalog_metadata._refresh_values().replace('NEW.id', entry).replace(
+        'NEW.video_id', f'(SELECT video_id FROM track_sources WHERE id={entry})'
+    )
+    return f"UPDATE track_sources SET ({','.join(metadata_values.SOURCE_COLUMNS)})=({values}) WHERE id={entry};"
+
+
+def _legacy_source_guards():
+    raw = ','.join((*metadata_values.ITEM_FIELDS, 'video_id'))
+    changed = ' OR '.join(f'OLD.{field} IS NOT NEW.{field}' for field in (*metadata_values.ITEM_FIELDS, 'video_id'))
+    yield f'CREATE TRIGGER track_source_metadata_insert AFTER INSERT ON track_sources BEGIN {_legacy_source_refresh("NEW.id")} END'
+    yield (
+        f'CREATE TRIGGER track_source_metadata_update AFTER UPDATE OF {raw} ON track_sources '
+        f'WHEN {changed} BEGIN {_legacy_source_refresh("NEW.id")} END'
+    )
+    yield (
+        'CREATE TRIGGER track_source_runtime_choice_refresh AFTER UPDATE OF '
+        'runtime_metadata_choices ON track_sources WHEN NEW.runtime_metadata_choices '
+        'IS NOT OLD.runtime_metadata_choices BEGIN ' + _legacy_source_refresh('NEW.id') + ' END'
+    )
+
+
+def _legacy_recording_refresh(target):
+    fields = ','.join(f"'{field}'" for field in recording_metadata.CANONICAL_FIELDS)
+    codes = ','.join(str(catalog_metadata.CODES[field]) for field in recording_metadata.CANONICAL_FIELDS)
+    field_names = ' '.join(
+        f"WHEN {catalog_metadata.CODES[field]} THEN '{field}'" for field in recording_metadata.CANONICAL_FIELDS
+    )
+    choice_inputs = f'''
+        current_choices AS (
+            SELECT field,value,genre_key,operation FROM (
+                SELECT event.value->>2 AS field,CASE json_type(event.value->5) WHEN 'object' THEN unhex((event.value->5)->>'hex') ELSE event.value->>5 END AS value,
+                event.value->>6 AS genre_key,event.value->>4 AS operation,
+                ROW_NUMBER() OVER (PARTITION BY event.value->>2 ORDER BY event.value->>0 DESC) AS priority
+            FROM json_each(recordings.metadata_corrections) event WHERE (event.value->>2) IN ({fields})
+            ) WHERE priority=1
+        ), installed_choices AS (
+            SELECT CASE c.field {field_names} END AS field,
+                   COALESCE(c.number_value,c.text_value) AS value, c.genre_key,
+                   c.id AS sequence
+            FROM track_sources s JOIN current_runtime_choices c ON c.entry_id=s.id
+            WHERE s.recording_id=recordings.id AND c.kind<>0 AND c.field IN ({codes})
+              AND (s.metadata_corrected_fields->>CASE c.field {field_names} END) IS NULL
+        ), choices AS (
+            SELECT field,value,genre_key FROM current_choices WHERE operation<>'reset'
+            UNION ALL
+            SELECT field,value,genre_key FROM (
+                SELECT h.*,ROW_NUMBER() OVER (PARTITION BY h.field ORDER BY h.sequence DESC) AS priority
+                FROM installed_choices h WHERE NOT EXISTS(SELECT 1 FROM current_choices a WHERE a.field=h.field)
+            ) WHERE priority=1
+        )'''
+    aggregates, values = catalog_metadata._resolved_values(None)
+    first_source = 'SELECT id,title,artist FROM track_sources WHERE recording_id=recordings.id ORDER BY id LIMIT 1'
+    return f'''UPDATE recordings SET ({','.join(recording_metadata.CANONICAL_COLUMNS)})=(
+        WITH first_source AS ({first_source}), {choice_inputs},
+        canonical AS (SELECT {aggregates} FROM choices)
+        SELECT {values} FROM canonical c LEFT JOIN first_source first ON 1
+    ) WHERE id IN ({target});'''
+
+
+def _legacy_recording_triggers():
+    def trigger(name, event, table, statements, when=''):
+        return name, f'CREATE TRIGGER {name} AFTER {event} ON {table} {when} BEGIN {statements} END'
+
+    def credits_sql(target):
+        return '; '.join(recording_metadata._refresh_credits(target, 'track_sources')) + ';'
+
+    yield trigger(
+        'recording_metadata_entry_values',
+        'UPDATE OF ' + ','.join(metadata_values.SOURCE_COLUMNS),
+        'track_sources',
+        _legacy_recording_refresh('NEW.recording_id'),
+    )
+    provider_fields = (
+        'title', 'artist', 'genre_key', 'unresolved_genre',
+        *(field for field in metadata_values.RECORDING_FIELDS if field != 'genre'),
+    )
+    yield trigger(
+        'recording_metadata_provider_values',
+        'UPDATE OF ' + ','.join(provider_fields),
+        'recordings',
+        _legacy_recording_refresh('NEW.id'),
+    )
+    yield trigger(
+        'recording_metadata_entry_moved',
+        'UPDATE OF recording_id',
+        'track_sources',
+        _legacy_recording_refresh('OLD.recording_id, NEW.recording_id')
+        + credits_sql('OLD.recording_id, NEW.recording_id'),
+        'WHEN OLD.recording_id IS NOT NEW.recording_id',
+    )
+    yield trigger(
+        'recording_metadata_entry_removed',
+        'DELETE',
+        'track_sources',
+        _legacy_recording_refresh('OLD.recording_id') + credits_sql('OLD.recording_id'),
+    )
+
+
 def _selection_guards(conn):
     from yt_playlist.repos import metadata_selections
     for scope, table in (('recording', 'recordings'), ('entry', 'track_sources')):
@@ -188,16 +288,16 @@ def install(conn, _context):
                 sql = sql.replace(old, "('alternatives','native','choices','conflicts','history')")
             conn.execute(sql)
     _selection_guards(conn)
-    for statement in source_metadata.guards():
+    for statement in _legacy_source_guards():
         conn.execute(statement)
-    for name, statement in recording_metadata.triggers():
+    for name, statement in _legacy_recording_triggers():
         if name in REPLACED_TRIGGERS:
             conn.execute(statement)
     canonical = ','.join(f"'{field}'" for field in recording_metadata.CANONICAL_FIELDS)
     conn.execute('CREATE TRIGGER recording_metadata_corrections_refresh AFTER UPDATE OF '
                  'metadata_corrections ON recordings WHEN NEW.metadata_corrections IS NOT '
                  'OLD.metadata_corrections AND (NEW.metadata_corrections->\'$[#-1]\')->>2 IN ('
-                 + canonical + ') BEGIN ' + recording_metadata._refresh('NEW.id') + ' END')
+                 + canonical + ') BEGIN ' + _legacy_recording_refresh('NEW.id') + ' END')
     if conn.execute('PRAGMA foreign_key_check').fetchone():
         raise MigrationError('Metadata retirement left an invalid foreign key')
 

@@ -10,7 +10,7 @@ storage exceptions, including ValueError, must go through the caller's diagnosti
 """
 import json
 import logging
-from yt_playlist.core.accounts import client_for
+from yt_playlist.controllers.youtube.accounts import client_for
 from yt_playlist.core.action_errors import ActionInputError
 
 from yt_playlist.library import cleanup_analysis as analysis
@@ -25,9 +25,9 @@ from yt_playlist.library.playlist_creation import (
 from yt_playlist.library.playlist_catalog import fetch_song_duration, search_versions
 from yt_playlist.library.playlist_undo import undo_action
 from yt_playlist.library.liked_music import LikedMusic
-from yt_playlist.library.playlist_positions import retry_insertions
-from yt_playlist.library.playlist_deletion import pending_deletion, reconcile_deletion
-from yt_playlist.library.playlist_snapshot import http_status
+from yt_playlist.controllers.youtube.playlist_positions import retry_insertions
+from yt_playlist.controllers.youtube.playlist_deletion import pending_deletion, reconcile_deletion
+from yt_playlist.controllers.youtube.playlist_snapshot import http_status
 from yt_playlist.library.playlist_policy import equivalent_siblings, permission_fallback
 
 logger = logging.getLogger("yt_playlist.ops")

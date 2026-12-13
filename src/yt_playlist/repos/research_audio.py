@@ -99,7 +99,7 @@ def checkpoint_recordings(conn):
 def checkpoint_predictions(conn):
     fits = [dict(row) for row in conn.execute('SELECT * FROM recording_vibes ORDER BY recording_id,vibe')]
     predictions = [dict(row) for row in conn.execute('SELECT id,recording_id,vibe,score,support,subgenre_key,'
-        'kind,lineage_complete,predicted_at,interval90 FROM predictions WHERE id IN '
+        'kind,lineage_complete,predicted_at FROM predictions WHERE id IN '
         '(SELECT prediction_id FROM recording_vibes WHERE prediction_id IS NOT NULL) ORDER BY id')]
     return fits, predictions
 

@@ -56,7 +56,7 @@ FEATURES = (
             "Restored cards share those boundaries until their sampled scores or eligible recordings change. "
             "A song can fit several Vibes. When enough scores are available for a comparison, the card can also show No clear fit. Saved listener judgments include the excerpts and the prediction for research export.",
             "With developer Vibe feedback enabled, look for the song card in the bottom-right during playback. Open Audio details for excerpt scores.",
-            ("src/yt_playlist/controllers/audio_capture.py", "src/yt_playlist/repos/audio_annotations.py", "src/yt_playlist/controllers/vibe_predictions.py", "src/yt_playlist/rec/audio_vibe_values.py", "src/yt_playlist/rec/vibe_fit.py",
+            ("src/yt_playlist/controllers/audio_capture.py", "src/yt_playlist/repos/audio_annotations.py", "src/yt_playlist/repos/state_document_files.py", "src/yt_playlist/controllers/vibe_predictions.py", "src/yt_playlist/rec/audio_vibe_values.py", "src/yt_playlist/rec/vibe_fit.py",
              "src/yt_playlist/web/static/audio-vibe-cards.js", "src/yt_playlist/web/static/audio-vibe-inspector.js"),
             app_area="Home & listening"),
     feature("albums", "Album recommendations",

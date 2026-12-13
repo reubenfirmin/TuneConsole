@@ -16,7 +16,7 @@ from yt_playlist.controllers.transfer_commands import TransferCommands
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.library.playlist_policy import (copy_memberships, generated_memberships, tv_continuation, occurrence_order,
     missing_occurrences, excess_occurrences, placement_moves, collection_targets, permission_fallback)
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

@@ -419,34 +419,6 @@ def test_playlist_ingestion_matches_before_publication(coordinator, file_backed_
             track['videoId'] for track in tracks]
 
 
-def test_pending_publication_root_survives_worker_reader_replacement(coordinator, file_backed_store):
-    from tests.recommendation_support import publish_bundles
-    from yt_playlist.rec import group_roots
-
-    store = file_backed_store
-    coordinator.writer = store
-    generation = publish_bundles(store, {'all': {}}, now=1000)
-
-    def background():
-        from yt_playlist.core.db_context import _REQUEST_READ
-        scope = _REQUEST_READ.get()
-        _ = store.conn
-        assert scope is not None and scope._view is not None
-        captured, close = group_roots.pending_roots(store).capture(
-            lambda: {'recommendation_generations': [generation]}, 1001, sql_only=True)
-        assert captured == {'recommendation_generations': [generation]}
-        assert close in store._connection._before_close_callbacks
-        # capture() finalized on the writer, releasing the borrowed reader view.
-        assert scope._view is None
-        finalize(lambda: None)
-        assert len(store.group_evidence.identities('pending', '', 128)) == 1
-        close()
-        assert close not in store._connection._before_close_callbacks
-        assert not store.group_evidence.identities('pending', '', 128)
-
-    coordinator.submit(background).result(10)
-
-
 def test_shutdown_drains_admitted_user_commands_and_cancels_background(coordinator):
     entered, release = threading.Event(), threading.Event()
     started = coordinator.submit(lambda: (entered.set(), release.wait(5)))

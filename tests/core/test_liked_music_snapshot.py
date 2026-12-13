@@ -9,7 +9,7 @@ from tests.core.test_youtube_playlist_snapshot import lockup, modern, view_token
 from tests.test_saved_album_snapshot import _production_client
 from yt_playlist.integrations import youtube_music_likes as liked
 from yt_playlist.core.bridge import BridgeError
-from yt_playlist.library.playlist_snapshot import is_complete_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import is_complete_playlist
 from tests.sync_support import _complete_rating_context
 
 

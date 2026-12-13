@@ -1,5 +1,5 @@
 """Optional local Btrfs library workspaces; never imported by ordinary fixtures."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -17,6 +17,7 @@ from tests.library_image.schema_coordinates import LEDGERS, SCHEMA_FIELDS, read_
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VOLUME = ROOT / 'build/library-image-poc/volume'
 DEFAULT_IMAGE = 'localhost/tuneconsole-library-tests:local'
+LIBRARY_LIMIT_BYTES = 4_000_000_000
 IDENTITY = re.compile(r'[0-9a-f]{32}\Z')
 
 
@@ -210,6 +211,14 @@ class Manager:
                 return self.resolve(source=source)
             started = time.monotonic()
             before = source.stat()
+            # The selected capture omits old files, logs and backups. Check
+            # the installed directory as well, without scanning custom donors.
+            installed_bytes = None
+            if source == (Path.home() / '.local/share/yt-playlist/state.db').resolve():
+                usage = command('du', '-s', '-B1', source.parent)
+                installed_bytes = int(usage.stdout.split()[0])
+                if installed_bytes > LIBRARY_LIMIT_BYTES:
+                    print(f'CRITICAL: installed library exceeds 4 GB ({installed_bytes} bytes)', file=sys.stderr)
             discarded = refresh and self.discard_baselines(source, pointer)
             self.collect(delete=True)
             self.wait_for_database_space(before.st_size, discarded=discarded)
@@ -231,7 +240,9 @@ class Manager:
                             'tests.library_image.capture', str(source), pass_fds=(held.fileno(),))
                     receipt.update(json.loads((target / '.capture.json').read_text()))
                     (target / '.capture.json').unlink()
-                    save(target / '.baseline.json', dict(id=identity, **{key: receipt[key] for key in SCHEMA_FIELDS},
+                    receipt['installed_bytes'] = installed_bytes
+                    save(target / '.baseline.json', dict(id=identity, installed_bytes=installed_bytes,
+                                                        **{key: receipt[key] for key in SCHEMA_FIELDS},
                                                         created_at=receipt['created_at']))
                     with self.lock():
                         command('btrfs', 'property', 'set', '-ts', target, 'ro', 'true')
@@ -297,13 +308,57 @@ class Manager:
                         self.destroy(path)
                     (self.volume / 'runs' / (identity + '.json')).unlink(missing_ok=True)
 
+    @contextmanager
+    def writer_slot(self):
+        # On the 4 GiB image each upgrade can add ~415 MB of metadata
+        # stored twice by Btrfs. Two fit alongside the frozen library.
+        waiting = False
+        deadline = time.monotonic() + 60
+        while True:
+            # Snapshot deletion queues reclamation. If only one upgrade
+            # fits, both callers must compete for the same remaining slot.
+            free = self.metadata_headroom()
+            for index in (2, 1):
+                with ExitStack() as stack:
+                    try:
+                        slot = stack.enter_context(lease(self.volume / 'locks' / f'writer-{index}.lock',
+                                                         blocking=False))
+                    except BlockingIOError:
+                        deadline = time.monotonic() + 60
+                        continue
+                    if free < index * 450_000_000:
+                        continue
+                    yield slot
+                    return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'Test volume metadata still full after cleanup ({free} bytes free)')
+            if not waiting:
+                print('Waiting for a writable library workspace', flush=True)
+                waiting = True
+            time.sleep(1)
+
+    def metadata_headroom(self):
+        result = command('btrfs', '--format', 'json', 'filesystem', 'df', '-b', self.volume)
+        groups = json.loads(result.stdout)['filesystem-df']
+        # On a fresh image, unallocated device space can still become
+        # metadata. The global reserve already belongs to metadata.
+        fs = os.statvfs(self.volume)
+        allocated = sum(g['total'] * (2 if g['bg-profile'] == 'DUP' else 1)
+                        for g in groups if g['bg-type'] != 'GlobalReserve')
+        unallocated = max(0, fs.f_blocks * fs.f_frsize - allocated)
+        available = sum(g['total'] - g['used'] for g in groups if g['bg-type'] == 'Metadata')
+        return available + unallocated // 2
+
     def execute(self, arguments, *, report, readonly=False, media_root=None, **selection):
-        with self.workspace(report=report, readonly=readonly, **selection) as run:
+        with ExitStack() as stack:
+            slot = None if readonly else stack.enter_context(self.writer_slot())
+            run = stack.enter_context(self.workspace(report=report, readonly=readonly, **selection))
+            fds = run['fds'] if readonly else (*run['fds'], slot.fileno())
             started = time.monotonic()
             with (run['report'] / 'output.log').open('wb') as output:
                 with subprocess.Popen(self.container_args(run['path'], run['report'], run['name'], readonly=readonly,
                                                          media_root=media_root)
-                                      + list(arguments), pass_fds=run['fds'], stdout=subprocess.PIPE,
+                                      + list(arguments), pass_fds=fds, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT) as child:
                     try:
                         for line in child.stdout:

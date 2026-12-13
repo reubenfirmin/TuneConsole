@@ -289,8 +289,12 @@ def validate(conn):
     ))
     if _NEW_PLAYER_ACCOUNT not in installed.get('player_events', ''):
         raise MigrationError('player_events is missing recommendation_sound account constraint')
-    if (installed.get('mood_taste_retains_recordings_delete') != NEW_MOOD_RETAINS_DELETE
-            or installed.get('mood_taste_retains_recordings_rekey') != NEW_MOOD_RETAINS_REKEY):
+    from .taste_control_files import CLAUSE
+    if ('payload' in {row[1] for row in conn.execute('PRAGMA table_info(player_events)')}
+            and (installed.get('mood_taste_retains_recordings_delete') not in
+            (NEW_MOOD_RETAINS_DELETE, NEW_MOOD_RETAINS_DELETE.replace(CLAUSE, ''))
+            or installed.get('mood_taste_retains_recordings_rekey') not in
+            (NEW_MOOD_RETAINS_REKEY, NEW_MOOD_RETAINS_REKEY.replace(CLAUSE, '')))):
         raise MigrationError('Mood recording-retention triggers do not reference player_events')
     for name in (*DROPPED_TABLES, *DROPPED_VIEWS, *DROPPED_INDEXES, *DROPPED_TRIGGERS):
         if name in installed:

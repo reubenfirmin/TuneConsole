@@ -40,7 +40,7 @@ _CURRENT_GROUP_MEMBERS = f'''
     FROM ({LIBRARY_RECORDINGS_SQL}) l
     JOIN group_members m ON m.recording_id=l.recording_id
     JOIN taste_groups g ON g.id=m.group_id
-    WHERE g.current_definition IS NOT NULL
+    WHERE g.name IS NOT NULL
 '''
 _STARTER_SOURCES = f'''
     SELECT q.recording_id,COALESCE(MIN(s.id) FILTER (WHERE s.playback_preferred=1),
@@ -132,43 +132,69 @@ class RadioCatalogRepo(Repo):
         ''', {'excluded': json.dumps(list(excluded)), 'limit': limit})]
 
     @lookup_read
-    def grouped_pool_counts(self, generation, *, home=False):
+    def membership_scores(self, keys):
+        """Look up selected recordings directly, without ranking the catalog."""
+        if not keys:
+            return {}
+        return dict(self.conn.execute(f'''
+            SELECT r.identity_key,c.score FROM recommendation_pools s
+            CROSS JOIN recordings r
+            JOIN recommendation_candidates c ON c.pool_id=s.id AND c.recording_id=r.id
+            WHERE s.surface='radio' AND s.mode_key='all' AND s.pool_key='membership'
+              AND r.identity_key IN ({in_placeholders(keys)})''', tuple(keys)))
+
+    @lookup_read
+    def withdrawn(self, keys):
+        """Check just the cached choices that could be offered again."""
+        if not keys:
+            return set()
+        available = self.conn.execute(f'''
+            SELECT q.identity_key FROM ({ENRICHMENT_RECORDINGS_SQL}) q
+            WHERE q.identity_key IN ({in_placeholders(keys)})
+              AND EXISTS (SELECT 1 FROM track_sources s
+                          WHERE s.recording_id=q.recording_id AND {playable_source_sql('s')})''', tuple(keys))
+        return keys.difference(row[0] for row in available)
+
+    @lookup_read
+    def grouped_pool_counts(self, *, home=False):
         surface = 'home' if home else 'radio'
         purposes = "('wheelhouse','explore','comfort','fresh')" if home else "('membership')"
         count = 'COUNT(DISTINCT m.recording_id)' if home else 'COUNT(*)'
         return dict(self.conn.execute(f'''
             WITH members AS ({_CURRENT_GROUP_MEMBERS})
             SELECT m.mode_key,{count}
-            FROM recommendation_surface_pools s CROSS JOIN members m
-            CROSS JOIN recommendation_candidates c ON c.pool_id=s.pool_id AND c.recording_id=m.recording_id
-            WHERE s.generation_id=:generation AND s.surface=:surface
-              AND s.mode_key='all' AND s.purpose IN {purposes}
+            FROM recommendation_pools s
+            CROSS JOIN members m
+            CROSS JOIN recommendation_candidates c ON c.pool_id=s.id AND c.recording_id=m.recording_id
+            WHERE s.surface=:surface
+              AND s.mode_key='all' AND s.pool_key IN {purposes}
             GROUP BY m.mode_key
-        ''', {'generation': generation, 'surface': surface}))
+        ''', {'surface': surface}))
 
     @lookup_read
-    def grouped_intensity_headings(self, generation):
+    def grouped_intensity_headings(self):
         rows = self.conn.execute(f'''
             WITH members AS ({_CURRENT_GROUP_MEMBERS})
             SELECT DISTINCT m.mode_key,c.intensity_band,c.genre_key
-            FROM recommendation_surface_pools s CROSS JOIN members m
-            CROSS JOIN recommendation_candidates c ON c.pool_id=s.pool_id AND c.recording_id=m.recording_id
-            WHERE s.generation_id=:generation AND s.surface='radio'
-              AND s.mode_key='all' AND s.purpose='membership' AND c.intensity_band IS NOT NULL
+            FROM recommendation_pools s
+            CROSS JOIN members m
+            CROSS JOIN recommendation_candidates c ON c.pool_id=s.id AND c.recording_id=m.recording_id
+            WHERE s.surface='radio'
+              AND s.mode_key='all' AND s.pool_key='membership' AND c.intensity_band IS NOT NULL
             ORDER BY m.mode_key,c.intensity_band,c.genre_key
-        ''', {'generation': generation})
+        ''')
         headings = {}
         for mode, band, genre in rows:
             headings.setdefault(mode, {}).setdefault(band, []).append(genre)
         return headings
 
     @lookup_read
-    def tuning_ranks(self, generation, surface, purpose, *, intensity=None, fresh_surface=None, pinned_genre=None,
+    def tuning_ranks(self, surface, purpose, *, intensity=None, fresh_surface=None, pinned_genre=None,
                      maximum_duration=None):
         """Read eligible recording ranks before loading any musical or display profiles."""
         fresh = purpose == 'fresh'
         playable = playable_source_sql('s')
-        params = dict(generation=generation, surface=surface, purpose=purpose)
+        params = dict(surface=surface, purpose=purpose)
         if maximum_duration is not None:
             params['maximum_duration'] = maximum_duration
             playable += ' AND (s.effective_duration_s IS NULL OR s.effective_duration_s<=:maximum_duration)'
@@ -223,16 +249,17 @@ class RadioCatalogRepo(Repo):
             )'''
             fit_join, fit_score, fit_confidence = 'LEFT JOIN intensity i ON i.id=q.id', 'i.score', 'i.confidence'
             chill = 'i.chill'
-        pool_scope = 'p.surface=:surface AND p.purpose=:purpose'
-        member_cte, member_join, mode = '', '', 'p.mode_key'
+        pool_scope = 'p.surface=:surface AND p.pool_key=:purpose'
+        member_cte, member_join, member_filter, mode = '', '', '', 'p.mode_key'
         if purpose == 'membership':
             member_cte = f'members AS MATERIALIZED ({_CURRENT_GROUP_MEMBERS}),'
             member_join = "LEFT JOIN members m ON p.purpose='membership' AND m.recording_id=c.recording_id"
             mode = 'COALESCE(m.mode_key,p.mode_key)'
-            pool_scope = f"({pool_scope} AND p.mode_key='all' AND m.mode_key IS NOT NULL)"
+            pool_scope += " AND p.mode_key='all'"
+            member_filter = "AND (p.purpose<>'membership' OR m.mode_key IS NOT NULL)"
         if fresh_surface is not None:
             params['fresh_surface'] = fresh_surface
-            pool_scope = f"({pool_scope} OR (p.surface=:fresh_surface AND p.purpose='fresh' AND p.mode_key='all'))"
+            pool_scope = f"({pool_scope} OR (p.surface=:fresh_surface AND p.pool_key='fresh' AND p.mode_key='all'))"
         needs_heard = fresh or fresh_surface is not None
         heard_cte = ', ' + _LISTENING_CANDIDATES if needs_heard else ''
         heard_join = 'LEFT JOIN heard h ON h.id=q.id' if needs_heard else ''
@@ -243,12 +270,15 @@ class RadioCatalogRepo(Repo):
         last_offered = 'o.last_offered' if offered_cte else 'NULL'
         fresh_only = f"AND (k.purpose<>'fresh' OR (NOT q.owned AND NOT ({heard})))" if needs_heard else ''
         rows = self.conn.execute(f'''
-            WITH {member_cte} ranks AS MATERIALIZED (
+            WITH {member_cte} pools AS MATERIALIZED (
+                SELECT p.mode_key,p.pool_key AS purpose,p.id AS pool_id
+                FROM recommendation_pools p WHERE {pool_scope}
+            ), ranks AS MATERIALIZED (
                 SELECT {mode} AS mode_key,p.purpose,p.pool_id,c.recording_id,c.rank,c.score
-                FROM recommendation_surface_pools p
-                CROSS JOIN recommendation_candidates c ON c.pool_id=p.pool_id
+                FROM pools p
+                JOIN resolved_recommendation_candidates c ON c.pool_id=p.pool_id
                 {member_join}
-                WHERE p.generation_id=:generation AND {pool_scope}
+                WHERE c.pool_id IN (SELECT pool_id FROM pools) {member_filter}
                 {catalog_ranks}
             ), subjects AS MATERIALIZED (
                 SELECT DISTINCT r.id,r.identity_key,{_OWNED} AS owned
@@ -315,14 +345,15 @@ class RadioCatalogRepo(Repo):
     def starter_group_tracks(self, count, maximum):
         """Read the published group heads and their current playable YouTube sources."""
         return [dict(row) for row in self.conn.execute(f'''
-            WITH members AS ({_CURRENT_GROUP_MEMBERS}), positions AS (
-                SELECT m.mode_key,c.recording_id,c.rank,c.score,h.generation_id,s.pool_id,
+            WITH members AS ({_CURRENT_GROUP_MEMBERS}), selected AS (
+                SELECT s.id AS pool_id FROM recommendation_pools s
+                WHERE s.surface='radio' AND s.mode_key='all' AND s.pool_key='membership'
+            ), positions AS (
+                SELECT m.mode_key,c.recording_id,c.rank,c.score,s.pool_id,
                        ROW_NUMBER() OVER (PARTITION BY m.mode_key ORDER BY c.rank) AS position
-                FROM recommendation_generation_surfaces h CROSS JOIN recommendation_surface_pools s
-                  ON s.generation_id=h.generation_id AND s.surface=h.surface
-                CROSS JOIN members m
-                CROSS JOIN recommendation_candidates c ON c.pool_id=s.pool_id AND c.recording_id=m.recording_id
-                WHERE h.selected=1 AND h.surface='radio' AND s.mode_key='all' AND s.purpose='membership'
+                FROM selected s CROSS JOIN members m
+                JOIN resolved_recommendation_candidates c ON c.pool_id=s.pool_id AND c.recording_id=m.recording_id
+                WHERE c.pool_id=(SELECT pool_id FROM selected)
             ), ranked AS MATERIALIZED (
                 SELECT * FROM positions
                 -- Empty groups cannot consume the starter-card budget.
@@ -333,7 +364,7 @@ class RadioCatalogRepo(Repo):
             ),
             sources AS MATERIALIZED ({_STARTER_SOURCES})
             SELECT {_METADATA},r.mode_key AS _radio_mode,r.score,r.rank AS pool_rank,
-                   r.generation_id AS pool_generation,r.pool_id
+                   r.pool_id
             FROM ranked r JOIN sources u ON u.recording_id=r.recording_id
             CROSS JOIN catalog_tracks t ON t.id=u.entry_id
             {_AUDIO_JOIN}
@@ -354,7 +385,7 @@ class RadioCatalogRepo(Repo):
         """Snapshot the current group for one queue occurrence."""
         row = self.conn.execute('''
             SELECT g.external_key FROM group_members m JOIN taste_groups g ON g.id=m.group_id
-            WHERE m.recording_id=? AND g.current_definition IS NOT NULL
+            WHERE m.recording_id=? AND g.name IS NOT NULL
         ''', (recording_id,)).fetchone()
         return row[0] if row else None
 
@@ -368,12 +399,12 @@ class RadioCatalogRepo(Repo):
                     SELECT g.external_key FROM ({LIBRARY_RECORDINGS_SQL}) l
                     JOIN group_members gm ON gm.recording_id=l.recording_id
                     JOIN taste_groups g ON g.id=gm.group_id
-                    WHERE l.identity_key=? AND g.current_definition IS NOT NULL
+                    WHERE l.identity_key=? AND g.name IS NOT NULL
                 ), lanes(surface,purpose,group_key) AS (
                     SELECT 'radio','membership',external_key FROM leaf
                     UNION ALL SELECT 'home','wheelhouse',NULL
                 )
-                SELECT m.surface,l.group_key AS mode_key,m.generation_id,p.id,
+                SELECT p.surface,l.group_key AS mode_key,p.id,
                        CASE WHEN l.group_key IS NULL THEN p.eligible_count ELSE (
                            SELECT count(*) FROM recommendation_candidates c
                            JOIN group_members gm ON gm.recording_id=c.recording_id
@@ -381,12 +412,8 @@ class RadioCatalogRepo(Repo):
                            JOIN taste_groups g ON g.id=gm.group_id
                            WHERE c.pool_id=p.id AND g.external_key=l.group_key
                        ) END AS eligible_count
-                FROM lanes l JOIN recommendation_generation_surfaces h
-                  ON h.selected=1 AND h.surface=l.surface
-                JOIN recommendation_generations gen ON gen.id=h.generation_id AND gen.status='published'
-                JOIN recommendation_surface_pools m ON m.generation_id=gen.id AND m.surface=h.surface
-                  AND m.mode_key='all' AND m.purpose=l.purpose
-                JOIN recommendation_pools p ON p.id=m.pool_id''', (key,))
+                FROM lanes l JOIN recommendation_pools p ON p.surface=l.surface
+                  AND p.mode_key='all' AND p.pool_key=l.purpose''', (key,))
         return {row['surface']: dict(row) for row in rows if row['eligible_count']}
 
     @lookup_read
@@ -404,8 +431,8 @@ class RadioCatalogRepo(Repo):
                 FROM taste_groups g
                 JOIN group_members m ON m.group_id=g.id
                 JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=m.recording_id
-                JOIN recommendation_candidates c ON c.recording_id=m.recording_id AND c.pool_id=:pool
-                WHERE g.external_key=:group_key AND g.current_definition IS NOT NULL
+                JOIN resolved_recommendation_candidates c ON c.recording_id=m.recording_id AND c.pool_id=:pool
+                WHERE g.external_key=:group_key AND g.name IS NOT NULL
             ) ORDER BY wrapped,position LIMIT :limit'''
         else:
             ranks = '''SELECT *,0 AS wrapped FROM (SELECT recording_id,rank,score FROM resolved_recommendation_candidates
@@ -552,7 +579,8 @@ class RadioCatalogRepo(Repo):
         # Scope the canonical listening-day projection before its aggregation.
         # Joining the global counts view would recount every song's history
         # each time a stream requests metadata for a few recordings.
-        listening, names = listening_views.materialized(keys)
+        listening, names = listening_views.materialized(
+            keys, needed=('eligible_listening_evidence', 'listening_day_counts'))
         selected = ('SELECT t.* FROM requested_listening_subjects q '
                     'CROSS JOIN catalog_tracks t ON t.recording_id=q.recording_id')
         rows = [dict(row) for row in self.conn.execute(

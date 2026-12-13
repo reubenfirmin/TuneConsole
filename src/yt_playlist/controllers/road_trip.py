@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from yt_playlist.core import road_trip_contract as policy
 from yt_playlist.core.catalog_state import rekey_state
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.util.genre_catalog import normalize
 
 
@@ -126,11 +126,12 @@ class RoadTrips:
                 # File serialization/publication stays outside write ownership;
                 # save_draft rechecks the concrete owner and expected revision.
                 integrity = self.recovery.describe('road-trip-draft', owner, recovery)
-                file_id = self.repository.reserve_draft_file(owner, integrity)
+                file_id = finalize(self.repository.reserve_draft_file, owner, integrity)
                 reference = self.recovery.publish_reserved(file_id, 'road-trip-draft', owner, recovery,
                                                             expected=integrity)
-                if self.repository.save_draft(recipe_id, owner, account, revision, status, reference, selections, now,
-                        file_id=file_id, expected_revision=expected_revision, conditional=conditional):
+                if finalize(self.repository.save_draft, recipe_id, owner, account, revision, status,
+                            reference, selections, now, file_id=file_id,
+                            expected_revision=expected_revision, conditional=conditional):
                     return True
                 if conditional:
                     return False
@@ -157,11 +158,11 @@ class RoadTrips:
                 revised.pop('picks')
                 revised.pop('banned')
                 integrity = self.recovery.describe('road-trip-draft', row['id'], revised)
-                file_id = self.repository.reserve_draft_file(row['id'], integrity)
+                file_id = finalize(self.repository.reserve_draft_file, row['id'], integrity)
                 reference = self.recovery.publish_reserved(file_id, 'road-trip-draft', row['id'], revised,
                                                            expected=integrity)
-                saved = self.repository.rekey_draft_reference(row['id'], row['revision'], revision, reference,
-                                                              file_id=file_id)
+                saved = finalize(self.repository.rekey_draft_reference, row['id'], row['revision'],
+                                 revision, reference, file_id=file_id)
                 if not saved:
                     raise RuntimeError('Draft changed during catalog key update')
 

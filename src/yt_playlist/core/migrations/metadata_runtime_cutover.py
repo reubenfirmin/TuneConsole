@@ -8,7 +8,7 @@ import json
 from itertools import groupby
 
 from yt_playlist.repos import metadata_runtime_files
-from yt_playlist.core.metadata_file_contract import describe
+from yt_playlist.core.metadata_file_contract import describe, revision_key
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos import metadata_file_writes, metadata_runtime
 
@@ -47,11 +47,50 @@ def decode_observation(row, body):
     return payload
 
 
+def _post_cutover(conn):
+    return any(
+        row[1] == 'receipt_subkind'
+        for row in conn.execute('PRAGMA main.table_xinfo(collection_file_writes)')
+    )
+
+
 def _publish(conn, port, kind, owner, revision, data):
     record = describe(kind, owner, revision, data)
-    record['file_id'] = metadata_file_writes.reserve(conn, record)
+    if _post_cutover(conn):
+        record['file_id'] = metadata_file_writes.reserve(conn, record)
+        with port.write_reserved([record]):
+            metadata_file_writes.complete(conn, record, kind=kind, owner=owner, revision=revision)
+        return
+    mkey = json.dumps(list(owner), separators=(',', ':'), ensure_ascii=False)
+    rev = revision_key(revision)
+    subject = None if kind == 'native' else owner[0]
+    record['file_id'] = conn.execute(
+        'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
+        "VALUES ('runtime-metadata',json_array(?,?,?,?),?,?,'pending')",
+        (kind, mkey, rev, subject, record['digest'], record['size']),
+    ).lastrowid
     with port.write_reserved([record]):
-        metadata_file_writes.complete(conn, record, kind=kind, owner=owner, revision=revision)
+        conn.execute(
+            "UPDATE collection_file_writes SET file_status='ready' "
+            "WHERE kind='runtime-metadata' AND file_address=? AND file_status='pending'",
+            (record['file_id'],),
+        )
+        if kind == 'alternatives':
+            conn.execute(
+                "UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
+                "AND owner_id->>0='alternatives' AND metadata_owner_key=? AND selected=1 AND file_address<>?",
+                (mkey, record['file_id']),
+            )
+        else:
+            conn.execute(
+                "UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
+                'AND owner_id->>0=? AND metadata_owner_key=? AND owner_id->>2=? AND selected=1',
+                (kind, mkey, rev),
+            )
+        conn.execute(
+            "UPDATE collection_file_writes SET selected=1 WHERE kind='runtime-metadata' AND file_address=?",
+            (record['file_id'],),
+        )
 
 
 def _provider_states(conn, port):
@@ -135,7 +174,18 @@ def _conflicts(conn, port):
                 history.append([prior['provider'], offered_value, prior['observed_at'], prior['observed_at'], 1])
             else:
                 item[3:5] = [prior['observed_at'], item[4] + 1]
-        identity = metadata_file_writes.next_conflict_id(conn)
+        if _post_cutover(conn):
+            identity = metadata_file_writes.next_conflict_id(conn)
+        else:
+            following = conn.execute(
+                'SELECT max(COALESCE((SELECT max(id) FROM metadata_conflicts),0),'
+                "COALESCE((SELECT seq FROM sqlite_sequence WHERE name='metadata_conflicts'),0))+1"
+            ).fetchone()[0]
+            pending = conn.execute(
+                "SELECT max(owner_id->>3) FROM collection_file_writes WHERE kind='runtime-metadata' "
+                "AND owner_id->>0='conflicts'"
+            ).fetchone()[0]
+            identity = max(following, (pending or 0) + 1)
         document = {'candidates': offered, **({'history': history} if history else {})}
         if row['selected_observation_id'] is not None:
             selected = conn.execute('SELECT o.*,COALESCE(d.provider,o.legacy_source) AS provider '
@@ -287,14 +337,37 @@ def archive_history(conn):
     publish()
 
 
-def _selected_sources(conn):
-    from yt_playlist.repos import metadata_selections
+def _legacy_selection_projection(scope):
+    details = ('observation_id', 'attribution_status', 'legacy_source', 'selected_at', 'runtime_provider_id')
+    columns = ','.join(f"selection.value->>'$[{index}]' AS {column}" for index, column in enumerate(details))
+    recording, entry = ('subject.id', 'NULL') if scope == 'recording' else ('NULL', 'subject.id')
+    owner = 'recordings' if scope == 'recording' else 'track_sources'
+    return (
+        f'SELECT {recording} AS recording_id,{entry} AS entry_id,selection.key AS field,{columns} '
+        f'FROM {owner} subject CROSS JOIN json_each(subject.metadata_selections) selection'
+    )
 
+
+def predecessor_runtime_views():
+    views = {}
+    for scope, name in (('recording', 'recording_field_sources'), ('entry', 'item_field_sources')):
+        subject = scope + '_id'
+        proj = _legacy_selection_projection(scope)
+        views[name] = (
+            f'CREATE VIEW {name} AS SELECT s.{subject},s.field,p.provider AS source,NULL AS selected_at '
+            f'FROM ({proj}) s JOIN enrichment_provider_config p '
+            f'ON p.metadata_provider_id=s.runtime_provider_id WHERE s.{subject} IS NOT NULL'
+        )
+    views['enrichment_conflict'] = metadata_runtime.views(entry_owner='track_sources')['enrichment_conflict']
+    return views
+
+
+def _selected_sources(conn):
     for scope in ('recording', 'entry'):
         owner = 'recordings' if scope == 'recording' else 'track_sources'
         source_rows = conn.execute('SELECT s.' + scope + '_id AS identity,s.field,'
             'COALESCE(d.provider,o.legacy_source,s.legacy_source) AS source '
-            f'FROM ({metadata_selections.projection(scope)}) s '
+            f'FROM ({_legacy_selection_projection(scope)}) s '
             'LEFT JOIN metadata_observations o ON o.id=s.observation_id '
             'LEFT JOIN metadata_deliveries d ON d.id=o.delivery_id '
             'WHERE s.attribution_status IS NOT NULL').fetchall()
@@ -306,9 +379,34 @@ def _selected_sources(conn):
                          ('$.' + row['field'], provider_id, row['identity']))
 
 
-def _choices(conn, port):
-    from yt_playlist.repos import runtime_metadata_choices
+def _legacy_save_choice(conn, entry_id, field_code, identity, provider, revision, kind, text, number, genre):
+    from yt_playlist.repos import track_sources, worker_settings
+    path = f'$.{field_code}'
+    conn.execute(
+        '''UPDATE track_sources SET runtime_metadata_choices=json_set(runtime_metadata_choices,?,json_array(
+        COALESCE((runtime_metadata_choices->?)->>0,?),?,?,?,?,
+        CASE typeof(?) WHEN 'real' THEN json(printf('%!.26g',?)) ELSE ? END,?)) WHERE id=?''',
+        (path, path, identity, provider, revision, kind, text, number, number, number, genre, entry_id),
+    )
+    row = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry_id,)).fetchone()
+    if row:
+        track_sources.refresh_projection(conn, (row[0],))
+    serial_key = 'metadata_choice_id_high_water'
+    latest = int(worker_settings.read(conn, serial_key, '0'))
+    if identity > latest:
+        worker_settings.save(conn, serial_key, str(identity))
 
+
+def _next_legacy_choice_identity(conn):
+    from yt_playlist.repos import runtime_metadata_choices, worker_settings
+
+    latest = int(worker_settings.read(conn, runtime_metadata_choices.SERIAL, '0'))
+    identity = latest + 1
+    worker_settings.save(conn, runtime_metadata_choices.SERIAL, str(identity))
+    return identity
+
+
+def _choices(conn, port):
     rows = conn.execute("SELECT * FROM metadata_observations WHERE origin IN ('user','legacy_choice') "
                         'AND entry_id IS NOT NULL ORDER BY entry_id,field,observed_at,id').fetchall()
     groups = {}
@@ -322,7 +420,7 @@ def _choices(conn, port):
             raise ValueError('Current metadata choice has no retained observation')
         ordered = ([row for row in observations if row['id'] != head['id']] + [head]
                    if head is not None else observations)
-        identity = runtime_metadata_choices.next_identity(conn)
+        identity = _next_legacy_choice_identity(conn)
         for revision, row in enumerate(ordered, 1):
             value = row['number_value'] if row['number_value'] is not None else row['text_value']
             withdrawn = row['value_kind'] == 'withdrawn'
@@ -347,7 +445,7 @@ def _choices(conn, port):
             source = head['legacy_source'] or 'user'
             text = head['text_value'] if kind not in (0, 1, 5) else None
             number, genre = head['number_value'], head['genre_key']
-        runtime_metadata_choices.save(conn, entry_id, metadata_runtime.code(field), identity,
+        _legacy_save_choice(conn, entry_id, metadata_runtime.code(field), identity,
             metadata_runtime.provider_id(conn, source), revision, kind, text, number, genre)
 
 
@@ -355,6 +453,8 @@ def convert(conn):
     """Publish all selected old facts before switching readers to runtime files."""
     if metadata_runtime.active(conn):
         return
+    from yt_playlist.core.metadata_contract import ACTIVE
+    from yt_playlist.repos import source_metadata
     port = metadata_runtime_files.RuntimeMetadataFiles(metadata_runtime_files.directory(conn))
     _provider_states(conn, port)
     _conflicts(conn, port)
@@ -362,7 +462,11 @@ def convert(conn):
     _selected_sources(conn)
     _native(conn, port)
     native_extra_scopes(conn, port)
-    metadata_runtime.activate(conn)
+    for name, sql in predecessor_runtime_views().items():
+        conn.execute('DROP VIEW ' + name)
+        conn.execute(sql)
+    conn.execute("UPDATE settings SET value='1' WHERE key=?", (ACTIVE,))
+    source_metadata.refresh_range(conn)
 
 
 def install(conn, _context):

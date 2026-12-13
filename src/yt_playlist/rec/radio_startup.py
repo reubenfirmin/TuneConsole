@@ -173,10 +173,9 @@ def starter_tracks(reader, now, count=16):
     for track in selected:
         if track['key'] in profiles:
             track['musical'] = profiles[track['key']]
-        if 'pool_generation' in track:
-            track['serving_context'] = {'recommendation_generation_id': track['pool_generation'],
-                'recommendation_pool_id': track['pool_id'], 'recommendation_pool_rank': track['pool_rank']}
-    context = {'recommendation_generations': sorted({row['pool_generation'] for row in selected if 'pool_generation' in row})}
+        if 'pool_id' in track:
+            track['serving_context'] = {'recommendation_pool_id': track['pool_id'], 'recommendation_pool_rank': track['pool_rank']}
+    context = {}
     if definitions:
         context['musical_groups'] = [{key: group[key] for key in ('group_id', 'name')}
                                      for group in definitions.values()]
@@ -294,8 +293,7 @@ def _launch_pool_tracks(reader, pool, seed_key, now):
         group_key=pool['mode_key'])
     for track in tracks:
         track.update(_radio_catalog_score=track['score'] or 0,
-                     serving_context={'recommendation_generation_id': pool['generation_id'],
-                                      'recommendation_pool_id': pool['id'],
+                     serving_context={'recommendation_pool_id': pool['id'],
                                       'recommendation_pool_rank': track['pool_rank']})
         if pool['surface'] == 'radio':
             track['_radio_mode'] = pool['mode_key']

@@ -7,7 +7,7 @@ from collections import OrderedDict
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.controllers.enrichment import EnrichmentCommands
+from yt_playlist.controllers.enrichment import EnrichmentCommands, start_or_rejoin_enrichment
 from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
 from yt_playlist.controllers.enrichment_drain import EnrichmentBatch, EnrichmentDrain
 from yt_playlist.providers.artwork import Artwork
@@ -288,7 +288,7 @@ def test_job_command_rejoins_without_loading_tracks_or_starting_work():
     jobs = Mock(spec_set=['create_or_rejoin_playlist'])
     jobs.create_or_rejoin_playlist.return_value = job, False
     # A joined command requires neither storage nor a thread capability.
-    assert waterfall.start_or_rejoin_enrichment(jobs, None, None, None, playlist_id=4) is job
+    assert start_or_rejoin_enrichment(jobs, None, None, None, playlist_id=4) is job
     jobs.create_or_rejoin_playlist.assert_called_once_with(4)
 
 
@@ -307,7 +307,7 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
         progress({'type': 'done', 'total': 1})
     monkeypatch.setattr(waterfall, 'run_waterfall', run)
     entries = Mock(return_value=[7])
-    assert waterfall.start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(),
+    assert start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(),
         album_browse='album', album_entries=entries) is job
     entries.assert_called_once_with('album')
     tracks.entries_for_waterfall.assert_called_once_with([7])

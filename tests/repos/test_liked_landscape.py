@@ -4,7 +4,7 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
 from yt_playlist.composition.taste_composition import liked_landscape
-from yt_playlist.repos import live_group_queries, recording_neighbor_edges
+from yt_playlist.repos import live_group_queries, recording_neighbor_edges, track_sources
 
 
 def test_unscoped_liked_recording_does_not_inherit_an_old_group(store):
@@ -16,8 +16,7 @@ def test_unscoped_liked_recording_does_not_inherit_an_old_group(store):
     for key in keys[:2]:
         store.rec_model.record_feedback('for_you', key, 'like', now=1)
     with store.conn:
-        store.conn.execute('''UPDATE track_sources SET library_origin=NULL
-            WHERE recording_id=(SELECT id FROM recordings WHERE identity_key=?)''', (keys[1],))
+        track_sources.remove_from_library(store.conn, 'jazz-1')
     rows = store.listening_analytics.liked_landscape(1)
     assert sum(row[3] for row in rows) == 2
     assert sum(row[3] for row in rows if row[0] == 'jazz') == 2
@@ -53,14 +52,13 @@ def test_liked_group_views_share_current_library_crossings(store):
     visual = liked_landscape(store, 1)
     assert visual['graph']['edges'] == [[*sorted(groups), pytest.approx(expected), pytest.approx(1.7 / 16)]]
     with store.conn:
-        store.conn.execute('UPDATE track_sources SET library_origin=NULL WHERE recording_id=?', (right,))
+        track_sources.remove_from_library(store.conn, 'landscape-15')
     assert store.listening_analytics.liked_group_crossings(groups) == []
     techno_group = store.conn.execute('SELECT group_id FROM group_members WHERE recording_id=?',
                                      (right,)).fetchone()[0]
     with store.conn:
-        store.conn.executemany('''UPDATE track_sources SET library_origin=NULL
-            WHERE recording_id=(SELECT id FROM recordings WHERE identity_key=?)''',
-            [(key,) for key in techno[:-1]])
+        for index in range(8, 15):
+            track_sources.remove_from_library(store.conn, f'landscape-{index}')
     assert techno_group not in {row[1] for row in store.listening_analytics.liked_landscape(1)}
 
 

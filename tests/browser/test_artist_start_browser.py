@@ -334,7 +334,28 @@ def test_artist_start_playback_clear_backoff_and_swap_retry(artist_app, store, p
     page.wait_for_timeout(120)
     assert len(state_requests) == before_spam, f'Expected backoff to hold, got {len(state_requests) - before_spam} extra requests'
 
-    # 3. Transient failure of /home/onboard/start swap must not prematurely graduate or clear sessionStorage.
+    # 3. Transient failure of /home/onboard/start swap and overlapping/failed /home/growth
+    # reads must still graduate and light the preparing route to Foundation (#2552).
+    held_growth = []
+    growth_attempts = {'count': 0}
+
+    def intercept_growth(route):
+        growth_attempts['count'] += 1
+        if growth_attempts['count'] == 1:
+            # Older in-flight pre-graduation refresh held across graduation.
+            held_growth.append((route, route.fetch()))
+            return
+        if growth_attempts['count'] == 2:
+            # First follow-up refresh hits a transient 503 under load.
+            route.fulfill(status=503, body='busy')
+            return
+        route.continue_()
+
+    page.route('**/home/growth*', intercept_growth)
+    with page.expect_request('**/home/growth*'):
+        page.evaluate('void Alpine.$data(document.querySelector(".home-growth")).refresh(true)')
+    page.wait_for_function('() => Alpine.$data(document.querySelector(".home-growth")).refreshing === true')
+
     page.route('**/home/onboard/start', intercept_start)
     store.history.record_play_event(1, 'song 0-0|artist 0', 'song00', 1001,
                                     context_choice=True, publish_progress=True)
@@ -342,4 +363,9 @@ def test_artist_start_playback_clear_backoff_and_swap_retry(artist_app, store, p
     page.wait_for_function('() => document.querySelector("#onboarding-start[data-onboarding-artists]") === null', timeout=5000)
     assert start_attempts['count'] >= 2
     assert page.evaluate('sessionStorage.getItem("tc-artist-first-playlist")') is None
+    # Release the stale pre-graduation /home/growth response AFTER artist-started fired while refreshing=true.
+    stale_route, stale_response = held_growth.pop(0)
+    stale_route.fulfill(response=stale_response)
+    expect(page.locator('.festival-routes [data-destination="foundation"].is-preparing')).to_be_visible()
+    assert growth_attempts['count'] >= 3
     assert not errors

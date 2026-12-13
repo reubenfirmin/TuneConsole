@@ -1,8 +1,11 @@
-"""Library sync progress owned by accounts, playlist scopes and settings."""
+"""Whole sync progress files owned by accounts and playlist scopes."""
 import json
 
 from yt_playlist.core import collection_recovery
+from yt_playlist.repos import collection_documents
 from yt_playlist.repos import playlist_scopes, worker_settings
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos.state_document_files import SPOTIFY, SYNC
 from yt_playlist.core.collection_owners import SYNC_ATTEMPT as ATTEMPT
 
 STATUSES = frozenset({'complete','partial','failed','skipped'})
@@ -12,12 +15,14 @@ HISTORY_FIELDS = ('last_plays_sync_at', 'verified_imports_repaired', *IMPORT_STA
 STAMPS = {'last_sync_at':'last_success_at','last_sync_attempt_at':'started_at','last_sync_outcome':'outcome',
           'last_plays_sync_at':'last_plays_sync_at', **dict(zip(IMPORT_STAMPS, IMPORT_STAMPS))}
 GLOBAL = 'library_sync_resources'
-COLUMN = "sync_progress TEXT CHECK(sync_progress IS NULL OR json_type(sync_progress) IS 'object')"
 REFERENCE = ('recovery_filename', 'recovery_digest', 'recovery_bytes')
 
 
 def stamp(conn,key,default=None):
     column = STAMPS[key]
+    if key == 'spotify_import_report':
+        value = SPOTIFY.read(conn, key)
+        return json.dumps(value) if value is not None else default
     if column in HISTORY_FIELDS:
         return worker_settings.read(conn, column, default)
     value = (head(conn) or {}).get(column)
@@ -40,6 +45,12 @@ def set_stamp(conn,key,value):
 def save_history_progress(conn, column, value):
     if column not in HISTORY_FIELDS:
         raise ValueError('Unknown listening history progress column')
+    if column == 'spotify_import_report':
+        if value is None:
+            SPOTIFY.clear(conn, column)
+        else:
+            SPOTIFY.write(conn, column, json.loads(value))
+        return
     ensure(conn)
     worker_settings.save(conn, column, str(value) if value is not None else None)
 
@@ -55,12 +66,14 @@ def read(conn):
 
 
 def head(conn):
-    value = worker_settings.read(conn, ATTEMPT)
-    return json.loads(value) if value is not None else None
+    return SYNC.read(conn, ATTEMPT)
 
 
 def save_head(conn, document):
-    worker_settings.save(conn, ATTEMPT, json.dumps(document))
+    before = head(conn) or {}
+    SYNC.write(conn, ATTEMPT, document)
+    if tuple(before.get(key) for key in REFERENCE) != tuple(document.get(key) for key in REFERENCE):
+        collection_recovery_epoch.changed(conn)
 
 
 def _empty(now=None):
@@ -69,15 +82,19 @@ def _empty(now=None):
 
 
 def cursors(conn):
-    for row in json.loads(worker_settings.read(conn, GLOBAL, '{}')).values():
+    for row in (SYNC.read(conn, GLOBAL) or {}).values():
         yield dict(row, provider_playlist_id=None)
-    for raw, in conn.execute('SELECT sync_progress FROM accounts WHERE sync_progress IS NOT NULL ORDER BY id'):
-        for row in json.loads(raw).values():
+    for key, values in SYNC.entries(conn, 'account:'):
+        if conn.execute('SELECT 1 FROM accounts WHERE id=?', (key.removeprefix('account:'),)).fetchone() is None:
+            continue
+        for row in values.values():
             yield dict(row, provider_playlist_id=None)
-    for remote, raw in conn.execute('SELECT provider_playlist_id,sync_progress FROM playlist_scopes '
-                                    'WHERE sync_progress IS NOT NULL ORDER BY id'):
-        for row in json.loads(raw).values():
-            yield dict(row, provider_playlist_id=remote)
+    for key, values in SYNC.entries(conn, 'scope:'):
+        scope = conn.execute('SELECT provider_playlist_id FROM playlist_scopes WHERE id=?', (key.removeprefix('scope:'),)).fetchone()
+        if scope is None:
+            continue
+        for row in values.values():
+            yield dict(row, provider_playlist_id=scope[0])
 
 
 def restore_progress(result, attempt, rows):
@@ -154,7 +171,7 @@ def _resources(result):
 
 def write(conn,result,now,*,last_success=None):
     _write_cursors(conn, result)
-    reference = collection_recovery.publish(conn,'library-sync',1,result)
+    reference = collection_documents.publish(conn, 'library-sync', 1, result)
     _write_attempt(conn, result, now, reference, last_success)
 
 
@@ -184,20 +201,25 @@ def cursor_owner(account, scope, collection):
 def load_resources(conn, owner):
     table, identity = owner
     if table is None:
-        return json.loads(worker_settings.read(conn, GLOBAL, '{}'))
-    row = conn.execute(f'SELECT sync_progress FROM {table} WHERE id=?', (identity,)).fetchone()
+        return SYNC.read(conn, GLOBAL) or {}
+    row = conn.execute(f'SELECT id FROM {table} WHERE id=?', (identity,)).fetchone()
     if row is None:
         raise ValueError('Sync progress requires its account or playlist scope')
-    return json.loads(row[0]) if row[0] is not None else {}
+    return SYNC.read(conn, resource_key(owner)) or {}
+
+
+def resource_key(owner):
+    table, identity = owner
+    if table is None:
+        return GLOBAL
+    if table not in ('accounts', 'playlist_scopes'):
+        raise ValueError('Unknown synchronization owner')
+    return ('account:' if table == 'accounts' else 'scope:') + str(identity)
 
 
 def save_resources(conn, owner, rows):
-    table, identity = owner
-    value = json.dumps(rows)
-    if table is None:
-        worker_settings.save(conn, GLOBAL, value)
-    else:
-        conn.execute(f'UPDATE {table} SET sync_progress=? WHERE id=?', (value, identity))
+    load_resources(conn, owner)  # Keep the owning account/scope admission check.
+    SYNC.write(conn, resource_key(owner), rows)
 
 
 def _write_cursors(conn, result):

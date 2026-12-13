@@ -227,6 +227,8 @@ function musicSearch(options = {}) {
     },
     init() {
       if (this.inline) return;
+      // A save can outlive its result row. Resolve $root and $refs on the dialog.
+      this.refreshLibrary = this.refreshLibrary.bind(this);
       this.onLeaving = () => { if (this.$root.open) this.close(); };
       this.onPlaylistUpdated = event => {
         const item = this.songs.find(row => row.video_id === event.detail.video_id);

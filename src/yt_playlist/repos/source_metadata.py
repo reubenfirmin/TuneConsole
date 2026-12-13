@@ -1,32 +1,54 @@
-"""Maintain the effective fields owned by a single YouTube source or unresolved import."""
-from yt_playlist.repos import catalog_metadata
-from yt_playlist.repos import track_sources
+"""Maintain the effective fields owned by a single YouTube source, local file or unresolved import."""
+from yt_playlist.core.metadata_values import SOURCE_COLUMNS
+from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.repos import catalog_metadata, recording_selection
 
 
-def _refresh(entry):
-    values = catalog_metadata._refresh_values().replace('NEW.id', entry).replace('NEW.video_id',
-        f'(SELECT video_id FROM track_sources WHERE id={entry})')
-    return f"UPDATE track_sources SET ({','.join(track_sources.SOURCE_COLUMNS)})=({values}) WHERE id={entry};"
+def refresh_entries(conn, entries):
+    ids = sorted({eid for eid in entries if eid is not None})
+    if not ids:
+        return
+    values = catalog_metadata._refresh_values().replace('NEW.', 'target.')
+    recordings = set()
+    for batch in chunked(ids):
+        marks = in_placeholders(batch)
+        conn.execute(
+            f'UPDATE "track_sources" AS target SET ({",".join(SOURCE_COLUMNS)})=({values}) '
+            f'WHERE id IN ({marks})',
+            batch,
+        )
+        recordings.update(
+            row[0]
+            for row in conn.execute(
+                f'SELECT DISTINCT recording_id FROM track_sources WHERE id IN ({marks})',
+                batch,
+            )
+        )
+    if recordings:
+        catalog_metadata.refresh_recordings(conn, recordings)
+        recording_selection.refresh(conn, recordings)
 
 
 def refresh_range(conn, lower=None, upper=None, *, table='track_sources', where=None, args=()):
     values = catalog_metadata._refresh_values().replace('NEW.', 'target.')
     values = values.replace('FROM chosen c JOIN track_sources s', f'FROM chosen c JOIN "{table}" s')
-    sql = f"UPDATE \"{table}\" AS target SET ({','.join(track_sources.SOURCE_COLUMNS)})=({values})"
+    sql = f'UPDATE "{table}" AS target SET ({",".join(SOURCE_COLUMNS)})=({values})'
     if where is not None:
         conn.execute(sql + ' WHERE ' + where, args)
     elif lower is None:
         conn.execute(sql)
     else:
         conn.execute(sql + ' WHERE id BETWEEN ? AND ?', (lower, upper))
-
-
-def guards():
-    raw = ','.join((*track_sources.FIELDS, 'video_id'))
-    changed = ' OR '.join(f'OLD.{field} IS NOT NEW.{field}' for field in (*track_sources.FIELDS, 'video_id'))
-    yield f'CREATE TRIGGER track_source_metadata_insert AFTER INSERT ON track_sources BEGIN {_refresh("NEW.id")} END'
-    yield (f'CREATE TRIGGER track_source_metadata_update AFTER UPDATE OF {raw} ON track_sources '
-           f'WHEN {changed} BEGIN {_refresh("NEW.id")} END')
-    yield ('CREATE TRIGGER track_source_runtime_choice_refresh AFTER UPDATE OF '
-           'runtime_metadata_choices ON track_sources WHEN NEW.runtime_metadata_choices '
-           'IS NOT OLD.runtime_metadata_choices BEGIN ' + _refresh('NEW.id') + ' END')
+    if table == 'track_sources':
+        condition, parameters = (' WHERE ' + where, args) if where is not None else (
+            ('', ()) if lower is None else (' WHERE id BETWEEN ? AND ?', (lower, upper)))
+        recordings = [
+            row[0]
+            for row in conn.execute(
+                'SELECT DISTINCT recording_id FROM track_sources AS target' + condition,
+                parameters,
+            )
+        ]
+        if recordings:
+            catalog_metadata.refresh_recordings(conn, recordings)
+            recording_selection.refresh(conn, recordings)

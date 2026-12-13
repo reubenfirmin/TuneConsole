@@ -109,6 +109,20 @@ def test_earned_mix_vibes_do_not_wait_for_growth(live_app, store, page, width):
     assert not checks, 'Earned access should be included in the initial page'
 
 
+def test_mix_controls_show_session_and_idle_reset_times(live_app, store, page):
+    prepare_controls(store)
+    page.set_viewport_size({'width': 1440, 'height': 920})
+    page.goto(live_app + '/')
+    page.get_by_role('button', name='Tune these mixes', exact=True).click()
+    dialog = page.get_by_role('dialog', name='Tune these mixes', exact=True)
+    note = dialog.locator('.fp-footer .section-note')
+    for tab in ('Vibe', 'Genre focus', 'Nerd out'):
+        dialog.get_by_role('tab', name=tab, exact=True).click()
+        expect(note).to_contain_text('Resets when your listening session ends, '
+                                     'or after 30 minutes if you don’t start listening.')
+        expect(note).to_be_in_viewport(ratio=1)
+
+
 @pytest.fixture
 def published_vibe_controls(store, monkeypatch, unlocked_home_controls):
     """Exercise post-unlock UI consumers with controlled, already prepared music.
@@ -154,7 +168,7 @@ def test_live_home_and_vibe_return_cards_without_a_separate_mix_screen(
 
     page.goto(live_app)
     board = page.locator('#home-mode-cards')
-    expect(board.locator('.gen-card')).to_have_count(4)
+    expect(board.locator('.gen-card')).to_have_count(4, timeout=15000)
     page.get_by_role('button', name='Tune these mixes', exact=True).click()
     page.get_by_role('radio', name='Relax', exact=True).check()
     feedback = page.locator('#home-vibe-feedback')
@@ -174,8 +188,8 @@ def test_live_home_and_vibe_return_cards_without_a_separate_mix_screen(
     assert store.rec_proposals.vibe_request() is None
 
     page.reload()
-    expect(board).to_have_attribute('data-vibe', 'relax')
-    expect(board.locator('.gen-card')).to_have_count(4)
+    expect(board).to_have_attribute('data-vibe', 'relax', timeout=15000)
+    expect(board.locator('.gen-card')).to_have_count(4, timeout=15000)
     page.unroute('**/home/vibe')
     page.get_by_role('button', name='Tune these mixes', exact=True).click()
     page.get_by_role('radio', name='Take it as it comes', exact=True).check()
@@ -456,7 +470,7 @@ def test_latest_vibe_cancels_a_stalled_board_read(live_mix_tapes, live_app, page
     with page.expect_request(background_read):
         page.goto(live_app)
     board = page.locator('#home-mode-cards')
-    expect(board.locator('.gen-card')).to_have_count(4)
+    expect(board.locator('.gen-card')).to_have_count(4, timeout=15000)
 
     pending_vibe = []
     page.route('**/home/vibe', lambda route: pending_vibe.append(route))

@@ -36,7 +36,7 @@ def validate(value):
         _report(report, {'choices'})
     _report(value['listening'], {'direct', 'generated'}, listening=True)
     inputs = value['listening_inputs']
-    if not isinstance(inputs, list) or len(inputs) != 8 or any(type(i) is not int or i < 0 for i in inputs):
+    if not isinstance(inputs, list) or len(inputs) != 9 or any(type(i) is not int or i < 0 for i in inputs):
         raise ValueError('Invalid recurring NOW listening source')
     vibe = value['vibe_selections']
     if (not isinstance(vibe, dict) or set(vibe) != {'choices', 'days', 'developing'}

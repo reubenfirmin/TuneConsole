@@ -5,32 +5,28 @@ import logging
 import math
 import os
 from pathlib import Path
-import re
 import shlex
 import stat
 import subprocess
 from threading import Event
 import time
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import uuid4
 
 from yt_playlist.core.activity import WorkClosing, cancellable_work, check_stopping
 from yt_playlist.core.domain_lock import DomainLock
 from yt_playlist.core.worker_coordinator import checkpoint as worker_checkpoint, finalizer
 from yt_playlist.core.local_source_policy import (
-    SCAN_CHECKPOINT, artwork_url, confirmed_source, display_metadata, local_recordings,
+    SCAN_CHECKPOINT, artwork_url, confirmed_source, display_metadata,
     original_metadata, source_available, verified_identification,
 )
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.library.local_audio_files import (
     AUDIO_FORMATS, LOOKUP_RETRY_SECONDS, file_revision, open_registered_audio)
+from yt_playlist.library import local_catalog, local_scan
 from yt_playlist.library import local_filename_formats, local_identification, local_identification_fallback
 from yt_playlist.providers import acoustid
-from yt_playlist.util.navigation import album_url, artist_url, track_url
 
 
-# Fix the demuxer to an audio container so a file named .mp3 cannot be
-# interpreted as a playlist or a stream that opens other files.
-UNSUPPORTED_AUDIO = frozenset({'.aif', '.aifc', '.aiff', '.alac', '.ape', '.dsf', '.mka', '.mpc', '.wma', '.wv'})
 SCAN_CHECKPOINT_INTERVAL = 128
 SCAN_CHECKPOINT_SECONDS = 15
 IDENTIFICATION_CHECKPOINT_SECONDS = 15
@@ -39,129 +35,6 @@ ACOUSTID_REMINDER_DISMISSED = 'acoustid_nudge_dismissed_at'
 FOLDER_CHECK_SECONDS = 60
 logger = logging.getLogger(__name__)
 FOLDER_UNAVAILABLE = "This music folder is unavailable. Restore TuneConsole's folder access or reconnect its drive, then rescan."
-
-
-def audio_files(root):
-    def unavailable(error):
-        raise error
-
-    for directory, subdirs, filenames in os.walk(root, followlinks=False, onerror=unavailable):
-        subdirs.sort()
-        for name in sorted(filenames):
-            path = Path(directory) / name
-            if path.suffix.lower() in AUDIO_FORMATS or path.suffix.lower() in UNSUPPORTED_AUDIO:
-                info = path.lstat()
-                if stat.S_ISREG(info.st_mode):
-                    yield path, info
-
-
-def read_audio_tags(root, row, probe):
-    if not probe:
-        return {}
-    path = Path(row['file'])
-    demuxer = AUDIO_FORMATS[path.suffix.lower()][1]
-    try:
-        with open_registered_audio(root, row) as audio:
-            fd = audio.fileno()
-            result = subprocess.run([
-                probe, '-v', 'error', '-protocol_whitelist', 'file', '-f', demuxer,
-                '-show_entries', 'format=duration:format_tags:'
-                'stream=index,codec_type,sample_rate,channels,channel_layout:stream_tags:stream_disposition=attached_pic',
-                '-of', 'json', f'/dev/fd/{fd}',
-            ], capture_output=True, check=True, timeout=5, pass_fds=(fd,))
-            ufid = local_identification.id3_recording_tag(audio) if demuxer == 'mp3' else None
-            if file_revision(os.fstat(fd)) != row['revision']:
-                raise FileNotFoundError(path)
-        details = json.loads(result.stdout)
-        streams = [stream for stream in details.get('streams', ()) if stream.get('codec_type') == 'audio']
-        if not streams:
-            return None
-        container = details.get('format', {})
-        original_tags = {'stream': streams[0].get('tags', {}), 'container': container.get('tags', {})}
-        tags = {key.casefold(): value.strip()[:1000]
-                for key, value in {**original_tags['stream'], **original_tags['container']}.items()}
-        if ufid:
-            tags['ufid:http://musicbrainz.org'] = ufid
-            original_tags['musicbrainz_ufid'] = ufid
-        raw_duration = container.get('duration')
-        duration = float(raw_duration) if raw_duration and raw_duration != 'N/A' else 0
-        artwork = next((stream['index'] for stream in details['streams']
-                        if stream.get('disposition', {}).get('attached_pic') == 1), None)
-        return {**{key: tags.get(key, '') for key in ('title', 'artist', 'album')},
-                'original_tags': original_tags,
-                'recording_tag': local_identification.recording_tag(tags),
-                'artwork_stream': artwork,
-                'audio_layout': [streams[0].get(key) for key in ('sample_rate', 'channels', 'channel_layout')],
-                'duration': round(duration) if math.isfinite(duration) and duration > 0 else 0}
-    except (ValueError, subprocess.SubprocessError):
-        logger.debug('Could not read local audio metadata for %s', path, exc_info=True)
-        return None
-
-
-def read_artwork(root, row):
-    stream = row.get('artwork_stream')
-    decoder = local_identification.audio_tool('ffmpeg')
-    if stream is None or not decoder:
-        return None
-    demuxer = AUDIO_FORMATS[Path(row['file']).suffix.lower()][1]
-    try:
-        with open_registered_audio(root, row) as audio:
-            fd = audio.fileno()
-            result = subprocess.run([
-                decoder, '-v', 'error', '-nostdin', '-max_alloc', '33554432', '-protocol_whitelist', 'file',
-                '-f', demuxer, '-i', f'/dev/fd/{fd}', '-map', f'0:{stream}', '-frames:v', '1',
-                '-vf', 'scale=512:512:force_original_aspect_ratio=decrease', '-c:v', 'mjpeg', '-threads', '1',
-                '-f', 'image2pipe', 'pipe:1',
-            ], capture_output=True, check=True, timeout=5, pass_fds=(fd,))
-            if file_revision(os.fstat(fd)) == row['revision'] and result.stdout.startswith(b'\xff\xd8'):
-                return result.stdout
-    except (OSError, subprocess.SubprocessError):
-        logger.debug('Could not read embedded artwork for %s', row['file'], exc_info=True)
-    return None
-
-
-def audio_digest(root, row, decoder):
-    if not decoder:
-        return None
-    demuxer = AUDIO_FORMATS[Path(row['file']).suffix.lower()][1]
-    try:
-        with open_registered_audio(root, row) as audio:
-            fd = audio.fileno()
-            result = subprocess.run([
-                decoder, '-v', 'error', '-xerror', '-nostdin', '-protocol_whitelist', 'file', '-f', demuxer,
-                '-i', f'/dev/fd/{fd}', '-map', '0:a:0', '-c:a', 'pcm_f64le', '-f', 'hash', '-hash', 'sha256', 'pipe:1',
-            ], capture_output=True, check=True, timeout=30, pass_fds=(fd,))
-            if file_revision(os.fstat(fd)) != row['revision']:
-                raise FileNotFoundError(row['file'])
-        match = re.fullmatch(rb'SHA256=([a-f0-9]{64})\s*', result.stdout)
-        return match[1].decode('ascii') if match else None
-    except subprocess.SubprocessError:
-        logger.debug('Could not hash local audio %s', row['file'], exc_info=True)
-        return None
-
-
-def _same_audio(previous, current):
-    return (bool(previous.get('audio_digest')) and previous['audio_digest'] == current['audio_digest']
-            and previous.get('audio_layout') == current.get('audio_layout')
-            and previous.get('duration') == current.get('duration'))
-
-
-def _retain_tag_rewrites(files, previous):
-    # Tag editors can replace the inode. Prefer the old inode wherever it was found
-    # before considering replacements at its old path.
-    missing_paths = {row['file']: (identity, row) for identity, row in previous.items() if identity not in files}
-    retained = {}
-    for identity, row in files.items():
-        if identity not in previous and (missing := missing_paths.get(row['file'])):
-            old_id, old_row = missing
-            if _same_audio(old_row, row):
-                identity, row = old_id, {**old_row, **row}
-        retained[identity] = row
-    return retained
-
-
-def _entity_id(kind, key):
-    return 'local-' + uuid5(NAMESPACE_URL, f'tuneconsole:local-{kind}:{key}').hex
 
 
 def _registered_files(snapshot):
@@ -176,78 +49,6 @@ def _folder_available(root, folder):
                 and ('identity' not in folder or folder['identity'] == file_revision(info)[:2]))
     except OSError:
         return False
-
-
-def _recording_entries(entries):
-    recordings = {}
-    for entry in entries:
-        reference = entry['recordingReference']
-        previous = recordings.get(reference)
-        if previous is None or (entry['available'] and not previous['available']):
-            recordings[reference] = entry
-    return list(recordings.values())
-
-
-def _catalog(snapshot, *, previous=None, catalog=None, shared=None):
-    """Cache file presentation, rebuilding only changed sources and their groups.
-
-    The database remains authoritative. This cache avoids rebuilding every file
-    and artist when one file's tags or recording evidence changes.
-    """
-    if shared is None:
-        shared = {}
-    before = ({identity: (row, origin, match) for identity, row, origin, match in local_recordings(previous)}
-              if previous is not None else {})
-    tracks = dict(catalog['tracks']) if catalog else {}
-    changed = set(tracks)
-    active = set()
-    for media_id, row, origin, match in local_recordings(snapshot):
-        active.add(media_id)
-        if (before.get(media_id) == (row, origin, match)
-                and (catalog or {}).get('shared', {}).get(media_id) == shared.get(media_id)
-                and previous['folders'][row['root']] == snapshot['folders'][row['root']]):
-            changed.discard(media_id)
-            continue
-        changed.add(media_id)
-        reference = match['recording_id'] if match else origin
-        display = {**display_metadata(row), **shared.get(media_id, {}), **row.get('metadata', {})}
-        recording = display.pop('recording_id', None)
-        artist, album = display['artist'], display['album']
-        entry = {'source': 'local', 'localId': media_id, 'mediaUrl': f'/local-audio/{media_id}', 'href': track_url(media_id),
-                 **display, 'thumbnail': artwork_url(media_id, row) or display.get('thumbnail', ''),
-                 'recordingReference': reference,
-                 'recordingId': recording,
-                 'available': source_available(row, snapshot['folders'][row['root']]),
-                 'duration': row.get('duration', 0)}
-        if artist:
-            artist_id = _entity_id('artist', artist.casefold())
-            entry['artistHref'] = artist_url(artist_id)
-        if album:
-            album_id = _entity_id('album', (artist.casefold(), album.casefold()))
-            entry['albumHref'] = album_url(album_id)
-        tracks[media_id] = {**entry, 'entry': entry, 'identification': match, 'originalReference': origin,
-                           '_artist_id': artist_id if artist else None}
-    for identity in tracks.keys() - active:
-        changed.add(identity)
-        tracks.pop(identity)
-    affected = [source for identity in changed for source in
-                (tracks.get(identity), (catalog or {}).get('tracks', {}).get(identity)) if source]
-    artist_ids = {source['_artist_id'] for source in affected} - {None}
-    references = {source[field] for source in affected for field in ('recordingReference', 'originalReference')}
-    artists = {key: group for key, group in (catalog or {}).get('artists', {}).items() if key not in artist_ids}
-    copies = {key: identities for key, identities in (catalog or {}).get('copies', {}).items() if key not in references}
-    for source in tracks.values():
-        entry, artist_id = source['entry'], source['_artist_id']
-        if artist_id in artist_ids:
-            artists.setdefault(artist_id, {'id': artist_id, 'artist': source['artist'], 'entries': []})[
-                'entries'].append(entry)
-        for reference in {source['recordingReference'], source['originalReference']} & references:
-            copies.setdefault(reference, []).append(source['localId'])
-    for identity in artist_ids & artists.keys():
-        group = artists[identity]
-        group['entries'] = _recording_entries(group['entries'])
-    return {'tracks': tracks, 'artists': artists, 'copies': copies, 'shared': shared,
-            'entries': _recording_entries(track['entry'] for track in tracks.values() if track['available'])}
 
 
 class LocalMusic:
@@ -268,7 +69,7 @@ class LocalMusic:
             if not _folder_available(Path(root), folder) and folder.get('available', True):
                 snapshot = self._with_offline_folder(snapshot, root)
         self._catalog_reviews = {}
-        self._published = stored, _catalog(stored, shared=store.tracks.local_display_metadata())
+        self._published = stored, local_catalog.build(stored, shared=store.tracks.local_display_metadata())
         if stored.get('files'):
             store.tracks.restore_local_albums(stored, self.now())
         if snapshot != stored:
@@ -324,7 +125,7 @@ class LocalMusic:
         if catalog.get('shared') is shared:
             return catalog
         stored = self.store.tracks.load_local_music(self.now())
-        updated = _catalog(stored, previous=snapshot, catalog=catalog, shared=shared)
+        updated = local_catalog.build(stored, previous=snapshot, catalog=catalog, shared=shared)
         with self.lock:
             _, current_catalog = self._published
             if current_catalog is not catalog:
@@ -337,7 +138,7 @@ class LocalMusic:
             return updated
 
     def play_counts(self):
-        return self.store.tracks.repository.local_play_counts()
+        return self.store.tracks.local_sources.local_play_counts()
 
     def available_source(self, media_id, recording, *, allow_other_copy=False):
         self.catalog
@@ -628,7 +429,7 @@ class LocalMusic:
             seen = set()
             try:
                 if folder.get('available', True):
-                    for path, info in audio_files(Path(root)):
+                    for path, info in local_scan.audio_files(Path(root)):
                         worker_checkpoint()
                         if self.stopping():
                             return
@@ -685,7 +486,7 @@ class LocalMusic:
         snapshot = self.store.tracks.publish_local_music(
             snapshot, self.now(), finish_scan=finish_scan, previous=previous_files or previous) or snapshot
         shared = self.store.tracks.local_display_metadata()
-        catalog = _catalog(snapshot, previous=previous, catalog=previous_catalog, shared=shared)
+        catalog = local_catalog.build(snapshot, previous=previous, catalog=previous_catalog, shared=shared)
         with self.lock:
             if previous is None or self._published[0] is previous:
                 self._published = snapshot, catalog
@@ -997,136 +798,31 @@ class LocalMusic:
         return None
 
     def _scan(self, root, root_identity):
-        summary = {key: value for key, value in self.progress.items() if key != 'phase'}
         snapshot = self.snapshot
         root_name = str(root)
-        all_files = snapshot.get('files', {})
-        missing = snapshot.get('missing_files', {})
-        previous = {identity: row for collection in (missing, all_files) for identity, row in collection.items()
-                    if row['root'] == root_name}
-        prior_paths = {row['file']: identity for identity, row in previous.items() if identity in all_files}
-        by_inode = {tuple(row['revision'][:2]): (identity, row)
-                    for identity, row in previous.items() if row.get('revision')}
-        probe = local_identification.audio_tool('ffprobe')
-        decoder = local_identification.audio_tool('ffmpeg')
-        files = {}
         checkpoint = {}
         checked = []
         checkpoint_count = 0
         checkpoint_at = time.monotonic()
-        unreadable_files = []
-        unsupported_files = []
-        pending_probes = set()
-        seen = set()
+
+        def record_checked(row):
+            nonlocal checkpoint_count, checkpoint_at
+            checked.append(row)
+            if (len(checked) - checkpoint_count >= SCAN_CHECKPOINT_INTERVAL
+                    and time.monotonic() - checkpoint_at >= SCAN_CHECKPOINT_SECONDS):
+                self._checkpoint_scan(root_name, root_identity, checked)
+                checkpoint_count = len(checked)
+                checkpoint_at = time.monotonic()
+
+        def report(summary):
+            self.progress = {'phase': 'scan', **summary}
+
         completed = None
         try:
             checkpoint = json.loads(self.store.settings.get_setting(SCAN_CHECKPOINT) or '{}')
-            resumed = ({tuple(row['revision']): row for row in checkpoint['files']}
-                       if (checkpoint.get('root'), checkpoint.get('identity')) == (root_name, root_identity) else {})
-            root_before = root.stat()
-            if file_revision(root_before)[:2] != root_identity:
-                raise OSError('Music folder changed before the scan')
-            for path, info in audio_files(root):
-                worker_checkpoint()
-                if self.stopping() or self._scan_cancel.is_set():
-                    return
-                revision = file_revision(info)
-                inode = tuple(revision[:2])
-                if inode in seen:
-                    continue
-                summary['checked'] += 1
-                name = str(path.relative_to(root))
-                if path.suffix.lower() in UNSUPPORTED_AUDIO:
-                    unsupported_files.append(name)
-                    continue
-                old_id, cached = by_inode.get(inode, (None, None))
-                if cached and cached['revision'] == revision:
-                    media_id, row = old_id, {**cached, 'file': name}
-                    row.pop('probe_pending', None)
-                    if probe and ('original_tags' not in row or 'artwork_stream' not in row):
-                        tags = read_audio_tags(root, row, probe)
-                        if tags:
-                            row['original_tags'] = tags.get('original_tags', {})
-                            row['artwork_stream'] = tags.get('artwork_stream')
-                            row.update((key, tags[key]) for key in ('recording_tag', 'audio_layout') if key in tags)
-                    if not row.get('audio_digest'):
-                        if self._scan_cancel.is_set():
-                            return
-                        row['audio_digest'] = audio_digest(root, row, decoder)
-                else:
-                    row = resumed.get(tuple(revision))
-                    if row is not None:
-                        row = {**row, 'file': name}
-                        if not row['tagged']:
-                            row['title'] = path.stem
-                    else:
-                        row = {'root': root_name, 'file': name, 'revision': revision}
-                        tags = read_audio_tags(root, row, probe)
-                        if tags is None:
-                            existing_id = old_id if old_id in all_files else prior_paths.get(name)
-                            if existing_id is not None:
-                                pending_probes.add(existing_id)
-                            unreadable_files.append(name)
-                            summary['unreadable'] += 1
-                            self.progress = {'phase': 'scan', **summary}
-                            continue
-                        row.update(tags, title=tags.get('title') or path.stem,
-                                   tagged=bool(tags.get('title') or tags.get('artist')))
-                        row.setdefault('artwork_stream', None)
-                        if tags:
-                            row.setdefault('original_tags', {})
-                        if self._scan_cancel.is_set():
-                            return
-                        row['audio_digest'] = audio_digest(root, row, decoder)
-                        existing_id = old_id if old_id in all_files else prior_paths.get(name)
-                        if (row['audio_digest'] is None and existing_id is not None
-                                and previous[existing_id].get('audio_digest')):
-                            pending_probes.add(existing_id)
-                            unreadable_files.append(name)
-                            summary['unreadable'] += 1
-                            continue
-                    checked.append(row)
-                    if (len(checked) - checkpoint_count >= SCAN_CHECKPOINT_INTERVAL
-                            and time.monotonic() - checkpoint_at >= SCAN_CHECKPOINT_SECONDS):
-                        self._checkpoint_scan(root_name, root_identity, checked)
-                        checkpoint_count = len(checked)
-                        checkpoint_at = time.monotonic()
-                    if cached and _same_audio(cached, row):
-                        media_id, row = old_id, {**cached, **row}
-                    else:
-                        media_id = _entity_id('audio', (root_name, revision))
-                seen.add(inode)
-                files[media_id] = row
-                summary['indexed'] = len(files)
-                self.progress = {'phase': 'scan', **summary}
-            if not os.path.samestat(root_before, root.stat()):
-                raise OSError('Music folder changed during the scan')
-            retained = _retain_tag_rewrites(files, previous)
-            for identity, row in retained.items():
-                row.pop('probe_pending', None)
-                prior = previous.get(identity)
-                if (prior and row.get('source_association') and row['revision'] != prior['revision']
-                        and _same_audio(prior, row)):
-                    row['source_association'] = {**row['source_association'], 'revision': row['revision']}
-                if row.get('identity_evidence', {}).get('reason') in ('file_changed', 'fingerprint_unavailable'):
-                    row.pop('identity_evidence')
-            # A failed probe cannot verify a changed file or establish that the old source is gone.
-            for identity in pending_probes.difference(retained):
-                retained[identity] = {**all_files[identity], 'probe_pending': True}
-            folders = {**snapshot.get('folders', {}), root_name: {
-                'identity': root_identity, 'indexed': len(retained), 'unreadable_files': unreadable_files,
-                'unsupported_files': unsupported_files,
-            }}
-            completed = {**snapshot, 'folders': folders,
-                         'files': {**{identity: row for identity, row in all_files.items() if identity not in previous},
-                                   **retained},
-                         'missing_files': {**{identity: row for identity, row in missing.items()
-                                              if identity not in retained},
-                                           **{identity: row for identity, row in previous.items()
-                                              if identity not in retained and any(row.get(key) for key in
-                                                  ('identification', 'source_association', 'rejected_recordings',
-                                                   'metadata'))}},
-                         'configured_at': snapshot.get('configured_at', self.now())}
+            completed = local_scan.scan_folder(root, root_identity, snapshot, checkpoint,
+                cancelled=lambda: self.stopping() or self._scan_cancel.is_set(),
+                report=report, checked=record_checked, now=self.now)
         except Exception:
             logger.info('Local music folder scan could not finish: %s', root, exc_info=True)
             self.last_failure = 'scan'

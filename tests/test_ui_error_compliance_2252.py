@@ -198,7 +198,8 @@ def test_previously_silent_exception_handlers_log_failures(store, monkeypatch, c
     from yt_playlist.controllers.discovery_preparation import DiscoveryPreparation
     from yt_playlist.controllers.generated_playlists import GeneratedPlaylists
     from yt_playlist.controllers.listening_analytics import ListeningAnalytics
-    from yt_playlist.library import executor, playlist_deletion, playlist_undo
+    from yt_playlist.library import executor
+    from yt_playlist.controllers.youtube import playlist_deletion, undo
     from yt_playlist.rec import onboarding, road_trip_candidates
 
     caplog.set_level(logging.DEBUG)
@@ -305,17 +306,17 @@ def test_previously_silent_exception_handlers_log_failures(store, monkeypatch, c
         onboarding.radio_sample(store, bad_home, 100.0)
 
     # 8. executor._remote_keys
-    monkeypatch.setattr(executor, "_remote_snapshot", Mock(side_effect=RuntimeError("remote-keys-boom")))
+    monkeypatch.setattr(executor, "read_playlist", Mock(side_effect=RuntimeError("remote-keys-boom")))
     assert executor._remote_keys(object(), "PL1") is None
     assert "remote-keys-boom" in caplog.text
 
-    # 9. playlist_undo._find_created
+    # 9. YouTube Undo marker recovery
     undo_client = SimpleNamespace(
         get_library_playlists=lambda limit=None: [{"playlistId": "PLX"}],
         get_playlist=Mock(side_effect=RuntimeError("undo-scan-boom")),
     )
     with pytest.raises(ValueError):
-        playlist_undo._find_created(undo_client, "marker-1")
+        undo.find_created(undo_client, "marker-1")
     assert "undo-scan-boom" in caplog.text
 
 

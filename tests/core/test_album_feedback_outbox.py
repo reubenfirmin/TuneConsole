@@ -418,45 +418,29 @@ def test_serving_lock_retains_capture_without_inline_publication(pair):
 @pytest.mark.parametrize('boundary', ['response', 'acknowledgement'])
 def test_replay_completes_beside_a_reader_opened_after_snapshot(pair, monkeypatch, boundary):
     from yt_playlist.controllers.choice_responses import ChoiceResponses
+    from yt_playlist.repos import album_feedback as feedback_repo
+
     store, other = pair
     with group_roots.admission(store):
         album_feedback.set_feedback(other, 'first-release', 'more', 3, 'first-release')
-    held, release = threading.Event(), threading.Event()
+    reached, reader_open = threading.Event(), threading.Event()
+    target, name = ((ChoiceResponses, 'respond') if boundary == 'response'
+                    else (feedback_repo, 'atomic_write'))
+    operation = getattr(target, name)
 
-    def hold_reader():
+    def wait_for_feedback_reader(*args, **kwargs):
+        reached.set()
+        assert reader_open.wait(5), 'The competing reader did not open'
+        return operation(*args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as workers, monkeypatch.context() as controlled:
+        controlled.setattr(target, name, wait_for_feedback_reader)
+        replay = workers.submit(album_feedback.try_drain, other)
+        assert reached.wait(5), f'Replay did not reach {boundary}'
         with other.read_view() as reader:
             assert reader.collection.repository.conn.execute('SELECT 1').fetchone()[0] == 1
-            held.set()
-            assert release.wait(5), 'Replay did not release its competing test holder'
-
-    with ThreadPoolExecutor(max_workers=2) as workers, monkeypatch.context() as controlled:
-        if boundary == 'response':
-            operation = ChoiceResponses.respond
-
-            def respond(*args, **kwargs):
-                workers.submit(hold_reader)
-                assert held.wait(2)
-                return operation(*args, **kwargs)
-
-            controlled.setattr(ChoiceResponses, 'respond', respond)
-        else:
-            from yt_playlist.repos import album_feedback as feedback_repo
-            operation = feedback_repo.atomic_write
-
-            @contextmanager
-            def acknowledge(*args, **kwargs):
-                workers.submit(hold_reader)
-                assert held.wait(2)
-                with operation(*args, **kwargs):
-                    yield
-
-            controlled.setattr(feedback_repo, 'atomic_write', acknowledge)
-        replay = workers.submit(album_feedback.try_drain, other)
-        try:
-            assert held.wait(2)
-            assert replay.result(timeout=1) == 1
-        finally:
-            release.set()
+            reader_open.set()
+            assert replay.result(timeout=5) == 1
     assert not pending(other) and len(responses(other)) == 1
     assert album_feedback.drain(other) == 0
 

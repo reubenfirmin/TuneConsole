@@ -2,10 +2,11 @@
 these rows (skip vs completion, sessions) is a read-time derivation, never persisted here."""
 import json
 
-from yt_playlist.repos import mood, taste_axes
+from yt_playlist.repos import mood, taste_axes, recommendation_invalidation, player_event_fields
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.core.sql import fetch_in_chunks, in_placeholders
+from yt_playlist.repos.state_document_files import PLAYBACK
 
 
 _PLAYBACK_ACTIVITY = "(kind='bye' OR (video_id IS NOT NULL AND kind IN ('tick','state')))"
@@ -28,11 +29,9 @@ _RATING_ADVANCE_MATCH = f"""
 _RATING_ADVANCE_OF_EXIT = f"""EXISTS (
     SELECT 1 FROM player_events advance
     WHERE advance.kind = 'next' AND {_RATING_ADVANCE_MATCH}
-    AND CASE WHEN json_valid(advance.payload)
-        THEN json_extract(advance.payload, '$.rating_advance') = 1 ELSE 0 END
+    AND advance.rating_advance = 1
 )"""
-_UNMARKED_EXIT = """CASE WHEN json_valid(pe.payload)
-    THEN json_extract(pe.payload, '$.rating_advance') IS NOT 1 ELSE 1 END"""
+_UNMARKED_EXIT = 'pe.rating_advance IS NOT 1'
 _LISTENING_EXIT = f"""
     AND {_UNMARKED_EXIT}
     AND (pe.kind = 'next' OR NOT {_RATING_ADVANCE_OF_EXIT})
@@ -43,11 +42,11 @@ class PlayerEventsRepo(Repo):
     @synchronized
     def record_sound_feedback(self, keys, source, direction, at, account, started_at):
         with self.conn.atomic(join=True):
-            self.conn.execute(
-                'INSERT INTO player_events(kind,account_id,at,payload,feedback_source,'
-                'feedback_direction,session_started_at) VALUES (?,?,?,?,?,?,?)',
-                (mood.PLAYER_EVENT, account, at, mood.encode_seeds(self.conn, keys),
-                 source, direction, started_at))
+            identity = self.conn.execute(
+                'INSERT INTO player_events(kind,account_id,at,feedback_source,'
+                'feedback_direction,session_started_at) VALUES (?,?,?,?,?,?)',
+                (mood.PLAYER_EVENT, account, at, source, direction, started_at)).lastrowid
+            mood.store_seeds(self.conn, identity, keys)
 
     @synchronized
     def record_recommendation_vote(self, axis, source, direction, at, account, started_at, playlist=None):
@@ -67,13 +66,13 @@ class PlayerEventsRepo(Repo):
                 f'SELECT {taste_axes.token_expression()} AS axis,e.id,e.at,e.account_id,'
                 'e.session_started_at,e.playlist_ytm_id,e.feedback_source AS source,'
                 "e.feedback_direction AS direction,coalesce(target.identity_key,r.identity_key,"
-                "s.value->>'unresolved_key') AS key FROM player_events e "
+                "s.unresolved_key) AS key FROM player_events e "
                 'LEFT JOIN taste_axes a ON a.id=e.taste_axis_id '
-                'LEFT JOIN json_each(CASE WHEN e.kind=? THEN e.payload END) s '
-                "LEFT JOIN recordings r ON r.id=s.value->>'recording_id' "
+                'LEFT JOIN player_event_seeds s ON s.event_id=e.id '
+                'LEFT JOIN recordings r ON r.id=s.recording_id '
                 'LEFT JOIN recordings target ON target.id=r.redirect_recording_id '
-                'WHERE e.kind IN (?,?) AND e.feedback_source IS NOT NULL AND e.at BETWEEN ? AND ?' + where + ' ORDER BY e.at,e.id,s.key',
-                (mood.PLAYER_EVENT, *_FEEDBACK_EVENTS, start, end, *args))
+                'WHERE e.kind IN (?,?) AND e.feedback_source IS NOT NULL AND e.at BETWEEN ? AND ?' + where + ' ORDER BY e.at,e.id,s.position',
+                (*_FEEDBACK_EVENTS, start, end, *args))
             events = {}
             for row in rows:
                 event = events.setdefault(row['id'], {**dict(row), 'keys': []})
@@ -99,21 +98,27 @@ class PlayerEventsRepo(Repo):
     def record_steering(self, axis, source, direction, at, account, started_at, *, context=None):
         with self.conn.atomic(join=True):
             axis_id = taste_axes.identity(self.conn, axis, create=True)
-            self.conn.execute(
+            result = self.conn.execute(
                 'INSERT INTO player_events(kind, account_id, at, taste_axis_id, feedback_source, '
-                'feedback_direction, session_started_at, payload) VALUES (?,?,?,?,?,?,?,?)',
-                (_STEERING_EVENT, account, at, axis_id, source, direction, started_at,
-                 json.dumps(context, sort_keys=True) if context is not None else None))
+                'feedback_direction, session_started_at) VALUES (?,?,?,?,?,?,?)',
+                (_STEERING_EVENT, account, at, axis_id, source, direction, started_at))
+            if context is not None:
+                PLAYBACK.write(self.conn, f'steering:{result.lastrowid}', context)
 
     @snapshot_read
     def steering_observations(self, start, end):
         with keyed_reads(self._store, 'player_events', (_STEERING_EVENT,)):
-            return self.conn.execute(
+            rows = self.conn.execute(
                 f'SELECT {taste_axes.token_expression()} AS axis, e.id, e.feedback_source AS source, '
-                'e.feedback_direction AS direction, e.at, e.account_id, e.session_started_at, e.payload '
+                'e.feedback_direction AS direction, e.at, e.account_id, e.session_started_at '
                 'FROM player_events e JOIN taste_axes a ON a.id=e.taste_axis_id '
                 'WHERE e.kind=? AND e.at BETWEEN ? AND ? ORDER BY e.at,e.id',
                 (_STEERING_EVENT, start, end)).fetchall()
+            return [dict(row, payload=self._steering_payload(row['id'])) for row in rows]
+
+    def _steering_payload(self, identity):
+        value = PLAYBACK.read(self.conn, f'steering:{identity}')
+        return json.dumps(value, sort_keys=True) if value is not None else None
 
     @lookup_read
     def steering_revision(self, through=float('inf')):
@@ -131,7 +136,7 @@ class PlayerEventsRepo(Repo):
     def event_for_capture(self, account_id, at, capture_id):
         row = self.conn.execute(
             'SELECT id FROM player_events WHERE account_id=? AND at=? '
-            "AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.capture_id') END=? LIMIT 1",
+            'AND capture_id=? LIMIT 1',
             (account_id, at, capture_id)).fetchone()
         return row[0] if row is not None else None
 
@@ -142,24 +147,44 @@ class PlayerEventsRepo(Repo):
             existing = self.event_for_capture(account_id, at, capture_id)
             if existing is not None:
                 return existing
-        cur = self.conn.execute(
-            'INSERT INTO player_events(account_id, kind, video_id, position, duration, '
-            "playlist_ytm_id, payload, at) VALUES (?,?,?,?,?,?,?,?)",
-            (account_id, kind, video_id, position, duration, playlist_ytm_id, payload, at))
-        self.conn.commit()
-        return cur.lastrowid
+        with self.conn.atomic(join=True):
+            document = json.loads(payload) if isinstance(payload, str) else payload
+            values, details = player_event_fields.split(kind, {} if payload is None else document)
+            if capture_id is not None:
+                values['capture_id'] = capture_id
+            names = ','.join(values)
+            parameters = ','.join('?' for _ in values)
+            cur = self.conn.execute(
+                'INSERT INTO player_events(account_id, kind, video_id, position, duration, '
+                f"playlist_ytm_id, at{',' + names if names else ''}) "
+                f"VALUES (?,?,?,?,?,?,?{',' + parameters if parameters else ''})",
+                (account_id, kind, video_id, position, duration, playlist_ytm_id, at, *values.values()))
+            player_event_fields.publish_details(self.conn, cur.lastrowid, details)
+            if kind in ('track_exit', 'bye', 'ended'):
+                recommendation_invalidation.queue_refresh(self.conn)
+            return cur.lastrowid
 
     @synchronized
     def player_events_since(self, since_ts, kind=None) -> list[dict]:
         """Events at/after since_ts, oldest first; optionally one kind."""
-        q = ("SELECT account_id, kind, video_id, position, duration, playlist_ytm_id, payload, at "
+        q = (f"SELECT id, account_id, kind, video_id, position, duration, playlist_ytm_id, at,{player_event_fields.SELECT} "
              "FROM player_events WHERE at>=?")
         args = [since_ts]
         if kind is not None:
             q += " AND kind=?"
             args.append(kind)
         rows = self.conn.execute(q + " ORDER BY at, id", args).fetchall()
-        return [dict(r) for r in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            identity = item.pop('id')
+            item['payload'] = player_event_fields.encode_document(self.conn, row)
+            for name in player_event_fields.COLUMNS:
+                item.pop(name)
+            if item['kind'] == _STEERING_EVENT:
+                item['payload'] = self._steering_payload(identity)
+            result.append(item)
+        return result
 
     @synchronized
     def playback_activity(self, since, until):
@@ -167,7 +192,8 @@ class PlayerEventsRepo(Repo):
         # the full history for each event kind, then sort the matches.
         with keyed_reads(self._store, 'player_events', ('tick', 'state', 'bye')):
             return [dict(row) for row in self.conn.execute(
-                'SELECT account_id,at,kind,payload FROM player_events INDEXED BY ix_player_event_recent '
+                'SELECT account_id,at,kind,playback_state,paused,muted,tab_muted,volume,continuation '
+                'FROM player_events INDEXED BY ix_player_event_recent '
                 f'WHERE at BETWEEN ? AND ? AND {_PLAYBACK_ACTIVITY} ORDER BY at,id', (since, until))]
 
     @synchronized
@@ -178,7 +204,7 @@ class PlayerEventsRepo(Repo):
     def completion_events(self, since, until):
         with keyed_reads(self._store, 'player_events', ('tick', 'state', 'ended', 'track_exit', 'bye')):
             return [dict(row) for row in self.conn.execute(
-                'SELECT account_id,video_id,playlist_ytm_id,kind,position,duration,payload,at '
+                'SELECT account_id,video_id,playlist_ytm_id,kind,position,duration,playback_state,paused,at '
                 'FROM player_events INDEXED BY ix_player_event_recent '
                 "WHERE at BETWEEN ? AND ? AND kind IN ('tick','state','ended','track_exit','bye') "
                 'AND video_id IS NOT NULL AND position IS NOT NULL '
@@ -241,8 +267,7 @@ class PlayerEventsRepo(Repo):
                 WITH advances AS MATERIALIZED (
                     SELECT id, at, account_id, video_id, playlist_ytm_id, position
                     FROM player_events WHERE kind='next' AND at BETWEEN ? AND ?
-                    AND CASE WHEN json_valid(payload)
-                        THEN json_extract(payload, '$.rating_advance') = 1 ELSE 0 END
+                    AND rating_advance = 1
                 )
                 SELECT r.identity_key AS key, pe.account_id, pe.kind, pe.position, pe.duration, pe.at
                 FROM player_events pe JOIN track_sources y ON y.video_id=pe.video_id

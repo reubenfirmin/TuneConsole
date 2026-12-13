@@ -6,7 +6,7 @@ import time
 from yt_playlist.core import fao, file_collection
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
 from yt_playlist.repos.managed_file_candidates import Orphans, Pending, prune_retired_tree
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 
 
 def _pending_receipt_path(roots, kind, owner_id, file_address):
@@ -215,7 +215,7 @@ class ManagedFileRetention:
                     self.pending = True
                     break
                 if removable:
-                    self.repository.delete_evidence_receipts(removable)
+                    finalize(self.repository.delete_evidence_receipts, removable)
                 if len(rows) < 256 or not removable:
                     break
                 if time.monotonic() >= deadline:
@@ -279,7 +279,7 @@ class ManagedFileRetention:
                     self.pending = True
                     break
                 if removable:
-                    self.repository.delete_detached_recommendation_receipts(removable)
+                    finalize(self.repository.delete_detached_recommendation_receipts, removable)
                 if len(rows) < 256:
                     self._detached_rec_cursor = 0
                     break
@@ -332,7 +332,7 @@ class ManagedFileRetention:
                                     if not path.exists():
                                         removable.append(row_id)
                         if removable:
-                            self.repository.delete_pending_receipts(removable)
+                            finalize(self.repository.delete_pending_receipts, removable)
                         if not removable:
                             max_id = self.repository.max_pending_receipt_id()
                             self._pending_watermark = (max_id, now) if max_id is not None else None
@@ -368,14 +368,10 @@ class ManagedFileRetention:
                     if not self.repository.required(domain, path, owner):
                         if work.remove(path, info):
                             deleted += 1
-                            if domain == 'metadata-runtime' and isinstance(owner, tuple) and owner[0] == 'receipt':
-                                receipt_ids.append(owner[1])
+                            if domain == 'metadata-runtime' and owner is not None:
+                                receipt_ids.append(owner)
         if receipt_ids:
-            if hasattr(self.repository, 'delete_metadata_receipts'):
-                self.repository.delete_metadata_receipts(receipt_ids)
-            else:
-                for identity in receipt_ids:
-                    self.repository.delete_metadata_receipt(identity)
+            self.repository.delete_metadata_receipts(receipt_ids)
         return deleted
 
     @finalizer

@@ -23,6 +23,8 @@ def use_existing_album_tracks(store, monkeypatch):
             store.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (entry,))
             store.conn.execute('UPDATE track_sources SET album=?,album_browse_id=?,duration_s=? WHERE video_id=?',
                 (fields.get('album'), fields.get('album_browse_id'), fields.get('duration_s'), video))
+            from yt_playlist.repos import source_metadata
+            source_metadata.refresh_entries(store.conn, (entry,))
         return entry
 
     monkeypatch.setattr(store.tracks, 'observe_track_entry', observe)

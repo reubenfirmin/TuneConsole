@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from yt_playlist.rec import embedding_vectors as embed, rec_params, scoring, surfaces
+from yt_playlist.rec import embedding_vectors as embed, rec_params, taste_context, surfaces
 from yt_playlist.controllers.taste_experiments import TasteExperiments
 from yt_playlist.composition.surface_composition import queries
 from yt_playlist.library.taste_experiment_preview import compare
@@ -32,7 +32,7 @@ def _model(store, album=None, thumbnail=None):
     store.history.record_history_plays(iid, 100.0, [f"a{i}|alpha" for i in range(4)], source_timezone="UTC")
     model_support.build_track_model(store, dim=4)
     keys, V, idx = embed.load_vectors(store)
-    return scoring.playlist_taste(store), keys, V, idx
+    return taste_context.playlist_taste(store), keys, V, idx
 
 
 def test_trace_final_scores_equal_production_scores(store):
@@ -57,7 +57,7 @@ def test_trace_final_scores_equal_production_scores(store):
 
 def test_taste_sample_items_carry_trace_but_normal_serving_does_not(store):
     _, keys, vectors, index = _model(store)
-    taste = scoring.playlist_taste(store, now=100.0)
+    taste = taste_context.playlist_taste(store, now=100.0)
     assert set(taste.titles) == {"Night drive", "Sunday"}
 
     # Keep all fitted candidates and add an explicit nonzero vector opposite
@@ -75,7 +75,7 @@ def test_taste_sample_items_carry_trace_but_normal_serving_does_not(store):
         *[(key, vectors[index[key]].tobytes()) for key in keys],
         (unsupported_key, opposite.astype(np.float32).tobytes())])
     keys, vectors, index = embed.load_vectors(store)
-    taste = scoring.playlist_taste(store, now=100.0)
+    taste = taste_context.playlist_taste(store, now=100.0)
 
     # Include the complete pool so the deliberately unsupported candidate is
     # scored and served by the same real paths as its fitted neighbors.
@@ -138,7 +138,7 @@ def test_named_previews_only_vary_saved_parameters_and_trace_the_served_ranking(
     if not with_playlists:
         for playlist in store.playlists.get_playlists():
             store.playlists.remove_playlist(playlist.id)
-        assert scoring.playlist_taste(store, now=100).titles == ['Your listening']
+        assert taste_context.playlist_taste(store, now=100).titles == ['Your listening']
     store.rec_model.set_weight('genre:techno', 2.0, now=100)
     experiments = TasteExperiments(store.settings, store.rec_model)
     current = experiments.current()

@@ -1,12 +1,10 @@
 """Exact binary embedding chunks and typed canonical subject heads (#694)."""
-from yt_playlist.core import file_paths
 import hashlib
 import os
 import struct
 from pathlib import Path
 
-from yt_playlist.core import fao, file_collection
-from yt_playlist.core.embedding_paths import record_path, record_id
+from yt_playlist.core import fao, file_collection, file_paths
 from yt_playlist.repos.embedding_file_references import available, publish_prepared, selected_documents
 
 MAX_ROWS = 128
@@ -41,12 +39,6 @@ def directory(conn):
 
 
 def relative(kind, publication):
-    from pathlib import Path
-    if isinstance(publication, tuple) and len(publication) == 2:
-        digest, identity = publication
-        if not isinstance(digest, bytes) or len(digest) != 32:
-            raise ValueError('Invalid embedding integrity digest')
-        return record_path(kind, identity)
     if kind not in ('recording', 'artist') or not isinstance(publication, bytes) or len(publication) != 32:
         raise ValueError('Invalid embedding publication')
     digest = publication.hex()
@@ -66,10 +58,8 @@ def _load_many(root, kind, rows):
             chunks.setdefault(publication, []).append((len(result)-1, dimensions, position))
     for publication, positions in chunks.items():
         path = root / relative(kind, publication)
-        digest = publication[0] if isinstance(publication, tuple) else publication
-        digest_hex = digest.hex() if isinstance(digest, (bytes, bytearray)) else digest
         try:
-            raw = fao.read(path, max_bytes=MAX_BYTES, digest=digest_hex).bytes
+            raw = fao.read(path, max_bytes=MAX_BYTES, digest=publication.hex()).bytes
         except fao.CorruptFile as exc:
             raise fao.CorruptFile('Embedding chunk differs from its publication') from exc
         if len(raw) < HEADER.size:
@@ -132,14 +122,23 @@ def publish(conn, kind, space, version, dimensions, rows):
 
 
 def references(conn):
-    for kind, publication, file_id in selected_documents(conn):
-        yield directory(conn) / relative(kind, (publication, file_id) if file_id is not None else publication)
+    for kind, publication in selected_documents(conn):
+        yield directory(conn) / relative(kind, publication)
 
 
 def _garbage(files, before, *, limit, state=None):
+    def classify(path):
+        if not file_paths.is_hex_id(path.stem, 64):
+            return None
+        kind = path.parent.parent.name
+        digest = bytes.fromhex(path.stem)
+        if path != files.root / relative(kind, digest):
+            return None
+        info = file_collection.read_aged_info(path, before, max_bytes=MAX_BYTES)
+        return (kind, digest, path, info) if info is not None else None
+
     return file_collection.scan_garbage(
         files, files.root, name='.collect.json', valid_shard=file_paths.is_shard_dir,
-        prefixes=('recording', 'artist', 'recording/by-id', 'artist/by-id'),
+        prefixes=('recording', 'artist'),
         limit=limit, state=state, budget_error='Embedding collection budget must be 1 to 512',
-        classify=lambda path: file_collection.classify_sharded_record(
-            files.root, path, before=before, max_bytes=MAX_BYTES, suffix='.bin', record_id=record_id))
+        classify=classify)

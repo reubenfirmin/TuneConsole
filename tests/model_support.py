@@ -1,7 +1,7 @@
 """Build isolated model fixtures using the production numerical algorithms.
 
 These deliberately publish individual spaces for algorithm and saved-format tests.
-Application lifecycle tests use rec.model_refresh for coherent publication instead.
+Application lifecycle tests use composition.model_composition for coherent publication.
 """
 import json
 

@@ -1,26 +1,66 @@
-{% macro source_detail(source) -%}
-  <span class="metadata-provider">{{ source.provider }}</span>
-  {% if source.links %}<span class="metadata-source-links">{% for link in source.links %}<a href="{{ link.url }}" target="_blank" rel="noopener noreferrer">{{ link.label }}</a>{% endfor %}</span>{% endif %}
-  {% if source.at or source.identity %}<small>{% if source.identity %}{{ source.identity }}{% endif %}{% if source.at %}{% if source.identity %} · {% endif %}{{ source.at }}{% endif %}</small>{% endif %}
+{% macro metadata_value(item, alternative=false) -%}
+  {% if item.url %}<a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.text }}</a>
+  {%- elif alternative %}{{ item.precise or item.text }}
+  {%- else %}{{ item.text }}{% if item.precise %}<small>{{ item.precise }}</small>{% endif %}{% endif %}
 {%- endmacro %}
+
+{% macro source_detail(source, value_url, selected=false) -%}
+  <div class="metadata-report">
+    <span>{{ source.provider if source.provider != 'Unknown' else '—' }}</span>
+    {% for link in source.links if link.url != value_url %}
+      <a href="{{ link.url }}" target="_blank" rel="noopener noreferrer">{{ link.label }}</a>
+    {% endfor %}
+    {% if source.filename %}<small>{{ source.filename }}</small>{% endif %}
+    {% if source.at or source.earlier %}<small>{% if source.earlier %}Earlier report {% elif selected and source.reported %}Selected {% endif %}{{ source.at or '' }}</small>{% endif %}
+    {% if source.reported %}<small>{% if selected %}Reported {% elif source.at %}· {% endif %}{{ source.reported|join(' · ') }}</small>{% endif %}
+  </div>
+{%- endmacro %}
+
+{% macro metadata_comparison(item, prefix='') -%}
+  {% if prefix %}<small>{{ prefix }}</small>{% endif %}
+  {% if item.selected.provider != 'Unknown' or item.selected.at or not item.agreeing %}
+    {{ source_detail(item.selected, item.url, true) }}
+  {% endif %}
+  {% if item.agreeing %}
+    <small>{{ 'Also reported by' if item.selected.provider != 'Unknown' else 'Reported by' }}</small>
+    {% for source in item.agreeing %}{{ source_detail(source, item.url) }}{% endfor %}
+  {% endif %}
+{%- endmacro %}
+
+{% macro metadata_alternatives(item) -%}
+  {% for offer in item.alternatives %}
+    <div class="metadata-offer">
+      <span class="metadata-offer-value">{{ metadata_value(offer, true) }}</span>
+      <div>{% for source in offer.sources %}{{ source_detail(source, offer.url) }}{% endfor %}</div>
+    </div>
+  {% endfor %}
+{%- endmacro %}
+
 {% if metadata_sources %}
-<section id="track-metadata-sources" class="track-detail-section" aria-labelledby="track-metadata-sources-title">
-  <h2 id="track-metadata-sources-title">Metadata sources</h2>
+<div id="track-metadata-sources" class="card library-table-card">
   <table class="track-metadata-sources" aria-label="Metadata sources">
-    <colgroup><col class="metadata-field"><col class="metadata-value"><col class="metadata-origin"><col class="metadata-alternatives"></colgroup>
     <thead><tr><th scope="col">Field</th><th scope="col">Used value</th><th scope="col">Source</th><th scope="col">Other reported values</th></tr></thead>
     <tbody>
     {% for row in metadata_sources %}
       <tr data-metadata-field="{{ row.field }}">
         <th scope="row">{{ row.label }}</th>
-        <td class="metadata-used-value">{% if row.url %}<a href="{{ row.url }}" target="_blank" rel="noopener noreferrer">{{ row.text }}</a>{% else %}{{ row.text }}{% endif %}</td>
-        <td>{{ source_detail(row.selected) }}</td>
-        <td>{% if row.alternatives %}<ul class="metadata-offers">{% for offer in row.alternatives %}
-          <li><span class="metadata-offer-value">{% if offer.url %}<a href="{{ offer.url }}" target="_blank" rel="noopener noreferrer">{{ offer.text }}</a>{% else %}{{ offer.text }}{% endif %}</span>{{ source_detail(offer) }}</li>
-        {% endfor %}</ul>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="metadata-used-value">{{ metadata_value(row) }}{% if row.scale %} {{ metadata_value(row.scale) }}{% endif %}</td>
+        <td>
+          {% if row.scale and (row.selected != row.scale.selected or row.agreeing != row.scale.agreeing) %}
+            {{ metadata_comparison(row, 'Key') }}
+            {{ metadata_comparison(row.scale, 'Scale') }}
+          {% else %}
+            {{ metadata_comparison(row) }}
+          {% endif %}
+        </td>
+        <td>
+          {{ metadata_alternatives(row) }}
+          {% if row.scale %}{{ metadata_alternatives(row.scale) }}{% endif %}
+          {% if not row.alternatives and not (row.scale and row.scale.alternatives) %}<span class="muted">—</span>{% endif %}
+        </td>
       </tr>
     {% endfor %}
     </tbody>
   </table>
-</section>
+</div>
 {% endif %}

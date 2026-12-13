@@ -61,17 +61,18 @@ def test_profile_byte_limit_counts_utf8_records_and_the_complete_envelope(monkey
         profile_files.ProfileFiles.describe('recording', one)
 
 
-def test_mixed_hash_native_and_inline_heads_remain_readable(tmp_path):
+def test_missing_profile_file_id_does_not_fall_back_to_digest(tmp_path):
     files = profile_files.ProfileFiles(tmp_path)
     record, = files.describe('recording', values(1))
-    fao.write(tmp_path / profile_files.relative('recording', record['digest']), record['raw'])
+    name = record['digest'].hex()
+    fao.write(tmp_path / 'recording' / name[:2] / (name + '.json'), record['raw'])
     head, = files.write_reserved([record | {'file_id': 1}])
     key, owner, publication, size, version, digest, identity, physical_size = head
     rows = [(key, '', version, digest, owner, (publication, identity), size),
-            ('legacy', '', version, digest, owner, publication, size),
             ('inline', '{}', version, None, None, None, None)]
-    assert files.read_page('recording', rows) == {key: json.loads(values(1)[0][2]),
-                                               'legacy': json.loads(values(1)[0][2]), 'inline': {}}
+    assert files.read_page('recording', rows) == {key: json.loads(values(1)[0][2]), 'inline': {}}
+    with pytest.raises(ValueError, match='Invalid profile file identity'):
+        files.read_page('recording', [(key, '', version, digest, owner, (publication, None), size)])
 
 
 @pytest.mark.parametrize('legacy_cursor', [None, 441])

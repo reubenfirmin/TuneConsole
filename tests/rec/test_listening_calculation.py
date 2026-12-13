@@ -24,7 +24,8 @@ def reader_for(samples, *, now=NOW, zone='UTC'):
     repo.mix_playlist_ids.return_value = set()
     repo.video_keys.return_value = {'va': 'a'}
     repo.player.return_value = [[{'account_id': 1, 'video_id': 'va', 'playlist_ytm_id': 'LM',
-        'kind': kind, 'at': now + at, 'position': position, 'payload': json.dumps(payload)}
+        'kind': kind, 'at': now + at, 'position': position,
+        'playback_state': payload.get('state'), 'volume': payload.get('volume')}
         for kind, at, position, payload in samples]]
     for name in ('observations', 'plays', 'rating_actions', 'feedback'):
         getattr(repo, name).return_value = []

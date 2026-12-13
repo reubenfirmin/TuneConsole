@@ -1,4 +1,5 @@
 """Discovery fetch history is retained independently of disposable candidates."""
+from yt_playlist.core.sql import chunked
 from yt_playlist.repos import album_catalog as albums
 from . import discovery_sources, discovery_provenance
 
@@ -7,9 +8,18 @@ def fetched(conn, tokens):
     wanted = {discovery_sources.source_identity(token): token for token in tokens}
     if not wanted:
         return set()
-    markers = conn.execute('''SELECT f.value->>0,f.value->>1 FROM discovery_origins o,json_each(o.fetch_sources) f
-        WHERE o.fetch_sources<>'[]' ''')
-    return {wanted[kind, key] for kind, key in markers if (kind, key) in wanted}
+    found = set()
+    for batch in chunked(list(wanted), 200):
+        clauses = ','.join('(?,?)' for _ in batch)
+        params = [item for pair in batch for item in pair]
+        for kind, key in conn.execute(
+                f'WITH wanted(source_kind,source_identifier) AS (VALUES {clauses}) '
+                'SELECT DISTINCT w.source_kind,w.source_identifier '
+                'FROM wanted w JOIN discovery_origin_fetches f '
+                'ON f.source_kind=w.source_kind AND f.source_identifier=w.source_identifier',
+                params):
+            found.add(wanted[kind, key])
+    return found
 
 
 def mark(conn, kind, identifier, *, album=None):
@@ -21,9 +31,11 @@ def mark(conn, kind, identifier, *, album=None):
     origin = discovery_provenance.store_origin(conn, fields)
     if kind == 'album' and album is None:
         return
-    conn.execute('''UPDATE discovery_origins SET fetch_sources=json_insert(fetch_sources,'$[#]',json_array(?,?))
-        WHERE id=? AND NOT EXISTS(SELECT 1 FROM json_each(fetch_sources) f WHERE f.value->>0=? AND f.value->>1=?)''',
-        (kind, identifier, origin, kind, identifier))
+    conn.execute(
+        'INSERT OR IGNORE INTO discovery_origin_fetches(origin_id,source_kind,source_identifier) '
+        'VALUES (?,?,?)',
+        (origin, kind, identifier),
+    )
 
 
 def remember(conn, tokens):

@@ -1,7 +1,8 @@
 """The upgrade reads the former packed definition and rejects corrupt ranges."""
 import pytest
 
-from yt_playlist.core import fao, packed_documents
+from yt_playlist.core import fao
+from yt_playlist.core.migrations import packed_documents
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.migrations import legacy_group_documents as former
 

@@ -48,17 +48,17 @@ def selected_sources(conn, entry_id, fields):
     return result
 
 
-def select(conn, entry_id, field, value, source, *, now=None, observation_id=None):
+def select(conn, entry_id, field, value, source, *, now=None, observation_id=None, notify=True):
     previous = provider_queries.identity(conn, entry_id, field)
-    result = _select(conn, entry_id, field, value, source, now=now, observation_id=observation_id)
+    result = _select(conn, entry_id, field, value, source, now=now, observation_id=observation_id, notify=notify)
     provider_queries.resume_changed(conn, entry_id, field, previous)
     return result
 
 
-def _select(conn, entry_id, field, value, source, *, now=None, observation_id=None):
+def _select(conn, entry_id, field, value, source, *, now=None, observation_id=None, notify=True):
     if field not in (*ITEM_FIELDS,*RECORDING_FIELDS):
         raise ValueError(f'Unknown metadata field: {field}')
-    return metadata_runtime.select(conn, entry_id, field, value, source, now=now)
+    return metadata_runtime.select(conn, entry_id, field, value, source, now=now, notify=notify)
 
 
 def fill(conn, entry_id, fields, source, *, blank=False, now=None):

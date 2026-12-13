@@ -11,7 +11,7 @@ from collections import Counter
 
 import numpy as np
 
-from yt_playlist.rec import content_model, embedding_vectors, rec_params, scoring
+from yt_playlist.rec import content_model, embedding_vectors, rec_params, scoring, score_weights, taste_context
 from yt_playlist.core import album_choice_capture
 from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.rec.album_feedback import state as feedback_state, set_feedback
@@ -55,15 +55,12 @@ def prepare_cached(store, now):
             reader = snapshot.store
 
             def calculate():
-                leans = scoring.facet_preferences(reader, now).recent
+                leans = score_weights.facet_preferences(reader, now).recent
                 discoveries = discover.pick_discovered_albums(reader, 60, now, facet_leans=leans)
                 items = prepare(reader, now, discoveries)
                 payload = {'built_at': now,
                            'items': album_choice_capture.pool(items),
                            'context': choice_evidence.model_context(reader, now, facet_leans=leans)}
-                from yt_playlist.rec import recommendation_roots
-                payload['recommendation_generations'] = recommendation_roots.from_options(
-                    [{'tracks': item.get('companion', [])} for item in items])
                 return payload
 
             prepared = reader.memoized_read(('album-choices', 8, int(now // MAX_AGE_S)), calculate)
@@ -90,8 +87,7 @@ def _retain_prepared(store, prepared):
     from yt_playlist.rec import choice_evidence
     return {'built_at': prepared['built_at'],
             'album_pool': store.rec_ledger.evidence().artifact(prepared['items']),
-            'context': choice_evidence.freeze_context(store, prepared['context']),
-            'recommendation_generations': prepared['recommendation_generations']}
+            'context': choice_evidence.freeze_context(store, prepared['context'])}
 
 
 def _release_family(title, artist):
@@ -154,10 +150,10 @@ def _rationale(album, context, similarities, basis):
 def prepare(store, now, discoveries):
     snapshot = store.rec_model.content_generation()
     _, matrix, index = embedding_vectors.load_content_vectors(store, snapshot=snapshot)
-    taste = scoring.content_taste(store, snapshot=snapshot, now=now)
+    taste = taste_context.content_taste(store, snapshot=snapshot, now=now)
     model = json.loads(snapshot["model"]) if snapshot['model'] else None
     _, collaborative, collab_index = embedding_vectors.load_vectors(store)
-    collab_taste = scoring.playlist_taste(store, now=now) if collaborative is not None else None
+    collab_taste = taste_context.playlist_taste(store, now=now) if collaborative is not None else None
     albums = store.collection.taste_album_contexts()
     candidates = {a["browse"]: {**a, "browse_id": a["browse"], "classification": "rediscovery"}
                   for a in albums if a["saved"]}
@@ -222,7 +218,7 @@ def prepare(store, now, discoveries):
             content_vecs=(ids, candidates_matrix, candidate_index) if is_content else None,
             content_snapshot=snapshot)
         if is_content:
-            scores = scoring.album_group_scores(store, now, scores, [ranked[i] for i in positions],
+            scores = score_weights.album_group_scores(store, now, scores, [ranked[i] for i in positions],
                                                 candidates_matrix, matrix, index, genre_axes)
         fit = context.centroids @ candidates_matrix.T
         for local, i in enumerate(positions):
@@ -235,8 +231,8 @@ def prepare(store, now, discoveries):
             rationales[i] = _rationale(ranked[i], context, fit[:, local], basis)
     metadata = {str(i): {'genre': album.get('genre'), 'decade': decade(album.get('year'), as_str=True),
                           'artist': album.get('artist')} for i, album in enumerate(ranked)}
-    mult = scoring.metadata_axis_weights(store, metadata, now)
-    adjusted = scoring.axis_adjusted_scores({str(i): value for i, value in values.items()}, mult,
+    mult = score_weights.metadata_axis_weights(store, metadata, now)
+    adjusted = score_weights.axis_adjusted_scores({str(i): value for i, value in values.items()}, mult,
                                            cap=rec_params.get_param(store, 'axis_weight_cap'))
     values = {int(i): value for i, value in adjusted.items()}
     order = sorted(range(len(ranked)), key=lambda i: (i not in values, -values.get(i, 0)))
@@ -389,8 +385,8 @@ def _stored_companions(store, albums, features, matrix, index):
     if not getattr(store, '_read_only', False):
         with store.read_view() as reader:
             return _stored_companions(reader, albums, features, matrix, index)
-    head = store.recommendations.head('home')
-    if head is None or not albums:
+    head = store.recommendations.available('home')
+    if not head or not albums:
         return [[] for _ in albums]
     cap = int(rec_params.get_param(store, 'modes_artist_cap'))
     own = [set(album.get('keys') or []) for album in albums]
@@ -401,7 +397,7 @@ def _stored_companions(store, albums, features, matrix, index):
         while True:
             check_cancellable_work()
             page = store.recommendations.recording_metadata_page(
-                'home', generation=head['id'], mode_key='all', after=after, limit=128)
+                'home', mode_key='all', after=after, limit=128)
             tracks = [track for track in page['tracks'] if track['key'] in index]
             if tracks:
                 ordering.add_tracks(tracks)

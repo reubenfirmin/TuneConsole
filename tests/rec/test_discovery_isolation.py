@@ -62,10 +62,12 @@ def test_discovery_read_does_not_block_ui_and_stops_on_shutdown(tmp_path, monkey
             assert ui.submit(asyncio.run, interaction()).result(2) == "saved"
             assert worker.busy
             worker.shutdown()
-            worker.join(3)
+            assert worker.work.wait(3)
+            worker.finish_shutdown()
             assert work.wait(0)
             assert not store.conn.in_transaction
         finally:
             worker.shutdown()
-            worker.join(5)
+            assert worker.work.wait(5)
+            worker.finish_shutdown()
             store.conn.close()

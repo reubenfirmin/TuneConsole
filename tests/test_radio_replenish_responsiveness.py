@@ -22,7 +22,7 @@ def test_stop_and_status_remain_available_during_active_stream_refill(poc, monke
         return result
 
     monkeypatch.setattr(radio.listening, 'prepare_direction', held)
-    radio.direction_jobs.request(session, slots=[session.directions.active])
+    radio.queue.directions.request(session, slots=[session.directions.active])
     try:
         assert entered.wait(5)
         with ThreadPoolExecutor(2) as callers:
@@ -62,7 +62,7 @@ def test_active_refill_retries_a_temporary_failure_without_clearing_the_offer(po
         return prepare(s, slot, **kwargs)
 
     monkeypatch.setattr(radio.listening, 'prepare_direction', unavailable)
-    radio.direction_jobs.request(session, slots=[active])
+    radio.queue.directions.request(session, slots=[active])
     try:
         assert entered.wait(5)
         assert session.directions.slots[active] == original

@@ -590,11 +590,11 @@ def test_home_star_retires_without_prior_story_views(store, page, monkeypatch, r
 
 
 def test_acoustid_setup_from_growth_map_and_needs_attention(store, page, monkeypatch, request, tmp_path):
-    from yt_playlist.library import local_music
+    from yt_playlist.library import local_audio_files
     from yt_playlist.web import app as webapp
 
     monkeypatch.delenv('ACOUSTID_USER_KEY', raising=False)
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 10, 'recording_tag': None})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 10, 'recording_tag': None})
     clock = {'now': 100.0}
     create_app = webapp.create_app
 

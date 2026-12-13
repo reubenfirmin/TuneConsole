@@ -3,9 +3,7 @@ from yt_playlist.controllers.vibe_models import VibeModels, same_receipt as _sam
 from yt_playlist.repos import vibe_model_file_writes
 from yt_playlist.repos import vibe_model_queries as sql
 from yt_playlist.core import file_paths, vibe_model_files as files
-from yt_playlist.core.vibe_model_files import (
-    HEAD_PREFIX, STATE_PREFIX, REVISION, MAX_BYTES, relative, encode, receipt, measurement_ids, is_receipt,
-)
+from yt_playlist.core.vibe_model_files import relative, receipt
 
 
 def directory(conn):
@@ -15,24 +13,15 @@ def directory(conn):
 class OfflineModelQueries:
     def __init__(self, conn):
         self.conn = conn
-        self.prior_file_ids, self.has_file_ids, self.has_inline_heads = sql.offline_schema(conn)
 
     def assert_idle(self):
         return sql.assert_idle(self.conn)
 
     def file_reference(self, generation):
-        if self.has_file_ids:
-            return vibe_model_file_writes.selected(self.conn, generation)
-        if self.prior_file_ids:
-            return sql.legacy_file_reference(self.conn, generation)
-        return None
+        return vibe_model_file_writes.selected(self.conn, generation)
 
     def file_digest(self, identity):
-        if self.has_file_ids:
-            return vibe_model_file_writes.digest(self.conn, identity)
-        if self.prior_file_ids:
-            return sql.legacy_file_digest(self.conn, identity)
-        return None
+        return vibe_model_file_writes.digest(self.conn, identity)
 
     def measurements(self, identities):
         return sql.measurement_rows(self.conn, identities)
@@ -40,24 +29,20 @@ class OfflineModelQueries:
     def receipt_facts(self, prediction, artists):
         return sql.receipt_facts(self.conn, prediction, artists)
 
-    def install_receipts(self, generations, roots, markers):
-        return sql.install_receipts(self.conn, generations, roots, markers)
+    def delete_files(self, identities):
+        with self.conn.atomic():
+            return vibe_model_file_writes.delete_identities(self.conn, identities)
 
     def referenced(self, generation):
-        return sql.referenced_file(self.conn, generation, self.file_reference, self.file_digest,
-                                   inline_heads=self.has_inline_heads)
+        return sql.referenced_file(self.conn, generation, self.file_reference, self.file_digest)
 
 
-def service(conn, provenance=None):
-    return VibeModels(OfflineModelQueries(conn), files.VibeModelFiles(directory(conn)), provenance)
+def service(conn):
+    return VibeModels(OfflineModelQueries(conn), files.VibeModelFiles(directory(conn)))
 
 
 def read(conn, generation):
     return service(conn).read(generation)
-
-
-def stage(conn, value):
-    return files.stage(directory(conn), value)
 
 
 def collect(conn, now, limit=16):
@@ -67,8 +52,8 @@ def collect(conn, now, limit=16):
 def references(conn):
     queries = OfflineModelQueries(conn)
     root = directory(conn)
-    for generation in sql.referenced_generations(conn, inline_heads=queries.has_inline_heads):
-        yield root / relative(queries.file_reference(generation) or generation)
+    for generation in sql.referenced_generations(conn):
+        yield root / relative(queries.file_reference(generation))
 
 
 def same_receipt(conn, prediction, value):

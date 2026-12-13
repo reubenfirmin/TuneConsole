@@ -6,6 +6,10 @@ from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos.state_document_files import COMMANDS, CONTEXTS, HISTORY, HOME, LISTENER, PATTERNS
 
 NAME = 'state_document_storage'
+HOME_SESSIONS = {
+    'home_mix_vibe_updated_at_session': 'vibe-session',
+    'home_mix_tuning_updated_at_session': 'tuning-session',
+}
 LISTENER_KEYS = ('listener_permanent_v2', 'listener_permanent_work_v2', 'listener_choice_support_v2')
 FIXED = {
     'early_adopter_previous_history': (HISTORY, 'previous'),
@@ -63,5 +67,31 @@ def install(conn, _context):
 
 
 def validate(conn):
-    if _rows(conn):
+    # Home could recreate the Vibe marker after C306. Its retirement is
+    # checked with the ordinary marker after both writers have moved.
+    if any(key not in HOME_SESSIONS for key, _ in _rows(conn)):
         raise MigrationError('Retired state documents remain in settings')
+
+
+def install_home_sessions(conn, _context):
+    for key, name in HOME_SESSIONS.items():
+        row = conn.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+        if row is None:
+            continue
+        # A later choice made while idle supersedes any session saved by C306.
+        try:
+            session = json.loads(row[0])
+        except (TypeError, ValueError) as error:
+            raise MigrationError('Invalid Home session marker') from error
+        if session is None:
+            HOME.clear(conn, name)
+        else:
+            HOME.write(conn, name, session)
+        if HOME.read(conn, name) != session:
+            raise MigrationError('Home session conversion was incomplete')
+        conn.execute('DELETE FROM settings WHERE key=?', (key,))
+
+
+def validate_home_sessions(conn):
+    if conn.execute('SELECT 1 FROM settings WHERE key IN (?,?)', tuple(HOME_SESSIONS)).fetchone():
+        raise MigrationError('Retired Home session markers remain in settings')

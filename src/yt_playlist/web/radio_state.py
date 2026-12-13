@@ -81,8 +81,7 @@ class Session:
     rejected: set = field(default_factory=set)
     monitoring: bool = False
     feedback_dirty: bool = False
-    # Last command published by this job; never extension completion evidence.
-    queue_command: object | None = None
+    delivery: object | None = None
     playback_intent: int | None = None
     seed_playback_id: str | None = None
     # Exact source from explicit app Play, independent of card observations.
@@ -96,8 +95,6 @@ class Session:
     now_refreshing: bool = False
     now_requested_at: float | None = None
     last_rotation_at: float = 0.0
-    membership_publishing: bool = False
-    membership_dirty: bool = False
 
     def candidate_view(self):
         future_start = max(0, self.position, self.furthest) + 1

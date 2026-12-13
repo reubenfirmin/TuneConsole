@@ -20,6 +20,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
   const LINK_D = 215, NODE_R = 128;          // spoke length; collision radius
   const {CARD_W, CARD_H, CEN_W} = ClusterGeometry;
   const renderer = draft ? null : createClusterRenderer();
+  let canvasWatch, hoverFrame, pointerFrame;
   const canvasStorage = draft ? null : ClusterCanvases.open(localStorage);
   return {
     nodes: [], nextId: 1, rootId: null,
@@ -30,7 +31,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     _sourceLookup: null, _sourceRetry: null,
     _centerHeight: 90,
     _pendingView: null,
-    playlistName: '', saveMode: 'all',
+    playlistName: '', saveMode: 'all', pendingSave: null,
     membershipRevision: '', versionNotice: '',
     journey: 'auto', journeyName: 'Pick for me', journeyOpen: false,
     explain: null,            // {childId, loading, data} "why this edge?" popover
@@ -59,9 +60,8 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       });
       this._fg = fg;
 
-      this._resizing = () => this._resize();
-      this._resize(); window.addEventListener('resize', this._resizing);
-      this._layoutObserver = new ResizeObserver(() => {
+      this._resize();
+      canvasWatch = watchChartCanvas([document.getElementById('cluster-canvas'), this.$refs.center], () => {
         this._canvasRect = null;
         this._resize();
         const h = this.$refs.center.offsetHeight;
@@ -71,9 +71,10 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
             n.kind === 'central' ? Math.max(NODE_R, h / 2 + 24) : NODE_R);
           this._kick();
         }
+      }, () => {
+        renderer.refreshColors();
+        this._kick();
       });
-      this._layoutObserver.observe(document.getElementById('cluster-canvas'));
-      this._layoutObserver.observe(this.$refs.center);
       this._invalidateRect = () => { this._canvasRect = null; };
       window.addEventListener('scroll', this._invalidateRect, {passive: true});
       window.addEventListener('resize', this._invalidateRect, {passive: true});
@@ -88,19 +89,18 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       }, true);
       // Show a pointer cursor while hovering a mid-edge info dot. force-graph sets the canvas cursor inline
       // on its own pointermove (fires first, on the canvas); the .dot-hover class wins via !important in CSS.
-      let hoverRAF = 0, lastPointer = null;
+      let lastPointer = null;
       el.addEventListener('pointermove', (e) => {
         lastPointer = e;
-        if (hoverRAF) return;
-        hoverRAF = requestAnimationFrame(() => {
-          hoverRAF = 0;
+        if (hoverFrame != null) return;
+        hoverFrame = requestAnimationFrame(() => {
+          hoverFrame = null;
           if (lastPointer) el.classList.toggle('dot-hover', this._dotAt(lastPointer) != null);
         });
       });
 
       const params = new URLSearchParams(location.search);
       const from = params.get('from'), seed = params.get('seed');
-      this._refreshSwitcher();
       if (from) {
         history.replaceState(null, '', location.pathname);
         // Keep the local canvas mounted while loading. A failed link must not leave
@@ -114,7 +114,6 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
         // switcher lets the user jump back to the others.
         history.replaceState(null, '', location.pathname);
         this.newCanvas();
-        this._afterInit(false);
         this._deepLink(seed, params.get('genre'), parseInt(params.get('depth') || '2', 10), params.get('label'));
       } else {
         this._afterInit(this.restore());
@@ -128,8 +127,9 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       this._playRequest?.abort();
       this._searchToken = this._deepLinkToken = this._loadStateToken = this._seedChangeToken = null;
       this._canvasRevision++;
-      this._layoutObserver?.disconnect();
-      window.removeEventListener('resize', this._resizing);
+      canvasWatch?.destroy();
+      if (hoverFrame != null) cancelAnimationFrame(hoverFrame);
+      if (pointerFrame != null) cancelAnimationFrame(pointerFrame);
       if (this._invalidateRect) {
         window.removeEventListener('scroll', this._invalidateRect);
         window.removeEventListener('resize', this._invalidateRect);
@@ -234,7 +234,10 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       // _revivePointer toggles pointer interaction off→on to fully re-init detection; deferred a frame so it
       // runs after force-graph ingests the data, and again on the next engine stop for a stable re-arm.
       this._kick();
-      requestAnimationFrame(() => this._revivePointer());
+      if (pointerFrame == null) pointerFrame = requestAnimationFrame(() => {
+        pointerFrame = null;
+        this._revivePointer();
+      });
     },
     // Fully re-initialise force-graph's node hit-testing (stale after every graphData). Safe to call
     // anytime now that links carry no pointer area. Also repaints.
@@ -320,6 +323,9 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     },
     clusterStateJSON() { return this.nodes.length ? JSON.stringify(this._stateBlob()) : ''; },
     _writeState() {
+      // Camera changes can autosave before a linked seed has produced a graph.
+      // Keep the previous draft selected in storage until the new one has content.
+      if (!this.nodes.length) return;
       this.activeId = canvasStorage.write(this._stateBlob(), this.activeId);
       this._refreshSwitcher();
     },
@@ -327,6 +333,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     _applyState(s) {
       s = ClusterCanvases.decode(s, () => Math.floor(Math.random() * 0x100000000));
       if (!s) return false;
+      this.pendingSave = null;
       this._canvasRevision++;
       this.nodes = s.nodes; this.nextId = s.nextId; this.rootId = s.rootId; this.trunk = s.trunk;
       this.subHues = s.subHues; this._subHueN = s.subHueN;
@@ -413,6 +420,8 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     _refreshSwitcher() { this.canvases = canvasStorage.list(); this.activeId = canvasStorage.active(); },
     _resetMem() {
       this._cancelSourceLookup();
+      this.pendingSave = null;
+      this.$root.querySelector('#cluster-save-result').replaceChildren();
       this._canvasRevision++;
       this.nodes = []; this.nextId = 1; this.rootId = null; this.trunk = [];
       this.subHues = {}; this._subHueN = 0; this.exhaustedIds = []; this.boosted = [];
@@ -429,6 +438,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       this._feed();
     },
     restore() {
+      this._refreshSwitcher();
       if (this.activeId) { const s = canvasStorage.read(this.activeId); if (s) return this._applyState(s); }
       return false;
     },
@@ -444,8 +454,10 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       this._loadActive(id);
     },
     newCanvas() {
-      this._flushState();                    // persist the current canvas; new one is added on first write
-      this._setActive(ClusterCanvases.newId()); this._resetMem(); this._refreshSwitcher();
+      this._flushState();
+      this.activeId = ClusterCanvases.newId();
+      this.canvases = canvasStorage.list();
+      this._resetMem();
       this._afterInit(false);
     },
     reset() {

@@ -1,13 +1,14 @@
 """SQLite coverage, conflict facts and references to retained provider evidence."""
 import json
 
-from yt_playlist.repos import metadata_writes as metadata, metadata_runtime
+from yt_playlist.repos import metadata_history, metadata_writes as metadata, metadata_runtime
 from yt_playlist.repos import recording_library, catalog_query
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.repos.enrichment_sql import TRACKS_CTE, pending_coverage
-from yt_playlist.repos import metadata_file_writes
+from yt_playlist.repos import metadata_file_writes, local_document_state
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.metadata_file_contract import revision_key
+from yt_playlist.core.native_metadata_policy import source_key as native_source_key
 from yt_playlist.core.sql import in_placeholders
 
 
@@ -15,13 +16,12 @@ class EnrichmentReportsRepo(Repo):
     @snapshot_read
     def track_metadata_facts(self, recording_id):
         """Detach one recording's exact selections and retained evidence receipts."""
-        recording = self.conn.execute('SELECT metadata_provider_history,metadata_corrections '
-            'FROM recordings WHERE id=?', (recording_id,)).fetchone()
-        if recording is None:
+        if self.conn.execute('SELECT 1 FROM recordings WHERE id=?', (recording_id,)).fetchone() is None:
             return None
-        tracks = {row['id']: dict(row) for row in self.conn.execute('''
-            SELECT t.*,s.local_id,s.source_type,s.local_details,s.local_path,s.metadata_corrected_fields
-            FROM catalog_tracks t JOIN track_sources s ON s.id=t.id WHERE t.recording_id=?
+        tracks = {row['id']: local_document_state.file_facts(self.conn, row) for row in self.conn.execute(f'''
+            SELECT t.*,s.local_id,s.source_type,s.local_path,s.corrected_fields_mask,{local_document_state.FILE_COLUMNS}
+            FROM catalog_tracks t JOIN track_sources s ON s.id=t.id
+            {local_document_state.FILE_JOIN} WHERE t.recording_id=?
         ''', (recording_id,))}
         sources = {entry: metadata.selected_sources(self.conn, entry,
             (*metadata.ITEM_FIELDS, *metadata.RECORDING_FIELDS)) for entry in tracks}
@@ -37,19 +37,20 @@ class EnrichmentReportsRepo(Repo):
             WHERE s.recording_id=? AND p.metadata_provider_id IS NOT NULL
         ''', (recording_id,))]
         native = [dict(row) for row in self.conn.execute('''
-            SELECT s.source_key,s.provider,s.scope,s.entity_id,s.revision FROM rec_musical_sources s
-            JOIN rec_musical_links l ON l.source_key=s.source_key WHERE l.recording_id=?
+            SELECT s.id AS source_id,s.provider,s.scope,s.entity_id,s.revision FROM rec_musical_sources s
+            JOIN rec_musical_links l ON l.source_id=s.id WHERE l.recording_id=?
         ''', (recording_id,))]
         for kind, rows in (('choices', choices), ('alternatives', providers), ('native', native)):
             for row in rows:
                 owner = ((row['id'],) if kind == 'choices' else
-                         (recording_id, row['provider_id']) if kind == 'alternatives' else (row['source_key'],))
+                         (recording_id, row['provider_id']) if kind == 'alternatives' else
+                         (native_source_key(row['provider'], row['scope'], row['entity_id']),))
                 revision = float(row['at']) if kind == 'alternatives' else row['revision']
                 row['document'] = (kind, owner, revision)
                 row['file'] = metadata_file_writes.reference(self.conn, kind, owner, revision)
         return dict(tracks=tracks, sources=sources, choices=choices, providers=providers, native=native,
-                    selections=json.loads(recording['metadata_provider_history']),
-                    corrections=json.loads(recording['metadata_corrections']))
+                    selections=metadata_history.event_tuples(self.conn, recording_id, operation='select'),
+                    corrections=metadata_history.corrections(self.conn, recording_id))
 
     @snapshot_read
     def provider_outcome_facts(self):
@@ -62,47 +63,86 @@ class EnrichmentReportsRepo(Repo):
         # count the same canonical recordings. Discovery-only work has its own
         # enrichment path but does not belong in this comparison.
         scope = 'WITH scope AS (' + catalog_query.LIBRARY_RECORDINGS_SQL + ') '
-        states = [dict(row) for row in self.conn.execute(scope +
-            'SELECT s.recording_id,s.provider,s.at,s.status,s.outcomes,p.metadata_provider_id provider_id '
+        outcomes_by_state = {}
+        for rec_id, prov, completed_at, found, offered_genre in self.conn.execute(
+            scope + 'SELECT o.recording_id,o.provider,o.completed_at,o.found,o.offered_genre '
+            'FROM scope JOIN enrichment_provider_outcomes o ON o.recording_id=scope.recording_id '
+            'ORDER BY o.recording_id,o.provider,o.position'
+        ):
+            outcomes_by_state.setdefault((rec_id, prov), []).append((completed_at, bool(found), offered_genre))
+        states = []
+        for row in self.conn.execute(
+            scope + 'SELECT s.recording_id,s.provider,s.at,s.status,p.metadata_provider_id provider_id '
             'FROM scope JOIN enrichment_provider_state s ON s.recording_id=scope.recording_id '
             'LEFT JOIN enrichment_provider_config p ON p.provider=s.provider '
-            "WHERE s.status IN ('found','no_match') OR s.outcomes<>'[]'")]
+            "WHERE s.status IN ('found','no_match') OR EXISTS ("
+            'SELECT 1 FROM enrichment_provider_outcomes o '
+            'WHERE o.recording_id=s.recording_id AND o.provider=s.provider)'
+        ):
+            state = dict(row)
+            state['outcomes'] = outcomes_by_state.get((state['recording_id'], state['provider']), [])
+            states.append(state)
+        runs_by_recording = {}
+        for rec_id, run_id_val, completed_at, is_refresh in self.conn.execute(
+            scope + 'SELECT er.recording_id,er.run_id,er.completed_at,er.is_refresh '
+            'FROM scope JOIN recording_enrichment_runs er ON er.recording_id=scope.recording_id '
+            'ORDER BY er.recording_id,er.position'
+        ):
+            runs_by_recording.setdefault(rec_id, []).append((run_id_val, completed_at, is_refresh))
+        corrections_by_recording = {}
+        for rec_id, eid, entry_id, field, source_name, op, text_val, num_val, genre_key, changed_at in self.conn.execute(
+            scope + "SELECT me.recording_id,me.id,me.entry_id,me.field,me.source,me.operation,"
+            "me.text_value,me.number_value,me.genre_key,me.changed_at "
+            "FROM scope JOIN recording_metadata_events me ON me.recording_id=scope.recording_id "
+            "WHERE me.operation IN ('edit','resolve','reset') AND me.field='genre' ORDER BY me.id"
+        ):
+            val = num_val if num_val is not None else text_val
+            corrections_by_recording.setdefault(rec_id, []).append(
+                [eid, entry_id, field, source_name, op, val, genre_key, changed_at]
+            )
         tracks = {row['id']: dict(row) for row in self.conn.execute(scope +
-            'SELECT t.id,t.recording_id,t.genre,t.mb_recording_id,r.metadata_corrections,r.enrichment_run_history,'
-            "r.enrichment_run_history->>'$[#-1][0]' last_run,"
-            "r.enrichment_run_history->>'$[#-1][2]' is_refresh,"
-            'r.metadata_selections recording_sources,e.runtime_metadata_choices choices' +
-            ' FROM scope JOIN catalog_tracks t ON t.recording_id=scope.recording_id '
-            'JOIN recordings r ON r.id=t.recording_id JOIN track_sources e ON e.id=t.id')}
-        # The selected lineage is already on its owner. Read the retained
-        # answer files only for the provider states that need a summary.
-        providers = dict(self.conn.execute('SELECT metadata_provider_id,provider FROM enrichment_provider_config'))
-        sources, overrides, choice_order, seen = {}, {}, {}, set()
+            'SELECT t.id,t.recording_id,t.genre,t.mb_recording_id '
+            'FROM scope JOIN catalog_tracks t ON t.recording_id=scope.recording_id')}
         for track in tracks.values():
-            recording_sources = track.pop('recording_sources')
-            if track['recording_id'] not in seen:
-                lineage = json.loads(recording_sources).get('genre')
-                if lineage:
-                    sources[track['recording_id'], None, 'genre'] = providers.get(lineage[4]) or lineage[2]
-                seen.add(track['recording_id'])
-            for code, choice in json.loads(track.pop('choices')).items():
-                if choice[3] != 0 and metadata_runtime.FIELDS[int(code) - 1] == 'genre':
-                    overrides[track['id'], 'genre'] = providers.get(choice[1])
-                    choice_order[track['id']] = choice[0]
+            history = runs_by_recording.get(track['recording_id'], [])
+            track['enrichment_runs'] = history
+            track['last_run'] = history[-1][0] if history else None
+            track['is_refresh'] = history[-1][2] if history else None
+            track['metadata_corrections'] = corrections_by_recording.get(track['recording_id'], [])
+        providers = dict(self.conn.execute('SELECT metadata_provider_id,provider FROM enrichment_provider_config'))
+        sources, overrides, choice_order = {}, {}, {}
+        for rec_id, runtime_provider_id, legacy_source in self.conn.execute(
+            scope + "SELECT fs.recording_id,fs.runtime_provider_id,fs.legacy_source "
+            "FROM scope JOIN field_metadata_selections fs ON fs.recording_id=scope.recording_id "
+            "WHERE fs.field='genre'"
+        ):
+            sources[rec_id, None, 'genre'] = providers.get(runtime_provider_id) or legacy_source
+        genre_code = metadata_runtime.code('genre')
+        for entry_id, choice_id, provider_id in self.conn.execute(
+            scope + 'SELECT sc.entry_id,sc.id,sc.provider_id '
+            'FROM scope JOIN track_sources e ON e.recording_id=scope.recording_id '
+            'JOIN source_metadata_choices sc ON sc.entry_id=e.id '
+            'WHERE sc.field=? AND sc.kind<>0',
+            (genre_code,),
+        ):
+            overrides[entry_id, 'genre'] = providers.get(provider_id)
+            choice_order[entry_id] = choice_id
         heads = {(row['recording_id'], row['provider_id']): row for row in states
-                 if row['status'] == 'found' and row['outcomes'] == '[]' and row['provider_id'] is not None}
-        for row in self.conn.execute(scope +
-            'SELECT s.recording_id,p.metadata_provider_id provider_id,s.at,'
-            'f.owner_id->>2 revision,f.file_address,f.content_digest,f.byte_size '
-            'FROM scope JOIN enrichment_provider_state s ON s.recording_id=scope.recording_id '
-            'JOIN enrichment_provider_config p ON p.provider=s.provider '
-            'JOIN collection_file_writes f ON f.metadata_owner_key='
-            "printf('[%d,%d]',s.recording_id,p.metadata_provider_id) "
-            "AND f.kind='runtime-metadata' AND f.owner_id->>0='alternatives' AND f.selected=1 "
-            "WHERE s.status='found' AND s.outcomes='[]'"):
-            head = heads.get((row['recording_id'], row['provider_id']))
-            if head is not None and row['revision'] == revision_key(float(head['at'])):
-                head['file'] = tuple(row[key] for key in ('file_address', 'content_digest', 'byte_size'))
+                 if row['status'] == 'found' and not row['outcomes'] and row['provider_id'] is not None}
+        if heads:
+            for row in self.conn.execute(scope +
+                'SELECT s.recording_id,p.metadata_provider_id provider_id,s.at,'
+                'f.owner_revision revision,f.file_address,f.content_digest,f.byte_size '
+                'FROM scope JOIN enrichment_provider_state s ON s.recording_id=scope.recording_id '
+                'JOIN enrichment_provider_config p ON p.provider=s.provider '
+                "JOIN collection_file_writes f ON f.metadata_owner_key=s.recording_id||':'||p.metadata_provider_id "
+                "AND f.kind='runtime-metadata' AND f.receipt_subkind='alternatives' AND f.selected=1 "
+                "WHERE s.status='found' AND NOT EXISTS ("
+                'SELECT 1 FROM enrichment_provider_outcomes o '
+                'WHERE o.recording_id=s.recording_id AND o.provider=s.provider)'):
+                head = heads.get((row['recording_id'], row['provider_id']))
+                if head is not None and row['revision'] == revision_key(float(head['at'])):
+                    head['file'] = tuple(row[key] for key in ('file_address', 'content_digest', 'byte_size'))
         configuration = dict(self.conn.execute(
             'SELECT provider,status FROM enrichment_provider_config WHERE status IS NOT NULL'))
         run = self.conn.execute("SELECT value FROM settings WHERE key='enrich_active_run_id'").fetchone()
@@ -118,8 +158,17 @@ class EnrichmentReportsRepo(Repo):
         is saved. No file traversal or bulk conversion runs inside a migration.
         """
         with self.conn.atomic(join=True):
-            self.conn.executemany('UPDATE enrichment_provider_state SET outcomes=? '
-                "WHERE recording_id=? AND provider=? AND at=? AND outcomes='[]'", outcomes)
+            self.conn.executemany(
+                'INSERT INTO enrichment_provider_outcomes('
+                'recording_id,provider,position,completed_at,found,offered_genre) '
+                'SELECT s.recording_id,s.provider,0,?,?,? '
+                'FROM enrichment_provider_state s '
+                'WHERE s.recording_id=? AND s.provider=? AND s.at=? '
+                'AND NOT EXISTS (SELECT 1 FROM enrichment_provider_outcomes o '
+                'WHERE o.recording_id=s.recording_id AND o.provider=s.provider)',
+                [(at, int(bool(found)), genre, rec_id, prov, at)
+                 for rec_id, prov, at, found, genre in outcomes],
+            )
 
     @synchronized
     def genre_provenance_facts(self, track_id):
@@ -259,9 +308,10 @@ class EnrichmentReportsRepo(Repo):
             "SUM(t.mb_year IS NOT NULL AND t.mb_year<>'') year,"
             "SUM(t.bpm IS NOT NULL) bpm,"
             "SUM(t.danceability IS NOT NULL) danceability "
-            "FROM enrichment_tracks t JOIN recordings r ON r.id=t.recording_id "
-            "WHERE t.in_library AND r.enrichment_run_history->>'$[#-1][0]'=? "
-            "AND r.enrichment_run_history->>'$[#-1][2]'=1", (run_id,)).fetchone()
+            "FROM enrichment_tracks t JOIN recording_enrichment_runs lr "
+            "ON lr.recording_id=t.recording_id AND lr.position=("
+            "SELECT MAX(position) FROM recording_enrichment_runs WHERE recording_id=t.recording_id) "
+            "WHERE t.in_library AND lr.run_id=? AND lr.is_refresh=1", (run_id,)).fetchone()
         return {key: row[key] or 0 for key in ('total', 'genre', 'year', 'bpm', 'danceability')}
 
     @lookup_read
@@ -273,7 +323,7 @@ class EnrichmentReportsRepo(Repo):
             JOIN track_sources input ON input.recording_id=r.id AND (scope.in_library OR input.id=r.discovery_entry_id)
             LEFT JOIN enrichment_provider_state s ON s.recording_id=r.id AND s.queued=1
             LEFT JOIN enrichment_provider_config c ON c.provider=s.provider AND c.status='available'
-            WHERE r.enrichment_run_history='[]' OR c.provider IS NOT NULL
+            WHERE r.first_enriched_at IS NULL OR c.provider IS NOT NULL
             LIMIT 1
         ''').fetchone() is not None
 
@@ -419,26 +469,29 @@ class EnrichmentReportsRepo(Repo):
         with column_group_reads(self._store, 'recordings', 'enrichment_history'):
             rows = self.conn.execute(
                 f"WITH scope AS ({recording_library.ENRICHMENT_SQL}) "
-                "SELECT r.enrichment_run_history->>'$[0][1]' first,r.enrichment_run_history->>'$[#-1][1]' last "
+                "SELECT r.first_enriched_at AS first,r.last_enriched_at AS last "
                 "FROM scope JOIN recordings r ON r.id=scope.recording_id "
-                "WHERE r.enrichment_run_history<>'[]' ORDER BY first").fetchall()
+                "WHERE r.first_enriched_at IS NOT NULL ORDER BY first").fetchall()
         return [dict(row) for row in rows]
 
     @snapshot_read
     def run_histories(self):
-        """One stored history per eligible recording, without expanding SQL rows."""
+        """One stored history per eligible recording, ordered by completion."""
         with column_group_reads(self._store, 'recordings', 'enrichment_history'):
             rows = self.conn.execute(
                 f"WITH scope AS ({recording_library.ENRICHMENT_SQL}) "
-                "SELECT r.enrichment_run_history FROM scope "
-                "JOIN recordings r ON r.id=scope.recording_id "
-                "WHERE r.enrichment_run_history<>'[]'").fetchall()
-        return [row[0] for row in rows]
+                "SELECT er.recording_id,er.run_id,er.completed_at,er.is_refresh FROM scope "
+                "JOIN recording_enrichment_runs er ON er.recording_id=scope.recording_id "
+                "ORDER BY er.recording_id,er.position").fetchall()
+        by_recording = {}
+        for rec_id, run_id, completed_at, is_refresh in rows:
+            by_recording.setdefault(rec_id, []).append((run_id, completed_at, int(is_refresh)))
+        return list(by_recording.values())
 
     def run_events(self):
         """Whole-track completion facts for inspecting individual checks."""
         return sorted(({'run_id': run, 'completed_at': at, 'is_refresh': int(refresh)}
-                       for history in self.run_histories() for run, at, refresh in json.loads(history)),
+                       for history in self.run_histories() for run, at, refresh in history),
                       key=lambda event: (event['completed_at'], event['run_id']))
 
     def memoized_history(self, key, calculate):

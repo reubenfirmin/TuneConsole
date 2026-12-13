@@ -96,8 +96,8 @@ def ranked(store, now, payload):
         supported_pools.append(tuple(tuple(item['key'] for item in items) for items in families))
     vibes = (mixes and len(supported_pools) == len(home_vibe.PRESETS)
              and len(set(supported_pools)) > 1)
-    store.onboarding_progress.record(now, facts={'fresh_count': len(fresh), 'mixes': mixes,
-                                                'radio_candidates': radio, 'vibes_ready': vibes})
+    counts = payload.get('_counts') or {'fresh_count': len(fresh), 'radio_candidates': radio}
+    store.onboarding_progress.record(now, facts={**counts, 'mixes': mixes, 'vibes_ready': vibes})
 
 
 def albums(store, now, payload):

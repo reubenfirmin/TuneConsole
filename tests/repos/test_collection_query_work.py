@@ -7,7 +7,7 @@ from tests.store_fixture_support import bounded_consumer_schema, without_query_t
 from yt_playlist.core.activity import interrupt_query
 from yt_playlist.repos.album_catalog import observe
 from yt_playlist.repos.artist_catalog import ensure
-from yt_playlist.repos import listening_writes as listening
+from yt_playlist.repos import listening_writes as listening, source_metadata
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
@@ -20,12 +20,13 @@ def _pristine_current_schema(_pristine_empty_schema):
 
 def _seed_library(store, keys):
     songs = [(i, key, f'Song {i:04}', 'Artist') for i, key in enumerate(keys)]
-    store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist,unresolved_genre) '
-        "VALUES (?,?,?,?,'House')", songs)
+    store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist,unresolved_genre,has_saved_source) '
+        "VALUES (?,?,?,?,'House',1)", songs)
     store.conn.executemany(
         'INSERT INTO track_sources(id,recording_id,video_id,source_type,title,artist,album,duration_s,thumbnail,mb_year,library_origin) '
         "VALUES (?,?,?,'youtube',?,?,'Album',180,'cover','1991','fixture')",
         [(i, i, f'v{i}', title, artist) for i, _, title, artist in songs])
+    source_metadata.refresh_entries(store.conn, [i for i, *_ in songs])
 
 
 def test_library_reads_do_not_rescan_history_or_containers_per_song(store):
@@ -42,6 +43,7 @@ def test_library_reads_do_not_rescan_history_or_containers_per_song(store):
             [(entry, entry, f'v{entry}', f'Song {entry}', 'Artist') for entry in entries])
         store.conn.executemany("UPDATE track_sources SET library_origin='fixture' WHERE id=?",
             [(entry,) for entry in entries])
+        source_metadata.refresh_entries(store.conn, entries)
         store.conn.executemany("INSERT INTO entry_artists VALUES (?,0,?,'Artist','fixture')",
             [(entry, artist) for entry in entries])
         album = observe(store.conn, 'B', title='Release', artist='Artist', rank=1)
@@ -119,8 +121,9 @@ def test_weighting_indexes_computed_history_keys(store):
         _seed_library(store, (f'key-{i}' for i in range(1200)))
         store.conn.execute('CREATE TEMP TABLE observations(identity_key TEXT,at INTEGER)')
         # A second video cannot multiply the genre/year weight of its song.
-        store.conn.execute('INSERT INTO track_sources(recording_id,video_id,source_type,title,artist,mb_year) '
-            "VALUES (0,'duplicate','youtube','Song 0000','Artist','1991')")
+        dup_id = store.conn.execute('INSERT INTO track_sources(recording_id,video_id,source_type,title,artist,mb_year) '
+            "VALUES (0,'duplicate','youtube','Song 0000','Artist','1991')").lastrowid
+        source_metadata.refresh_entries(store.conn, (dup_id,))
         store.conn.executemany('INSERT INTO observations VALUES (?,?)',
             [(f'key-{i}', day) for i in range(1000) for day in (86400, 172800)])
         store.conn.execute("CREATE TEMP VIEW listening_days AS SELECT identity_key||'' identity_key FROM observations")

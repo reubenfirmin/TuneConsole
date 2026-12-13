@@ -188,7 +188,7 @@ def prepare_discovery(store, now):
             def calculate():
                 leans = transient.facet_leans(reader, now)
                 tracks = fresh_pool.pick(reader, now, size=40, minimum=1)
-                if not (reader.recommendations.head('home') or reader.recommendations.head('fresh')):
+                if not (reader.recommendations.available('home') or reader.recommendations.available('fresh')):
                     tracks = previous.get('discovery_tracks', [])
                 return {
                     'discovery_albums': discover.pick_discovered_albums(reader, 60, now, facet_leans=leans),

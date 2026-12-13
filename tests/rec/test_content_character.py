@@ -9,8 +9,9 @@ from tests.rec.test_musical_profiles import source
 from tests.rec.test_progressive import drain
 from yt_playlist.controllers.musical_profiles import MusicalProfiles
 from yt_playlist.composition.suggestion_composition import suggestions
+from yt_playlist.composition import model_composition
 from yt_playlist.rec import (
-    artist_model, content_character, content_model, embed, model_refresh, musical_profiles,
+    artist_model, content_character, content_model, embed, musical_profiles,
 )
 from yt_playlist.rec.progressive import Preparation
 
@@ -73,9 +74,9 @@ def test_sparse_character_preserves_support_in_published_track_and_artist_neighb
         elif video != 'unobserved':
             profiles[key] = musical_profiles.resolve([], overrides={'intensity': .9})
 
-    monkeypatch.setattr(MusicalProfiles, 'by_keys',
-                        lambda _self, keys: {key: profiles[key] for key in keys if key in profiles})
-    assert model_refresh.rebuild(store, 1000)
+    monkeypatch.setattr(MusicalProfiles, 'profile_pages',
+                        lambda _self, keys: [{key: profiles[key] for key in keys if key in profiles}])
+    assert model_composition.preparation(store).rebuild(1000)
 
     tracks = dict(embed.neighbors_blended(store, 'seed|seed artist'))
     low, high = tracks['inferred-low|inferred artist'], tracks['inferred-high|inferred artist']
@@ -114,7 +115,7 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
     monkeypatch.setattr(MusicalProfiles, 'recording_inputs', recording_inputs)
     preparation = Preparation(store)
     drain(preparation)
-    assert model_refresh.rebuild(store, 1000)
+    assert model_composition.preparation(store).rebuild(1000)
     preparation.completed_full(preparation.full_checkpoint(1000))
     first = store.rec_model.content_generation()
     artist_a = store.artists.key('Artist A')
@@ -143,7 +144,7 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
     from yt_playlist.rec.progressive import AGED_EVIDENCE_SECONDS
     aged = 1000 + AGED_EVIDENCE_SECONDS
     assert preparation.full_due(aged)
-    assert model_refresh.rebuild(store, aged)
+    assert model_composition.preparation(store).rebuild(aged)
     assert artist_vector() != previous_artist
     top = artist_model.ranked_artist_neighbors(store, ['Artist A'], topn=1)[0]
     assert store.artists.public_keys([top.key])[top.key] == 'artist b'
@@ -155,5 +156,5 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
     model = json.loads(withdrawn['model'])
     expected = content_model.encode_content(model, 'Techno', None, {})
     np.testing.assert_array_equal(np.frombuffer(dict(withdrawn['library'])[seed], np.float32), expected)
-    assert model_refresh.rebuild(store, 2001)
+    assert model_composition.preparation(store).rebuild(2001)
     assert artist_model.artist_content_profiles(store)[artist_a]['character'] == {}

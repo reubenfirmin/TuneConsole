@@ -3,14 +3,17 @@ import json
 import sqlite3
 
 from yt_playlist.core import collection_recovery, destination_schema
+from yt_playlist.repos import collection_documents
 from yt_playlist.core.migrations import playlist_version_option_retirement as retirement
+from yt_playlist.core.migrations import playlist_undo_files, recipe_selection_files
 
 
 def test_retirement_preserves_occurrences_and_undo(tmp_path):
     conn = sqlite3.connect(tmp_path / 'installed.db')
     conn.execute('PRAGMA foreign_keys=ON')
     try:
-        for statement in destination_schema.statements():
+        statements = recipe_selection_files.predecessor(playlist_undo_files.predecessor(destination_schema.statements()))
+        for statement in statements:
             table = next((name for name in retirement.TABLES
                           if statement.startswith(f'CREATE TABLE {name} (') or
                           (name == 'playlists' and 'CREATE TABLE "playlists" (' in statement)), None)
@@ -28,14 +31,14 @@ def test_retirement_preserves_occurrences_and_undo(tmp_path):
                      (pid, source, recording, str(recording)))
         recipe = {'model': 'cluster', 'version_policy': {'allow_multiple': True,
                   'membership_revision': '7'}, 'tracks': ['song']}
-        recipe_reference = collection_recovery.publish(conn, 'playlist-recipe', 11, recipe)
+        recipe_reference = collection_documents.publish(conn, 'playlist-recipe', 11, recipe)
         conn.execute('INSERT INTO playlist_scopes(id,kind,recipe_id,recipe_revision,recipe_created_at,'
                      'recipe_recovery_filename,recipe_recovery_digest,recipe_recovery_bytes,recipe_facets,'
                      "allow_multiple_versions) VALUES ('@playlist:1','app',11,?,1,?,?,?,'[]',1)",
                      ('a' * 32, *recipe_reference))
         draft = {'picked': ['song'], 'version_policy': {'allow_multiple': True,
                  'confirmed_memberships': {'song': ['work']}}}
-        draft_reference = collection_recovery.publish(conn, 'road-trip-draft', 'draft-1', draft)
+        draft_reference = collection_documents.publish(conn, 'road-trip-draft', 'draft-1', draft)
         conn.execute('INSERT INTO road_trip_recipes(name,own_pct,target_minutes,created_at,updated_at,'
                      'draft_id,draft_revision,draft_state,draft_updated_at,recovery_filename,recovery_digest,'
                      "recovery_bytes,draft_selections,allow_multiple_versions) VALUES ('Trip',50,60,1,1,"

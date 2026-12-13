@@ -13,7 +13,8 @@ from tests.store_fixture_support import (
 from yt_playlist.core import migrations
 from yt_playlist.repos import schema_inspection
 from yt_playlist.composition.store import Store
-from yt_playlist.library import executor, playlist_positions
+from yt_playlist.library import executor
+from yt_playlist.controllers.youtube import playlist_positions
 from tests import sync_support as sync
 
 

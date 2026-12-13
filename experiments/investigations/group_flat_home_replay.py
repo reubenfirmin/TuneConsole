@@ -23,7 +23,7 @@ def inspect():
         groups = sorted(set(membership.values()))
         adjacency = {group: group_neighbors.group_neighbors(graph, membership, group)
                      for group in groups}
-        generation, lane_recordings = group_neighbor_inputs.flat_home_lane_recordings(
+        lane_recordings = group_neighbor_inputs.flat_home_lane_recordings(
             reader.conn, ('wheelhouse', 'explore', 'comfort'))
         lanes = {}
         for lane, recording_ids in lane_recordings.items():
@@ -48,7 +48,7 @@ def inspect():
                     count < CARD_SIZE for count in stages[8]),
                 'median_own_count': sorted(counts[group] for group in groups)[len(groups) // 2],
             }
-        return {'baseline_generation': generation, 'graph_recordings': len(graph['keys']),
+        return {'graph_recordings': len(graph['keys']),
                 'groups': len(groups), 'lanes': lanes,
                 'elapsed_seconds': round(time.perf_counter() - started, 2)}
 

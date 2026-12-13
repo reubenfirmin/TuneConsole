@@ -1,27 +1,72 @@
 """Local composition and version relationships. All edits run in the caller's transaction."""
 import json
-from collections import defaultdict
 from uuid import uuid4
 
 from yt_playlist.core.action_policy import UNDO_RETENTION_SECONDS
-from yt_playlist.util.version_policy import VersionSelection
-
-from yt_playlist.repos import worker_settings
+from yt_playlist.core.metadata_values import corrected_field_bit
+from yt_playlist.repos import recording_reviews, recording_versions, worker_settings
+from yt_playlist.repos.recording_versions import CURRENT, RECORDING_KINDS, REVISION, WHOLE_RECORDING_KINDS
 from yt_playlist.repos import recommendation_invalidation
 from yt_playlist.repos.catalog_keys import resolve_recording
-from yt_playlist.core.sql import chunked, fetch_in_chunks, in_placeholders
+from yt_playlist.repos.state_document_files import REDIRECTS
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
-REVISION = 'recording_relationship_revision'
-RECORDING_KINDS = ('live_of', 'remix_of', 'edit_of', 'alternate_take_of', 'cover_of', 'samples', 'references')
-WHOLE_RECORDING_KINDS = RECORDING_KINDS[:5]
 TARGETS = ('work_id', 'related_recording_id', 'version_group_id')
-CURRENT = 'NOT EXISTS (SELECT 1 FROM recording_relationships n WHERE n.previous_id=l.id)'
-CURRENT_IDS = f'SELECT l.id FROM recording_relationships l WHERE {CURRENT}'
-ACCEPTED_GROUP = f"l.kind='version_group' AND l.status='accepted' AND {CURRENT}"
-# Persisted association-history identifier; retain its installed spelling.
-SOURCE_REVIEW_ORIGIN = 'musicbrainz_upload_review'
-RECORDING_REFERENCE_CONFLICT = 'An existing recording reference conflicts with this lookup.'
+
+
+def _normalize_evidence(evidence):
+    normalized = json.loads(json.dumps(evidence or {}, sort_keys=True))
+    if not isinstance(normalized, dict):
+        raise ValueError('Relationship evidence must be an object')
+    return normalized
+
+
+def _work_reference_column(evidence):
+    ref = evidence.get('work_reference')
+    return ref.strip() if isinstance(ref, str) and ref.strip() else None
+
+
+def _inference_group_columns(evidence):
+    if 'inference_group' not in evidence:
+        return None, 0
+    group = evidence.get('inference_group')
+    return (group.strip() if isinstance(group, str) and group.strip() else None), 1
+
+
+def recording_evidence(conn, recording_id, *, cache=None):
+    if cache is not None and recording_id in cache:
+        return cache[recording_id]
+    doc = REDIRECTS.read(conn, f'relationships:{recording_id}') or {}
+    if cache is not None:
+        cache[recording_id] = doc
+    return doc
+
+
+def relationship_evidence(conn, recording_id, relationship_id, *, cache=None):
+    return dict(recording_evidence(conn, recording_id, cache=cache).get(str(relationship_id)) or {})
+
+
+def _store_relationship_evidence(conn, recording_id, relationship_id, evidence):
+    doc = dict(REDIRECTS.read(conn, f'relationships:{recording_id}') or {})
+    doc[str(relationship_id)] = evidence
+    REDIRECTS.write(conn, f'relationships:{recording_id}', doc)
+
+
+def _prune_relationship_evidence(conn, pruned_by_recording):
+    if not pruned_by_recording or not REDIRECTS.available(conn):
+        return
+    for recording_id, pruned_ids in pruned_by_recording.items():
+        doc = REDIRECTS.read(conn, f'relationships:{recording_id}')
+        if not doc:
+            continue
+        remaining = {key: val for key, val in doc.items() if int(key) not in pruned_ids}
+        if len(remaining) == len(doc):
+            continue
+        if remaining:
+            REDIRECTS.write(conn, f'relationships:{recording_id}', remaining)
+        else:
+            REDIRECTS.clear(conn, f'relationships:{recording_id}')
 
 
 def recording_for_video(conn, video, *, local_id=None):
@@ -35,165 +80,10 @@ def recording_for_video(conn, video, *, local_id=None):
     return resolve_recording(conn, row[0])
 
 
-def _member_tracks(conn, keys):
-    if not keys:
-        return []
-    placeholders = in_placeholders(keys)
-    return [dict(row) for row in conn.execute(f'''
-        WITH members AS (SELECT id,title,artist FROM recordings
-            WHERE identity_key IN ({placeholders}) AND redirect_recording_id IS NULL),
-        ranked_sources AS (
-            SELECT s.recording_id,s.source_type,s.local_id,s.video_id,
-                ROW_NUMBER() OVER (PARTITION BY s.recording_id,s.source_type
-                    ORDER BY s.effective_available IS 0,s.id) AS position
-            FROM track_sources s JOIN members m ON m.id=s.recording_id
-            WHERE s.source_type='youtube' OR (s.source_type='local' AND s.library_origin='local_music')
-        )
-        SELECT r.id,r.title,r.artist,local.local_id,youtube.video_id
-        FROM members r
-        LEFT JOIN ranked_sources local ON local.recording_id=r.id AND local.source_type='local' AND local.position=1
-        LEFT JOIN ranked_sources youtube ON youtube.recording_id=r.id AND youtube.source_type='youtube' AND youtube.position=1
-        ORDER BY r.title COLLATE NOCASE,r.id
-    ''', keys)]
-
-
-def _target_recordings_cte(count=1):
-    if count == 1:
-        return (
-            'target_recordings(id) AS MATERIALIZED ('
-            'SELECT id FROM recordings WHERE id=? AND redirect_recording_id IS NULL '
-            'UNION ALL '
-            'SELECT id FROM recordings WHERE redirect_recording_id=?'
-            ')'
-        )
-    marks = in_placeholders(count)
-    return (
-        'target_recordings(id) AS MATERIALIZED ('
-        f'SELECT id FROM recordings WHERE id IN ({marks}) AND redirect_recording_id IS NULL '
-        'UNION ALL '
-        f'SELECT id FROM recordings WHERE redirect_recording_id IN ({marks})'
-        ')'
-    )
-
-
-def _musicbrainz_references(conn, entity, references=None, work_ids=None):
-    target = 'work_id' if entity == 'work' else 'COALESCE(r.redirect_recording_id,r.id)'
-    if references is not None and not references:
-        return {}
-    if work_ids is not None and not work_ids:
-        return {}
-    base_sql = f'''
-        SELECT i.value,MIN({target})
-        FROM recording_identifiers i JOIN recordings r ON r.id=i.recording_id
-        WHERE i.scheme='musicbrainz' AND i.entity_type=? AND i.status IN ('accepted','conflicting')
-          {{restriction}}
-        GROUP BY i.value
-        HAVING MIN(i.status)='accepted' AND MAX(i.status)='accepted'
-           AND COUNT(DISTINCT {target})=1
-    '''
-    if work_ids is not None:
-        work_refs = {
-            row[0] for row in fetch_in_chunks(
-                conn,
-                "SELECT DISTINCT value FROM recording_identifiers "
-                "WHERE scheme='musicbrainz' AND entity_type='work' AND work_id IN ({})",
-                list(work_ids),
-            )
-        }
-        references = work_refs if references is None else (set(references) & work_refs)
-        if not references:
-            return {}
-    if references is None:
-        return dict(conn.execute(base_sql.format(restriction=''), (entity,)))
-    result = {}
-    for batch in chunked(list(references)):
-        result.update(conn.execute(
-            base_sql.format(restriction=f'AND i.value IN ({in_placeholders(batch)})'),
-            (entity, *batch),
-        ))
-    return result
-
-
-def _exact_musicbrainz_sources(conn, field, values):
-    values = list(values)
-    if not values:
-        return []
-    rows = fetch_in_chunks(conn, f'''
-        SELECT DISTINCT i.input_video_id,i.value,COALESCE(r.redirect_recording_id,r.id) AS target
-        FROM recording_identifiers i
-        JOIN recordings origin ON origin.id=i.recording_id
-        JOIN track_sources s ON s.video_id=i.input_video_id
-        JOIN recordings r ON r.id=s.recording_id
-        WHERE i.scheme='musicbrainz' AND i.entity_type='recording' AND i.status='accepted'
-          AND i.source IN ('user','audio_verified') AND i.{field} IN ({{}})
-          AND COALESCE(origin.redirect_recording_id,origin.id)=COALESCE(r.redirect_recording_id,r.id)
-          AND NOT EXISTS (
-            SELECT 1 FROM recording_identifiers other
-            JOIN recordings subject ON subject.id=other.recording_id
-            WHERE other.scheme='musicbrainz' AND other.entity_type='recording'
-              AND other.status IN ('accepted','conflicting') AND other.value<>i.value
-              AND COALESCE(subject.redirect_recording_id,subject.id)=COALESCE(r.redirect_recording_id,r.id)
-          )
-    ''', values)
-    if not rows:
-        return []
-    confirmed = _musicbrainz_references(conn, 'recording', {row['value'] for row in rows})
-    return [row for row in rows if confirmed.get(row['value']) == row['target']]
-
-
-def musicbrainz_recordings_for_videos(conn, videos):
-    return {video: reference for video, reference, _ in _exact_musicbrainz_sources(conn, 'input_video_id', videos)}
-
-
-def musicbrainz_targets_for_sources(conn, references):
-    """Return recording targets backed by a confirmed, exact YouTube source reference."""
-    return {reference: target for _, reference, target in _exact_musicbrainz_sources(conn, 'value', references)}
-
-
-def available_musicbrainz_sources(conn, references):
-    exact = {row['input_video_id']: row['value']
-             for row in _exact_musicbrainz_sources(conn, 'value', references)}
-    if not exact:
-        return {}
-    rows = fetch_in_chunks(
-        conn,
-        'SELECT id,video_id,playback_preferred FROM track_sources '
-        'WHERE video_id IN ({}) AND effective_available IS NOT 0',
-        list(exact),
-    )
-    rows.sort(key=lambda row: (-(row['playback_preferred'] or 0), row['id']))
-    preferred = {}
-    for row in rows:
-        preferred.setdefault(exact[row['video_id']], (row['id'], row['video_id']))
-    return preferred
-
-
-def musicbrainz_sources(conn, recording_reference, work_reference):
-    sources = _exact_musicbrainz_sources(conn, 'value', (recording_reference,))
-    exact = sources[0]['target'] if sources else None
-    work = (_musicbrainz_references(conn, 'work', (work_reference,)).get(work_reference)
-            if work_reference else None)
-    group = f'work:{work}'
-    keys = ([key for key, groups in _group_memberships(conn, only_groups=(group,))[0].items()
-             if group in groups] if work else [])
-    versions = [{**row, 'same_recording': False}
-                for row in _member_tracks(conn, keys) if row['video_id'] and row['id'] != exact]
-    if sources:
-        source_rows = fetch_in_chunks(
-            conn,
-            'SELECT t.id,t.title,t.artist,t.video_id,1 AS same_recording FROM catalog_tracks t '
-            'WHERE t.video_id IN ({}) ORDER BY t.id',
-            [row['input_video_id'] for row in sources],
-        )
-        source_rows.sort(key=lambda row: row['id'])
-        versions.extend(dict(row) for row in source_rows)
-    return versions
-
-
 def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_id=None, now=None):
     recording = recording_for_video(conn, video, local_id=local_id)
     rows = [dict(row) for row in conn.execute(f'''
-        WITH {_target_recordings_cte()},
+        WITH {recording_versions.target_recordings_cte()},
         matched_ids(id) AS (
             SELECT l.id FROM target_recordings tr
             CROSS JOIN recording_relationships l ON l.recording_id=tr.id
@@ -215,11 +105,11 @@ def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_
         LEFT JOIN musical_works w ON w.id=l.work_id
         ORDER BY l.status='candidate' DESC,l.observed_at DESC,l.id DESC
     ''', (recording, recording))]
-    groups = _groups(conn, recording)
+    groups = recording_versions.groups_for_recording(conn, recording)
     members = {group: [] for group in groups}
     work_ids = set()
     if groups:
-        memberships, composition_groups = _group_memberships(conn, only_groups=groups)
+        memberships, composition_groups = recording_versions.group_memberships(conn, only_groups=groups)
         key = conn.execute('SELECT identity_key FROM recordings WHERE id=?', (recording,)).fetchone()[0]
         if include_musicbrainz:
             work_ids = {int(group.removeprefix('work:')) for group in memberships.get(key, ())
@@ -231,13 +121,14 @@ def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_
             visible_groups.add(composition)
         keys = [member for member, member_groups in memberships.items()
                 if member != key and visible_groups.intersection(member_groups)]
-        members[group] = _member_tracks(conn, keys)
+        members[group] = recording_versions.member_tracks(conn, keys)
+    evidence_cache = {}
     rows = [{**row, 'evidence': evidence} for row in rows
-            if (evidence := _reviewable_work_evidence(conn, recording, row)) is not None]
+            if (evidence := _reviewable_work_evidence(conn, recording, row, cache=evidence_cache)) is not None]
     batch_cutoff = (now - UNDO_RETENTION_SECONDS,) if now is not None else ()
     having_recent = ' HAVING MAX(l.observed_at) >= ?' if now is not None else ''
     batches = [row[0] for row in conn.execute(f'''
-        WITH {_target_recordings_cte()}
+        WITH {recording_versions.target_recordings_cte()}
         SELECT l.change_id FROM target_recordings tr
         CROSS JOIN recording_relationships l ON l.recording_id=tr.id
         WHERE l.source='user' AND {CURRENT}
@@ -255,274 +146,15 @@ def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_
     mix, recording_refs, review = None, set(), None
     if local_id is None:
         mix = conn.execute('SELECT mix_context FROM track_sources WHERE video_id=?', (video,)).fetchone()[0]
-        recording_refs = set(musicbrainz_recordings_for_videos(conn, (video,)).values())
-        reviews = _source_recording_reviews(conn, video)
+        recording_refs = set(recording_reviews.musicbrainz_recordings_for_videos(conn, (video,)).values())
+        reviews = recording_reviews.source_recording_reviews(conn, video)
         review = reviews[0] if reviews else None
     return {'relationships': rows, 'group_members': members, 'undo_batches': batches, 'works': compositions,
             'mix_context': mix, 'same_recording': same_recording, 'musicbrainz_recordings': recording_refs,
             'recording_review': review,
-            'musicbrainz_works': {ref for ref, target in _musicbrainz_references(
+            'musicbrainz_works': {ref for ref, target in recording_reviews.musicbrainz_references(
                                       conn, 'work', work_ids=work_ids).items()
                                   if target in work_ids} if work_ids else set()}
-
-
-def revision(conn):
-    return worker_settings.read(conn, REVISION, '0')
-
-
-def policy(conn, *, destination=()):
-    return {'confirmed_memberships': _group_memberships(conn)[0], 'destination_recordings': list(destination),
-            'membership_revision': revision(conn)}
-
-
-def compatible_album_track_groups(conn, groups, *, scoped=False):
-    """Constrain provider album matches by the accepted composition relationships.
-
-    Matching release metadata cannot override different confirmed whole works,
-    or turn a component of a work into a performance of that whole work. Apply
-    this both when deriving links and when reading existing automatic links, so
-    a listener correction takes effect before the next catalog sweep.
-    """
-    if not groups:
-        return {}
-    works, components = defaultdict(set), set()
-    separated = defaultdict(set)
-    # A changed matcher/group ID must not bypass an earlier listener split.
-    # Use the retained relationship history to identify the separated peers;
-    # an undo changes the current decision and removes this restriction.
-    if scoped:
-        all_recordings = sorted({recording for recordings in groups.values() for recording in recordings})
-        for batch in chunked(all_recordings):
-            cte = _target_recordings_cte(len(batch))
-            params = batch + batch
-            for recording, peer in conn.execute(f'''
-                WITH {cte}, splits AS MATERIALIZED (
-                    SELECT l.recording_id,l.version_group_id
-                    FROM target_recordings tr
-                    CROSS JOIN recording_relationships l ON l.recording_id=tr.id
-                    WHERE l.kind='version_group' AND l.source='user'
-                      AND l.status IN ('withdrawn','rejected') AND {CURRENT}
-                )
-                SELECT COALESCE(a.redirect_recording_id,a.id),COALESCE(b.redirect_recording_id,b.id)
-                FROM splits l CROSS JOIN recordings a ON a.id=l.recording_id
-                CROSS JOIN recording_relationships prior ON prior.version_group_id=l.version_group_id
-                  AND prior.kind='version_group' AND prior.status='accepted'
-                JOIN recordings b ON b.id=prior.recording_id
-                WHERE a.id<>b.id
-            ''', params):
-                if recording != peer:
-                    separated[recording].add(peer)
-            for recording, kind, work in conn.execute(f'''
-                WITH {cte}
-                SELECT COALESCE(r.redirect_recording_id,r.id),l.kind,l.work_id
-                FROM target_recordings tr
-                CROSS JOIN recording_relationships l ON l.recording_id=tr.id
-                JOIN recordings r ON r.id=l.recording_id
-                WHERE l.kind IN ('performance_of','component_of') AND l.status='accepted' AND {CURRENT}
-            ''', params):
-                if kind == 'component_of':
-                    components.add(recording)
-                else:
-                    works[recording].add(work)
-    else:
-        for recording, peer in conn.execute(f'''
-            WITH heads AS MATERIALIZED ({CURRENT_IDS}), splits AS MATERIALIZED (
-                SELECT l.recording_id,l.version_group_id
-                FROM heads CROSS JOIN recording_relationships l ON l.id=heads.id
-                WHERE l.kind='version_group' AND l.source='user'
-                  AND l.status IN ('withdrawn','rejected')
-            )
-            SELECT COALESCE(a.redirect_recording_id,a.id),COALESCE(b.redirect_recording_id,b.id)
-            FROM splits l CROSS JOIN recordings a ON a.id=l.recording_id
-            CROSS JOIN recording_relationships prior ON prior.version_group_id=l.version_group_id
-              AND prior.kind='version_group' AND prior.status='accepted'
-            JOIN recordings b ON b.id=prior.recording_id
-            WHERE a.id<>b.id
-        '''):
-            if recording != peer:
-                separated[recording].add(peer)
-        for recording, kind, work in conn.execute(f'''
-            WITH heads AS MATERIALIZED ({CURRENT_IDS})
-            SELECT COALESCE(r.redirect_recording_id,r.id),l.kind,l.work_id
-            FROM heads CROSS JOIN recording_relationships l ON l.id=heads.id
-            JOIN recordings r ON r.id=l.recording_id
-            WHERE l.kind IN ('performance_of','component_of') AND l.status='accepted'
-        '''):
-            if kind == 'component_of':
-                components.add(recording)
-            else:
-                works[recording].add(work)
-    compatible = {}
-    for group, recordings in groups.items():
-        members = {recording for recording in recordings - components
-                   if separated[recording].isdisjoint(recordings)}
-        compositions = {work for recording in members for work in works[recording]}
-        if members and len(compositions) <= 1:
-            compatible[group] = members
-    return compatible
-
-
-def _group_memberships(conn, *, only_groups=None):
-    direct, withdrawn, components = defaultdict(set), defaultdict(set), set()
-    album_groups, keys = defaultdict(set), {}
-    scoped = only_groups is not None
-    if scoped:
-        seed = {group for group in only_groups if group}
-        if not seed:
-            return {}, {}
-
-        def _consume(rows):
-            found = set()
-            for recording, key, group, kind, status, source in rows:
-                found.add(recording)
-                if kind == 'component_of':
-                    components.add(key)
-                elif status == 'accepted' and source == 'youtube_album_track':
-                    album_groups[group].add(recording)
-                    keys[recording] = key
-                else:
-                    (direct if status == 'accepted' else withdrawn)[key].add(group)
-            return found
-
-        def _load_groups(group_ids):
-            found = set()
-            ordered = sorted(group_ids)
-            for batch in chunked(ordered):
-                marks = in_placeholders(batch)
-                found |= _consume(conn.execute(f'''
-                    SELECT active.id,active.identity_key,l.version_group_id,l.kind,l.status,l.source
-                    FROM recording_relationships l
-                    JOIN recordings source ON source.id=l.recording_id
-                    JOIN recordings active ON active.id=COALESCE(source.redirect_recording_id,source.id)
-                    WHERE l.kind='version_group' AND l.version_group_id IN ({marks})
-                      AND l.status IN ('accepted','withdrawn') AND {CURRENT}
-                ''', batch))
-            return found
-
-        def _load_recordings(recording_ids):
-            ordered = sorted(recording_ids)
-            for batch in chunked(ordered):
-                cte = _target_recordings_cte(len(batch))
-                _consume(conn.execute(f'''
-                    WITH {cte}
-                    SELECT active.id,active.identity_key,l.version_group_id,l.kind,l.status,l.source
-                    FROM target_recordings tr
-                    CROSS JOIN recording_relationships l ON l.recording_id=tr.id
-                    JOIN recordings source ON source.id=l.recording_id
-                    JOIN recordings active ON active.id=COALESCE(source.redirect_recording_id,source.id)
-                    WHERE (l.kind='version_group' AND l.status IN ('accepted','withdrawn')
-                           OR l.kind='component_of' AND l.status='accepted')
-                      AND {CURRENT}
-                ''', batch + batch))
-
-        seen_groups = set(seed)
-        seen_recordings = _load_groups(seed)
-        if seen_recordings:
-            _load_recordings(seen_recordings)
-        extra_groups = {
-            group for groups_set in direct.values() for group in groups_set
-            if group.startswith(('manual:', 'work:')) and group not in seen_groups
-        }
-        if extra_groups:
-            seen_groups |= extra_groups
-            extra_recordings = _load_groups(extra_groups) - seen_recordings
-            if extra_recordings:
-                _load_recordings(extra_recordings)
-                seen_recordings |= extra_recordings
-    else:
-        seen_recordings = None
-        # Find heads through the covering previous_id index before reading evidence-
-        # heavy history rows or recording metadata. Only current decisions are needed.
-        for recording, key, group, kind, status, source in conn.execute(f'''
-            WITH heads AS MATERIALIZED ({CURRENT_IDS})
-            SELECT active.id,active.identity_key,l.version_group_id,l.kind,l.status,l.source
-            FROM heads CROSS JOIN recording_relationships l ON l.id=heads.id
-            JOIN recordings source ON source.id=l.recording_id
-            JOIN recordings active ON active.id=COALESCE(source.redirect_recording_id,source.id)
-            WHERE (l.kind='version_group' AND l.status IN ('accepted','withdrawn')
-                   OR l.kind='component_of' AND l.status='accepted')
-        '''):
-            if kind == 'component_of':
-                components.add(key)
-            elif status == 'accepted' and source == 'youtube_album_track':
-                album_groups[group].add(recording)
-                keys[recording] = key
-            else:
-                (direct if status == 'accepted' else withdrawn)[key].add(group)
-    for group, recordings in compatible_album_track_groups(conn, album_groups, scoped=scoped).items():
-        for recording in recordings:
-            direct[keys[recording]].add(group)
-    if not direct:
-        return {}, {}
-
-    # A typed whole-recording link can attach its earlier manual group to a later named composition.
-    # Only direct composition memberships support this inference, so overlapping groups cannot bridge works.
-    work_groups = defaultdict(set)
-    kinds = in_placeholders(WHOLE_RECORDING_KINDS)
-    if scoped:
-        link_rows = []
-        ordered = sorted(seen_recordings)
-        for batch in chunked(ordered):
-            cte = _target_recordings_cte(len(batch))
-            link_rows.extend(conn.execute(f'''
-                WITH {cte}
-                SELECT DISTINCT a.identity_key,b.identity_key,
-                       COALESCE(json_extract(l.evidence,'$.inference_group'),g.version_group_id)
-                FROM target_recordings tr
-                CROSS JOIN recording_relationships l ON l.recording_id=tr.id
-                JOIN recordings source ON source.id=l.recording_id
-                JOIN recordings target ON target.id=l.related_recording_id
-                JOIN recordings a ON a.id=COALESCE(source.redirect_recording_id,source.id)
-                JOIN recordings b ON b.id=COALESCE(target.redirect_recording_id,target.id)
-                LEFT JOIN recording_relationships g ON g.change_id=l.change_id AND g.kind='version_group'
-                  AND g.status='accepted' AND json_type(l.evidence,'$.inference_group') IS NULL
-                WHERE l.kind IN ({kinds}) AND l.status='accepted' AND {CURRENT}
-            ''', [*batch, *batch, *WHOLE_RECORDING_KINDS]))
-    else:
-        link_rows = conn.execute(f'''
-            WITH heads AS MATERIALIZED ({CURRENT_IDS})
-            SELECT DISTINCT a.identity_key,b.identity_key,
-                   COALESCE(json_extract(l.evidence,'$.inference_group'),g.version_group_id)
-            FROM heads CROSS JOIN recording_relationships l ON l.id=heads.id
-            JOIN recordings source ON source.id=l.recording_id
-            JOIN recordings target ON target.id=l.related_recording_id
-            JOIN recordings a ON a.id=COALESCE(source.redirect_recording_id,source.id)
-            JOIN recordings b ON b.id=COALESCE(target.redirect_recording_id,target.id)
-            LEFT JOIN recording_relationships g ON g.change_id=l.change_id AND g.kind='version_group'
-              AND g.status='accepted' AND json_type(l.evidence,'$.inference_group') IS NULL
-            WHERE l.kind IN ({kinds}) AND l.status='accepted'
-        ''', WHOLE_RECORDING_KINDS)
-    for subject, related, group in link_rows:
-        if (not group or not group.startswith('manual:') or subject == related
-                or subject in components or related in components
-                or group not in direct.get(subject, ()) or group not in direct.get(related, ())):
-            continue
-        for key in (subject, related):
-            groups = direct[key]
-            if sum(value.startswith('manual:') for value in groups) == 1:
-                work_groups[group].update(value for value in groups if value.startswith('work:'))
-
-    composition_groups = {group: next(iter(works)) for group, works in work_groups.items() if len(works) == 1}
-    memberships = {}
-    for key, groups in direct.items():
-        inferred = {composition_groups[group] for group in groups if group in composition_groups}
-        groups = groups | (inferred - withdrawn.get(key, set()))
-        memberships[key] = sorted(groups)
-    return memberships, composition_groups
-
-
-def exclusion_videos(conn, selected, versions):
-    selection = VersionSelection(versions, existing=selected)
-    blocked = [key for key in selection.memberships if not selection.permits(key)]
-    result = set()
-    for page in chunked(blocked):
-        marks = in_placeholders(page)
-        result.update(row[0] for row in conn.execute(f'''
-            SELECT s.video_id FROM track_sources s JOIN recordings r ON r.id=s.recording_id
-            JOIN recordings active ON active.id=COALESCE(r.redirect_recording_id,r.id)
-            WHERE active.identity_key IN ({marks}) AND s.video_id IS NOT NULL
-        ''', page))
-    return result
 
 
 def _head(conn, recording, kind, target, value):
@@ -532,21 +164,36 @@ def _head(conn, recording, kind, target, value):
     ''', (recording, kind, value)).fetchone()
 
 
+def require_revision_subject(conn, previous_id, recording_id, kind, work_id=None,
+                             related_recording_id=None, version_group_id=None):
+    import sqlite3
+    if previous_id is None:
+        return
+    if not conn.execute(
+        'SELECT 1 FROM recording_relationships p WHERE p.id=? AND p.recording_id=? AND p.kind=? '
+        'AND p.work_id IS ? AND p.related_recording_id IS ? AND p.version_group_id IS ?',
+        (previous_id, recording_id, kind, work_id, related_recording_id, version_group_id),
+    ).fetchone():
+        raise sqlite3.IntegrityError('Relationship revision changed its subject')
+
+
 def _add(conn, recording, kind, target, value, status, evidence, change, now, *,
          source='user', matcher_version=None):
     previous = _head(conn, recording, kind, target, value)
-    serialized_evidence = json.dumps(evidence, sort_keys=True)
-    old_evidence = json.loads(previous['evidence']) if previous else {}
+    normalized_evidence = _normalize_evidence(evidence)
+    work_ref = _work_reference_column(normalized_evidence)
+    inf_group, inf_recorded = _inference_group_columns(normalized_evidence)
+    old_evidence = relationship_evidence(conn, recording, previous['id']) if previous else {}
     is_work = target == 'work_id'
     old_refs = _reference_values(old_evidence) if is_work and previous and previous['status'] == 'accepted' else set()
-    new_refs = _reference_values(evidence) if is_work and status == 'accepted' else set()
+    new_refs = _reference_values(normalized_evidence) if is_work and status == 'accepted' else set()
     if previous is not None:
         new_recording_evidence = (source == 'musicbrainz' and status == 'candidate'
-                                  and old_evidence.get('recording_reference') != evidence.get('recording_reference'))
+                                  and old_evidence.get('recording_reference') != normalized_evidence.get('recording_reference'))
         # JSON arrays return as lists, while generated credits can use tuples.
         # Compare their stored form so an unchanged sweep creates no revision.
         refreshed_youtube_evidence = (source == 'youtube_album_track'
-                                      and json.dumps(old_evidence, sort_keys=True) != serialized_evidence)
+                                      and old_evidence != normalized_evidence)
         if (previous['status'] == status and old_refs == new_refs
                 and not new_recording_evidence and not refreshed_youtube_evidence):
             return False
@@ -559,16 +206,23 @@ def _add(conn, recording, kind, target, value, status, evidence, change, now, *,
                 and previous['source'] == 'youtube_album_track' and previous['status'] == status):
             conn.execute('''
                 UPDATE recording_relationships
-                SET evidence=?, matcher_version=?, observed_at=?, change_id=?
+                SET work_reference=?, inference_group=?, inference_group_recorded=?,
+                    matcher_version=?, observed_at=?, change_id=?
                 WHERE id=?
-            ''', (serialized_evidence, matcher_version, now, change, previous['id']))
+            ''', (work_ref, inf_group, inf_recorded, matcher_version, now, change, previous['id']))
+            _store_relationship_evidence(conn, recording, previous['id'], normalized_evidence)
             return status == 'accepted'
-    conn.execute(f'''
-        INSERT INTO recording_relationships(recording_id,kind,{target},status,source,evidence,
+    target_values = {'work_id': None, 'related_recording_id': None, 'version_group_id': None, target: value}
+    prev_id = previous['id'] if previous else None
+    require_revision_subject(conn, prev_id, recording, kind, **target_values)
+    rel_id = conn.execute(f'''
+        INSERT INTO recording_relationships(recording_id,kind,{target},status,source,work_reference,
+                                            inference_group,inference_group_recorded,
                                             matcher_version,observed_at,change_id,previous_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?)
-    ''', (recording, kind, value, status, source, serialized_evidence, matcher_version,
-          now, change, previous['id'] if previous else None))
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    ''', (recording, kind, value, status, source, work_ref, inf_group, inf_recorded, matcher_version,
+          now, change, prev_id)).lastrowid
+    _store_relationship_evidence(conn, recording, rel_id, normalized_evidence)
     if old_refs != new_refs:
         _sync_work_references(conn, recording, value, old_refs - new_refs, new_refs - old_refs, now,
                               removed_source=previous['source'] if previous else source, added_source=source)
@@ -583,7 +237,7 @@ def prune_superseded_youtube_version_groups(conn):
     predecessors, and all MusicBrainz relationship chains.
     """
     rows = conn.execute('''
-        SELECT id, kind, source, previous_id
+        SELECT id, recording_id, kind, source, previous_id
         FROM recording_relationships
     ''').fetchall()
     by_id = {row['id']: row for row in rows}
@@ -596,6 +250,9 @@ def prune_superseded_youtube_version_groups(conn):
     }
     if not prune_ids:
         return 0
+    pruned_by_recording = {}
+    for pid in prune_ids:
+        pruned_by_recording.setdefault(by_id[pid]['recording_id'], set()).add(pid)
     relink = []
     for row in rows:
         if row['id'] in prune_ids or row['previous_id'] not in prune_ids:
@@ -615,6 +272,7 @@ def prune_superseded_youtube_version_groups(conn):
             conn.executemany('UPDATE recording_relationships SET previous_id=? WHERE id=?', relink)
         if conn.execute('PRAGMA foreign_key_check(recording_relationships)').fetchone():
             raise RuntimeError('Foreign-key check failed after pruning superseded youtube_album_track rows')
+        _prune_relationship_evidence(conn, pruned_by_recording)
     finally:
         conn.execute('PRAGMA defer_foreign_keys=' + str(int(deferred)))
     return len(prune_ids)
@@ -630,7 +288,7 @@ def prune_expired_revisions(conn, now, *, retention_seconds=UNDO_RETENTION_SECON
     """
     cutoff = now - retention_seconds
     rows = conn.execute('''
-        SELECT r.id, r.previous_id, c.id AS child_id, c.source AS child_source,
+        SELECT r.id, r.recording_id, r.previous_id, c.id AS child_id, c.source AS child_source,
                c.change_id AS child_change_id
         FROM recording_relationships r
         JOIN recording_relationships c ON c.previous_id = r.id
@@ -667,6 +325,9 @@ def prune_expired_revisions(conn, now, *, retention_seconds=UNDO_RETENTION_SECON
     if not eligible:
         return 0, False
     prune_ids = {row['id'] for row in eligible}
+    pruned_by_recording = {}
+    for row in eligible:
+        pruned_by_recording.setdefault(row['recording_id'], set()).add(row['id'])
     prev_of = {row['id']: row['previous_id'] for row in eligible}
     relink = []
     seen_children = set()
@@ -689,41 +350,10 @@ def prune_expired_revisions(conn, now, *, retention_seconds=UNDO_RETENTION_SECON
             conn.executemany('UPDATE recording_relationships SET previous_id=? WHERE id=?', relink)
         if conn.execute('PRAGMA foreign_key_check(recording_relationships)').fetchone():
             raise RuntimeError('Foreign-key check failed after pruning expired relationship revisions')
+        _prune_relationship_evidence(conn, pruned_by_recording)
     finally:
         conn.execute('PRAGMA defer_foreign_keys=' + str(int(deferred)))
     return len(prune_ids), has_more
-
-
-def _groups(conn, recording):
-    return [row[0] for row in conn.execute(f'''
-        WITH {_target_recordings_cte()}
-        SELECT DISTINCT l.version_group_id FROM target_recordings tr
-        CROSS JOIN recording_relationships l ON l.recording_id=tr.id
-        WHERE {ACCEPTED_GROUP}
-        ORDER BY l.version_group_id
-    ''', (recording, recording))]
-
-
-def _link_group(conn, recording, group, *, follows_composition):
-    groups = _groups(conn, recording)
-    if group is not None:
-        if group not in groups:
-            raise ValueError('Choose an existing group for the other recording.')
-        return group
-
-    aliases = _group_memberships(conn)[1] if len(groups) > 1 else {}
-    choices = [value for value in groups if aliases.get(value) not in groups]
-    if len(choices) > 1:
-        return None
-    if choices:
-        selected = choices[0]
-        if not follows_composition or not selected.startswith('work:'):
-            return selected
-        # The typed link persists across corrections to the target's composition.
-        for value in groups:
-            if aliases.get(value) == selected:
-                return value
-    return 'manual:' + uuid4().hex
 
 
 def _work(conn, title, work_id):
@@ -743,7 +373,7 @@ def _changed(conn):
 
 
 def source_reassociated(conn, previous, target):
-    if previous != target and (_groups(conn, previous) or _groups(conn, target)):
+    if previous != target and (recording_versions.groups_for_recording(conn, previous) or recording_versions.groups_for_recording(conn, target)):
         _changed(conn)
 
 
@@ -751,11 +381,12 @@ def set_mix_context(conn, video, mix):
     if mix not in (None, 'mixed', 'unmixed'):
         raise ValueError('Choose a source mix context.')
     previous = conn.execute('SELECT mix_context FROM track_sources WHERE video_id=?', (video,)).fetchone()
+    mix_bit = corrected_field_bit('mix_context')
     updated = conn.execute('''
         UPDATE track_sources SET mix_context=?,
-            metadata_corrected_fields=json_patch(metadata_corrected_fields,'{"mix_context":1}')
-        WHERE video_id=? AND (mix_context IS NOT ? OR metadata_corrected_fields->>'mix_context' IS NULL)
-    ''', (mix, video, mix))
+            corrected_fields_mask = corrected_fields_mask | ?
+        WHERE video_id=? AND (mix_context IS NOT ? OR (corrected_fields_mask & ?) = 0)
+    ''', (mix, mix_bit, video, mix, mix_bit))
     if updated.rowcount and previous and previous[0] != mix:
         _changed(conn)
 
@@ -779,10 +410,13 @@ def _reference_values(evidence):
 
 def _active_work_references(conn, recording, work):
     rows = conn.execute(f'''
-        SELECT l.evidence FROM recording_relationships l WHERE l.recording_id=? AND l.work_id=?
+        SELECT l.id FROM recording_relationships l WHERE l.recording_id=? AND l.work_id=?
           AND l.status='accepted' AND {CURRENT}
-    ''', (recording, work))
-    return {ref for (evidence,) in rows for ref in _reference_values(json.loads(evidence))}
+    ''', (recording, work)).fetchall()
+    if not rows:
+        return set()
+    doc = recording_evidence(conn, recording)
+    return {ref for (rel_id,) in rows for ref in _reference_values(doc.get(str(rel_id)) or {})}
 
 
 def _sync_work_references(conn, recording, work, removed, added, now, *, removed_source, added_source):
@@ -816,86 +450,6 @@ def _referenced_works(conn, scheme, reference):
     return works
 
 
-def _source_recording_reviews(conn, video):
-    return [dict(row) for row in conn.execute('''
-        SELECT id,recording_id,value,source,COALESCE(review_disposition,'confirmed') AS disposition
-        FROM recording_identifiers WHERE scheme='musicbrainz' AND entity_type='recording'
-          AND source IN ('user','audio_verified') AND input_video_id=?
-          AND (review_disposition IN ('confirmed','unlinked') OR (review_disposition IS NULL AND status='accepted'))
-        ORDER BY id DESC LIMIT 2
-    ''', (video,))]
-
-
-def youtube_link_unlinked(conn, video):
-    """An explicit unlink also vetoes a saved local/YouTube audio association."""
-    reviews = _source_recording_reviews(conn, video)
-    return bool(reviews and reviews[0]['disposition'] == 'unlinked')
-
-
-def _reference_conflicts(conn, recording, reference):
-    identifiers = conn.execute('''
-        SELECT recording_id,value,status FROM recording_identifiers
-        WHERE scheme='musicbrainz' AND entity_type='recording'
-        AND status IN ('accepted','conflicting') AND (value=? OR recording_id=? OR recording_id IN
-             (SELECT id FROM recordings WHERE redirect_recording_id=?))
-    ''', (reference, recording, recording))
-    return any(status == 'conflicting' or resolve_recording(conn, r) != recording or value != reference
-               for r, value, status in identifiers)
-
-
-def _ensure_musicbrainz_recording_consistent(conn, recording, reference):
-    if _reference_conflicts(conn, recording, reference):
-        raise ValueError(RECORDING_REFERENCE_CONFLICT)
-
-
-def _other_youtube_sources(conn, recording, video):
-    return [row[0] for row in conn.execute(
-        'SELECT video_id FROM track_sources WHERE recording_id=? AND video_id<>?', (recording, video))]
-
-
-def _separate_source_recording(conn, recording, video, now, *, reference=None):
-    # An earlier association can leave the YouTube source's original recording
-    # available, with its recording-level metadata and decisions intact.
-    origin = conn.execute('''
-        SELECT r.id FROM track_sources s
-        JOIN recordings r ON r.id=json_extract(s.association_history,'$[0][1]')
-        WHERE s.video_id=? AND r.id<>? AND r.redirect_recording_id IS NULL
-          AND NOT EXISTS (SELECT 1 FROM track_sources other WHERE other.recording_id=r.id)
-    ''', (video, recording)).fetchone()
-    if origin is not None and not _reference_conflicts(conn, origin[0], reference):
-        return origin[0]
-    return conn.execute('''
-        INSERT INTO recordings(identity_key,title,artist,created_at)
-        SELECT ?,COALESCE(orig_title,title),COALESCE(orig_artist,artist),?
-        FROM track_sources WHERE video_id=?
-    ''', ('@youtube-review:' + uuid4().hex, now, video)).lastrowid
-
-
-def _confirmation_recording(conn, recording, video, reference, replacing, now):
-    if conn.execute('''
-        SELECT 1 FROM recording_identifiers
-        WHERE input_video_id=? AND scheme='musicbrainz' AND entity_type='recording'
-          AND (status='conflicting' OR (status='accepted' AND value<>?))
-    ''', (video, reference)).fetchone():
-        raise ValueError(RECORDING_REFERENCE_CONFLICT)
-    matched = musicbrainz_targets_for_sources(conn, (reference,)).get(reference)
-    if matched is not None:
-        return matched
-    others = _other_youtube_sources(conn, recording, video)
-    if others and (replacing or musicbrainz_recordings_for_videos(conn, others)):
-        return _separate_source_recording(conn, recording, video, now, reference=reference)
-    return recording
-
-
-def _previous_review_recording(conn, video, review, recording):
-    row = conn.execute('''
-        SELECT h.value->>2 FROM track_sources s,json_each(s.association_history) h
-        WHERE s.video_id=? AND h.value->>1=? AND h.value->>3=?
-          AND json_extract(h.value->>4,'$.review_id')=?
-    ''', (video, recording, SOURCE_REVIEW_ORIGIN, review)).fetchone()
-    return row[0] if row else None
-
-
 def genre_work(conn, recording, reference):
     """Reuse one accepted MusicBrainz work without accepting a new relationship.
 
@@ -903,7 +457,7 @@ def genre_work(conn, recording, reference):
     replaced silently by another provider request. Return its disposition too.
     """
     rows = conn.execute(f'''
-        SELECT l.status,l.evidence FROM recording_relationships l
+        SELECT l.id,l.status FROM recording_relationships l
         WHERE l.recording_id=? AND l.kind='performance_of' AND {CURRENT}
     ''', (recording,)).fetchall()
     if not rows:
@@ -913,83 +467,15 @@ def genre_work(conn, recording, reference):
         return None, True
     if not accepted:
         return None, False
-    evidence = json.loads(accepted[0]['evidence'])
+    evidence = relationship_evidence(conn, recording, accepted[0]['id'])
     if evidence.get('recording_reference') != reference:
         return None, True
     return evidence, False
 
 
-def _move_reviewed_source(conn, video, previous, recording, review, now, *, associate, undo=False):
-    if previous == recording:
-        return
-    # Move only the exact YouTube source and its evidence. Keep both recordings
-    # independently addressable so the listener can undo this review.
-    associate(video, recording, source=SOURCE_REVIEW_ORIGIN + '_undo' if undo else SOURCE_REVIEW_ORIGIN,
-              evidence={'review_id': review}, now=now, same_recording=False)
-
-
-def review_musicbrainz_recording(conn, recording, video, action, *, now, reference=None, candidate=None,
-                                 expected_review=None, associate):
-    """Change a YouTube source's confirmation while retaining its review and source history."""
-    reviews = _source_recording_reviews(conn, video)
-    current = reviews[0] if reviews else None
-    current_id = current['id'] if current else 0
-    if expected_review is not None and expected_review != current_id:
-        raise ValueError('This recording review changed. Check the current reference and try again.')
-    confirmed = current is not None and current['disposition'] == 'confirmed'
-    restoring = action == 'undo_musicbrainz_recording'
-    unlinking = action == 'unlink_musicbrainz_recording'
-    if (unlinking and not confirmed) or (restoring and not current):
-        raise ValueError('This recording review has changed.')
-    if confirmed and reference == current['value'] and resolve_recording(conn, current['recording_id']) == recording:
-        _ensure_musicbrainz_recording_consistent(conn, recording, reference)
-        if candidate is not None:
-            offer_musicbrainz_composition(conn, recording, candidate, now)
-        return
-    if current:
-        disposition = 'undone' if restoring else current['disposition']
-        conn.execute("UPDATE recording_identifiers SET status='candidate',review_disposition=? WHERE id=?",
-                     (disposition, current_id))
-    if restoring:
-        if resolve_recording(conn, current['recording_id']) != recording:
-            raise ValueError('The YouTube source’s recording changed. Confirm its current reference again.')
-        before = _previous_review_recording(conn, video, current_id, recording)
-        target = resolve_recording(conn, before) if before is not None else recording
-        if len(reviews) == 2 and reviews[1]['disposition'] == 'confirmed':
-            previous = reviews[1]
-            if resolve_recording(conn, previous['recording_id']) != target:
-                raise ValueError('The YouTube source’s recording changed. Confirm its current reference again.')
-            _ensure_musicbrainz_recording_consistent(conn, target, previous['value'])
-            conn.execute("UPDATE recording_identifiers SET status='accepted' WHERE id=?", (previous['id'],))
-        _move_reviewed_source(conn, video, recording, target, current_id, now, associate=associate, undo=True)
-    elif unlinking:
-        before = _previous_review_recording(conn, video, current_id, recording)
-        target = recording
-        local = conn.execute("SELECT 1 FROM track_sources WHERE recording_id=? AND source_type='local' LIMIT 1",
-                             (recording,)).fetchone()
-        if local or before is not None and _other_youtube_sources(conn, recording, video):
-            target = _separate_source_recording(conn, recording, video, now)
-        review = _insert_source_review(conn, target, video, current['value'], 'unlinked', 'candidate', now)
-        _move_reviewed_source(conn, video, recording, target, review, now, associate=associate)
-    else:
-        target = _confirmation_recording(conn, recording, video, reference, confirmed, now)
-        _ensure_musicbrainz_recording_consistent(conn, target, reference)
-        review = _insert_source_review(conn, target, video, reference, 'confirmed', 'accepted', now)
-        _move_reviewed_source(conn, video, recording, target, review, now, associate=associate)
-        if candidate is not None:
-            offer_musicbrainz_composition(conn, target, candidate, now)
-
-
-def _insert_source_review(conn, recording, video, reference, disposition, status, now):
-    return conn.execute('''
-        INSERT INTO recording_identifiers(recording_id,scheme,entity_type,value,source,input_video_id,
-                                          status,observed_at,review_disposition)
-        VALUES (?,'musicbrainz','recording',?,'user',?,?,?,?)
-    ''', (recording, reference, video, status, now, disposition)).lastrowid
-
-
-def _reviewable_work_evidence(conn, recording, row):
-    evidence = json.loads(row['evidence'])
+def _reviewable_work_evidence(conn, recording, row, *, cache=None):
+    owner_recording = row['recording_id']
+    evidence = relationship_evidence(conn, owner_recording, row['id'], cache=cache)
     if row['status'] != 'candidate' or row['source'] != 'musicbrainz':
         return evidence
     while True:
@@ -997,16 +483,16 @@ def _reviewable_work_evidence(conn, recording, row):
         if not reference or _has_recording_reference(conn, recording, reference):
             return evidence
         row = conn.execute('''
-            SELECT previous_id,evidence FROM recording_relationships
+            SELECT id,recording_id,previous_id FROM recording_relationships
             WHERE id=? AND status='candidate' AND source='musicbrainz'
         ''', (row['previous_id'],)).fetchone()
         if row is None:
             return None
-        evidence = json.loads(row['evidence'])
+        evidence = relationship_evidence(conn, row['recording_id'], row['id'], cache=cache)
 
 
 def _has_recording_reference(conn, recording, reference):
-    if any(source['target'] == recording for source in _exact_musicbrainz_sources(conn, 'value', (reference,))):
+    if any(source['target'] == recording for source in recording_reviews.exact_musicbrainz_sources(conn, 'value', (reference,))):
         return True
     return conn.execute('''
         SELECT 1 FROM recordings r JOIN track_sources s ON s.recording_id=r.id
@@ -1041,12 +527,12 @@ def accept_confirmed_musicbrainz_work(conn, recording, now):
     if (candidate['status'] != 'candidate' or candidate['source'] != 'musicbrainz'
             or candidate['matcher_version'] != WORK_MATCHER_VERSION):
         return False
-    evidence = json.loads(candidate['evidence'])
+    evidence = relationship_evidence(conn, recording, candidate['id'])
     reference = evidence.get('recording_reference')
     work_reference = evidence.get('work_reference')
     if (evidence.get('scheme') != 'musicbrainz' or evidence.get('relation') != PERFORMANCE_RELATION
             or not reference or not work_reference or not _has_recording_reference(conn, recording, reference)
-            or _reference_conflicts(conn, recording, reference)
+            or recording_reviews.reference_conflicts(conn, recording, reference)
             or set(evidence.get('attributes') or ()) & {'medley', 'partial'}):
         return False
     if not conn.execute('''
@@ -1090,7 +576,7 @@ def accept_supported_work(conn, recording, candidate, now):
             SELECT l.work_id FROM recording_relationships l
             WHERE l.recording_id=? AND l.kind='performance_of'
               AND l.source='musicbrainz' AND l.matcher_version IN (?,?)
-              AND json_extract(l.evidence,'$.work_reference')=? AND {CURRENT}
+              AND l.work_reference=? AND {CURRENT}
         ''', (recording, *SUPPORTED_WORK_MATCHERS, reference)).fetchone()
         work = prior['work_id'] if prior else None
     current = conn.execute(f'''
@@ -1132,8 +618,9 @@ def sync_supported_work(conn, recording, candidate, now):
           AND l.source='musicbrainz' AND l.matcher_version IN (?,?) AND {CURRENT}
     ''', (recording, *SUPPORTED_WORK_MATCHERS)).fetchall()
     changed = False
+    ev_doc = recording_evidence(conn, recording) if current else {}
     for row in current:
-        evidence = json.loads(row['evidence'])
+        evidence = dict(ev_doc.get(str(row['id'])) or {})
         proof = {key: value for key, value in evidence.items()
                  if key not in ('binding', 'exact_recording')}
         if candidate and proof == candidate:
@@ -1176,7 +663,7 @@ def link(conn, recording, *, now, kind='version_group', other=None, group=None, 
             evidence.update(scheme=scheme, work_reference=work_reference)
         current = _head(conn, recording, kind, 'work_id', work_id)
         if current and current['status'] == 'accepted':
-            previous_refs = _reference_values(json.loads(current['evidence']))
+            previous_refs = _reference_values(relationship_evidence(conn, recording, current['id']))
             if extra_refs := previous_refs - _reference_values(evidence):
                 evidence['work_references'] = sorted(extra_refs)
         changed = _add(conn, recording, kind, 'work_id', work_id, 'accepted', evidence, change, now)
@@ -1188,7 +675,7 @@ def link(conn, recording, *, now, kind='version_group', other=None, group=None, 
             raise ValueError('Choose a different recording and a relationship.')
         if kind not in ('samples', 'references'):
             inferred = group is None and kind in WHOLE_RECORDING_KINDS
-            group = _link_group(conn, other, group, follows_composition=inferred)
+            group = recording_versions.link_group(conn, other, group, follows_composition=inferred)
             if group is None:
                 raise ValueError('Choose one of the other recording’s version groups.')
             if kind in WHOLE_RECORDING_KINDS:
@@ -1225,7 +712,7 @@ def revise(conn, recording, relationship, action, *, now, reason=None):
         evidence['decision_reason'] = reason.strip()
     if action == 'accept' and kind in WHOLE_RECORDING_KINDS:
         other = resolve_recording(conn, row['related_recording_id'])
-        group = _link_group(conn, other, None, follows_composition=True)
+        group = recording_versions.link_group(conn, other, None, follows_composition=True)
         evidence['inference_group'] = group
     changed = _add(conn, row['recording_id'], kind, target, row[target], status, evidence, change, now,
                    matcher_version=row['matcher_version'])
@@ -1239,7 +726,7 @@ def revise(conn, recording, relationship, action, *, now, reason=None):
             changed |= _add(conn, row['recording_id'], 'version_group', 'version_group_id', group,
                             'withdrawn', evidence, change, now)
     if action == 'unlink' and kind in RECORDING_KINDS and kind not in ('samples', 'references'):
-        for group in _groups(conn, recording):
+        for group in recording_versions.groups_for_recording(conn, recording):
             membership = _head(conn, row['recording_id'], 'version_group', 'version_group_id', group)
             if membership and membership['change_id'] == row['change_id']:
                 changed |= _add(conn, row['recording_id'], 'version_group', 'version_group_id', group,
@@ -1259,7 +746,7 @@ def revise(conn, recording, relationship, action, *, now, reason=None):
 
 def undo(conn, recording, batch, *, now):
     rows = conn.execute(f'''
-        SELECT l.*,p.status AS previous_status,p.evidence AS previous_evidence,({CURRENT}) AS current
+        SELECT l.*,p.id AS previous_rel_id,p.status AS previous_status,({CURRENT}) AS current
         FROM recording_relationships l LEFT JOIN recording_relationships p ON p.id=l.previous_id
         WHERE l.change_id=? AND l.source='user' ORDER BY l.id
     ''', (batch,)).fetchall()
@@ -1270,9 +757,12 @@ def undo(conn, recording, batch, *, now):
             or not all(row['current'] for row in rows)):
         raise ValueError('This change can no longer be undone.')
     change, changed = uuid4().hex, False
+    ev_cache = {}
     for row in rows:
         target = next(field for field in TARGETS if row[field] is not None)
-        evidence = json.loads(row['previous_evidence'] or row['evidence'])
+        evidence = relationship_evidence(
+            conn, row['recording_id'], row['previous_rel_id'] or row['id'], cache=ev_cache,
+        )
         evidence['undo'] = batch
         changed |= _add(conn, row['recording_id'], row['kind'], target, row[target],
                         row['previous_status'] or 'withdrawn', evidence, change, now,

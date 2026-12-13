@@ -6,9 +6,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from yt_playlist.rec import embed, embedding_vectors as vectors, model_calculations, model_refresh
+from yt_playlist.composition import model_composition
+from yt_playlist.rec import embed, embedding_vectors as vectors, model_calculations
 from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.core.rec_model_policy import VectorChanges
+from yt_playlist.repos.state_document_files import MODEL_STATE, Owner
 
 
 def assert_prepared_changes(changes, expected):
@@ -35,6 +37,20 @@ def test_publication_owners_commit_their_own_writes(store):
     assert not store.conn.in_transaction
 
 
+def test_completed_fit_leaves_only_requests_received_during_calculation(store):
+    store.rec_refresh.enqueue()
+    captured = store.rec_refresh.revision()
+    store.rec_refresh.enqueue()
+    latest = store.rec_refresh.revision()
+    store.rec_refresh.complete_fit(captured)
+    assert store.rec_refresh.pending_count() == 1
+    assert store.rec_refresh.revision() == latest
+    store.rec_refresh.complete_fit(latest)
+    store.rec_refresh.acknowledge(captured)
+    assert store.rec_refresh.pending_count() == 0
+    assert store.rec_refresh.revision() is None
+
+
 def test_settings_publication_owns_its_write_without_an_outer_transaction(store):
     store.settings.publish_values({'generation': 'new'})
     assert store.settings.get_setting('generation') == 'new'
@@ -51,17 +67,20 @@ def test_model_state_failure_keeps_published_vectors_and_pending_queue_for_retry
                 'recording': RecordingModelUpdate(generation='new'), 'artist': None, 'tracks': 1}
     calculate = Mock(return_value=prepared)
     monkeypatch.setattr(model_calculations, 'calculate', calculate)
-    with store.conn:
-        store.conn.execute("CREATE TEMP TRIGGER fail_model_state BEFORE UPDATE ON settings WHEN NEW.key='recording_model_state' "
-                           "BEGIN SELECT RAISE(ABORT,'late publication failure'); END")
-    with pytest.raises(sqlite3.IntegrityError, match='late publication failure'):
-        model_refresh.rebuild(store, 10)
+    original = Owner.write
+    def fail(owner, conn, name, value):
+        if owner == MODEL_STATE and name == 'recording_model_state':
+            raise OSError('late publication failure')
+        return original(owner, conn, name, value)
+    with monkeypatch.context() as failed:
+        failed.setattr(Owner, 'write', fail)
+        with pytest.raises(OSError, match='late publication failure'):
+            model_composition.preparation(store).rebuild(10)
     assert not store.conn.in_transaction
     assert store.rec_model.get_rec_vectors() == [('song', new)]
     assert store.rec_model.recording_state().generation == 'old'
     assert store.rec_refresh.revision() == revision
-    store.conn.execute('DROP TRIGGER fail_model_state')
-    assert model_refresh.rebuild(store, 10) is prepared
+    assert model_composition.preparation(store).rebuild(10) is prepared
     assert store.rec_model.get_rec_vectors() == [('song', new)]
     assert store.rec_model.recording_state().generation == 'new'
     assert store.rec_refresh.revision() is None

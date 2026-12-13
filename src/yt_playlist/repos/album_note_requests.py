@@ -5,6 +5,26 @@ MAX_REQUESTS = 24
 FIELDS = frozenset({'browse_id', 'artist', 'title', 'year', 'thumbnail', 'requested_until'})
 
 
+def inputs(conn, album):
+    row = conn.execute('SELECT title,artist,year,thumbnail FROM albums WHERE id=?', (album,)).fetchone()
+    return tuple(row) if row else None
+
+
+def refresh_inputs(conn, album, previous):
+    """Keep pending note claims tied to the release metadata they captured."""
+    if previous is not None and previous != inputs(conn, album):
+        conn.execute('UPDATE album_provider_ids SET note_work_revision=note_work_revision+1 '
+                     'WHERE album_id=? AND note_pending=1', (album,))
+
+
+def reassociate(conn, previous, target, *, provider=None, provider_id=None):
+    clause = '' if provider is None else ' AND provider=? AND provider_id=?'
+    parameters = (target, previous, target) + (() if provider is None else (provider, provider_id))
+    conn.execute('UPDATE album_provider_ids SET album_id=?, '
+                 'note_work_revision=note_work_revision+CASE WHEN note_pending=1 THEN 1 ELSE 0 END '
+                 'WHERE album_id=? AND album_id<>?' + clause, parameters)
+
+
 def parse(value, built_at=None):
     if built_at is not None:
         finite(built_at)
@@ -41,9 +61,9 @@ def _transaction(conn):
 
 
 def admit(conn, browse, fields=None):
-    from yt_playlist.repos import album_catalog as albums
-
-    album_id = albums.lookup(conn, browse)
+    row = conn.execute("SELECT album_id FROM album_provider_ids WHERE provider='youtube' AND provider_id=?",
+                       (browse,)).fetchone()
+    album_id = row[0] if row else None
     metadata = (None, None, None, None)
     if fields is not None:
         _, artist, title, year_text, year_number, thumbnail, _ = fields
@@ -58,11 +78,13 @@ def admit(conn, browse, fields=None):
         conn.execute("INSERT INTO album_provider_ids(provider,provider_id,album_id) VALUES ('youtube',?,?)",
                      (browse, album_id))
     elif fields is not None:
+        previous = inputs(conn, album_id)
         columns = ('artist', 'title', 'year', 'thumbnail')
         assignments = ','.join(f'{column}=CASE WHEN metadata_rank=-1 THEN COALESCE(:{column},{column}) '
                                f'ELSE COALESCE({column},:{column}) END' for column in columns)
         conn.execute(f'UPDATE albums SET {assignments} WHERE id=:id',
                      {'id': album_id, **dict(zip(columns, metadata, strict=True))})
+        refresh_inputs(conn, album_id, previous)
 
 
 def _album(row):

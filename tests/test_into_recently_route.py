@@ -823,7 +823,8 @@ def test_worker_drains_small_story_batches_without_rebuilding_home_or_models(sto
         worker.work.close_admission()
         worker.work.coordinator.shutdown()
         assert worker.work.coordinator.join(5)
-        worker.join(5)
+        assert worker.work.wait(5)
+        worker.finish_shutdown()
 
 
 def test_readable_genre_clusters_survive_misses_and_keep_developed_article_near_the_top(store, monkeypatch):

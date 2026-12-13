@@ -18,7 +18,7 @@ def configured_value(name, default, environment, local_text):
 
 
 class AudioModelFiles:
-    def __init__(self, environment, *, read=fao.read, configuration=None):
+    def __init__(self, environment, *, read=fao.read_asset, configuration=None):
         self.environment, self.read = environment, read
         self.configuration = configuration or features.LOCAL_ENV
 

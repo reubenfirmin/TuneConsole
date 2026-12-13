@@ -47,6 +47,8 @@ def validate(conn):
         raise MigrationError('Local listening playlist reference is unavailable')
     if BACKUP_OWNER not in installed.get('collection_file_writes', ''):
         raise MigrationError('Local playlist backup ownership is unavailable')
+    if conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_domain_integrity_guards'").fetchone():
+        return
     triggers = definitions(conn, TRIGGERS)
     if any(MEMBERSHIP not in triggers.get(name, '') for name in TRIGGERS):
         raise MigrationError('Local playlist listening trigger is unavailable')

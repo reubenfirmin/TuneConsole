@@ -32,10 +32,10 @@ def switched_radio(store, monkeypatch):
     with TestClient(app, base_url='http://localhost') as client:
         ctx = app.state.ctx
         radio = ctx.radio
-        synchronize = radio._sync_recording_queue
+        synchronize = radio.playback.sync
         # Install the publication hold before any reader is admitted. Replacing
         # the method after startup cannot stop a turn already inside it.
-        monkeypatch.setattr(radio, '_sync_recording_queue', lambda _: None)
+        monkeypatch.setattr(radio.playback, 'sync', lambda _: None)
         rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
         following = [rows[f'switch-{index}'] for index in range(1, 8)]
 
@@ -45,7 +45,7 @@ def switched_radio(store, monkeypatch):
         assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
         wait_for_preparation(radio)
         assert radio.work.start_worker(settle_mirror,
-            args=(store.playlists, started['local_id'], {account: remote})).result(10) == 'confirmed'
+            args=(store.youtube, started['local_id'], {account: remote})).result(10) == 'confirmed'
         # Capture the queue that actually existed before the switch. Future
         # songs are prepared independently; application rotation selects seed.
         initial = radio.recordings.entries(radio.session)
@@ -56,7 +56,7 @@ def switched_radio(store, monkeypatch):
         following[:] = [rows[f'switch-{index}'] for index in range(3, 8)]
         # Keep the candidate choices deterministic; selection and transport use
         # the normal production routes, occurrence storage and mirror writer.
-        monkeypatch.setattr(radio.recordings, 'schedule_directions', lambda _: None)
+        monkeypatch.setattr(radio.queue, 'selected', radio.queue.dispatch)
         branch = next(branch for slot, branch in enumerate(radio.session.directions.slots)
                       if branch and slot != radio.session.directions.active)
         branch['tracks'] = [rows[f'switch-{index}'] for index in range(3, 8)]
@@ -74,7 +74,7 @@ def switched_radio(store, monkeypatch):
         # These transport checks schedule publication explicitly. Replenish on
         # the normal reader worker after selection has released its lock; the
         # full browser journey exercises the recurring scheduling itself.
-        radio.work.start_worker(radio.recordings.fill_forward, args=(radio.session, 0)).result(10)
+        radio.work.start_worker(radio.queue.fill_forward, args=(radio.session, 0)).result(10)
         assert radio.work.wait(10)
         yield SimpleNamespace(ctx=ctx, radio=radio, client=client, remote=remote,
                               started=started, initial=initial, playing=playing, account=account,
@@ -90,7 +90,7 @@ def test_stream_switch_refreshes_the_loaded_queue_without_replaying_current_song
         return True
 
     monkeypatch.setattr(h.radio.playback, 'dispatch', dispatch)
-    h.synchronize(h.radio.session)
+    h.synchronize(h.radio._delivery(h.radio.session))
     assert [item['videoId'] for item in h.remote.requirements[-1]] == [
         'switch-0', 'switch-3', 'switch-4']
     assert {'switch-0', 'switch-3', 'switch-4'}.issubset(
@@ -104,7 +104,7 @@ def test_stream_switch_refreshes_the_loaded_queue_without_replaying_current_song
     assert [row['key'] for row in h.radio.session.heard] == [h.initial[0]['recordingKey']]
     assert h.radio.session.edits.recent_states[-1]['ids'] == ['switch-0', 'switch-1', 'switch-2']
     assert h.radio.work.start_worker(settle_mirror,
-        args=(h.ctx.store.playlists, h.started['local_id'], {h.account: h.remote})).result(10) == 'confirmed'
+        args=(h.ctx.store.youtube, h.started['local_id'], {h.account: h.remote})).result(10) == 'confirmed'
     assert [row['videoId'] for row in h.remote.playlists['PL_MIRROR_1']['tracks']] == [
         'switch-0', 'switch-3', 'switch-4']
 
@@ -133,7 +133,7 @@ def test_switching_again_commits_the_new_stream_head_before_background_explorati
     saved = h.ctx.store.playlists.device_playlist(h.started['local_id'])
     assert saved['entries'][0] == before['entries'][0]
     assert saved['entries'][1]['identity_key'] == rows['switch-5']['key']
-    h.radio.work.start_worker(h.radio.recordings.fill_forward, args=(s, 0)).result(10)
+    h.radio.work.start_worker(h.radio.queue.fill_forward, args=(s, 0)).result(10)
     saved = h.ctx.store.playlists.device_playlist(h.started['local_id'])
     assert [row['identity_key'] for row in saved['entries'][1:]] == [
         rows['switch-5']['key'], rows['switch-6']['key']]
@@ -246,7 +246,7 @@ def test_native_boundary_does_not_skip_a_local_next_occurrence(switched_radio, t
     requests = []
     monkeypatch.setattr(h.radio.playback, 'dispatch', lambda request, **kwargs: (
         requests.append(request) or True))
-    h.synchronize(h.radio.session)
+    h.synchronize(h.radio._delivery(h.radio.session))
     assert requests and requests[-1].advance_from == ((1,), '')
     assert requests[-1].local_after == (0,)
     assert requests[-1].video_ids == ('switch-0', 'switch-3', 'switch-4')
@@ -290,7 +290,7 @@ def test_stream_successor_is_dispatched_before_provider_publication(switched_rad
     ensure = h.remote.ensure_playlist_items
     monkeypatch.setattr(h.remote, 'ensure_playlist_items',
                         lambda identity, items, *, exact=False: queued_requirements.append((identity, list(items), exact)))
-    h.synchronize(h.radio.session)
+    h.synchronize(h.radio._delivery(h.radio.session))
     assert len(queued_requirements) == 1
     assert queued_requirements[0][2] is True
     assert [item['videoId'] for item in queued_requirements[0][1]] == ['switch-0', 'switch-3', 'switch-4']
@@ -331,13 +331,13 @@ def test_unconfirmed_publication_keeps_the_desired_successor_available(switched_
     monkeypatch.setattr(h.remote, 'add_playlist_items', lose_reply)
     # One-way queue synchronization neither reads YouTube back nor fails when
     # provider readback is disconnected; the desired queue still dispatches.
-    h.synchronize(h.radio.session)
+    h.synchronize(h.radio._delivery(h.radio.session))
     assert requests and all(request.video_ids == ('switch-0', 'switch-3', 'switch-4') for request in requests)
     assert h.radio.session.edits.recent_states
     monkeypatch.setattr(h.remote, 'add_playlist_items', append)
     monkeypatch.setattr(h.remote, 'get_playlist', read)
     assert h.radio.work.start_worker(settle_mirror,
-        args=(h.ctx.store.playlists, h.started['local_id'], {h.account: h.remote})).result(10) == 'confirmed'
+        args=(h.ctx.store.youtube, h.started['local_id'], {h.account: h.remote})).result(10) == 'confirmed'
     assert additions == [('PL_MIRROR_1', ['switch-3', 'switch-4'])]
     assert [row['videoId'] for row in h.remote.playlists['PL_MIRROR_1']['tracks']] == [
         'switch-0', 'switch-3', 'switch-4']
@@ -346,7 +346,7 @@ def test_unconfirmed_publication_keeps_the_desired_successor_available(switched_
 @pytest.mark.parametrize('delivery', ['status', 'now-playing-event'])
 def test_retired_native_output_updates_presentation_without_mutating_the_selected_stream(switched_radio, delivery):
     h = switched_radio
-    h.radio._sync_recording_queue(h.radio.session)
+    h.radio.playback.sync(h.radio._delivery(h.radio.session))
     before = h.ctx.store.playlists.device_playlist(h.started['local_id'])
     heard = list(h.radio.session.heard)
     h.playing.update(video_id='switch-1', position=3, queue_item={'index': 1})
@@ -488,7 +488,7 @@ def test_queue_refresh_failure_keeps_the_late_native_occurrence(switched_radio, 
         return False
 
     monkeypatch.setattr(h.radio.playback, 'dispatch', unavailable)
-    h.synchronize(h.radio.session)
+    h.synchronize(h.radio._delivery(h.radio.session))
     h.playing.update(video_id='switch-1', queue_item={'index': 1})
     entry = Ctx.playback_commands(h.ctx).native_radio_entry(h.playing)
     assert entry and entry['occurrenceId'] == h.initial[1]['occurrenceId']
@@ -506,7 +506,7 @@ def test_retuning_also_refreshes_the_native_tail_and_preserves_current_playback(
     assert h.radio.tune({'comfort': .2, 'theme': .8, 'energy': .5})['ok']
     wait_for(lambda: [track.get('video_id') for track in h.radio.session.tracks] == [
         'switch-0', 'switch-5', 'switch-6'])
-    h.synchronize(h.radio.session)
+    h.synchronize(h.radio._delivery(h.radio.session))
     assert requests and requests[-1].video_ids == ('switch-0', 'switch-5', 'switch-6')
     assert requests[-1].advance_from == ((0, 1), '')
     assert h.radio.session.position == 0 and h.radio.session.transition == 0
@@ -520,7 +520,7 @@ def test_playback_ended_over_bridge_ws_dispatches_enforced_next_radio_session(sw
     # Use the fixture's existing saved track IDs directly without mutating SQLite
     # from the test thread while the live background worker is active.
     vids = [track['video_id'] for track in h.radio.session.tracks[:3]]
-    mirror = h.ctx.store.playlists.mirror_state(h.radio.session.local_id)
+    mirror = h.ctx.store.youtube.mirror_state(h.radio.session.local_id)
     provider_playlist = mirror['provider_playlist_id']
 
     with h.client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:

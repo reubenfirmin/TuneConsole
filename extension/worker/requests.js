@@ -1,5 +1,5 @@
-// Auth and allowlisted request forwarding. Retry only a proven missing receiver:
-// losing a response is not proof that a write failed.
+// A lost write reply never proves the write failed. Only a read of a browse
+// page can resume after playback replaces the document making the request.
 function createRequestForwarder({origin, tabs, sensors}) {
   function isAllowed(url) {
     try {
@@ -44,15 +44,23 @@ function createRequestForwarder({origin, tabs, sensors}) {
         return errorReply(outcome === "not-dispatched"
           ? "content script not ready, reload the music.youtube.com tab" : uncertain);
       };
-      let result;
-      try {
-        result = await sendWithInject({
-          tabId: tab.id,
-          send: sendFetch,
-          inject: id => sensors.inject(id),
-          onMissing: () => { outcome = "not-dispatched"; }, // Chrome explicitly confirms no receiver accepted the request.
-        });
-      } catch (error) { return failed(error); }
+      const forward = () => sendWithInject({
+        tabId: tab.id,
+        send: sendFetch,
+        inject: id => sensors.inject(id),
+        onMissing: () => { outcome = "not-dispatched"; },
+      }).catch(failed);
+      let result = await forward();
+      if (result.status === 0 && frame.method === "POST" &&
+          new URL(frame.url).pathname === "/youtubei/v1/browse" && !Object.hasOwn(frame.body ?? {}, "formData")) {
+        const current = await chrome.tabs.get(tab.id);
+        const target = current.pendingUrl || current.url;
+        if (target?.startsWith(origin + "/") &&
+            (current.status === "loading" || target !== (tab.pendingUrl || tab.url))) {
+          const ready = await tabs.ensure();
+          if (ready?.id === tab.id) result = await forward();
+        }
+      }
       // Never forward cookies, authorization, or arbitrary upstream headers.
       const retry = result.headers?.["retry-after"];
       const headers = typeof retry === "string" && retry.length <= 256 && !/[\r\n]/.test(retry)

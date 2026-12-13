@@ -3,6 +3,7 @@
 Only the migration imports this reader. Normal requests consume saved progress.
 """
 import json
+from contextlib import contextmanager
 
 from yt_playlist.core.onboarding_progress import MAIN_PATH
 from .onboarding_unlocks import timeline
@@ -23,9 +24,76 @@ def prior_story_unlock_at(views, now, *, first_live_at=None):
     return min([max(1, now - GRACE_SECONDS), *evidence])
 
 
+@contextmanager
+def _prior_exposures(reader):
+    """The onboarding change runs before the exposure table exists."""
+    ledger = reader.rec_ledger
+    cards = json.loads(reader.settings.get_setting('recommendation_impression_counts:card') or '{}')
+    stories = json.loads(reader.settings.get_setting('recommendation_impression_counts:into_recently') or '{}')
+    ledger.card_views = lambda card: cards.get(card, (0, None))[0]
+    ledger.story_views = lambda: {key: {'views': count, 'last_shown': at}
+                                  for key, (count, at) in stories.items()}
+    try:
+        yield
+    finally:
+        del ledger.card_views, ledger.story_views
+
+
 def capture(store, now, inputs):
-    with inputs.natural(), store.read_view(preparation=True, seconds=None) as reader:
-        total, processed = reader.readiness.coverage()
+    with inputs.natural(), store.read_view(preparation=True, seconds=None) as reader, _prior_exposures(reader):
+        # Onboarding predates the switch to a single current list. Project
+        # its selected pools only for the lifetime of this migration reader.
+        reader.conn.execute('PRAGMA query_only=OFF')
+        try:
+            reader.conn.execute("""CREATE TEMP VIEW recommendation_pools AS
+                SELECT p.id,m.purpose AS pool_key,p.purpose,p.eligible_count,m.surface,m.mode_key,
+                       g.year_low,g.year_high
+                FROM main.recommendation_pools p JOIN recommendation_surface_pools m ON m.pool_id=p.id
+                JOIN recommendation_generation_surfaces h USING(generation_id,surface)
+                JOIN recommendation_generations g ON g.id=m.generation_id WHERE h.selected=1""")
+            if not reader.conn.execute(
+                "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='paid_description_access'"
+            ).fetchone():
+                reader.conn.execute("""CREATE TEMP VIEW paid_description_access AS
+                    SELECT substr(access.key,1,instr(access.key,':')-1) AS scope,
+                           substr(access.key,instr(access.key,':')+1) AS credential,
+                           json_extract(access.value,'$.status') AS status,
+                           json_extract(access.value,'$.retry_at') AS retry_at,
+                           json_extract(access.value,'$.updated_at') AS updated_at,
+                           json_extract(access.value,'$.evidence_filename') AS evidence_filename,
+                           json_extract(access.value,'$.evidence_digest') AS evidence_digest
+                    FROM main.enrichment_provider_config AS config, json_each(config.description_access) AS access
+                    WHERE config.provider='deepseek' AND instr(access.key,':')>1""")
+            if (
+                reader.conn.execute(
+                    "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='taste_groups'"
+                ).fetchone()
+                and not reader.conn.execute(
+                    "SELECT 1 FROM pragma_table_info('taste_groups') WHERE name='name'"
+                ).fetchone()
+            ):
+                reader.conn.execute("""CREATE TEMP VIEW taste_groups AS
+                    SELECT id,external_key,created_at,
+                           current_definition->>'name' AS name,
+                           current_definition->>'display' AS display
+                    FROM main.taste_groups""")
+        finally:
+            reader.conn.execute('PRAGMA query_only=ON')
+        if reader.conn.execute(
+            "SELECT 1 FROM pragma_table_info('recordings') WHERE name='first_enriched_at'"
+        ).fetchone():
+            total, processed = reader.readiness.coverage()
+        else:
+            from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
+            from yt_playlist.repos.enrichment_sql import pending_coverage
+            total, processed = tuple(
+                reader.conn.execute(
+                    f'WITH scope AS ({LIBRARY_RECORDINGS_SQL}) '
+                    "SELECT COUNT(*),COALESCE(SUM(r.enrichment_run_history<>'[]' AND NOT "
+                    + pending_coverage('r.id')
+                    + '),0) FROM scope s JOIN recordings r ON r.id=s.recording_id'
+                ).fetchone()
+            )
         imported = reader.settings.get_setting('last_sync_at') is not None
         mixes = inputs.mixes_ready(reader, now)
         albums = inputs.albums(reader, now)

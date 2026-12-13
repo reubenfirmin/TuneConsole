@@ -12,6 +12,9 @@ from yt_playlist.repos import (
     album_tracklists,
     library_pages,
     listening_views,
+    recording_library,
+    recommendation_invalidation,
+    vibe_model_queries,
 )
 
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
@@ -108,11 +111,14 @@ class CollectionRepo(Repo):
 
     @synchronized
     def delete_tracklists(self, identities):
-        for identity in identities:
-            self.conn.execute('DELETE FROM album_occurrence_sources WHERE occurrence_id IN '
-                '(SELECT id FROM album_track_occurrences WHERE tracklist_id=?)', (identity,))
-            self.conn.execute('DELETE FROM album_track_occurrences WHERE tracklist_id=?', (identity,))
-            self.conn.execute('DELETE FROM album_tracklists WHERE id=?', (identity,))
+        identities = tuple(identities)
+        previous = recording_library.affected(self.conn, tracklists=identities)
+        evidence = album_tracklists.delete(self.conn, identities)
+        recording_library.refresh(self.conn, previous, saved=False, listened=False)
+        if identities:
+            recommendation_invalidation.queue_refresh(self.conn)
+        if evidence:
+            vibe_model_queries.evidence_changed(self.conn)
 
     @snapshot_read
     def album_share_inputs(self, browse_id):
@@ -280,11 +286,21 @@ class CollectionRepo(Repo):
 
     @synchronized
     def delete_album_memberships(self, account_id):
+        albums = [row[0] for row in self.conn.execute(
+            'SELECT album_id FROM saved_album_memberships WHERE account_id IS ?', (account_id,))]
+        affected = recording_library.affected(self.conn, albums=albums)
         if account_id is None:
             self.conn.execute('UPDATE albums SET unattributed_saved_source=NULL,unattributed_saved_at=NULL '
                               "WHERE unattributed_saved_source IS NOT NULL AND unattributed_saved_source<>'local'")
         else:
             self.conn.execute('DELETE FROM account_albums WHERE account_id=?', (account_id,))
+        return affected
+
+    @synchronized
+    def refresh_library(self, albums, previous=()):
+        recording_library.refresh(self.conn, set(previous) | recording_library.affected(self.conn, albums=albums),
+                                  saved=False, listened=False)
+        recommendation_invalidation.queue_refresh(self.conn)
 
     @synchronized
     def save_album_membership(self, album_id, account_id):
@@ -302,6 +318,7 @@ class CollectionRepo(Repo):
             else:
                 self.conn.execute('UPDATE albums SET unattributed_saved_source=NULL,unattributed_saved_at=NULL '
                                   "WHERE id=? AND unattributed_saved_source='local'", (album['id'],))
+            self.refresh_library((album['id'],))
             return True
 
     @synchronized
@@ -392,6 +409,7 @@ class CollectionRepo(Repo):
             self.advance_album_revision(account_id)
             album_id = album_catalog.lookup(self.conn,browse_id)
             album_memberships.remove(self.conn, album_id, account_id)
+            self.refresh_library((album_id,))
 
     @synchronized
     def get_saved_albums(self, *, account_id=None) -> list[dict]:

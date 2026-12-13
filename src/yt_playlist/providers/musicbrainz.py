@@ -6,8 +6,10 @@ from urllib.parse import urlsplit
 from uuid import UUID
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
 from yt_playlist.integrations.base import IntegrationUnavailable
+from yt_playlist.core.recording_matching import text_key as _text_key
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO, TIMEOUT_S, lucene_escape as _lucene_escape
-from yt_playlist.util.matching import is_remix, normalize, recording_title
+from yt_playlist.util.matching import is_remix, lookup_title, normalize, recording_title
+from yt_playlist.util.song_versions import PART_LABEL, TITLE_QUALIFIER, VERSION_LABEL, song_title
 from yt_playlist.providers.base import EnrichmentResult, IAOProvider
 from yt_playlist.core.metadata_observations import MetadataObservation
 from yt_playlist.util.musicbrainz_ids import (
@@ -122,21 +124,201 @@ def work_candidate(recording_id, payload):
     return next(iter(whole.values())) if len(whole) == 1 else None
 
 
+_RELEASE_PART_RE = re.compile(
+    r'(?i)\b(?:vol(?:ume)?\.?\s*(?:\d+|[ivx]+)|part\s+(?:\d+|[ivx]+)|pt\.?\s*\d+'
+    r'|disc\s*\d+|cd\s*\d+|side\s+[a-d1-4]|chapter\s+\d+|act\s+(?:\d+|[ivx]+))\b'
+)
+_RELEASE_EDITION_LABEL_RE = re.compile(
+    r'(?i)^(?:'
+    r'(?:super\s+)?deluxe(?:\s+(?:edition|version|remaster(?:ed)?))*'
+    r'|(?:expanded|special|collector[\'’]?s?|limited|international|tour|anniversary'
+    r'|standard|digital|bonus\s+tracks?|remaster(?:ed)?|original|re-?issue)\s+(?:edition|version)'
+    r'|(?:\d+(?:st|nd|rd|th)\s+)?anniversary(?:\s+(?:super\s+)?(?:deluxe|expanded|special|remaster(?:ed)?))*(?:\s+(?:edition|version))?'
+    r'|(?:with\s+)?bonus\s+tracks?(?:\s+(?:edition|version))?'
+    r'|(?:\d{4}\s*[-–]?\s*)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:edition|version))?'
+    r'|(?:explicit|clean)(?:\s+(?:edition|version))?'
+    r'|(?:ep|single)(?:\s+(?:edition|version))?'
+    r'|expanded|re-?issue'
+    r')$'
+)
+_TRAILING_BRACKET_RE = re.compile(r'^(?P<base>.+?)\s*[\(\[](?P<label>[^()\[\]]+)[\)\]]\s*$')
+_TRAILING_DASH_RE = re.compile(r'^(?P<base>.+?)\s+[-–—:]\s+(?P<label>[^-–—:()\[\]]+)\s*$')
+_MEDLEY_RE = re.compile(r'(?i)\b(?:medley|megamix|mashup|mash-up)\b')
+_EXTRA_TRACK_VERSION_RE = re.compile(
+    r'(?i)^(?:extended|dub|rework|vip|club|radio\s+cut|club\s+cut|mix\s+cut|director[\'’]?s\s+cut)$'
+)
+_DISAMBIGUATION_VERSION_RE = re.compile(
+    r'(?i)\b(?:remix|mix|edit|live|instrumental|demo|alternate|acoustic)\b'
+)
+_COMPILATION_RELEASE_RE = re.compile(
+    r'(?i)(?:'
+    r'\b(?:continuous\s+)?dj\s+mix\b'
+    r'|\bcontinuous\s+mix\b'
+    r'|\bmixed\s*(?:&|and)?\s*(?:compiled\s+)?by\b'
+    r'|\bcompiled\s*(?:&|and)?\s*mixed\s+by\b'
+    r'|[\[(]\s*(?:un[- ]?mixed|mixed)(?:\s+(?:version|edit|track)s?)?\s*[\])]'
+    r'|\b(?:greatest\s+hits|best\s+of|the\s+very\s+best|anthology|retrospective'
+    r'|complete\s+recordings|rarities|b[- ]sides|compilation|sampler'
+    r'|original\s+(?:motion\s+picture\s+)?soundtrack|soundtrack|ost)\b'
+    r'|\b(?:global\s+underground|fabriclive|fabric\s+\d+|balance\s+\d+|dj[- ]kicks'
+    r'|late\s+night\s+tales|back\s+to\s+mine|anjunabeats\s+volume|anjunadeep\s+\d+'
+    r'|a\s+state\s+of\s+trance)\b'
+    r'|(?:[\(\[]\s*(?:ep|single)\s*[\)\]]|\s+[-–—:]\s+(?:ep|single))\s*$'
+    r')'
+)
+
+
+def release_title_key(title):
+    """Normalize release titles across formatting and edition qualifiers without collapsing volumes/parts."""
+    current = str(title or '').strip()
+    while current:
+        matched = _TRAILING_BRACKET_RE.match(current) or _TRAILING_DASH_RE.match(current)
+        if not matched:
+            break
+        base, label = matched.group('base').strip(), matched.group('label').strip()
+        if (_RELEASE_PART_RE.search(label)
+                or not _RELEASE_EDITION_LABEL_RE.fullmatch(label)
+                or not _text_key(base)):
+            break
+        current = base
+    return _text_key(current)
+
+
+def release_matches(payload, album):
+    """Whether any MusicBrainz release on payload matches album after edition/formatting normalization."""
+    wanted = release_title_key(album)
+    if not wanted:
+        return False
+    return any(
+        isinstance(release, dict)
+        and isinstance(release.get('title'), str)
+        and release_title_key(release['title']) == wanted
+        for release in payload.get('releases') or ()
+    )
+
+
+def _strip_extra_track_versions(title):
+    stripped = False
+
+    def replace_bracket(match):
+        nonlocal stripped
+        label = match.group(1).strip()
+        if not PART_LABEL.search(label) and (VERSION_LABEL.search(label) or _EXTRA_TRACK_VERSION_RE.fullmatch(label)):
+            stripped = True
+            return ''
+        return match.group(0)
+
+    cleaned = TITLE_QUALIFIER.sub(replace_bracket, str(title or ''))
+    parts = re.split(r'\s+[-–—]\s+', cleaned)
+    if len(parts) > 1:
+        tail = parts[-1].strip()
+        if not PART_LABEL.search(tail) and (VERSION_LABEL.search(tail) or _EXTRA_TRACK_VERSION_RE.fullmatch(tail)):
+            stripped = True
+            cleaned = ' - '.join(parts[:-1])
+    return ' '.join(cleaned.split()), stripped
+
+
+def _underlying_search_title(title):
+    cleaned = lookup_title(str(title or ''), strip_feat=False)
+    cleaned = re.sub(
+        r'\s*[\[(](?:feat\.?|ft\.?|featuring|with)\s+[^)\]]+[)\]]',
+        lambda m: m[0] if re.search(r'\b(?:remix|mix|edit|version)\b', m[0], re.I) else ' ',
+        cleaned,
+        flags=re.I,
+    )
+    if not re.search(r'\b(?:feat\.?|ft\.?|featuring)\s+.*\b(?:remix|mix|edit|version)\b', cleaned, re.I):
+        cleaned = re.sub(r'\s+\b(?:feat\.?|ft\.?|featuring)\s+.*$', '', cleaned, flags=re.I)
+    base, _ = _strip_extra_track_versions(cleaned)
+    return base
+
+
+def composition_title_key(title):
+    """Underlying composition title key preserving named parts while rejecting medleys."""
+    raw = str(title or '')
+    if _MEDLEY_RE.search(raw):
+        return ''
+    base = _underlying_search_title(raw)
+    underlying, _ = song_title(base)
+    key = _text_key(underlying)
+    return re.sub(r'\b(?:pt|part)\s*(\d+)\b', r'part \1', key)
+
+
+def is_version_or_compilation_source(source):
+    """Whether source carries an explicit track-version, DJ-mix, compilation, or single/EP qualifier."""
+    title = str(source.get('orig_title') or '')
+    album = str(source.get('album') or '')
+    if _MEDLEY_RE.search(title) or _MEDLEY_RE.search(album):
+        return False
+    _, title_labelled = song_title(title)
+    _, extra_labelled = _strip_extra_track_versions(title)
+    _, album_labelled = song_title(album)
+    return bool(
+        title_labelled
+        or extra_labelled
+        or is_remix(title)
+        or album_labelled
+        or _COMPILATION_RELEASE_RE.search(album)
+    )
+
+
 def album_recording_source(payload, sources):
     """Corroborate a composition lead against this source's recording metadata."""
     length = payload.get('length')
-    releases = {release['title'].strip().casefold()
+    releases = {release_title_key(release['title'])
                 for release in payload.get('releases') or ()
                 if isinstance(release, dict) and isinstance(release.get('title'), str)}
+    releases.discard('')
     if type(length) is not int or length <= 0 or not releases:
         return None
     for source in sources:
         if (not source.get('album') or not source.get('duration_s')
-                or source['album'].strip().casefold() not in releases
+                or release_title_key(source['album']) not in releases
                 or abs(length / 1000 - source['duration_s']) > 3
                 or not matches_recording(payload, source.get('orig_title'), source.get('orig_artist'))):
             continue
         return source
+    return None
+
+
+def unambiguous_work_source(payload, sources):
+    """Match a compilation, DJ-mix, versioned, or slightly duration-shifted source for unanimity checking."""
+    if (_MEDLEY_RE.search(str(payload.get('title') or ''))
+            or _MEDLEY_RE.search(str(payload.get('disambiguation') or ''))):
+        return None
+    length = payload.get('length')
+    valid_length = type(length) is int and length > 0
+    disambiguation = str(payload.get('disambiguation') or '')
+    for source in sources:
+        title, artist = source.get('orig_title'), source.get('orig_artist')
+        album, duration_s = source.get('album'), source.get('duration_s')
+        if not title or not artist or not album or not duration_s:
+            continue
+        if _MEDLEY_RE.search(str(title)) or _MEDLEY_RE.search(str(album)):
+            continue
+        versioned = is_version_or_compilation_source(source)
+        if (valid_length
+                and release_matches(payload, album)
+                and abs(length / 1000 - duration_s) <= max(15, duration_s * 0.08)
+                and matches_recording(payload, title, artist)
+                and (versioned or not _DISAMBIGUATION_VERSION_RE.search(disambiguation))):
+            return source
+        if versioned and matches_recording(payload, title, artist, title_key=composition_title_key):
+            return source
+    return None
+
+
+def unambiguous_work_candidate(recording_id, payload, sources):
+    """Project a single-work lead for a versioned/compilation/duration-shifted source."""
+    candidate = work_candidate(recording_id, payload)
+    source = unambiguous_work_source(payload, sources)
+    if candidate is not None and source is not None:
+        return {**candidate, 'matcher_version': ALBUM_WORK_MATCHER_VERSION,
+                'support': {'video_id': source['video_id'], 'title': source['orig_title'],
+                            'artist': source['orig_artist'], 'album': source['album'],
+                            'duration_s': source['duration_s'],
+                            'artist_browse_id': source['artist_browse_id'],
+                            'album_browse_id': source['album_browse_id'],
+                            'musicbrainz_length_ms': payload.get('length')}}
     return None
 
 
@@ -359,15 +541,49 @@ def _search_recordings(title, artist):
         return []
 
 
-def recording_candidates(title, artist, *, album=None, duration_s=None, store=None):
+def recording_candidates(title, artist, *, album=None, duration_s=None, broaden=False, store=None):
     """Search full source metadata without stripping version qualifiers.
 
     Release and duration narrow catalog investigations before the result limit;
     otherwise popular edits and compilations can hide the known album track.
     They are search constraints, not proof of exact recording identity.
+    When broaden=True, progressively relax release and version/duration search
+    constraints only when no strict release+duration candidate is returned.
     """
     with access(store):
-        return _iao.recording_candidates(title, artist, album=album, duration_s=duration_s)
+        rows = list(_iao.recording_candidates(title, artist, album=album, duration_s=duration_s))
+        if not broaden:
+            return rows
+        probe = {'orig_title': title, 'orig_artist': artist, 'album': album, 'duration_s': duration_s}
+        versioned = is_version_or_compilation_source(probe)
+        if (not versioned and album and duration_s
+                and any(album_recording_source(row, [probe]) is not None for row in rows)):
+            return rows
+        seen = {row.get('id') for row in rows if isinstance(row, dict) and row.get('id')}
+
+        def merge(extra):
+            for row in extra or ():
+                if not isinstance(row, dict):
+                    continue
+                ident = row.get('id')
+                if ident and ident in seen:
+                    continue
+                if ident:
+                    seen.add(ident)
+                rows.append(row)
+
+        if album:
+            merge(_iao.recording_candidates(title, artist, duration_s=duration_s))
+            if (not versioned and duration_s
+                    and any(album_recording_source(row, [probe]) is not None for row in rows)):
+                return rows
+        if album or versioned:
+            merge(_iao.recording_candidates(title, artist))
+            if versioned:
+                base_title = _underlying_search_title(title)
+                if base_title and base_title.casefold() != (title or '').strip().casefold():
+                    merge(_iao.recording_candidates(base_title, artist))
+        return rows
 
 
 def _recording_search(title, artist):

@@ -18,7 +18,7 @@ def test_delivery_holds_original_and_materialized_file_until_exit(tmp_path, comp
         fao.write(original, payload)
     else:
         original.write_bytes(payload)
-    delivery = response(fao.read(original))
+    delivery = response(fao.read_asset(original))
     delivered, leased = [], []
 
     async def run():

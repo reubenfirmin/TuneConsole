@@ -14,6 +14,7 @@ from yt_playlist.rec import album_choices, album_notes, choice_evidence, home_pr
 from yt_playlist.composition import mode_composition
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.rec.worker_tasks import ServingTasks
+from tests.recommendation_support import current_lists
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects
 from tests.store_fixture_support import initialize_consumer
 
@@ -186,13 +187,15 @@ def test_bundle_failure_preserves_traceback_retry_and_last_good_pool(store, monk
         'title': 'Last good', 'artist': 'Artist', 'genre': 'House'}]}}
     seed_bundle_subjects(store, bundle)
     publish_bundles(store, bundle, 1)
-    saved = store.recommendations.heads()
+    saved = None
 
-    def failed(*args):
+    def failed(*args, **kwargs):
+        nonlocal saved
+        # Initial ranking can publish useful work before this preparation fails.
+        saved = current_lists(store)
         raise RuntimeError('forced preparation failure')
 
-    monkeypatch.setattr(mode_composition, 'preparation', lambda owner, *, checkpoint=None:
-        SimpleNamespace(prepare=failed))
+    monkeypatch.setattr(mode_composition, 'scheduled', failed)
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
                                       logger=logging.getLogger('test')))
     try:
@@ -203,7 +206,7 @@ def test_bundle_failure_preserves_traceback_retry_and_last_good_pool(store, monk
         assert len(warnings) == 1
         assert warnings[0].exc_info and 'retry_backoff=' in warnings[0].message
         assert 'forced preparation failure' in caplog.text
-        assert store.recommendations.heads() == saved
+        assert current_lists(store) == saved
         assert [row['video_id'] for row in store.recommendations.candidate_page(
             'home', 'all', 'wheelhouse', limit=4)['tracks']] == ['last-good']
     finally:

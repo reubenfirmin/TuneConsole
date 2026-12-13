@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import bundle_plan, fao
+from yt_playlist.core import fao
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.repos import discovery_provenance
@@ -100,33 +100,8 @@ def populate(store, count=4):
     bundles = {'all': {'fresh': items, 'wheelhouse': [{'key': 'owned', 'title': 'Owned', 'artist': 'Other artist'}]},
                '1': {'fresh': items}, '_meta': {'full_pools': True, 'comfort_pool': 12},
                '_radio': {'members': {'1': [key, 'keep-1']}}}
-    # Cleanup owns membership fencing. Keep native SQL publication, explanation
-    # files and every serving slot real.
-    with pytest.MonkeyPatch.context() as patch:
-        # Cross real explanation-file boundaries without constructing thousands
-        # of unrelated candidates. Production encoding/publication stays real.
-        patch.setattr(bundle_plan, 'EXPLANATION_BYTES', 2048)
-        publish_bundles(store, bundles, 1, fresh=items)
+    publish_bundles(store, bundles, 1, fresh=items)
     return key, bundles
-
-
-def stage_successor(store):
-    """Leave a fully staged successor unpublished while cleanup uses committed heads."""
-    # One real staged pool proves unpublished membership is ignored. Repeating
-    # every committed surface here adds no cleanup state and rewrites the same
-    # explanations through unrelated publication paths.
-    item = deepcopy(store._fixture_bundle_payload['all']['fresh'][0])
-    bundle = {'all': {'fresh': [item]}}
-    head = store.recommendations.head('home')
-    plan = store.recommendations.prepare_bundle(bundle, None,
-        external_key='cleanup-unpublished',
-        input_revision=store.prepared_content.serial(), created_at=2)
-    with store.recommendations.build(plan) as build:
-        store.recommendations.stage(plan, build)
-        assert store.recommendations.head('home') == head
-        assert store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
-                                  (build.generation_id,)).fetchone()[0] == 'building'
-    return build
 
 
 def cleanup(store):
@@ -134,28 +109,15 @@ def cleanup(store):
 
 
 def published_state(store):
-    """Exact committed rank facts, file bytes and framing, excluding staged successors."""
     with store.read_view() as reader:
         return _published_state(reader)
 
 
 def _published_state(store):
-    result = {}
-    for surface in ('home', 'fresh', 'radio'):
-        head = store.recommendations.head(surface)
-        generation = head['id']
-        slots = [tuple(row) for row in store.conn.execute(
-            'SELECT m.mode_key,m.purpose,p.content_digest,c.* '
-            'FROM recommendation_surface_pools m JOIN recommendation_pools p ON p.id=m.pool_id '
-            'LEFT JOIN recommendation_candidates c ON c.pool_id=p.id '
-            'WHERE m.generation_id=? AND m.surface=? ORDER BY m.mode_key,m.purpose,c.rank',
-            (generation, surface))]
-        outputs = [(dict(row), Path(row['filename']).read_bytes()) for row in store.conn.execute(
-            'SELECT * FROM recommendation_chunks WHERE generation_id=? AND surface=? ORDER BY chunk_key',
-            (generation, surface))]
-        result[surface] = {'head': head, 'slots': slots, 'outputs': outputs,
-                           'framing': store.recommendations.framing(surface)}
-    return result
+    return [tuple(row) for row in store.conn.execute("""
+        SELECT p.*,c.* FROM recommendation_pools p
+        LEFT JOIN recommendation_candidates c ON c.pool_id=p.id
+        ORDER BY p.id,c.recording_id""")]
 
 
 def served(store, surface, mode, lane):
@@ -199,29 +161,15 @@ def test_cleanup_does_not_read_or_rewrite_published_ranks_or_files(database, mon
             snapshot.store.conn.set_trace_callback(statements.append)
             yield snapshot
 
-    output_directories = {Path(row['filename']).parent for state in before.values()
-                          for row, _encoded in state['outputs']}
-
-    def guard_file_access(operation):
-        def guarded(filename, *args, **kwargs):
-            assert Path(filename).parent not in output_directories, (
-                'Discovery cleanup accessed immutable recommendation files')
-            # Opening a database reader still needs its independent handle
-            # lease. Guard recommendation files, not that lifetime protocol.
-            return operation(filename, *args, **kwargs)
-        return guarded
-
     with monkeypatch.context() as patch:
         patch.setattr(database, 'read_snapshot', traced_snapshot)
-        patch.setattr(fao, 'read', guard_file_access(fao.read))
-        patch.setattr(fao, 'write', guard_file_access(fao.write))
         database.conn.set_trace_callback(statements.append)
         try:
             assert cleanup(database) == {'albums': 0, 'artists': 0, 'tracks': 1}
         finally:
             database.conn.set_trace_callback(None)
 
-    immutable = r'(?:recommendation_candidates|unresolved_recommendation_candidates|recommendation_chunks)\b'
+    immutable = r'recommendation_candidates\b'
     assert not [sql for sql in statements if re.search(
         r'\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:main\.)?"?' + immutable, sql, re.IGNORECASE)]
     after, after_visible = observed_state(database)
@@ -232,12 +180,9 @@ def test_cleanup_does_not_read_or_rewrite_published_ranks_or_files(database, mon
 
 
 @pytest.mark.parametrize('change', ['library', 'rediscovered'])
-@pytest.mark.parametrize('staged', [False, True])
 def test_stale_snapshot_cannot_delete_membership(
-        database, monkeypatch, change, staged):
+        database, monkeypatch, change):
     key, _bundles = populate(database)
-    if staged:
-        stage_successor(database)
     before = published_state(database)
     original_snapshot = database.read_snapshot
     mutations = []
@@ -278,39 +223,6 @@ def test_stale_snapshot_cannot_delete_membership(
     assert result == {'albums': 0, 'artists': 0, 'tracks': 1}
     assert database.discovery.get_discovered_tracks() == []
 
-
-def test_concurrent_successor_staging_keeps_cleanup_inputs_valid(database, monkeypatch):
-    key, _bundles = populate(database)
-    before = published_state(database)
-    original_snapshot = database.read_snapshot
-    successors, staged = [], []
-
-    @contextmanager
-    def competing_snapshot(**kwargs):
-        with original_snapshot(**kwargs) as snapshot:
-            if not staged:
-                release = snapshot.release_reader
-
-                def release_and_stage():
-                    release()
-                    if staged:
-                        return
-                    staged.append(True)
-                    successors.append(stage_successor(database))
-
-                snapshot.release_reader = release_and_stage
-            yield snapshot
-
-    monkeypatch.setattr(database, 'read_snapshot', competing_snapshot)
-    result = cleanup(database)
-    assert result == {'albums': 0, 'artists': 0, 'tracks': 1}
-    assert database.discovery.discovered_tracks_by_keys([key]) == {}
-    assert published_state(database) == before
-    assert len(successors) == 1
-    assert database.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
-                                (successors[0].generation_id,)).fetchone()[0] == 'building'
-    assert key not in {row['key'] for row in served(database, 'fresh', 'all', 'fresh')}
-    assert not database.conn.in_transaction
 
 
 @pytest.mark.parametrize('failure', ['remember', 'delete'])

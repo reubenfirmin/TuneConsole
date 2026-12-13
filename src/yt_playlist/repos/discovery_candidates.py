@@ -1,6 +1,17 @@
 """Discovery candidate state on the catalog's recording and artist owners."""
+import sqlite3
+
+from yt_playlist.repos import collection_recovery_epoch, recording_library, recommendation_invalidation
 ARTIST_FIELDS = ('score', 'thumbnail', 'found_at', 'last_shown', 'first_shown', 'offered_count',
                  'unresolved_genre', 'genre_key', 'recovery_filename', 'recovery_digest', 'recovery_bytes')
+
+
+def require_candidate_source(conn, recording_id, entry_id):
+    if entry_id is not None and not conn.execute(
+        'SELECT 1 FROM track_sources WHERE id=? AND recording_id=?',
+        (entry_id, recording_id),
+    ).fetchone():
+        raise sqlite3.IntegrityError('Discovery representative belongs to another recording')
 
 
 def track(conn, recording_id):
@@ -13,6 +24,9 @@ def track(conn, recording_id):
 
 
 def admit_track(conn, recording_id, entry_id, found_at, *, merge=False):
+    before = conn.execute('SELECT discovery_entry_id FROM recordings WHERE id=?', (recording_id,)).fetchone()
+    if before is not None and (before[0] is None or not merge):
+        require_candidate_source(conn, recording_id, entry_id)
     if merge:
         conn.execute('''
             UPDATE recordings SET discovery_entry_id=coalesce(discovery_entry_id,?),
@@ -22,6 +36,10 @@ def admit_track(conn, recording_id, entry_id, found_at, *, merge=False):
     else:
         conn.execute('UPDATE recordings SET discovery_entry_id=?,discovery_found_at=? '
                      'WHERE id=? AND discovery_entry_id IS NULL', (entry_id, found_at, recording_id))
+    after = conn.execute('SELECT discovery_entry_id FROM recordings WHERE id=?', (recording_id,)).fetchone()
+    recording_library.refresh_discovery(conn, (recording_id,))
+    if tuple(before or ()) != tuple(after or ()):
+        recommendation_invalidation.recordings_changed(conn, (recording_id,))
 
 
 CLEAR_TRACK = 'discovery_entry_id=NULL,discovery_found_at=NULL,' \
@@ -29,8 +47,11 @@ CLEAR_TRACK = 'discovery_entry_id=NULL,discovery_found_at=NULL,' \
 
 
 def clear_track(conn, recording_id):
-    conn.execute(f'UPDATE recordings SET {CLEAR_TRACK} WHERE id=? AND discovery_entry_id IS NOT NULL',
-                 (recording_id,))
+    changed = conn.execute(f'UPDATE recordings SET {CLEAR_TRACK} WHERE id=? AND discovery_entry_id IS NOT NULL',
+                           (recording_id,)).rowcount
+    if changed:
+        recording_library.refresh_discovery(conn, (recording_id,))
+        recommendation_invalidation.recordings_changed(conn, (recording_id,))
 
 
 CLEAR_ARTIST = 'discovery_candidate=0,' + ','.join(
@@ -38,15 +59,17 @@ CLEAR_ARTIST = 'discovery_candidate=0,' + ','.join(
 
 
 def clear_artist(conn, artist_id):
-    return conn.execute(f'UPDATE artists SET {CLEAR_ARTIST} WHERE id=? AND discovery_candidate=1',
-                        (artist_id,)).rowcount
+    with collection_recovery_epoch.changing(conn, 'artists', 'id=?', (artist_id,)):
+        return conn.execute(f'UPDATE artists SET {CLEAR_ARTIST} WHERE id=? AND discovery_candidate=1',
+                            (artist_id,)).rowcount
 
 
 def merge_artist(conn, previous, target, candidate):
-    clear_artist(conn, previous)
-    fields = ','.join(f'discovery_{field}=?' for field in ARTIST_FIELDS)
-    conn.execute(f'UPDATE artists SET discovery_candidate=1,{fields} WHERE id=?',
-                 (*(candidate[field] for field in ARTIST_FIELDS), target))
+    with collection_recovery_epoch.changing(conn, 'artists', 'id IN (?,?)', (previous, target)):
+        conn.execute(f'UPDATE artists SET {CLEAR_ARTIST} WHERE id=? AND discovery_candidate=1', (previous,))
+        fields = ','.join(f'discovery_{field}=?' for field in ARTIST_FIELDS)
+        conn.execute(f'UPDATE artists SET discovery_candidate=1,{fields} WHERE id=?',
+                     (*(candidate[field] for field in ARTIST_FIELDS), target))
 
 
 def admit_artist(conn, artist_id, score, thumbnail, found_at, *, refresh_score=False):

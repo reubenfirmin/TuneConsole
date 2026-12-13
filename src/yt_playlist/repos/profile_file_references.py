@@ -1,6 +1,5 @@
-"""Profile heads and supported installed file references; SQL only."""
-from yt_playlist.core.schema_contract import tokens
-from yt_playlist.repos.schema_inspection import definitions as schema_objects
+"""Profile heads and selected file references; SQL only."""
+from yt_playlist.core.native_metadata_policy import source_key as native_source_key
 from yt_playlist.core.sql import in_placeholders
 
 KINDS = ('recording', 'source')
@@ -8,7 +7,13 @@ KINDS = ('recording', 'source')
 
 def identity(conn, kind, key):
     if kind == 'source':
-        return key
+        row = conn.execute(
+            'SELECT provider,scope,entity_id FROM rec_musical_sources WHERE id=?',
+            (key,),
+        ).fetchone()
+        if row is None:
+            raise ValueError('Unknown musical source profile owner')
+        return native_source_key(*row)
     row = conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
     if row is None:
         raise ValueError('Unknown recording profile owner')
@@ -23,35 +28,36 @@ def reference_rows(conn, kind, keys):
     if not keys:
         return []
     marks = in_placeholders(keys)
-    table, key, identity = {'recording': ('recordings', 'identity_key', 'id'),
-                            'source': ('rec_musical_sources', 'source_key', 'source_key')}[kind]
-    rows = conn.execute(f"SELECT {key},'',musical_profile_version,musical_profile_digest,{identity},"
-        f'musical_profile_publication,musical_profile_size,musical_profile_file_id FROM {table} '
-        f'WHERE {key} IN ({marks}) AND musical_profile_version IS NOT NULL '
-        'ORDER BY musical_profile_publication', keys)
-    return [tuple(row[:5]) + ((row[5], row[7]) if row[7] is not None else row[5], row[6]) for row in rows]
+    if kind == 'source':
+        rows = conn.execute(
+            'SELECT id,provider,scope,entity_id,musical_profile_version,musical_profile_digest,'
+            'musical_profile_publication,musical_profile_size,musical_profile_file_id '
+            f'FROM rec_musical_sources WHERE id IN ({marks}) AND musical_profile_version IS NOT NULL '
+            'ORDER BY musical_profile_publication',
+            keys,
+        )
+        return [
+            (row[0], '', row[4], row[5], native_source_key(row[1], row[2], row[3]), (row[6], row[8]), row[7])
+            for row in rows
+        ]
+    rows = conn.execute(
+        "SELECT identity_key,'',musical_profile_version,musical_profile_digest,id,"
+        'musical_profile_publication,musical_profile_size,musical_profile_file_id FROM recordings '
+        f'WHERE identity_key IN ({marks}) AND musical_profile_version IS NOT NULL '
+        'ORDER BY musical_profile_publication',
+        keys,
+    )
+    return [tuple(row[:5]) + ((row[5], row[7]), row[6]) for row in rows]
 
 
 def available(conn):
-    return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name IN "
-                        "('ix_recordings_musical_profile_version','recording_profile_files') LIMIT 1").fetchone() is not None
+    return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='ix_recordings_musical_profile_version'"
+                        ).fetchone() is not None
 
 
 def selected_documents(conn):
-    # Snapshot export also reads installed databases before the cutover.
-    owners = (('recording', 'recordings', 'recording_profile_files'),
-              ('source', 'rec_musical_sources', 'source_profile_files'))
-    names = [name for _, table, old_table in owners
-             for name in (f'ix_{table}_musical_profile_version', old_table)]
-    objects = schema_objects(conn, names)
-    for kind, table, old_table in owners:
-        if f'ix_{table}_musical_profile_version' in objects:
-            sql = ('SELECT DISTINCT musical_profile_publication,musical_profile_file_id FROM ' + table +
-                   ' WHERE musical_profile_version IS NOT NULL')
-        elif old_table in objects:
-            column = 'file_id' if 'file_id' in tokens(objects[old_table]) else 'NULL'
-            sql = f'SELECT DISTINCT publication,{column} FROM {old_table}'
-        else:
-            continue
-        for digest, file_id in conn.execute(sql):
+    for kind, table in (('recording', 'recordings'), ('source', 'rec_musical_sources')):
+        for digest, file_id in conn.execute(
+                f'SELECT DISTINCT musical_profile_publication,musical_profile_file_id FROM {table} '
+                'WHERE musical_profile_version IS NOT NULL'):
             yield kind, digest, file_id

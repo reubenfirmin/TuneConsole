@@ -8,7 +8,7 @@ import logging
 import re
 import zipfile
 from collections import Counter, defaultdict
-from yt_playlist.library.playlist_snapshot import http_status, validate_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import http_status, validate_playlist
 from yt_playlist.util.matching import fuzzy_ratio, identity_key, normalize, track_artist
 from yt_playlist.util.retry import with_retry
 from yt_playlist.util.thumbnails import best_thumb
@@ -23,10 +23,11 @@ logger = logging.getLogger(__name__)
 
 class SpotifyLibrary:
     """Import execution with explicit catalog, receipt and album-write ports."""
-    def __init__(self, *, accounts, collection, playlists, settings, save_album, matcher,
+    def __init__(self, *, accounts, collection, playlists, youtube, settings, save_album, matcher,
                  source_metadata, retain_sources):
         self.accounts, self.collection = accounts, collection
         self.playlists, self.settings = playlists, settings
+        self.youtube = youtube
         self.save_album = save_album
         self._matcher_factory, self._matcher = matcher, None
         self.source_metadata, self.retain_sources = source_metadata, retain_sources
@@ -550,7 +551,7 @@ def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, pr
         prior_remote = _find_import_creation(client, transfer['marker'])
     existing_id = None
     if not transfer.get('local_playlist_id') and prior_remote:
-        existing_id = store.playlists.recover_provider_first_playlist(
+        existing_id = store.youtube.recover_provider_first_playlist(
             client, account_id, prior_remote, playlist['name'], now)
         # The old provider-first path published only confirmed songs. The
         # current source slots must all be considered for local completion.
@@ -561,10 +562,10 @@ def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, pr
         # Bring in destination edits before adding newly resolved source slots.
         # Once both sides have changed, the ordinary mirror cannot distinguish
         # imported songs from independent additions without this ordered read.
-        store.playlists.reconcile_mirror(existing_local, {account_id: client}, observe_only=True)
-        prior_state = store.playlists.repository.mirror_state(existing_local)
+        store.youtube.reconcile_mirror(existing_local, {account_id: client}, observe_only=True)
+        prior_state = store.youtube.mirror_state(existing_local)
         if prior_state is not None:
-            prior_local_count = len(store.playlists._mirror_projection(prior_state))
+            prior_local_count = len(store.youtube.projection(prior_state))
     local_id = store.playlists.save_import_selection(
         playlist['name'], selected, new_slots=newly_resolved,
         account_id=account_id, creation_key=creation_key, now=now, existing_id=existing_id,
@@ -575,23 +576,23 @@ def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, pr
     save()
 
     source_videos = {video for video in positions if video}
-    outcome = store.playlists.reconcile_mirror(local_id, {account_id: client},
+    outcome = store.youtube.reconcile_mirror(local_id, {account_id: client},
                                                movable_video_ids=source_videos)
     if outcome == 'imported':
-        outcome = store.playlists.reconcile_mirror(local_id, {account_id: client},
+        outcome = store.youtube.reconcile_mirror(local_id, {account_id: client},
                                                    movable_video_ids=source_videos)
-    state = store.playlists.repository.mirror_state(local_id)
-    baseline = json.loads(state['mirror_baseline']) if state['mirror_baseline'] else None
+    state = store.youtube.mirror_state(local_id)
+    baseline = state['mirror_baseline']
     remote_id = state['provider_playlist_id']
     if outcome == 'pending_create' and remote_id is not None:
-        if not store.playlists.publish_membership(local_id, {account_id: client}):
+        if not store.youtube.publish_membership(local_id, {account_id: client}):
             raise ValueError(f'Spotify playlist mirror is pending: {outcome}')
     elif outcome not in ('confirmed', 'pending_update') or remote_id is None:
         raise ValueError(f'Spotify playlist mirror is pending: {outcome}')
     if outcome == 'confirmed' and baseline is not None:
         added = max(0, len(baseline['items']) - prior_count) if prior_count is not None else 0
     else:
-        projected_count = len(store.playlists._mirror_projection(state))
+        projected_count = len(store.youtube.projection(state))
         if had_remote:
             added = max(0, projected_count - max(prior_local_count, prior_count or 0))
         else:
@@ -718,7 +719,7 @@ def import_spotify_library(store, raw, client, account_id, now, *, prepared=None
         prior_count = 0
         remote = previous.get('ytm_playlist_id')
         if previous.get('local_playlist_id'):
-            mirror = store.playlists.repository.mirror_state(previous['local_playlist_id'])
+            mirror = store.youtube.mirror_state(previous['local_playlist_id'])
             remote = mirror['provider_playlist_id'] if mirror else remote
         if remote:
             try:
@@ -742,7 +743,7 @@ def import_spotify_library(store, raw, client, account_id, now, *, prepared=None
             if receipt:
                 remote = receipt.get('ytm_playlist_id')
                 if receipt.get('local_playlist_id'):
-                    mirror = store.playlists.repository.mirror_state(receipt['local_playlist_id'])
+                    mirror = store.youtube.mirror_state(receipt['local_playlist_id'])
                     remote = mirror['provider_playlist_id'] if mirror else remote
                 if remote:
                     failed['ytm_playlist_id'] = remote

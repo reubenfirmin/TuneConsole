@@ -23,8 +23,10 @@ class EnrichmentRepo(Repo):
             SELECT e.id entry_id,e.recording_id FROM track_sources e
             WHERE e.source_type='youtube' AND EXISTS (
                 SELECT 1 FROM rec_musical_sources s
-                WHERE s.source_key=json_array('youtube','release',e.album_browse_id)
-                   OR s.source_key=json_array('youtube','item',e.video_id)
+                WHERE s.provider='youtube' AND (
+                    (s.scope='release' AND s.entity_id=e.album_browse_id)
+                    OR (s.scope='item' AND s.entity_id=e.video_id)
+                )
             ) AND EXISTS (SELECT 1 FROM ({scope}))
             ORDER BY e.id
         ''')]

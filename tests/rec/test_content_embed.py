@@ -9,7 +9,7 @@ class FakeDao:
         self._a = audio or {}
         self._profiles = profiles or {}
         self.musical_profiles = SimpleNamespace(
-            by_keys=lambda keys: {key: self._profiles[key] for key in keys if key in self._profiles})
+            profile_pages=lambda keys: [{key: self._profiles[key] for key in keys if key in self._profiles}])
 
     @property
     def rec_query(self):

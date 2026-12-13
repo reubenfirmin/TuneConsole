@@ -140,8 +140,7 @@ class ProfileFiles:
 
 
 def _head_order(row):
-    publication = row[5]
-    return publication if isinstance(publication, tuple) else (publication or b'', 0)
+    return row[5] or (b'', 0)
 
 
 def _head_size(row):
@@ -150,15 +149,6 @@ def _head_size(row):
 
 def directory(conn):
     return file_paths.directory(conn, 'profiles')
-
-
-def relative(kind, publication):
-    if isinstance(publication, tuple) and len(publication) == 2:
-        return record_path(kind, publication[1])
-    if kind not in KINDS or not isinstance(publication, bytes) or len(publication) != 32:
-        raise ValueError('Invalid profile publication identity')
-    digest = publication.hex()
-    return Path(kind, digest[:2], digest + '.json')
 
 
 def _physical_identity(path):
@@ -170,7 +160,8 @@ def _chunk_at(root, kind, publication, cache):
     identity = kind, publication
     if cache is not None and identity in cache:
         return cache[identity]
-    path = root / relative(kind, publication)
+    digest, file_id = publication
+    path = root / record_path(kind, file_id)
     physical = _physical_identity(path)
     identity_key = (str(path), publication, physical)
     cached_entry = None
@@ -186,11 +177,9 @@ def _chunk_at(root, kind, publication, cache):
             if cache.remaining < 0:
                 raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget')
     else:
-        digest = publication[0] if isinstance(publication, tuple) else publication
-        digest_hex = digest.hex() if isinstance(digest, (bytes, bytearray)) else digest
         max_allowed = min(MAX_BYTES, cache.remaining) if isinstance(cache, Cache) else MAX_BYTES
         try:
-            encoded = fao.read(path, max_bytes=max_allowed, digest=digest_hex).bytes
+            encoded = fao.read(path, max_bytes=max_allowed, digest=digest.hex()).bytes
         except fao.FileBudgetExceeded as exc:
             if isinstance(cache, Cache) and cache.remaining < MAX_BYTES:
                 raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget') from exc
@@ -253,16 +242,20 @@ def available(conn):
 
 def references(conn):
     root = directory(conn)
-    for kind, digest, file_id in profile_file_references.selected_documents(conn):
-        yield root / relative(kind, (digest, file_id) if file_id is not None else digest)
+    for kind, _, file_id in profile_file_references.selected_documents(conn):
+        yield root / record_path(kind, file_id)
 
 
 def _garbage(files, before, *, limit, state=None):
-    # The installed cursor stores a numeric kind/shard index. The new traversal
-    # covers both layouts and starts its own cursor rather than reinterpreting it.
+    def classify(path):
+        identity = record_id(path)
+        if identity is None:
+            return None
+        info = file_collection.read_aged_info(path, before, max_bytes=MAX_BYTES)
+        return (path.relative_to(files.root).parts[0], identity, path, info) if info is not None else None
+
     return file_collection.scan_garbage(
         files, files.root, name='.collection-v2.json', valid_shard=file_paths.is_shard_dir,
-        prefixes=('recording', 'source', 'recording/by-id', 'source/by-id'),
+        prefixes=('recording/by-id', 'source/by-id'),
         limit=limit, state=state, budget_error='Profile collection budget must be 1 to 512',
-        classify=lambda path: file_collection.classify_sharded_record(
-            files.root, path, before=before, max_bytes=MAX_BYTES, suffix='.json', record_id=record_id))
+        classify=classify)

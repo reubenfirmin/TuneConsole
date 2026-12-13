@@ -13,8 +13,10 @@ def pending_commands(worker):
 
 
 def model_commands(worker):
+    from yt_playlist.composition import model_composition
     return ModelCommands(worker.ctx.store, worker.ctx.now_fn, worker._stage, worker.preparation,
-                         worker._fit_cache, worker._stop.is_set, worker.ctx.logger)
+                         worker._fit_cache, worker._stop.is_set, worker.ctx.logger,
+                         rebuild=model_composition.preparation(worker.ctx.store).rebuild)
 
 
 def group_commands(worker):

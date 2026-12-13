@@ -57,7 +57,7 @@ def test_failed_outcome_write_rolls_back_metered_usage_and_can_retry(store):
     identity, token = claim['request_id'], claim['token']
     assert store.album_descriptions.authorize(identity, token, 'credential', 5, 11)
     ready = {'status': 'ready', 'description': 'Finished', 'model': 'test', 'usage': {'total_tokens': 7}}
-    store.conn.execute("CREATE TEMP TRIGGER fail_outcome BEFORE UPDATE OF outcome_json ON album_description_requests "
+    store.conn.execute("CREATE TEMP TRIGGER fail_outcome BEFORE UPDATE OF outcome_status ON album_description_requests "
                        "BEGIN SELECT RAISE(ABORT,'Interrupted outcome'); END")
     with pytest.raises(sqlite3.IntegrityError, match='Interrupted outcome'):
         store.album_descriptions.finish(identity, token, ready, 12)
@@ -275,7 +275,10 @@ def test_usage_and_generated_records_do_not_contain_credentials(store, generated
     copy.get(store, ALBUM, 100)
     rows = [tuple(row) for row in store.conn.execute('SELECT * FROM album_description_requests')]
     assert store.conn.execute('SELECT 1 FROM album_description_requests WHERE usage_id IS NOT NULL').fetchone()
-    assert store.conn.execute("SELECT 1 FROM album_description_requests WHERE outcome_json IS NOT NULL").fetchone()
+    from yt_playlist.repos.state_document_files import PROVIDERS
+    documents = PROVIDERS.entries(store.conn, 'description:')
+    assert documents
+    assert 'secret-key' not in json.dumps(documents)
     assert 'secret-key' not in json.dumps(rows)
     assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='recommendation_policies'").fetchone()
     assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='rec_proposals'").fetchone()

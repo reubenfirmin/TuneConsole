@@ -44,13 +44,13 @@ def test_playlist_conflict_does_not_add_a_banner_or_order_choices(store, page):
     account = store.accounts.upsert_account('Main', None, True)
     pid = _playlist(store, account, 'one', 'two')
     provider = MirrorClient()
-    assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     remote = store.playlists.get_playlist(pid).provider_playlist_id
     saved = store.playlists.device_playlist(pid)
     store.playlists.edit_device_playlist(pid, saved['content_hash'], 'remove',
                                          occurrence=saved['entries'][1]['id'])
     provider.playlists[remote]['tracks'].append(provider._track('three'))
-    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'conflict'
+    assert store.youtube.reconcile_mirror(pid, {account: provider}) == 'conflict'
 
     app = create_app(store, lambda: {account: provider}, now_fn=lambda: 1.0)
     with socket.socket() as sock:

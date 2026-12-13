@@ -1,11 +1,9 @@
-"""Immutable files for retained provider evidence and installed paid-result migration."""
+"""Immutable files for retained provider evidence."""
 import hashlib
 import json
 import os
-from pathlib import Path
 
 from .evidence_ledger import canonical
-from .description_paths import record_id, record_path
 from yt_playlist.core import fao, file_paths
 
 FORMAT = 'album-description-1'
@@ -42,15 +40,15 @@ def _existing(path, *, with_age=False, digest=None):
 
 def publish_reserved(root, identity, raw, *, age=None):
     encoded = document(raw)
-    path = record_path(root, identity)
+    path = file_paths.sharded_id_path(identity, root=root, error='Invalid paid-description file identity')
     with fao.prepare(path, fao.Content(encoded, metadata=age, max_bytes=MAX_BYTES)) as prepared:
         prepared.publish()
     return str(path), hashlib.sha256(encoded).hexdigest(), len(encoded)
 
 
 def read(filename, digest, *, with_age=False):
-    if record_id(filename) is None and Path(filename).stem != digest:
-        raise ValueError('Album description file does not match its digest')
+    if file_paths.parse_sharded_id(filename) is None:
+        raise ValueError('Invalid paid-description file identity')
     try:
         encoded, age = _existing(filename, with_age=True, digest=digest)
     except (fao.CorruptFile, fao.FileBudgetExceeded) as exc:

@@ -1,12 +1,11 @@
 """Severe feedback contradictions must survive heuristic recomputation and fitting."""
 from copy import deepcopy
 import json
-import sqlite3
 
 import pytest
 
 from experiments.audio_lab_tools.training import train_vibes as trainer
-from tests.test_audio_vibe_model import examples, excerpts
+from tests.test_audio_vibe_model import examples, excerpts, snapshot
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as heuristic
 
@@ -78,8 +77,7 @@ def test_readonly_loader_preserves_saved_reversal_instead_of_replacing_it_with_h
     store.audio_vibes.save_feedback(samples[0]['run_id'], [row['id'] for row in samples], ['cruise'],
                                     heuristic.TAXONOMY_VERSION, prediction, 2)
     path = tmp_path / 'snapshot.db'
-    with sqlite3.connect(path) as destination:
-        store.conn.backup(destination)
+    snapshot(store, path)
     before = path.read_bytes()
     records, skipped = trainer.examples_from_db(path)
     assert path.read_bytes() == before

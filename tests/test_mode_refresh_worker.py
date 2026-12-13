@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.repos.model_state import RecordingModelUpdate
-from yt_playlist.rec import content_model, embedding_training as training, embedding_vectors as embed, measurement, model_refresh, mode_inputs, rec_params, rec_worker, mode_inputs as mode_surfaces
+from yt_playlist.composition import model_composition
+from yt_playlist.controllers.model_preparation import ModelPreparation
+from yt_playlist.rec import content_model, embedding_training as training, embedding_vectors as embed, recording_ranking, rec_worker
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls, without_query_timing,
@@ -31,7 +33,7 @@ def _seed_library(store, *, per_genre=27):
     tracks = [row[0] for row in store.conn.execute('SELECT id FROM recordings ORDER BY id')]
     store.history.import_play_events(iid, [(f"techno {i}|artist", f"Techno-{i}", 2000.0)
                                    for i in range(4)])
-    assert model_refresh.rebuild(store, 1000.0) is not None
+    assert model_composition.preparation(store).rebuild(1000.0) is not None
     return tracks
 
 
@@ -71,37 +73,37 @@ def _worker(store):
 
 
 def _settle(store):
-    assert model_refresh.rebuild(store, 2000) is not None
+    assert model_composition.preparation(store).rebuild(2000) is not None
 
 
 def _pool_keys(store, lane):
-    head = store.recommendations.head('home')
+    head = store.recommendations.pool('home', 'all', 'wheelhouse')
     assert head is not None
     after, keys = -1, []
     while True:
         page = store.recommendations.candidate_page('home', 'all', lane,
-            generation=head['id'], after=after, limit=128)
+            after=after, limit=128)
         keys.extend(track['key'] for track in page['tracks'])
         if page['exhausted']:
             return keys
         after = page['after']
 
 
-def test_missing_pools_are_scheduled_even_while_models_need_refresh(store, monkeypatch):
+def test_model_groom_leaves_periodic_rankings_on_their_own_schedule(store, monkeypatch):
     worker = _worker(store)
     worker.jobs.retry[rec_worker.Job.FULL].dirty = True
     scheduled = []
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: scheduled.append(kwargs))
     worker._groom()
     assert len(scheduled) == 1
-    assert scheduled[0]['full'] and scheduled[0]['prepare'] and scheduled[0]['bundles']
+    assert scheduled[0]['full'] and scheduled[0]['prepare'] and not scheduled[0]['bundles']
     assert scheduled[0]['tv']
 
 
 def test_deferred_model_fit_still_prepares_candidates(store, monkeypatch):
     worker = _worker(store)
     prepared = []
-    monkeypatch.setattr(model_refresh, 'rebuild', lambda *args, **kwargs: None)
+    monkeypatch.setattr(ModelPreparation, 'rebuild', lambda *args, **kwargs: None)
     monkeypatch.setattr(worker, '_refresh_bundles', lambda: prepared.append(True))
     worker._rebuild()
     assert prepared == [True]
@@ -113,10 +115,7 @@ def test_content_update_refreshes_original_models_and_places_track(store, librar
     # refresh and ranking after the extra track arrives.
     existing = [{'key': key, **track} for key, track in
                 store.rec_query.tracks_by_keys(store.rec_query.library_keys()).items()]
-    with monkeypatch.context() as initial:
-        initial.setattr(mode_inputs, '_calculate_bundles', lambda reader, now:
-            ({'all': {'wheelhouse': existing}}, []))
-        mode_composition.prepare_bundles(store, 1000.0)
+    publish_bundles(store, {'all': {'wheelhouse': existing}}, 1000)
     space = embed.content_space_id(store)
     # Metadata ingestion is below repair of the model and candidate pools.
     seed_publication_subjects(store, [{'key': 'zz extra|artist', 'video_id': 'extra',
@@ -124,36 +123,28 @@ def test_content_update_refreshes_original_models_and_places_track(store, librar
     key = store.tracks.identity_key_for_video("extra")
 
     _settle(store)
-    # This assertion owns placement from the refreshed content vectors. Supply
-    # completed scorer pools for every library subject; group assignment and
-    # typed publication remain actual.
-    ranked = [SimpleNamespace(key=key, **track) for key, track in
-              store.rec_query.tracks_by_keys(store.rec_query.library_keys()).items()]
-    monkeypatch.setattr(mode_inputs, '_rank_pools', lambda *args, **kwargs:
-                        {'wheelhouse': ranked, 'explore': ranked, 'comfort': ranked, 'fresh': []})
-    assert mode_composition.prepare_bundles(store, 2000) is not None
+    finish_pass(store, 2000)
     assert embed.content_space_id(store) == space
     assert key in store.rec_model.content_vectors_by_keys([key])
     assert key in _pool_keys(store, 'wheelhouse')
+
+
+def finish_pass(store, now):
+    mode_composition.scheduled(store, now)
+    while store.recommendations.repository.sweep_underway():
+        recording_ranking.run_batch(store, now)
 
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["missing-bundles", "saved-bundles"])
 def test_current_groups_are_not_recomputed_at_every_startup(store, library, monkeypatch, prepared):
     # Verify the completed input is settled before guarding an unchanged restart.
     _settle(store)
-    # Startup consumes completed ranking inputs; candidate placement has its
-    # own real-ranking owner above. Keep publication and model reuse live.
-    items = [{'key': f'techno {i}|artist', 'video_id': f'Techno-{i}',
-              'title': f'Techno {i}', 'artist': 'Artist'} for i in range(4)]
-    def ranked(reader, now):
-        return {'all': {'wheelhouse': items}}, []
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', ranked)
     saved = None
     if prepared:
-        mode_composition.prepare_bundles(store, 1000.0)
+        finish_pass(store, 1000)
         saved = _pool_keys(store, 'wheelhouse')
     else:
-        assert store.recommendations.head('home') is None
+        assert not store.recommendations.available('home')
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Startup must reuse the saved model and current groups")
@@ -164,7 +155,7 @@ def test_current_groups_are_not_recomputed_at_every_startup(store, library, monk
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
     worker._refresh_bundles()
     assert store.rec_model.content_generation() == generation
-    assert store.recommendations.head('home') is not None
+    assert store.recommendations.available('home')
     if prepared:
         assert _pool_keys(store, 'wheelhouse') == saved
 
@@ -172,20 +163,13 @@ def test_current_groups_are_not_recomputed_at_every_startup(store, library, monk
 @pytest.mark.parametrize("cached", [None, []], ids=["absent", "empty"])
 def test_startup_repairs_absent_discovery_songs_while_reusing_saved_groups(store, library, monkeypatch, cached):
     from yt_playlist.rec import fresh_pool
-    # The initial publication supplies completed input for the startup repair.
-    # Discovery encoding and the subsequent worker's ranking remain real.
-    with monkeypatch.context() as initial:
-        initial.setattr(mode_inputs, '_calculate_bundles', lambda *args: ({}, []))
-        mode_composition.prepare_bundles(store, 1000)
     discoveries = [{'key': f'new {i}|new artist {i}', 'video_id': f'v{i}',
         'title': f'New {i}', 'artist': f'New artist {i}', 'genre': 'Jazz', 'year': '2020'}
         for i in range(12)]
     seed_publication_subjects(store, discoveries,
         discoveries=[track['key'] for track in discoveries], now=1001)
     if cached is None:
-        with store.conn:
-            store.conn.execute("UPDATE recommendation_generation_surfaces SET selected=0 WHERE surface='fresh'")
-        assert store.recommendations.head('fresh') is None
+        assert not store.recommendations.available('fresh')
     else:
         publish_bundles(store, {}, 1000, fresh=cached)
         empty = store.recommendations.candidate_page('fresh', 'all', 'fresh', limit=1)
@@ -196,17 +180,12 @@ def test_startup_repairs_absent_discovery_songs_while_reusing_saved_groups(store
 
     # Complete discovery encoding before guarding reuse of the saved groups.
     _settle(store)
-    # Only discovery repair is under test here. Supply completed library
-    # rankings for all 81 original subjects; keep discovery scoring live.
-    from yt_playlist.rec import surfaces
-    library_pool = [SimpleNamespace(key=key, **track) for key, track in
-                    store.rec_query.tracks_by_keys(store.rec_query.library_keys()).items()]
-    for name in ('for_you', 'explore_for_you', 'comfort_listening'):
-        monkeypatch.setattr(surfaces, name, lambda *args, **kwargs: library_pool)
     monkeypatch.setattr(training, "build_vectors_from_baskets", forbidden)
     worker = _worker(store)
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
     worker._refresh_bundles()
+    while store.recommendations.repository.sweep_underway():
+        recording_ranking.run_batch(store, 2001)
     assert len(fresh_pool.pick(store, 2001)) == 12
 
 
@@ -315,8 +294,7 @@ def test_stale_projection_retry_does_not_refit_models_or_repeat_other_stages(sch
     if projection == "trends":
         monkeypatch.setattr(trend_rollups, "build", build)
     else:
-        monkeypatch.setattr(mode_composition, "preparation", lambda owner, *, checkpoint=None:
-            SimpleNamespace(prepare=lambda now: build(owner, now)))
+        monkeypatch.setattr(mode_composition, 'scheduled', lambda owner, now, **kwargs: build(owner, now))
     refresh = worker._refresh_trends if projection == "trends" else worker._refresh_bundles
     monkeypatch.setattr(worker, "_do_rebuild", lambda: (calls.append("full"), refresh()))
     worker._schedule(full=True)
@@ -329,8 +307,7 @@ def test_stale_projection_retry_does_not_refit_models_or_repeat_other_stages(sch
         assert worker.jobs.retry['bundles'].dirty
         assert not worker._schedule(full=False, bundles=False)
         monkeypatch.setattr(rec_worker.time, 'monotonic', lambda: worker.jobs.retry['bundles'].retry_at + 1)
-        from yt_playlist.rec import candidate_refresh
-        worker.ctx.now_fn = lambda: 2000 + candidate_refresh.CHECK_INTERVAL_S
+        worker.ctx.now_fn = lambda: 2000 + 60
         worker._schedule(full=False, bundles=True)
     targets.pop()()
     assert calls == ["full", projection, projection]
@@ -340,9 +317,8 @@ def test_stale_projection_retry_does_not_refit_models_or_repeat_other_stages(sch
 
 @pytest.mark.parametrize('failure', ['model-invalidated', 'unexpected'])
 def test_bundle_retry_repairs_a_model_invalidated_during_preparation(store, library, monkeypatch, caplog, failure):
-    from yt_playlist.rec import candidate_refresh
     worker = _worker(store)
-    prepare = mode_composition.preparation
+    prepare = mode_composition.scheduled
     attempts = []
     wall = [2000.0]
     worker.ctx.now_fn = lambda: wall[0]
@@ -357,13 +333,12 @@ def test_bundle_retry_repairs_a_model_invalidated_during_preparation(store, libr
             with store.conn:
                 invalidate_derived(store.conn)
             return None
-        return prepare(reader).prepare(now)
+        return prepare(reader, now)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Recovering prepared pools must not fit the collaborative model")
 
-    monkeypatch.setattr(mode_composition, "preparation", lambda owner, *, checkpoint=None:
-        SimpleNamespace(prepare=lambda now: invalidate_once(owner, now)))
+    monkeypatch.setattr(mode_composition, 'scheduled', lambda owner, now, **kw: invalidate_once(owner, now))
     monkeypatch.setattr(worker, "_start_loop", lambda: None)
     _settle(store)
     with monkeypatch.context() as request_guard:
@@ -378,13 +353,13 @@ def test_bundle_retry_repairs_a_model_invalidated_during_preparation(store, libr
     # Pool preparation must only read the model lifecycle's published result.
     _settle(store)
     monkeypatch.setattr(rec_worker.time, 'monotonic', lambda: worker.jobs.retry['bundles'].retry_at + 1)
-    wall[0] += candidate_refresh.CHECK_INTERVAL_S
+    wall[0] += 60
     with monkeypatch.context() as request_guard:
         request_guard.setattr(training, "build_vectors_from_baskets", forbidden)
         worker._refresh_bundles()
     assert len(attempts) == 2 and all(attempts)
     assert store.rec_model.recording_encoder()
-    assert store.recommendations.head('home') is not None
+    assert store.recommendations.available('home')
     assert _pool_keys(store, 'wheelhouse')
 
 

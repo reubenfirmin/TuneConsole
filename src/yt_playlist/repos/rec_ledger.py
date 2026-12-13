@@ -149,12 +149,22 @@ class RecLedgerRepo(Repo):
     @finalizer
     @synchronized
     def insert_reserved_impressions(self, rows):
-        columns = (*IMPRESSION_FIELDS, *served_facts.FIELDS)
+        columns = (*IMPRESSION_FIELDS, 'raw_identity_key', 'recording_id', *served_facts.FIELDS)
         with self.conn.atomic():
+            values = []
+            for identity, row, facts in rows:
+                raw = row[4]
+                recording = self.conn.execute('SELECT c.id,c.identity_key FROM recordings r '
+                    'JOIN recordings c ON c.id=coalesce(r.redirect_recording_id,r.id) '
+                    'WHERE r.id=coalesce((SELECT id FROM recordings WHERE identity_key=?),'
+                    '(SELECT min(recording_id) FROM recording_aliases WHERE alias=? '
+                    'HAVING count(DISTINCT recording_id)=1))', (raw, raw)).fetchone()
+                rid = recording[0] if recording else None
+                values.append((identity, *row[:4], recording[1] if recording else raw, *row[5:], raw, rid, *facts))
             self.conn.executemany(
                 'INSERT INTO rec_served_impressions(' + ','.join(columns) + ') VALUES ('
                 + in_placeholders(columns) + ') ON CONFLICT(request_id,surface,rank) DO NOTHING',
-                ((identity, *row, *facts) for identity, row, facts in rows))
+                values)
 
     @finalizer
     @synchronized
@@ -222,32 +232,30 @@ class RecLedgerRepo(Repo):
         epoch = (views-1)//cap advances and it regenerates. Ticked once per genuine Home visit
         (never on steer/stance previews) so tuning your taste model doesn't churn the cards."""
         with self.conn.atomic():
-            values = recommendation_impressions.counts(self.conn, recommendation_impressions.CARD)
-            views = values.get(card, (0, None))[0] + 1
-            values[card] = [views, now]
-            recommendation_impressions.save(self.conn, recommendation_impressions.CARD, values)
+            prior = recommendation_impressions.exposure(self.conn, recommendation_impressions.CARD, card)
+            views = prior[0] + 1 if prior else 1
+            recommendation_impressions.record(self.conn, recommendation_impressions.CARD, card, views, now)
             return views
 
     @lookup_read
     def card_views(self, card) -> int:
         """Current view total for a Home card (0 if never shown), read-only, so previews and
         re-renders can compute the card's rotation epoch without advancing it."""
-        values = recommendation_impressions.counts(self.conn, recommendation_impressions.CARD)
-        return values.get(card, (0, None))[0]
+        prior = recommendation_impressions.exposure(self.conn, recommendation_impressions.CARD, card)
+        return prior[0] if prior else 0
 
     @finalizer
     @synchronized
     def bump_card_views(self, cards, now, *, overrides):
         """Advance all counters belonging to one Home visit together."""
         with self.conn.atomic():
-            values = recommendation_impressions.counts(self.conn, recommendation_impressions.CARD)
             counts = {}
             for card in cards:
-                views, at = values.get(card, (0, None))
+                views, at = recommendation_impressions.exposure(self.conn, recommendation_impressions.CARD, card) or (0, None)
                 override = overrides.get(card)
                 counts[card] = views + 1 if override is None else override
-                values[card] = [counts[card], now if at is None else max(at, now)]
-            recommendation_impressions.save(self.conn, recommendation_impressions.CARD, values)
+                recommendation_impressions.record(self.conn, recommendation_impressions.CARD, card, counts[card],
+                                                  now if at is None else max(at, now))
             return counts
 
     @finalizer
@@ -255,6 +263,4 @@ class RecLedgerRepo(Repo):
     def set_card_views(self, card, views, now) -> None:
         """Persist the view count calculated inside the caller's write unit."""
         with self.conn.atomic(join=True):
-            values = recommendation_impressions.counts(self.conn, recommendation_impressions.CARD)
-            values[card] = [views, now]
-            recommendation_impressions.save(self.conn, recommendation_impressions.CARD, values)
+            recommendation_impressions.record(self.conn, recommendation_impressions.CARD, card, views, now)

@@ -106,7 +106,7 @@ def test_distinct_cross_account_copy_can_be_deleted_and_undone(
     elif entry == 'keep_one':
         assert ops.keep_one(memberships[0]) == (1, [])
     else:
-        from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
+        from yt_playlist.controllers.youtube.playlist_deletion import queued_playlist_deletions, run_playlist_delete
         result = ops.apply_merge([memberships[0], duplicate], ['one'], memberships[0])
         assert result['deleted'] == ['Copy']
         pending = queued_playlist_deletions(store)
@@ -204,7 +204,7 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
 @pytest.mark.parametrize('remote', ['LM', 'SE'])
 def test_confirmed_system_list_absence_only_prunes_its_own_account(store, remote):
     from types import SimpleNamespace
-    from yt_playlist.library.playlist_deletion import _prune
+    from yt_playlist.controllers.youtube.playlist_deletion import _prune
 
     accounts = [store.accounts.upsert_account(name, None, index == 0)
                 for index, name in enumerate(('One', 'Two'))]

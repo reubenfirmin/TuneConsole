@@ -48,7 +48,8 @@ def install(conn, _context):
     finally:
         conn.execute('PRAGMA writable_schema=RESET')
 
-    statements = tuple(destination_schema.statements())
+    from . import listening_event_fields
+    statements = listening_event_fields.predecessor(tuple(destination_schema.statements()))
     conn.execute(next(sql for sql in statements if sql.startswith(f'CREATE UNIQUE INDEX {INDEX} ')))
     conn.execute(next(sql for sql in statements if sql.startswith(f'CREATE INDEX {RECORDING_INDEX} ')))
     for view in VIEWS:

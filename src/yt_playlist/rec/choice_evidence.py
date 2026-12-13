@@ -4,19 +4,18 @@ Raw records are immutable JSON owned by RecLedgerRepo. Capture and inventory/rep
 the existing worker; serving only freezes events and reads exact menu metadata. No track is trained here.
 """
 import hashlib
-import json
 import logging
 import math
 import time
 import uuid
 from copy import deepcopy
 
-from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
+from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core import album_choice_capture as albums, mix_choice_policy as mix_choices
 from yt_playlist.controllers.choice_context import ChoiceContexts
 from yt_playlist.composition.choice_composition import resolve_context
-from yt_playlist.rec import group_roots, recommendation_roots
+from yt_playlist.rec import group_roots
 
 logger = logging.getLogger(__name__)
 from yt_playlist.core.choice_capture_contract import FORMATS, ACTIONS, STORAGE_SECONDS
@@ -132,7 +131,7 @@ def _model_context(store, now, *, facet_leans=None):
     Context centroids/weights are retained, not merely a hash whose input later disappears.
     This supports predictions on these recorded options, not fitting arbitrary new embeddings.
     """
-    from yt_playlist.rec import group_viz, mix_tuning, rec_params, scoring, transient
+    from yt_playlist.rec import group_viz, mix_tuning, rec_params, album_feedback_state, taste_context, transient
     encoder = store.rec_model.recording_encoder()
     has_content = bool(encoder)
     recording = store.rec_model.recording_state()
@@ -148,7 +147,7 @@ def _model_context(store, now, *, facet_leans=None):
               "content_model": encoder,
               "content_generation": recording.generation,
               "collaborative_inputs": recording.fit_fingerprint,
-              "album_feedback": scoring.album_feedback_state.state(store),
+              "album_feedback": album_feedback_state.state(store),
               "format_preference": store.settings.get_setting("home_format"),
               "method": store.settings.get_setting("rec_embed_method"),
               "dim": store.settings.get_setting("rec_dim")}
@@ -160,8 +159,8 @@ def _model_context(store, now, *, facet_leans=None):
                    "today": {"groups": session, "events": session_count,
                                "halflife_h": rec_params.get_param(store, "session_halflife_h")},
                    "recent": {"facets": transient.facet_leans(store, now) if facet_leans is None else facet_leans},
-                   "permanent": {"collaborative": taste(scoring.playlist_taste(store, now=now)),
-                             "content": taste(scoring.content_taste(store, now=now)) if has_content else None}}}
+                   "permanent": {"collaborative": taste(taste_context.playlist_taste(store, now=now)),
+                             "content": taste(taste_context.content_taste(store, now=now)) if has_content else None}}}
 
 
 def issue(store, format, options, now, *, context, episode_id=None, opportunity_id=None, reuse=False,
@@ -192,10 +191,6 @@ def _submit_offer(store, format, options, now, *, context, episode_id, opportuni
         if format != 'mixes' or vibe not in PRESETS:
             raise ValueError('Unknown displayed Vibe')
     context.pop('comparison', None)  # A restored offer can predate trial retirement.
-    generations = set(recommendation_roots.references(context)) | set(recommendation_roots.from_options(options))
-    if generations:
-        context['recommendation_generations'] = recommendation_roots.references(
-            {'recommendation_generations': sorted(generations)})
     ids = [str(option["id"]) for option in options]
     if not options or any(not identity for identity in ids) or len(ids) != len(set(ids)):
         raise ValueError("A choice opportunity needs distinct alternatives")
@@ -223,7 +218,6 @@ def _submit_offer(store, format, options, now, *, context, episode_id, opportuni
 
 def _issue(store, record, context, *, reuse=False):
     with group_roots.admission(store):
-        group_roots.retain(store, 'offer', record['id'], context, record['at'])
         return _issue_record(store, record, context, reuse=reuse)
 
 
@@ -347,6 +341,20 @@ def replay_facts(offers, events, captured, now, predictor=None):
 def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), should_yield=None):
     from yt_playlist.core.activity import WorkBudgetExceeded
     store = group_roots.source(store)
+    if (not required_bytes and not protected_artifacts
+            and not getattr(store, '_evidence_recovery_pending', False)
+            and not getattr(store, '_evidence_recovery_failed', False)):
+        last = getattr(store, '_last_clean_evidence_maintenance', None)
+        if last is not None:
+            last_gen, last_used, last_budget, last_day, last_mono = last
+            state = store.evidence_files.maintenance_state()
+            if (int(now // 86400) == last_day
+                    and time.monotonic() - last_mono < 3600
+                    and last_used < last_budget * .75
+                    and state.get('phase') == 'inventory'
+                    and not state.get('pending')
+                    and store.rec_ledger.evidence().generation() == last_gen):
+                return {'skipped': True, 'deferred': False, 'used_bytes': last_used, 'budget_bytes': last_budget}
     # Pending work is scheduling intent, not an unsafe installed format. The
     # domain admission/read leases fence publication and collection per turn.
     with store._evidence_state_lock:
@@ -358,18 +366,31 @@ def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), sh
         store.evidence_files.update_maintenance(pending=True)
         # Inventory/checkpoint/retention already commit durable prefixes. A
         # deadline inside a prefix rolls it back and repeats its reads next time.
-        with group_roots.admission(store):
-            result = _maintain_storage(store, now, required_bytes=required_bytes,
-                                      protected_artifacts=protected_artifacts, should_yield=should_yield)
+        # Publication admission is taken inside the final critical section only,
+        # never across the read-only inventory scan.
+        result = _maintain_storage(store, now, required_bytes=required_bytes,
+                                   protected_artifacts=protected_artifacts, should_yield=should_yield)
         store._evidence_recovery_failed = False
         if not result.get('deferred'):
             store.evidence_files.update_maintenance(pending=False, phase='inventory')
             store._evidence_recovery_pending = False
+            if 'used_bytes' in result and 'budget_bytes' in result:
+                store._last_clean_evidence_maintenance = (
+                    store.rec_ledger.evidence().generation(),
+                    result['used_bytes'],
+                    result['budget_bytes'],
+                    int(now // 86400),
+                    time.monotonic(),
+                )
+        else:
+            store._last_clean_evidence_maintenance = None
         return result
     except WorkBudgetExceeded:
+        store._last_clean_evidence_maintenance = None
         store.maintenance_diagnostics.record('deferred', reasons=('evidence-storage-budget',))
         return {'deferred': True}
     except Exception:
+        store._last_clean_evidence_maintenance = None
         store._evidence_recovery_failed = True
         raise
     finally:

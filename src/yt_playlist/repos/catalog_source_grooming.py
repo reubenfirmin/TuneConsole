@@ -1,8 +1,8 @@
 """One incomplete YouTube source per resumable catalog-provider pass."""
-import json
 
+from yt_playlist.core.metadata_values import corrected_field_bit
 from yt_playlist.util.music_catalog import OWNED_RELEASE_PREFIX
-from yt_playlist.repos import artist_credit_storage, catalog_artist_evidence, catalog_grooming, worker_settings
+from yt_playlist.repos import artist_credit_storage, catalog_artist_evidence
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 
 FIELDS = ('album', 'album_browse_id', 'artist_browse_id', 'video_type', 'available', 'duration_s')
@@ -11,7 +11,7 @@ FIELDS = ('album', 'album_browse_id', 'artist_browse_id', 'video_type', 'availab
 # an unknown value alone must not cause recurring provider requests.
 LOOKUP_FIELDS = tuple(field for field in FIELDS if field != 'available')
 YEAR_CAPTURED = """EXISTS (SELECT 1 FROM rec_musical_sources y
-    WHERE y.source_key=json_array('youtube','release',s.album_browse_id))"""
+    WHERE y.provider='youtube' AND y.scope='release' AND y.entity_id=s.album_browse_id)"""
 
 
 def correction_fields(field):
@@ -20,7 +20,7 @@ def correction_fields(field):
 
 
 def subject(conn, entry):
-    row = conn.execute('SELECT id,recording_id,video_id,orig_title,orig_artist,metadata_corrected_fields,'
+    row = conn.execute('SELECT id,recording_id,video_id,orig_title,orig_artist,corrected_fields_mask,'
                        + ','.join(FIELDS) + ',' + YEAR_CAPTURED + ' AS year_captured '
                        'FROM track_sources s WHERE id=?', (entry,)).fetchone()
     if row is None:
@@ -42,16 +42,19 @@ def subject(conn, entry):
         result['retained']['album'] = (album['title'], {'album_id': album['id'], 'browse_id': row['album_browse_id']})
     # A previous selected YouTube value can repair the same entry after its
     # current projection is cleared. Selection history keeps that provenance.
-    for evidence in conn.execute("SELECT h.value->>0 AS event_id,h.value->>2 AS field,"
-            "h.value->>5 AS value FROM recordings r,json_each(r.metadata_provider_history) h "
-            "WHERE r.id=? AND h.value->>1=? AND h.value->>3='youtube' "
-            "AND h.value->>4='select' ORDER BY CAST(h.value->>0 AS INTEGER) DESC",
-            (row['recording_id'], entry)):
+    for evidence in conn.execute(
+        'SELECT id AS event_id,field,COALESCE(number_value,text_value) AS value '
+        'FROM recording_metadata_events '
+        "WHERE recording_id=? AND entry_id=? AND source='youtube' AND operation='select' "
+        'ORDER BY id DESC',
+        (row['recording_id'], entry),
+    ):
         field = evidence['field']
         if field in FIELDS and field not in result['retained']:
             value = evidence['value']
             if value not in (None, ''):
-                result['retained'][field] = (value, {'metadata_history': evidence['event_id']})
+                val = int(value) if isinstance(value, float) and value.is_integer() else value
+                result['retained'][field] = (val, {'metadata_history': evidence['event_id']})
     return result
 
 
@@ -63,10 +66,10 @@ def prepare_subject(conn, cursor, *, retained_only=False, year_only=False):
         'SELECT id,identity_key FROM recordings WHERE id=s.recording_id')
     missing = []
     for field in LOOKUP_FIELDS:
-        uncorrected = ' AND '.join(
-            f"COALESCE(s.metadata_corrected_fields->>'{key}',0)=0"
-            for key in correction_fields(field))
-        missing.append(f"((s.{field} IS NULL OR s.{field}='') AND {uncorrected})")
+        mask = 0
+        for key in correction_fields(field):
+            mask |= corrected_field_bit(key)
+        missing.append(f"((s.{field} IS NULL OR s.{field}='') AND (s.corrected_fields_mask & {mask})=0)")
     # A selected MusicBrainz year does not mean YouTube's release date was
     # captured. Groom that missing provider evidence without changing selection.
     # YouTube release-native evidence is owned by its exact album browse ID;
@@ -83,18 +86,3 @@ def prepare_subject(conn, cursor, *, retained_only=False, year_only=False):
           AND EXISTS (SELECT 1 FROM ({scope}))
         ORDER BY s.id LIMIT 1''', (cursor,)).fetchone()
     return subject(conn, row[0]) if row is not None else None
-
-
-def finish(conn, source, *, changed, checked_at=None):
-    if checked_at is not None:
-        conn.execute('UPDATE track_sources SET metadata_checked_at=? WHERE id=?', (checked_at, source['id']))
-    if changed:
-        # Both sides need reconsideration. The repaired YouTube source can be newer
-        # than a previously scanned mixed counterpart with a smaller ID.
-        catalog_grooming.revisit_song(conn, source['recording_id'], source['orig_title'])
-        state = catalog_grooming._state(conn)
-        # Source labels must also see a newly repaired album title.
-        state['source_cursor'] = min(state.get('source_cursor', source['id'] - 1), source['id'] - 1)
-        state['sources_done'] = False
-        state.pop('next_at', None)
-        worker_settings.save(conn, catalog_grooming.STATE, json.dumps(state))

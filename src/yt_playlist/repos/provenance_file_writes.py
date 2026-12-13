@@ -1,6 +1,7 @@
 """SQL reservations for immutable, bounded prediction provenance packs."""
 from yt_playlist.repos import collection_file_writes
-from yt_playlist.core.sql import in_placeholders
+from yt_playlist.core.schema_contract import tokens
+from yt_playlist.repos.schema_inspection import definitions
 
 
 def next_id(conn):
@@ -10,8 +11,9 @@ def next_id(conn):
 
 
 def available(conn):
-    return conn.execute("SELECT 1 FROM main.sqlite_schema "
-                        "WHERE name IN ('prediction_provenance','predictions_provenance_immutable')").fetchone() is not None
+    objects = definitions(conn, ('prediction_provenance', 'predictions'))
+    return ('prediction_provenance' in objects
+            or 'provenance_fingerprint' in tokens(objects.get('predictions', '')))
 
 
 def file_reference(conn, file_id):
@@ -28,12 +30,6 @@ def provenance_head(conn, prediction_id):
 def ready_marker(conn, prediction_id):
     return conn.execute('SELECT provenance_fingerprint,provenance_state FROM predictions WHERE id=? '
                        'AND provenance_state IS NOT NULL', (prediction_id,)).fetchone()
-
-
-def retained_measurements(conn, batch):
-    qs = in_placeholders(batch)
-    return {row[0] for row in conn.execute(
-        f'SELECT id FROM measurements WHERE used_by_model=1 AND id IN ({qs})', batch)}
 
 
 def prediction(conn, pid):
@@ -54,19 +50,8 @@ def has_marker(conn, prediction_id):
         (prediction_id,)).fetchone() is not None
 
 
-def publish_markers(conn, markers_to_write):
-    conn.executemany("UPDATE predictions SET provenance_fingerprint=?,provenance_bytes=?,"
-                     "provenance_state='ready' WHERE id=? AND provenance_state IS NULL", markers_to_write)
-
-
 def references(conn):
-    if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='prediction_provenance'").fetchone():
-        columns = conn.execute('PRAGMA main.table_xinfo(prediction_provenance)')
-        column = 'file_id' if any(row[1] == 'file_id' for row in columns) else 'NULL'
-        sql = 'SELECT DISTINCT prediction_id/128,' + column + " FROM prediction_provenance WHERE state='ready'"
-    else:
-        sql = "SELECT DISTINCT id/128,provenance_file_id FROM predictions WHERE provenance_state='ready'"
-    return conn.execute(sql)
+    return conn.execute("SELECT DISTINCT provenance_file_id FROM predictions WHERE provenance_state='ready'")
 
 
 def maintain(conn, now, limit=128):

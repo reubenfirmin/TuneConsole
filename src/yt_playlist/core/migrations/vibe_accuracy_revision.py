@@ -33,6 +33,8 @@ def validate(conn):
     columns = {row[1] for row in conn.execute('PRAGMA table_info(rec_vibe_pending)')}
     if 'accuracy_revision' not in columns:
         raise MigrationError('Vibe accuracy evidence revision is missing')
+    if conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_vibe_accuracy_triggers'").fetchone():
+        return
     replaced = conn.execute('SELECT 1 FROM schema_changes WHERE version=271').fetchone() is not None
     dropped = conn.execute("SELECT 1 FROM schema_changes WHERE name='drop_dead_schema_columns'").fetchone() is not None
     for name, event in TRIGGERS.items():

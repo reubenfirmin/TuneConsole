@@ -6,15 +6,16 @@ from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.music_api_contract import MusicValue, TrackMetadata, TrackSelection, Vibe
 from yt_playlist.core.metadata_values import DEFAULT_UNIT, PROBABILITIES, RECORDING_FIELDS
 from yt_playlist.library import playback_sources
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 from yt_playlist.util.navigation import album_url, playlist_url, track_url
 from yt_playlist.util.version_policy import VersionSelection
 
 class MusicAPI:
-    def __init__(self, repository, *, profiles, tracks, playlists, music, prepare_album=None):
+    def __init__(self, repository, *, profiles, tracks, playlists, music, predictions, prepare_album=None):
         self.repository, self.profiles = repository, profiles
         self.tracks, self.playlists, self.music = tracks, playlists, music
         self.prepare_album = prepare_album
+        self.predictions = predictions
 
     def album_identity(self, browse):
         return self.repository.album_identity(browse)
@@ -77,11 +78,17 @@ class MusicAPI:
                 unit=DEFAULT_UNIT.get(field), scale=[0, 1] if field in PROBABILITIES else None,
                 provenance={k: event[k] for k in ('id', 'changed_at', 'operation') if k in event})
 
+        current_artists = sorted({credit['artist_id'] for credit in data['artist_credits']})
+        prediction_artists = self.predictions.target_artists(
+            {fit['prediction_id'] for fit in data['fits'] if fit['prediction_id'] is not None})
+
         def fitted(fit):
             return MusicValue(value=fit['score'], kind='measurement' if fit['source'] == 'audio_measurement' else 'estimate',
                 source=fit['source'], unit='fit', scale=[0, 1],
                 support=fit['support'], variance=fit['variance'], provenance={
-                    k: fit[k] for k in ('measurement_id', 'prediction_id', 'artist_key', 'subgenre_key', 'recordings')})
+                    **{k: fit[k] for k in ('measurement_id', 'prediction_id', 'subgenre_key', 'recordings')},
+                    'artists': prediction_artists.get(fit['prediction_id'], []) if fit['prediction_id'] is not None
+                        else current_artists})
 
         vibes = {v: MusicValue(unit='fit', scale=[0, 1]) for v in get_args(Vibe)}
         predictions = {v: MusicValue(kind='estimate', unit='fit', scale=[0, 1]) for v in get_args(Vibe)}

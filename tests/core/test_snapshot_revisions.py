@@ -275,7 +275,7 @@ def test_declared_catalog_read_guards_data_but_not_enrichment_schedule(database,
                 store.conn.commit()
         else:
             with store.conn:
-                store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"first\",1,0],[\"repeat\",2,1]]'")
+                store.conn.execute('UPDATE recordings SET first_enriched_at=1,last_enriched_at=2')
         assert snapshot.publish(lambda: None, validate_inputs=True) is (change in ('timestamps', 'rollback'))
 
 
@@ -285,9 +285,9 @@ def test_catalog_scope_does_not_weaken_unannotated_reads(database):
     with store.read_snapshot() as snapshot:
         with column_group_reads(snapshot.store, 'recordings', 'catalog'):
             snapshot.store.rec_query.track_content()
-        snapshot.store.conn.execute('SELECT enrichment_run_history FROM recordings').fetchall()
+        snapshot.store.conn.execute('SELECT first_enriched_at,last_enriched_at FROM recordings').fetchall()
         with store.conn:
-            store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",2,0]]'")
+            store.conn.execute('UPDATE recordings SET first_enriched_at=2,last_enriched_at=2')
         assert not snapshot.publish(lambda: None, validate_inputs=True)
 
 

@@ -80,8 +80,6 @@ class PendingJobs:
         # Retry limits apply within a scheduled grooming pass.
         for job in (Job.FULL, Job.GROUPS):
             self.retry[job].minimum_interval = 60
-        from yt_playlist.rec.candidate_refresh import CHECK_INTERVAL_S
-        self.retry[Job.BUNDLES].minimum_interval = CHECK_INTERVAL_S
         self.retry[Job.PREPARE].minimum_interval = 5
         self.retry[Job.TV].minimum_interval = 60
         self.retry[Job.TASTE].minimum_interval = 5

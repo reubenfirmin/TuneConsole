@@ -134,15 +134,26 @@ def test_rankings_capture_bounded_windows_then_present_without_queries():
     chart.top_tracks.return_value = []
     chart.playlist_session_starts.return_value = []
     owner = queries(reader=lambda: nullcontext(NS(charts=chart, playlists=NS(get_playlists=lambda: []))))
-    facts = owner.rankings(7)
-    assert chart.listen_distribution.call_count == 16
-    chart.playlist_session_starts.assert_called_once_with()
+    assert owner.rankings('song', 7) == {'songs': []}
     chart.top_tracks.assert_called_once_with(100, since=NOW - 7 * 86400)
+    assert len(chart.mock_calls) == 1
+    chart.reset_mock()
+    facts = owner.rankings('genre', 7)
+    chart.history_bounds.assert_not_called()
+    chart.playlist_session_starts.assert_not_called()
+    chart.top_tracks.assert_not_called()
+    chart.corpus_distribution.assert_called_once_with('genre')
+    assert [call.args for call in chart.listen_distribution.call_args_list] == [('genre',)] * 4
     chart.reset_mock()
     result = analytics_views.rankings(facts)
-    assert result['tickers']['genre']['close_days'] == 7
-    assert result['tickers']['genre']['span_days'] == 28
+    assert result['chart']['close_days'] == 7
+    assert result['chart']['span_days'] == 28
     assert not chart.mock_calls
+    owner.rankings('playlist', 30)
+    chart.playlist_session_starts.assert_called_once_with()
+    chart.listen_distribution.assert_not_called()
+    chart.history_bounds.assert_not_called()
+    chart.top_tracks.assert_not_called()
 
 
 def test_exposure_uses_current_edition_and_only_visible_story_families():

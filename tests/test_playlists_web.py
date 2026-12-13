@@ -14,7 +14,7 @@ import pytest
 
 from yt_playlist.rec import actions
 from yt_playlist.rec.actions import CLEANUP_SURFACE
-from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
+from yt_playlist.controllers.youtube.playlist_deletion import queued_playlist_deletions, run_playlist_delete
 from yt_playlist.web.background_jobs import BackgroundJobs
 from tests.conftest import FakeClient, _track
 from tests.template_support import playlist_rows

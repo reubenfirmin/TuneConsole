@@ -4,7 +4,7 @@ includes content-vectored-but-collab-vectorless owned tracks."""
 from tests.enrichment_support import seed_enrichment
 from yt_playlist.rec import surfaces, embedding_vectors as embed
 from tests import model_support
-from yt_playlist.rec.scoring import content_taste
+from yt_playlist.rec.taste_context import content_taste
 
 
 def _trk(s, vid, title, artist, genre):

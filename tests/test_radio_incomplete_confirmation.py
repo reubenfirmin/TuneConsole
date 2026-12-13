@@ -10,7 +10,7 @@ from tests.core.test_playlist_page_accounting import first, item, token
 from tests.test_saved_album_snapshot import _production_client
 from tests.test_playlist_mirroring import MirrorClient, _video, settle_mirror
 from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError, YouTubeMusicResponseError
-from yt_playlist.library.playlist_snapshot import playlist_if_present
+from yt_playlist.controllers.youtube.playlist_snapshot import playlist_if_present
 
 
 METADATA_ONLY = {'responseContext': {}, 'trackingParams': 'PRIVATE_TRACKING'}
@@ -44,7 +44,7 @@ def test_metadata_only_continuation_cannot_confirm_even_matching_initial_rows(vi
 @pytest.mark.parametrize('replacement', [False, True], ids=['append', 'tail'])
 def test_incomplete_read_retains_generated_queue_and_write_until_complete_snapshot(
         store, monkeypatch, replacement):
-    from yt_playlist.controllers import playlists as playlist_module
+    from yt_playlist.controllers.youtube import playlists as playlist_module
 
     # On Air saves an ordinary generated playlist first. Its shared mirror
     # owns reconciliation; the separate native Radio write journal is gone.
@@ -53,8 +53,8 @@ def test_incomplete_read_retains_generated_queue_and_write_until_complete_snapsh
     playlist = store.playlists.create_device_playlist('Radio Session',
         [_video(store, video) for video in before], account_id=account, generated=True)
     remote = MirrorClient()
-    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
-    baseline = store.playlists.mirror_state(playlist)['mirror_baseline']
+    assert settle_mirror(store.youtube, playlist, {account: remote}) == 'confirmed'
+    baseline = store.youtube.mirror_state(playlist)['mirror_baseline']
     saved = store.playlists.device_playlist(playlist)
     if replacement:
         store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
@@ -83,21 +83,21 @@ def test_incomplete_read_retains_generated_queue_and_write_until_complete_snapsh
     # Retry timing has separate coverage. Each turn retains the actual SDK
     # parser and exposes its page-two failure without retry backoff delays.
     monkeypatch.setattr(playlist_module, 'with_retry', lambda operation: operation())
-    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
+    assert store.youtube.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
     writes = remote.writes
-    attempt = store.playlists.mirror_state(playlist)['mirror_attempt']
+    attempt = store.youtube.mirror_state(playlist)['mirror_attempt']
     assert attempt is not None
     for _ in range(2):
         with pytest.raises(LibrarySnapshotError, match='metadata_only'):
-            store.playlists.reconcile_mirror(playlist, {account: remote})
-        current = store.playlists.mirror_state(playlist)
+            store.youtube.reconcile_mirror(playlist, {account: remote})
+        current = store.youtube.mirror_state(playlist)
         assert current['mirror_attempt'] == attempt and current['mirror_baseline'] == baseline
         assert store.playlists.device_playlist(playlist) == saved
         assert remote.writes == writes and reads[-1] == 2
     incomplete[0] = False
-    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist, {account: remote}) == 'confirmed'
     assert store.playlists.device_playlist(playlist) == saved
-    assert store.playlists.mirror_state(playlist)['mirror_attempt'] is None
+    assert store.youtube.mirror_state(playlist)['mirror_attempt'] is None
     assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['a', 'b']
     assert sum(row['videoId'] == 'b' for row in remote.playlists['PL_MIRROR_1']['tracks']) == 1
     assert remote.creations == 1

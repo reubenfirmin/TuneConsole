@@ -4,16 +4,19 @@ const ClusterGeometry = Object.freeze({CARD_W: 190, CARD_H: 50, CEN_W: 232, THUM
 function createClusterRenderer() {
   const {CARD_W, CARD_H, CEN_W, THUMB} = ClusterGeometry;
   const thumbnails = new Map();
-  let palette = null, wellSprite = null, wellRadius = null;
-  const C = new Proxy({}, {get: (_, k) => (palette || (palette = window.themePalette({
-    bg: '--canvas', surface: '--graph-node', border: '--border-strong', text: '--text', dim: '--dim',
-    accent: '--accent', trunk: '--trunk', danger: '--danger', boost: '--boost',
-    chip: '--graph-chip', nodeHi: '--graph-node-hi', node2: '--graph-node-2',
-    link: '--graph-link', grid: '--graph-grid', glow: '--graph-glow',
-    dotOn: '--graph-dot-on', dotOff: '--graph-dot-off',
-    fire0: '--fire-0', fire1: '--fire-1', fire2: '--fire-2', fire3: '--fire-3',
-    fire4: '--fire-4', fire5: '--fire-5', fireGlow: '--boost',
-  })))[k]});
+  let C, wellSprite, wellRadius;
+  function refreshColors() {
+    wellSprite = null;
+    C = window.themePalette({
+      bg: '--canvas', surface: '--graph-node', border: '--border-strong', text: '--text', dim: '--dim',
+      accent: '--accent', trunk: '--trunk', danger: '--danger', boost: '--boost',
+      chip: '--graph-chip', nodeHi: '--graph-node-hi', node2: '--graph-node-2',
+      link: '--graph-link', grid: '--graph-grid', glow: '--graph-glow',
+      dotOn: '--graph-dot-on', dotOff: '--graph-dot-off',
+      fire0: '--fire-0', fire1: '--fire-1', fire2: '--fire-2', fire3: '--fire-3',
+      fire4: '--fire-4', fire5: '--fire-5', fireGlow: '--boost',
+    });
+  }
   function roundRect(ctx, x, y, w, h, r) {
     ctx.beginPath(); ctx.moveTo(x + r, y);
     ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
@@ -167,6 +170,7 @@ function createClusterRenderer() {
     return result;
   }
   function mount(el, view, events) {
+    refreshColors();
     const fg = window.ForceGraph()(el), d3 = window.d3;
     const artwork = document.createElement('div');
     artwork.className = 'cluster-thumbnails';
@@ -224,5 +228,5 @@ function createClusterRenderer() {
     if (links) links.distance(l => 215 + Math.min(120, (view().topology?.desc.get(l.target.id) || 0) * 12)).strength(0.7);
     return fg;
   }
-  return {mount, nearestDot, overlays};
+  return {mount, nearestDot, overlays, refreshColors};
 }

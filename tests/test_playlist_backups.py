@@ -72,7 +72,7 @@ def test_every_deletion_path_backs_up_current_order_and_occurrences(store, sourc
 
 def test_local_first_merge_backs_up_saved_order_without_remote_read(store, source, tmp_path, monkeypatch):
     from yt_playlist.core import fao
-    from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import queued_playlist_deletions, run_playlist_delete
 
     iid, pid, client, _ = source
     new = store.tracks.upsert_track("new", "Added", "Artist", None, 200)

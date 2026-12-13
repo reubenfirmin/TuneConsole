@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 import pytest
 
+from yt_playlist.controllers.audio_capture import AudioCapture
 from yt_playlist.core import features
 from yt_playlist.repos import audio_annotations
 from yt_playlist.composition.store import Store
@@ -573,7 +574,7 @@ def test_arc_uses_actual_positions_and_keeps_replacement_timing_and_excerpt_ids(
     assert prediction['sample_count'] == 3
 
 
-def test_changing_labels_preserves_original_prediction_across_heuristic_versions(store, monkeypatch):
+def test_changing_labels_preserves_original_prediction_across_heuristic_versions(store):
     first = sample()
     values = [first] + [sample(run_id=first['run_id'], point=point) for point in ('middle', 'two_thirds')]
     for value in values:
@@ -581,11 +582,11 @@ def test_changing_labels_preserves_original_prediction_across_heuristic_versions
     ids = [value['id'] for value in values]
     original = {'version': 'audio-vibe-preview-5', 'vibe': 'release', 'sample_count': 3,
                 'dimensions': {'intensity': .6}}
-    monkeypatch.setattr(audio_vibe_prediction, 'predict', lambda samples, **kwargs: original)
-    from yt_playlist.rec import audio_vibe_feedback
-    audio_vibe_feedback.save(store, first['run_id'], ids, ['release'], audio_vibe_prediction.TAXONOMY_VERSION, 2)
-    monkeypatch.setattr(audio_vibe_prediction, 'predict', lambda samples, **kwargs: {'version': 'new-version', 'vibe': 'energize'})
-    audio_vibe_feedback.save(store, first['run_id'], ids[::-1], ['energize'], audio_vibe_prediction.TAXONOMY_VERSION, 3)
+    capture = AudioCapture(store.audio_vibes, publication=store._lock, enabled=lambda: False,
+                           now=iter((2, 3)).__next__, predict=lambda samples, **kwargs: original)
+    capture.feedback(first['run_id'], ids, ['release'], audio_vibe_prediction.TAXONOMY_VERSION)
+    capture.predict = lambda samples, **kwargs: {'version': 'new-version', 'vibe': 'energize'}
+    capture.feedback(first['run_id'], ids[::-1], ['energize'], audio_vibe_prediction.TAXONOMY_VERSION)
     feedback = store.audio_vibes.feedback(first['run_id'])
     assert feedback['vibes'] == ['energize']
     assert feedback['prediction'] == original
@@ -615,9 +616,9 @@ def test_feedback_without_analysis_keeps_song_and_observation_frozen(store, monk
         assert response.json()['feedback']['sample_ids'] == []
         assert client.get('/audio-vibes/runs/' + run_id).json()['playback']['title'] == 'Unanswered song'
     # An absent prediction is also a frozen observation across policy versions.
-    from yt_playlist.rec import audio_vibe_feedback
-    monkeypatch.setattr(audio_vibe_prediction, 'predict', lambda samples: {'version': 'later-policy'})
-    audio_vibe_feedback.save(store, run_id, [], ['relax'], 'audio-session-targets-1', 10)
+    capture = AudioCapture(store.audio_vibes, publication=store._lock, enabled=lambda: False,
+                           now=lambda: 10, predict=lambda samples, **kwargs: {'version': 'later-policy'})
+    capture.feedback(run_id, [], ['relax'], 'audio-session-targets-1')
     assert store.audio_vibes.feedback(run_id)['prediction'] is None
 
 

@@ -28,7 +28,7 @@ def test_native_delivery_replay_preserves_history_and_does_not_roll_current_sour
     _record(store, entry, [first])
     _record(store, entry, [first])
     _record(store, entry, [_observation(.8)], run='two', now=21)
-    selection = 'SELECT source_key,revision FROM rec_musical_sources'
+    selection = 'SELECT id,provider,scope,entity_id,revision FROM rec_musical_sources'
     selected = list(map(tuple, store.conn.execute(selection)))
     revision = store.conn.execute('SELECT revision FROM rec_musical_sources').fetchone()[0]
     _record(store, entry, [first])
@@ -71,9 +71,12 @@ def test_native_sources_keep_distinct_provider_entities(catalog):
     store, entry = catalog, _entry(catalog)
     _record(store, entry, [_observation()])
     _record(store, entry, [_observation(entity_id='other-recording')], run='other')
-    key = json.dumps(['native', 'recording', 'source-recording'], separators=(',', ':'))
-    other = json.dumps(['native', 'recording', 'other-recording'], separators=(',', ':'))
-    assert {row[0] for row in store.conn.execute('SELECT source_key FROM rec_musical_sources')} == {key, other}
+    assert {
+        tuple(row) for row in store.conn.execute('SELECT provider,scope,entity_id FROM rec_musical_sources')
+    } == {
+        ('native', 'recording', 'source-recording'),
+        ('native', 'recording', 'other-recording'),
+    }
 
 
 def test_interrupted_native_publication_preserves_selection(catalog, monkeypatch):

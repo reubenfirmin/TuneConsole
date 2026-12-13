@@ -12,7 +12,7 @@ from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core import destination_schema
 from yt_playlist.core.migrations import MigrationError, migrate, rebuild_history, registry, regular, runner, schema_bootstrap
 from yt_playlist.composition.store import Store
-from yt_playlist.repos.state_document_files import HISTORY
+from yt_playlist.repos.state_document_files import HISTORY, PROVIDERS
 
 
 def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch):
@@ -55,7 +55,7 @@ def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch)
         assert not conn.execute('PRAGMA foreign_key_check').fetchone()
         receipt_lookup = [detail for _, _, _, detail in conn.execute(
             'EXPLAIN QUERY PLAN DELETE FROM recommendation_pools WHERE id=?', (1,))]
-        assert any('ix_recommendation_chunk_receipt_pool_fk' in detail for detail in receipt_lookup)
+        assert any('recommendation_candidates' in detail and 'SEARCH' in detail for detail in receipt_lookup)
         assert 'SCAN collection_file_writes' not in receipt_lookup
         store.settings.set_setting('continuing-write', 'accepted')
         assert store.settings.get_setting('continuing-write') == 'accepted'
@@ -105,13 +105,20 @@ def test_release_upgrade_keeps_paid_attempts_and_unlinks_recommendation_history(
                 'reservation_key,provider,period,usage_kind,units,created_at) '
                 "VALUES (?,?,1,?,'deepseek',0,'requests',1,10)",
                 [(i, request, f'old-usage-{i}') for i, request in enumerate((20, 21, 22), start=1)])
-        rows = [tuple(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')]
+        rows = [dict(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')]
 
         migrate(conn)
         assert conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='album_description_requests'").fetchone()[0] == root
         store.init_schema()
         assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
-        assert [tuple(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')] == rows
+        current = [dict(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')]
+        for before, after in zip(rows, current, strict=True):
+            before['prompt_key'] = before.pop('policy_version')
+            raw = before.pop('outcome_json')
+            assert after.pop('outcome_status') == (json.loads(raw).get('status') if raw else None)
+            assert after == before
+            if raw:
+                assert PROVIDERS.read(conn, f"description:{before['id']}") == json.loads(raw)
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
 

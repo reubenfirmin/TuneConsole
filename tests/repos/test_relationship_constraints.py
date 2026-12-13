@@ -47,8 +47,9 @@ def test_account_scope_guard_rejects_another_accounts_system_playlist(store):
     first = store.playlists.upsert_playlist(a,'LM','A',0,'h',1)
     second = store.playlists.upsert_playlist(b,'LM','B',0,'h',1)
     ref = store.playlists.get_playlist(second).playlist_scope_id
-    with pytest.raises(sqlite3.IntegrityError),store.conn:
-        store.conn.execute('UPDATE playlists SET playlist_scope_id=? WHERE id=?',(ref,first))
+    from yt_playlist.repos.playlist_scopes import require_scope_owner
+    with pytest.raises(sqlite3.IntegrityError):
+        require_scope_owner(store.conn, ref, a)
 
 
 def test_deleted_playlist_ids_never_attach_old_feedback_to_new_memberships(store):
@@ -66,8 +67,9 @@ def test_deleted_playlist_ids_never_attach_old_feedback_to_new_memberships(store
     assert [tuple(row) for row in retained] == [(first,owner,'SAME',0),(second,owner,'SAME',1)]
     assert [row[0] for row in store.conn.execute(
         'SELECT membership_ref_id FROM play_events ORDER BY played_at')] == [first, second]
-    with pytest.raises(sqlite3.IntegrityError),store.conn:
-        store.conn.execute('UPDATE playlists SET is_current=1 WHERE id=?', (first,))
+    from yt_playlist.repos.playlist_scopes import require_membership_update
+    with pytest.raises(sqlite3.IntegrityError):
+        require_membership_update(store.conn, first, new_is_current=1)
 
 
 def test_implicit_rowid_allocation_cannot_retarget_a_retained_membership(store):

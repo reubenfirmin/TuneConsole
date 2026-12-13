@@ -11,7 +11,7 @@ import pytest
 
 from tests.repository_mock_support import no_database, repository_store
 from yt_playlist.rec import rec_params
-from yt_playlist.rec.scoring import AXIS_WEIGHT_UNBOUNDED, axis_adjusted_scores
+from yt_playlist.rec.score_weights import AXIS_WEIGHT_UNBOUNDED, axis_adjusted_scores
 
 
 # Two tracks: a superb fit with no preference behind it, and a mediocre fit in a favored genre.

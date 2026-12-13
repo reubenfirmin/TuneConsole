@@ -10,6 +10,7 @@ from tests.core.test_predecessor_writes import installed
 from tests.test_enrich_queue import _play
 from yt_playlist.core.activity import WorkClosing, cancellable_work
 from yt_playlist.composition.store import Store
+from yt_playlist.repos import track_sources
 
 
 @pytest.fixture
@@ -78,7 +79,7 @@ def test_reused_priority_changes_with_its_real_inputs(queue, change):
         store.enrichment_queue.save_caught_up_at(10)
     elif change == 'removed':
         with store.conn:
-            store.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (first,))
+            track_sources.remove_from_library(store.conn, 'first')
         expected = ['Second']
     assert names(store) == expected
     assert names(store) == expected

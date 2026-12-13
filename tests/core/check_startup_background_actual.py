@@ -27,7 +27,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-import uvloop
 
 
 async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes=False):
@@ -260,8 +259,40 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
     report['controls'] += 'a real sync runs on an additional isolated account. Automatic sync is suppressed.'
 
 
+def protected_fingerprints(store, *, added_recipe_id=None):
+    from yt_playlist.repos.state_document_files import RECIPES
+
+    protected_queries = {
+        'paid_requests': 'SELECT * FROM album_description_requests ORDER BY id',
+        'saved_recipes': '''SELECT id,recipe_id,recipe_revision,recipe_created_at,recipe_media,recipe_model,recipe_journey,
+            recipe_opportunity_id,recipe_option_id,recipe_recovery_filename,recipe_recovery_digest,recipe_recovery_bytes,
+            id AS selection_owner FROM playlist_scopes WHERE recipe_revision IS NOT NULL ORDER BY recipe_id''',
+        'road_trip_recipes': 'SELECT * FROM road_trip_recipes ORDER BY id',
+        'user_choices': 'SELECT * FROM current_runtime_choices ORDER BY id',
+    }
+    result = {}
+    for name, query in protected_queries.items():
+        digest, count = hashlib.sha256(), 0
+        for row in store.conn.execute(query):
+            if name == 'saved_recipes' and added_recipe_id is not None and row['recipe_id'] == added_recipe_id:
+                continue
+            digest.update(json.dumps(tuple(row), ensure_ascii=False, allow_nan=False).encode())
+            if name == 'saved_recipes':
+                facets = RECIPES.read(store.conn, f"facets:{row['selection_owner']}")
+                digest.update(json.dumps(facets, ensure_ascii=False, allow_nan=False).encode())
+            elif name == 'road_trip_recipes':
+                selections = RECIPES.read(store.conn, f"road-trip:{row['id']}")
+                draft = RECIPES.read(store.conn, f"draft:{row['id']}")
+                digest.update(json.dumps([selections, draft], ensure_ascii=False, allow_nan=False).encode())
+            digest.update(b'\n')
+            count += 1
+        result[name] = {'rows': count, 'sha256': digest.hexdigest()}
+    return result
+
+
 async def check(path, report_path, *, launch_radio=False, launch_mix=None, check_ownership=False,
                 tuning_and_vibes=False, trace_schema=False, unrelated_radio=False):
+    import uvloop
     from tests.library_image.fixtures import managed_database
     cache = Path(__file__).resolve().parents[2] / '.pytest_cache'
     assert (managed_database(path) == path or
@@ -269,6 +300,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
     os.environ['YT_PLAYLIST_HOME'] = str(path.with_suffix('.home'))
     os.environ.pop('DEEPSEEK_API_KEY', None)
     from yt_playlist.core.bridge import Bridge
+    from yt_playlist.core import db_snapshot
     from yt_playlist.composition.store import Store
     from yt_playlist.providers import enrichment
     from yt_playlist.rec import transient
@@ -284,6 +316,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
                           'provider availability controlled false; generated-playlist GC deferred.'}
     join, configure = PlaylistRadio.join, enrichment.provider_configuration
     joined = threading.Event()
+    configured = threading.Event()
 
     def observed_join(manager, *args, **kwargs):
         counts['radio_join_attempts'] += 1
@@ -294,8 +327,10 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
         return result
 
     def observed_configuration(*args, **kwargs):
+        result = configure(*args, **kwargs)
         counts['enrichment_configuration'] += 1
-        return configure(*args, **kwargs)
+        configured.set()
+        return result
 
     def save_report():
         report['workers'] = dict(counts)
@@ -305,27 +340,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
     # Request readers override store.conn and store._lock in their own context.
     # Check ownership of the original shared connection throughout the replay.
     serving_connection, serving_lock = store.conn, store._lock
-    protected_queries = {
-        'paid_requests':'SELECT * FROM album_description_requests ORDER BY id',
-        'saved_recipes':'''SELECT id,recipe_id,recipe_revision,recipe_created_at,recipe_media,recipe_model,recipe_journey,
-            recipe_opportunity_id,recipe_option_id,recipe_recovery_filename,recipe_recovery_digest,recipe_recovery_bytes,
-            recipe_facets FROM playlist_scopes WHERE recipe_revision IS NOT NULL ORDER BY recipe_id''',
-        'road_trip_recipes':'SELECT * FROM road_trip_recipes ORDER BY id',
-        'user_choices':'SELECT * FROM current_runtime_choices ORDER BY id',
-    }
-    def fingerprints(*, added_recipe_id=None):
-        result = {}
-        for name,query in protected_queries.items():
-            digest,count = hashlib.sha256(),0
-            excluded_column = 'recipe_id' if name == 'saved_recipes' else None
-            for row in store.conn.execute(query):
-                if added_recipe_id is not None and excluded_column and row[excluded_column] == added_recipe_id:
-                    continue
-                digest.update(json.dumps(tuple(row),ensure_ascii=False,allow_nan=False).encode())
-                digest.update(b'\n')
-                count += 1
-            result[name] = {'rows':count,'sha256':digest.hexdigest()}
-        return result
+    fingerprints = partial(protected_fingerprints, store)
     from yt_playlist.core.connection_lock import ConnectionLock
     acquire,release = ConnectionLock.acquire,ConnectionLock.release
     acquired_at,lock_stats = {},{}
@@ -350,7 +365,8 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
     ownership_errors = []
     schema_queries = {}
     preparation_schema_queries = {}
-    preparation_trace = threading.local()
+    publication_schema_queries = {}
+    schema_trace = threading.local()
     launch_trace = ContextVar('radio_launch_trace', default=None)
     report['radio_launch_sql'] = []
     catalog_sql = re.compile(r'\bsqlite_(?:temp_)?(?:schema|master)\b|'
@@ -362,14 +378,14 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
     finish = DiagnosticConnection._finish
     start = PlaylistRadio.start
 
-    def trace_preparation(operation):
+    def trace_schema_reads(operation, destination):
         def traced(*args, **kwargs):
-            active = getattr(preparation_trace, 'active', False)
-            preparation_trace.active = True
+            previous = getattr(schema_trace, 'destination', schema_queries)
+            schema_trace.destination = destination
             try:
                 return operation(*args, **kwargs)
             finally:
-                preparation_trace.active = active
+                schema_trace.destination = previous
         return traced
 
     def record_sql(stats, stage, sql, started):
@@ -420,7 +436,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
             raise AssertionError('Serving connection used without its lock')
         if trace_schema and stage in ('execute', 'executemany', 'executescript') and catalog_sql.search(args[0]):
             sql = args[0]
-            queries = preparation_schema_queries if getattr(preparation_trace, 'active', False) else schema_queries
+            queries = getattr(schema_trace, 'destination', schema_queries)
             if sql not in queries:
                 queries[sql] = dict(count=0, stack=traceback.format_stack(limit=12))
             queries[sql]['count'] += 1
@@ -437,7 +453,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
     try:
         before = time.monotonic()
         if trace_schema:
-            trace_preparation(store.init_schema)()
+            trace_schema_reads(store.init_schema, preparation_schema_queries)()
         else:
             store.init_schema()
         report['admission_seconds'] = time.monotonic() - before
@@ -463,6 +479,8 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
                 return start_monitor(manager, session)
 
         with patch.object(PlaylistRadio, 'join', observed_join), \
+             patch.object(db_snapshot, 'schema_version',
+                          trace_schema_reads(db_snapshot.schema_version, publication_schema_queries)), \
              patch.object(PlaylistRadio, '_start_monitor', start_live_monitor), \
              patch.object(enrichment, 'provider_configuration', observed_configuration), \
              patch.object(ConnectionLock,'acquire',observed_acquire), \
@@ -529,7 +547,11 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
                              patch.object(DiagnosticConnection, '_finish', traced_finish):
                             await radio_launches(client, ctx, store, bridge, report,
                                                  tuning_and_vibes=tuning_and_vibes)
+                    # Shutdown cancels pending turns. Let enrichment run after the timed launches.
+                    assert await asyncio.to_thread(configured.wait, 60), counts
             assert not ownership_errors, ownership_errors
+            # A snapshot publication checks the header version without scanning the catalog.
+            assert publication_schema_queries.keys() <= {'PRAGMA main.schema_version'}
             assert not schema_queries, {sql: detail['count'] for sql, detail in schema_queries.items()}
             with store._lock:
                 assert list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version'))) == history
@@ -547,7 +569,6 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
                 assert fingerprints(added_recipe_id=added_recipe_id) == protected_before
                 report['protected_sources_and_paid_files_exact'] = True
                 report['regular_history'] = list(map(tuple,store.conn.execute('SELECT version,name FROM schema_changes ORDER BY version')))
-            assert counts['enrichment_configuration'], counts
             report['historical_version'] = history[-1][0]
             report['history_exact'] = True
             report['saved_radio_exact'] = saved_radio_exact
@@ -560,6 +581,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
         report['connection_ownership_errors'] = ownership_errors
         if trace_schema:
             report['startup_preparation_schema_queries'] = preparation_schema_queries
+            report['snapshot_publication_schema_queries'] = publication_schema_queries
             report['runtime_schema_queries'] = schema_queries
         report['serving_lock'] = lock_stats
         save_report()
@@ -569,6 +591,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
 
 
 if __name__ == '__main__':
+    import uvloop
     logging.basicConfig(level=logging.INFO)
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
     faulthandler.dump_traceback_later(90, exit=True)

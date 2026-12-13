@@ -591,11 +591,11 @@ def test_enrich_providers_succeeds_under_readonly_http_middleware_with_empty_out
     first, second = _seed(store)
     rec1 = store.tracks.catalog_subject(first)['recording_id']
     rec2 = store.tracks.catalog_subject(second)['recording_id']
-    # Seed legacy enrichment_provider_state rows with outcomes='[]' and status in ('found', 'no_match').
+    # Seed enrichment_provider_state rows without outcomes rows and status in ('found', 'no_match').
     store.conn.execute(
-        "INSERT INTO enrichment_provider_state(recording_id, provider, cycle, at, status, failures, retry_at, error, outcomes) "
-        "VALUES (?, 'musicbrainz', 0, 100.0, 'found', 0, 0.0, '', '[]'), "
-        "(?, 'lastfm', 0, 101.0, 'no_match', 0, 0.0, '', '[]')",
+        'INSERT INTO enrichment_provider_state(recording_id, provider, cycle, at, status, failures, retry_at, error) '
+        "VALUES (?, 'musicbrainz', 0, 100.0, 'found', 0, 0.0, ''), "
+        "(?, 'lastfm', 0, 101.0, 'no_match', 0, 0.0, '')",
         (rec1, rec2),
     )
     store.conn.commit()
@@ -609,16 +609,21 @@ def test_enrich_providers_succeeds_under_readonly_http_middleware_with_empty_out
         assert 'data-provider="lastfm"' in response.text
         # Background coordinator backfill persists the missing outcomes without blocking or writing on HTTP.
         deadline = time.monotonic() + 5.0
+        rows = {}
         while time.monotonic() < deadline:
-            rows = dict(store.conn.execute(
-                "SELECT provider, outcomes FROM enrichment_provider_state WHERE recording_id IN (?, ?)",
-                (rec1, rec2),
-            ).fetchall())
-            if rows.get('musicbrainz') != '[]' and rows.get('lastfm') != '[]':
+            rows = {
+                prov: (completed_at, bool(found), genre)
+                for prov, completed_at, found, genre in store.conn.execute(
+                    'SELECT provider, completed_at, found, offered_genre '
+                    'FROM enrichment_provider_outcomes WHERE recording_id IN (?, ?) ORDER BY position',
+                    (rec1, rec2),
+                ).fetchall()
+            }
+            if 'musicbrainz' in rows and 'lastfm' in rows:
                 break
             time.sleep(0.05)
-        assert json.loads(rows['musicbrainz']) == [[100.0, True, None]]
-        assert json.loads(rows['lastfm']) == [[101.0, False, None]]
+        assert rows.get('musicbrainz') == (100.0, True, None)
+        assert rows.get('lastfm') == (101.0, False, None)
         # Subsequent poll succeeds cleanly with no remaining missing outcomes.
         second_response = client.get('/enrich/providers')
         assert second_response.status_code == 200

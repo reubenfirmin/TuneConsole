@@ -1,7 +1,49 @@
 """A selected Vibe, its genre hold and its deadline become durable together."""
+from contextlib import closing
+
 import pytest
 
-from yt_playlist.rec import mix_tuning
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import mix_tuning, rec_params
+from yt_playlist.repos.state_document_files import HOME
+
+
+@pytest.mark.parametrize('playing', [False, True])
+def test_home_session_markers_survive_restart_and_expire_with_playback(tmp_path, playing):
+    path = tmp_path / 'state.db'
+    store = Store(path)
+    with closing(store.conn):
+        store.init_schema()
+        account = store.accounts.upsert_account('main', None, True)
+        if playing:
+            store.history.record_play_event(account, 'first', 'first', 1000., source_timezone='UTC')
+        with mix_tuning.adjusting(store, 1010.):
+            rec_params.set_param(store, 'breadth_bias', .5)
+        with mix_tuning.adjusting_vibe(store, 1020.):
+            store.settings.set_setting('home_mix_vibe', 'relax')
+        for name in ('vibe-session', 'tuning-session'):
+            if playing:
+                assert HOME.read(store.conn, name) == [account, 1000.]
+            else:
+                assert HOME.reference(store.conn, name) is None
+        for key in ('home_mix_vibe_updated_at_session', 'home_mix_tuning_updated_at_session'):
+            assert store.settings.get_setting(key) is None
+
+    reopened = Store(path)
+    with closing(reopened.conn):
+        reopened.init_schema()
+        assert reopened.settings.get_setting('home_mix_vibe') == 'relax'
+        assert rec_params.get_param(reopened, 'breadth_bias') == .5
+        if not playing:
+            reopened.history.record_play_event(account, 'first', 'first', 1030., source_timezone='UTC')
+        assert mix_tuning.remaining(reopened, 1040.) == mix_tuning.TTL_S - (40 if playing else 10)
+        reopened.player_events.record_player_event(account, 'bye', 'first', 60, 200, None, '{}', 1060.)
+        reopened.history.record_play_event(account, 'second', 'second', 1070., source_timezone='UTC')
+        assert mix_tuning.expire(reopened, 1080.)
+        assert reopened.settings.get_setting('home_mix_vibe') is None
+        assert rec_params.get_param(reopened, 'breadth_bias') == 0
+        for name in ('vibe-session', 'tuning-session'):
+            assert HOME.reference(reopened.conn, name) is None
 
 
 def tuning_state(store):

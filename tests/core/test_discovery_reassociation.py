@@ -79,7 +79,7 @@ def test_last_source_moves_impressions_only_on_a_confirmed_merge(store,same_reco
     row = s.discovery.get_discovered_tracks()[0]
     expected = (2,3,4) if same_recording else (1,4,4)
     assert (row['offered_count'],row['first_shown'],row['last_shown'])==expected
-    assert s.conn.execute('SELECT count(*) FROM recordings r,json_each(r.discovery_views) WHERE r.id=?',
+    assert s.conn.execute("SELECT count(*) FROM discovery_impressions WHERE kind='track' AND subject_id=?",
                           (previous,)).fetchone()[0] == (0 if same_recording else 1)
     earlier = 'SELECT earlier_offer_count,earlier_first_shown,earlier_last_shown FROM recordings WHERE id=?'
     assert tuple(s.conn.execute(earlier, (previous,)).fetchone()) == ((0,None,None) if same_recording else (3,1,None))
@@ -148,19 +148,17 @@ def test_partial_move_keeps_completed_owners_when_final_invalidation_fails(store
 
 
 def test_membership_and_entry_guards_reject_inconsistent_writes(store):
+    from yt_playlist.repos import discovery_candidates, discovery_sources, track_sources
     a = store.tracks.upsert_track('a','a','Artist',None,200)
     b = store.tracks.upsert_track('b','b','Artist',None,200)
     wrong = subject(store,b)['recording_id']
-    with pytest.raises(sqlite3.IntegrityError,match='another recording'):
-        store.conn.execute('UPDATE recordings SET discovery_entry_id=? WHERE id=?', (a, wrong))
-    store.conn.rollback()
+    with pytest.raises(sqlite3.IntegrityError,match='another recording'), store.conn.atomic():
+        discovery_candidates.admit_track(store.conn, wrong, a, 1)
     discover(store,'a','radio:a',1)
-    with pytest.raises(sqlite3.IntegrityError,match='another recording'):
-        store.conn.execute('UPDATE recordings SET discovery_entry_id=? WHERE discovery_entry_id IS NOT NULL', (b,))
-    store.conn.rollback()
-    with pytest.raises(sqlite3.IntegrityError,match='Replace discovery representative'):
-        store.conn.execute('UPDATE track_sources SET recording_id=? WHERE id=?',(wrong,a))
-    store.conn.rollback()
+    with pytest.raises(sqlite3.IntegrityError,match='another recording'), store.conn.atomic():
+        discovery_sources.replace_representative(store.conn, subject(store, a)['recording_id'], b)
+    with pytest.raises(sqlite3.IntegrityError,match='Replace discovery representative'), store.conn.atomic():
+        track_sources.reassign(store.conn, 'a', wrong)
 
 
 def test_playback_consumers_take_metadata_from_one_available_video(store):

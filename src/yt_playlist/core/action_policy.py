@@ -50,17 +50,8 @@ def require_undoable(action, *, now=None):
         raise ValueError(f'action {action.id} undo window has expired')
 
 
-def imported_pending(action, step):
-    return (action['idempotency_key'] == 'legacy-action:' + str(action['id'])
-            and step['operation'] == 'delete_playlist' and step['phase'] == 'pending'
-            and step['outcome'] == 'not_sent')
-
-
-def step_state(action, operation, value, *, legacy=False):
+def step_state(operation, value):
     phase = value.get('phase', 'pending')
-    if legacy and phase == 'pending' and operation == 'delete_playlist' or imported_pending(
-            action, {'operation': operation, 'phase': phase, 'outcome': 'not_sent'}):
-        phase = 'uncertain'
     outcome = ('unknown' if phase in ('uncertain', 'creating', 'deleting') or
         phase == 'restoring' and value.get('observed') is None else
         'complete' if phase == 'complete' else
@@ -116,10 +107,9 @@ def progress(kind, params, plan, undo, status):
         steps.append((position, 'delete_playlist', entry, ('deletion', position), entry.get('backup')))
     journal = undo.get('recovery')
     if journal is not None:
-        if not isinstance(journal, dict) or journal.get('version') not in (1, 2) or not isinstance(journal.get('steps'), list):
+        if not isinstance(journal, dict) or journal.get('version') != 2 or not isinstance(journal.get('steps'), list):
             raise ValueError('Unsupported action undo journal')
-        entries = sorted(journal['steps'], key=lambda step: step['kind'] != 'backup') if journal['version'] == 1 else journal['steps']
-        for position, entry in enumerate(entries):
+        for position, entry in enumerate(journal['steps']):
             operation = OPERATIONS.get(entry.get('kind'))
             if operation is None:
                 raise ValueError('Unsupported action undo operation')
@@ -143,15 +133,6 @@ def recovery_entry(undo, step):
     if step['operation'] == 'merge_plan':
         return undo['restored'], step['position'] - 500000
     return undo['recovery']['steps'], step['position'] - 1000000
-
-
-def upgrade_journal(undo):
-    journal = undo.get('recovery')
-    if isinstance(journal, dict) and journal.get('version') == 1:
-        journal['steps'].sort(key=lambda step: step['kind'] != 'backup')
-        journal['version'] = 2
-        return True
-    return False
 
 
 def relocate_backup(backups, filename):

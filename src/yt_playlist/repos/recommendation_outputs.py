@@ -1,24 +1,26 @@
 """Bounded opaque output files owned directly by recommendation publications."""
-import hashlib
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-import tempfile
 import time
 from contextlib import contextmanager
 
-from yt_playlist.core import fao, file_collection, file_paths, packed_documents
-from yt_playlist.repos import recommendation_output_records
+from yt_playlist.core import fao, file_collection, file_paths
+from yt_playlist.core.recommendation_files import RecommendationFiles
+from yt_playlist.repos import recommendation_file_writes, recommendation_output_records
 from yt_playlist.repos.recommendation_output_records import (
     OUTPUT_OWNERS, PUBLICATION_TABLES,
     RADIO_SEED_OWNER, RADIO_SEED_SETTING, RADIO_SEED_SURFACE, REPORT_OWNER, REPORT_PARTS, SAVED_OUTPUTS,
     protected_saved,
     saved_reference,
 )
-from yt_playlist.core.sqlite_lifecycle import begin_write, database_path
+from yt_playlist.core.sqlite_lifecycle import begin_write
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.fao import _sync_directory
-from yt_playlist.core.recommendation_content import FORMAT, MAX_BYTES, decode as _decode, decode_json, encode, read, record_id, record_path
+from yt_playlist.core.recommendation_content import (
+    FORMAT, MAX_BYTES, decode as _decode, decode_json, encode, read, record_id, record_path,
+)
+
 
 def root_for_database(path, memory_key):
     return file_paths.root_for_database(path, memory_key, 'recommendations')
@@ -28,13 +30,14 @@ def directory(conn):
     return file_paths.directory(conn, 'recommendations')
 
 
-def publish(root, encoded, *, age=None):
-    if not isinstance(encoded, bytes) or len(encoded) > MAX_BYTES:
-        raise ValueError('Invalid prepared output bytes')
-    digest = hashlib.sha256(encoded).hexdigest()
-    # Validate the exact bytes before exposing a durable path to an SQL owner.
-    _decode(encoded)
-    return packed_documents.publish_encoded(root, encoded, digest, age=age), digest, len(encoded)
+def publish(conn, owner, surface, key, encoded, *, age=None):
+    """Publish a prepared part in the transaction that owns its reference."""
+    files = RecommendationFiles(directory(conn))
+    integrity = files.describe(encoded)
+    identity = recommendation_file_writes.reserve(conn, owner, surface, key, integrity)
+    reference = files.publish_reserved(identity, encoded, expected=integrity, age=age)
+    recommendation_file_writes.complete(conn, identity, owner, surface, key, reference)
+    return reference
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,7 @@ class OrphanCollector:
         if self.batch is None:
             entries = list(islice(self.paths, limit))
             self._batch_entries = len(entries)
-            self.batch = [path for path in entries if path is not None and path.suffix == '.json']
+            self.batch = [path for path in entries if path is not None and record_id(path) is not None]
         if not self._batch_entries:
             yield []
             return
@@ -109,10 +112,10 @@ class OrphanCollector:
                 if str(path) not in owned:
                     try:
                         identity = record_id(path)
-                        if identity is not None and path.stat().st_mtime > cutoff:
+                        if path.stat().st_mtime > cutoff:
                             continue
                         info = fao.read(path).info
-                        if identity is not None and info.mtime_ns / 1e9 > cutoff:
+                        if info.mtime_ns / 1e9 > cutoff:
                             continue
                         length = info.compressed_bytes
                         if not fao.delete(path, expected=info.identity, missing_ok=True):
@@ -122,8 +125,7 @@ class OrphanCollector:
                     changed.add(path.parent)
                     self.removed += 1
                     self.byte_size += length
-                    if identity is not None:
-                        self.removed_ids.append(identity)
+                    self.removed_ids.append(identity)
         finally:
             for parent in changed:
                 _sync_directory(parent)

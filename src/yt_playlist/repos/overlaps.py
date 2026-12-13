@@ -1,6 +1,8 @@
 """OverlapRepo: the Cleanup page's dismissal state: suppressed overlap pairs, overlap-ignored
 playlists, kept pairs, plus the category-scoped cleanup ignores (per-playlist empty/tiny dismissals
 and per-merge dismissals)."""
+import math
+
 from yt_playlist.repos import playlist_scope_state as scope_state
 from yt_playlist.repos.playlist_scopes import ensure
 from yt_playlist.repos.base import Repo, synchronized
@@ -12,7 +14,7 @@ _SUPPRESS = '''INSERT INTO playlist_overlap_decisions
     ON CONFLICT(first_playlist_scope_id,second_playlist_scope_id) DO UPDATE
     SET is_suppressed=1,suppressed_at=excluded.suppressed_at WHERE is_suppressed=0'''
 _PAIR = 'first_playlist_scope_id=? AND second_playlist_scope_id=?'
-_DISMISSAL_TIMES = "json_group_object(key,CASE WHEN value IS NOT NULL THEN json(printf('%!.26g',value)) END)"
+_CLEANUP_COLUMNS = {'empty': 'empty_ignored_at', 'tiny': 'tiny_ignored_at'}
 
 
 class OverlapRepo(Repo):
@@ -107,33 +109,45 @@ class OverlapRepo(Repo):
     def ignore_cleanup(self, ytm, category, now) -> None:
         """Dismiss one playlist from ONE cleanup category (e.g. 'this is empty, stop suggesting it').
         Scoped: it stays eligible in every other category."""
+        if category is None:
+            return
+        column = _CLEANUP_COLUMNS.get(category)
+        if column is None:
+            raise ValueError(f'Unknown cleanup dismissal category: {category}')
+        timestamp = 0.0 if now is None else float(now)
+        if not math.isfinite(timestamp):
+            raise ValueError('Cleanup dismissal time must be finite')
         with self.conn:
             scope = ensure(self.conn, ytm)
-            self.conn.execute(f'''UPDATE playlist_scopes SET cleanup_dismissals=(
-                SELECT {_DISMISSAL_TIMES} FROM (
-                    SELECT key,value FROM json_each(cleanup_dismissals)
-                    UNION ALL SELECT CAST(? AS TEXT),?
-                )
-            ) WHERE id=? AND ? IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM json_each(cleanup_dismissals) WHERE key=CAST(? AS TEXT))''',
-                (category, now, scope, category, category))
+            self.conn.execute(
+                f'UPDATE playlist_scopes SET {column}=? WHERE id=? AND {column} IS NULL',
+                (timestamp, scope),
+            )
 
     @synchronized
     def unignore_cleanup(self, ytm, category) -> None:
+        column = _CLEANUP_COLUMNS.get(category)
+        if column is None:
+            return
         with self.conn:
             scope = ensure(self.conn, ytm)
-            self.conn.execute(f'''UPDATE playlist_scopes SET cleanup_dismissals=(
-                SELECT {_DISMISSAL_TIMES} FROM json_each(cleanup_dismissals) WHERE key<>CAST(? AS TEXT)
-            ) WHERE id=? AND EXISTS (SELECT 1 FROM json_each(cleanup_dismissals) WHERE key=CAST(? AS TEXT))''',
-                (category, scope, category))
+            self.conn.execute(
+                f'UPDATE playlist_scopes SET {column}=NULL WHERE id=? AND {column} IS NOT NULL',
+                (scope,),
+            )
 
     @synchronized
     def get_cleanup_ignored(self) -> dict:
         """{category: set(ytm)} of per-playlist cleanup dismissals."""
         out: dict = {}
-        for scope, category in self.conn.execute(
-                'SELECT p.id,d.key FROM playlist_scopes p JOIN json_each(p.cleanup_dismissals) d'):
-            out.setdefault(category, set()).add(scope)
+        for scope, empty_at, tiny_at in self.conn.execute(
+            'SELECT id,empty_ignored_at,tiny_ignored_at FROM playlist_scopes '
+            'WHERE empty_ignored_at IS NOT NULL OR tiny_ignored_at IS NOT NULL'
+        ):
+            if empty_at is not None:
+                out.setdefault('empty', set()).add(scope)
+            if tiny_at is not None:
+                out.setdefault('tiny', set()).add(scope)
         return out
 
     # --- per-merge ignores (Exact / Near-duplicate groups) ---------------------------------------

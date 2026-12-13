@@ -88,7 +88,7 @@ def test_vibe_artist_pressure_uses_only_fitting_eligible_neighbor_tracks(monkeyp
     for group in data['preview']['groups']:
         group.update(name=f"Group {group['id']}", display=True)
     data.update(meta={}, vibe_rank=SimpleNamespace(preset='uplift'),
-                recommendation_generation=1, allocation={'1': 1.})
+                allocation={'1': 1.})
     pools = {'1': tracks('Underworld', 25), '2': tracks('Wrong vibe', 25),
              '3': [row for index in range(6) for row in tracks(f'Related {index}', 2)]}
     affinities = {row['key']: .1 if row['artist'] == 'Wrong vibe' else .9
@@ -113,6 +113,6 @@ def test_vibe_artist_pressure_uses_only_fitting_eligible_neighbor_tracks(monkeyp
 
 def test_temporal_fallback_keeps_wheelhouse_order_with_lightweight_candidate_facts():
     first, second, other = [{'key': key, 'year': 2000} for key in ('first', 'second', 'other')]
-    ranks = {stored_groups.source(1, 'wheelhouse'): [first, second],
-             stored_groups.source(1, 'explore'): [second, other, first]}
-    assert stored_groups.lane_candidates(1, ranks, 'temporal') == [first, second, other]
+    ranks = {stored_groups.source('wheelhouse'): [first, second],
+             stored_groups.source('explore'): [second, other, first]}
+    assert stored_groups.lane_candidates(ranks, 'temporal') == [first, second, other]

@@ -38,9 +38,10 @@ class CollectionCollector:
                     return 0
                 owned = repository.required(self.owners, [str(path) for path in self.files.batch], self.OWNER_PAGE)
                 removed = self.files.remove(owned)
-        removed_ids = getattr(self.files, 'removed_ids', ())
-        if isinstance(removed_ids, (list, tuple)) and removed_ids:
-            repository.delete_receipts(removed_ids)
+        if self.files.removed_ids:
+            repository.delete_receipts(self.files.removed_ids)
+            self.files.removed_ids.clear()
+        self.files.batch = None
         return removed
 
     def close(self):

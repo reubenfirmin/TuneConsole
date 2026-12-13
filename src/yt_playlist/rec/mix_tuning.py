@@ -1,26 +1,27 @@
 """The Home mix controls are temporary, separate from learned taste."""
 from contextlib import contextmanager
 from dataclasses import dataclass
-import json
 
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.rec_model_policy import SESSION_IDLE_S, session_identity, steering_remaining
 from yt_playlist.repos.recommendation_requests import GENRE_RESET, HOME_GENRE, HOME_VIBE
+from yt_playlist.repos.state_document_files import HOME
 from yt_playlist.rec import rec_params
 
 TTL_S = SESSION_IDLE_S
 UPDATED_AT_SETTING = "home_mix_tuning_updated_at"
 VIBE_UPDATED_AT_SETTING = 'home_mix_vibe_updated_at'
+SESSION_FILES = {UPDATED_AT_SETTING: 'tuning-session', VIBE_UPDATED_AT_SETTING: 'vibe-session'}
 
 PUBLICATION_INPUTS = frozenset({
     ('taste_axes', 'group:mix_controls'),
     ('collection_file_writes', 'key:owner:' + HOME_GENRE),
     ('collection_file_writes', 'key:owner:' + GENRE_RESET),
+    ('collection_file_writes', 'key:owner:' + HOME_VIBE),
+    *(('collection_file_writes', 'key:owner:' + name) for name in SESSION_FILES.values()),
     *(('settings', 'key:' + key) for key in (
-        HOME_VIBE,
-        UPDATED_AT_SETTING, UPDATED_AT_SETTING + '_session',
-        VIBE_UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING + '_session',
+        UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING,
         'home_mix_vibe',
         rec_params.SETTING_PREFIX + 'breadth_bias', rec_params.SETTING_PREFIX + 'erosion_view_cap')),
 })
@@ -73,11 +74,12 @@ def _resume_genres(store, now):
 
 
 def _left(store, key, now, get_session=None):
-    raw = store.settings.get_setting(key)
-    if raw is None:
-        return None
+    with store._lock:
+        raw = store.settings.get_setting(key)
+        if raw is None:
+            return None
+        scope = HOME.read(store.conn, SESSION_FILES[key])
     from yt_playlist.library.listening_window import active_session, first_steering_session
-    scope = json.loads(store.settings.get_setting(key + '_session') or 'null')
     session = active_session(store, now) if get_session is None else get_session()
     return steering_remaining(float(raw), scope, session, now,
                               lambda at, until: first_steering_session(store, at, until))
@@ -87,8 +89,16 @@ def _set_clock(store, key, now):
     from yt_playlist.library.listening_window import active_session
     store.settings.set_setting(key, str(now))
     session = active_session(store, now)
-    store.settings.set_setting(key + '_session', json.dumps(session_identity(session)))
+    if session is None:
+        HOME.clear(store.conn, SESSION_FILES[key])
+    else:
+        HOME.write(store.conn, SESSION_FILES[key], session_identity(session))
     return session
+
+
+def _clear_clock(store, key):
+    store.settings.delete_setting(key)
+    HOME.clear(store.conn, SESSION_FILES[key])
 
 
 def clock_left(raw, now):
@@ -142,10 +152,8 @@ def reset(store, *, keep_vibe=False, selected_at=None) -> None:
                 from yt_playlist.rec import recurring_vibe_selections
                 recurring_vibe_selections.record(store, '', store.settings.get_setting('home_mix_vibe'), selected_at)
             store.settings.delete_setting("home_mix_vibe")
-            store.settings.delete_setting(VIBE_UPDATED_AT_SETTING)
-            store.settings.delete_setting(VIBE_UPDATED_AT_SETTING + '_session')
-        store.settings.delete_setting(UPDATED_AT_SETTING)
-        store.settings.delete_setting(UPDATED_AT_SETTING + '_session')
+            _clear_clock(store, VIBE_UPDATED_AT_SETTING)
+        _clear_clock(store, UPDATED_AT_SETTING)
 
 
 @finalizer
@@ -167,8 +175,7 @@ def expire(store, now) -> bool:
             if decision['vibe']:
                 changed = bool(store.settings.get_setting('home_mix_vibe')) or decision['has_vibe_clock']
                 store.settings.delete_setting('home_mix_vibe')
-                store.settings.delete_setting(VIBE_UPDATED_AT_SETTING)
-                store.settings.delete_setting(VIBE_UPDATED_AT_SETTING + '_session')
+                _clear_clock(store, VIBE_UPDATED_AT_SETTING)
                 if decision['resume_genres']:
                     _resume_genres(store, now)
             if decision['ordinary']:
@@ -209,6 +216,5 @@ def adjusting_vibe(store, now):
                 adjustment.remaining = remaining(store, now, get_session=lambda: session)
             else:
                 _resume_genres(store, now)
-                store.settings.delete_setting(VIBE_UPDATED_AT_SETTING)
-                store.settings.delete_setting(VIBE_UPDATED_AT_SETTING + '_session')
+                _clear_clock(store, VIBE_UPDATED_AT_SETTING)
                 adjustment.remaining = remaining(store, now)

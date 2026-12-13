@@ -178,13 +178,13 @@ class Artists:
         A contextual historical label stays unresolved on other recordings.
         This is not permission to merge that artist identity globally.
         """
-        source = 'confirmed_recording_credit:' + json.dumps(proof, sort_keys=True)
+        source = 'confirmed_recording_credit'
         display = ' & '.join(member['name'] for member in proof['members'])
         credit = artist_credits.normalize_credit(display, proof['members'], source)
         identities = [self.repository.provider_id(member.provider, member.raw_id) for member in credit.members]
         if any(identity is None for identity in identities):
             return False
-        self.repository.store_credit(entry, artist_credits.bind_credit(credit, identities), source, now)
+        self.repository.store_credit(entry, artist_credits.bind_credit(credit, identities), source, now, proof=proof)
         return True
 
     @finalizer

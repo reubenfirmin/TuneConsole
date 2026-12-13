@@ -5,6 +5,8 @@ scope IDs and never reinterpret one as a provider identifier.
 """
 import math
 
+from . import recommendation_invalidation
+
 
 def _writing(conn):
     if not conn.in_transaction:
@@ -30,24 +32,35 @@ def set_provenance(conn, scope_id, *, origin, adopted, description=None):
         raise ValueError('Invalid playlist origin')
     if description is not None and not isinstance(description, str):
         raise ValueError('Playlist description must be text or unknown')
+    changed = conn.execute('SELECT 1 FROM playlist_scopes WHERE id=? AND (origin IS NOT ? OR adopted IS NOT ?)',
+                           (scope_id, origin, adopted)).fetchone()
     conn.execute('UPDATE playlist_scopes SET origin=?,adopted=?,provenance_description=? '
         'WHERE id=? AND (origin IS NOT ? OR adopted IS NOT ? OR provenance_description IS NOT ?)',
         (origin, adopted, description, scope_id, origin, adopted, description))
+    if changed:
+        recommendation_invalidation.queue_refresh(conn)
 
 
 def adopt(conn, scope_id, description):
     _writing(conn)
     if not isinstance(description, str):
         raise ValueError('Playlist description must be text')
+    changed = conn.execute("SELECT 1 FROM playlist_scopes WHERE id=? AND origin='tuneconsole' AND adopted IS NOT 1",
+                           (scope_id,)).fetchone()
     conn.execute("UPDATE playlist_scopes SET adopted=1,provenance_description=? WHERE id=? AND origin='tuneconsole' "
         'AND (adopted IS NOT 1 OR provenance_description IS NOT ?)', (description, scope_id, description))
+    if changed:
+        recommendation_invalidation.queue_refresh(conn)
 
 
 def set_group(conn, scope_id, name):
     _writing(conn)
     if name is not None and not isinstance(name, str):
         raise ValueError('Playlist group must be text or absent')
-    conn.execute('UPDATE playlist_scopes SET group_name=? WHERE id=? AND group_name IS NOT ?', (name, scope_id, name))
+    changed = conn.execute('UPDATE playlist_scopes SET group_name=? WHERE id=? AND group_name IS NOT ?',
+                           (name, scope_id, name)).rowcount
+    if changed:
+        recommendation_invalidation.queue_refresh(conn)
 
 
 def set_hidden(conn, scope_id, hidden):

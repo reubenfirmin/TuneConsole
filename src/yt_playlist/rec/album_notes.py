@@ -7,7 +7,7 @@ import logging
 from yt_playlist.core.editorial_catalog import EditorialCatalog
 
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded, check_cancellable_work
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.accounts import account_access
 from yt_playlist.providers import release_notes, album_editorial, wikipedia
 from yt_playlist.rec import album_descriptions
 from yt_playlist.library.album_fetch import fetch_album
@@ -57,7 +57,7 @@ def _artist_artwork(client, album, catalog=None):
     names = {album['artist'], entry.get('artist', ''), *entry.get('artist_aliases', [])} - {''}
     keys = {artist_key(name) for name in names}
     check_cancellable_work()
-    for row in YouTubeMusicAccess.for_client(client).artist_artwork(album['artist']):
+    for row in account_access(client).artist_artwork(album['artist']):
         if artist_key(row.get('artist') or '') not in keys:
             continue
         url = release_notes.public_url(row['thumbnail'])

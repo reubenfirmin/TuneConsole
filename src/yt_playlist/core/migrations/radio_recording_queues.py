@@ -54,6 +54,8 @@ def validate(conn):
         row = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (table,)).fetchone()
         if row is None or new not in row[0]:
             raise MigrationError('Recording Radio queue declaration is missing: ' + table)
+    if conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_domain_integrity_guards'").fetchone():
+        return
     for name in GUARDS:
         sql, = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
         if SCOPE not in sql:

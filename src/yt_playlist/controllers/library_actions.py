@@ -9,9 +9,9 @@ from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
-from yt_playlist.library.playlist_metadata import PROMOTED_DESCRIPTION
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
-from yt_playlist.library.playlist_deletion import delete_saved_playlist, queue_playlist_delete
+from yt_playlist.controllers.youtube.playlist_mutation import mark_promoted
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_deletion import delete_saved_playlist, queue_playlist_delete
 from yt_playlist.repos.base import GENERATED_GROUP
 
 
@@ -275,12 +275,7 @@ class LibraryActions:
             if recipe.get('opportunity_id') and recipe.get('option_id'):
                 self.respond(recipe['opportunity_id'], 'promote', self.now(), option_id=recipe['option_id'],
                              action_id=event, details={'playlist_id': pid})
-        client = (self.clients() or {}).get(playlist.account_id)
-        if client:
-            try:
-                client.edit_playlist(playlist.provider_playlist_id, description=PROMOTED_DESCRIPTION)
-            except Exception:
-                self.logger.warning('promotion marker not confirmed: %s', playlist.provider_playlist_id, exc_info=True)
+        mark_promoted(self.clients(), playlist, self.logger)
 
     def delete(self, ids):
         queued = []

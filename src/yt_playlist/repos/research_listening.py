@@ -10,7 +10,7 @@ def episode_evidence(conn, account):
         FROM play_event_subjects e LEFT JOIN play_event_calendar c ON c.event_id=e.id
         WHERE e.account_id=? AND EXISTS(SELECT 1 FROM play_event_sources s
           WHERE s.event_id=e.id AND s.source='live')''', (account,))
-    playback = conn.execute('''SELECT account_id,at,kind,payload FROM player_events
+    playback = conn.execute('''SELECT account_id,at,kind,playback_state,paused,muted,tab_muted,volume,continuation FROM player_events
         WHERE account_id=? AND (kind='bye' OR (video_id IS NOT NULL AND kind IN ('tick','state')))''',
         (account,))
     return [*plays, *playback]

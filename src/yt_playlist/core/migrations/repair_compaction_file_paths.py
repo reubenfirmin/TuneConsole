@@ -334,6 +334,9 @@ def validate(conn):
         ('settings', 'value'),
     )
     for table, col in checks:
+        if col not in {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}:
+            # Later file cutovers remove the superseded SQL body entirely.
+            continue
         for (value,) in conn.execute(
             f"SELECT {col} FROM {table} "
             f"WHERE {col} LIKE '%.compaction-%' OR {col} LIKE '%tuneconsole-compact-%'"

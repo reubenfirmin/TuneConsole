@@ -53,11 +53,13 @@ def test_change_299_migrates_mood_events_and_retires_legacy_mode_storage(tmp_pat
             ).lastrowid
             conn.execute(
                 "INSERT INTO mood_events(created_at,direction,seeds) VALUES (1000.0, 1, ?)",
-                (json.dumps([{'key': 'song a|artist', 'recording_id': rec_id}]),),
+                (json.dumps([{'position': 0, 'recording_id': rec_id,
+                              'unresolved_key': None, 'reason': None}]),),
             )
             conn.execute(
                 "INSERT INTO mood_events(created_at,direction,seeds) VALUES (1010.0, -1, ?)",
-                (json.dumps([{'key': 'song b|artist', 'recording_id': rec_b}]),),
+                (json.dumps([{'position': 0, 'recording_id': rec_b,
+                              'unresolved_key': None, 'reason': None}]),),
             )
             # Legacy-only mode row (no current_definition, no members).
             conn.execute(
@@ -112,8 +114,8 @@ def test_change_299_migrates_mood_events_and_retires_legacy_mode_storage(tmp_pat
             (1010.0, -1, ['song b|artist']),
             (1000.0, 1, ['song a|artist']),
         ]
-        # Recording retention trigger still blocks deleting a recording referenced by a mood event.
-        with pytest.raises(sqlite3.IntegrityError, match='retains this identity'):
+        # The relational reference still retains a recording used by a mood event.
+        with pytest.raises(sqlite3.IntegrityError, match='FOREIGN KEY'):
             with conn:
                 conn.execute('DELETE FROM recordings WHERE id=?', (rec_b,))
 
@@ -124,9 +126,9 @@ def test_change_299_migrates_mood_events_and_retires_legacy_mode_storage(tmp_pat
 
         # 3. taste_groups dropped legacy columns, kept live group & member, pruned legacy-only row.
         group_cols = {row[1] for row in conn.execute('PRAGMA table_info(taste_groups)')}
-        assert group_cols == {'id', 'external_key', 'created_at', 'current_definition'}
-        groups = conn.execute('SELECT id, external_key FROM taste_groups').fetchall()
-        assert [(g[0], g[1]) for g in groups] == [(live_gid, 'group-live')]
+        assert group_cols == {'id', 'external_key', 'created_at', 'name', 'display'}
+        groups = conn.execute('SELECT id, external_key, name FROM taste_groups').fetchall()
+        assert [(g[0], g[1], g[2]) for g in groups] == [(live_gid, 'group-live', 'Late Night')]
         assert conn.execute('SELECT group_id FROM group_members WHERE recording_id=?', (rec_id,)).fetchone()[0] == live_gid
 
         # 4. Retired settings cleaned, unrelated settings preserved.

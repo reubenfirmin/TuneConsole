@@ -200,6 +200,41 @@ def test_song_bookmark_uses_the_query_that_found_it(music_app, page, outcome):
     assert not errors
 
 
+def test_add_to_library_refreshes_the_current_search_after_the_song_row_is_gone(music_app, page):
+    base, catalog = music_app
+    search = catalog.search
+    catalog.search = lambda query, **options: search(query, **options) if query == 'favorite' else []
+    errors = prepare_page(page, 1440)
+    held = []
+    page.route('**/search/songs/save', lambda route: held.append(route), times=1)
+    page.goto(base + '/playlists')
+    page.keyboard.press('Control+k')
+    dialog = page.locator('#music-search')
+    field = dialog.get_by_role('searchbox', name='Search music')
+    field.fill('favorite')
+    dialog.get_by_role('tab', name='YouTube Music', exact=True).click()
+    add = dialog.get_by_role('button', name='Add to library: A favorite song', exact=True)
+    with page.expect_request('**/search/songs/save') as save:
+        add.click()
+    assert save.value.post_data_json['query'] == 'favorite'
+
+    # The new search matches the song locally only once the save completes.
+    field.fill('favorite artist song')
+    expect(dialog.locator('#music-catalog-count')).to_be_visible()
+    expect(dialog.locator('#music-catalog-count')).to_have_text('0')
+    expect(dialog.locator('[data-video-id="exact-song"]')).to_have_count(0)
+    dialog.get_by_role('tab', name='My library', exact=True).click()
+    expect(dialog.locator('#music-library-count')).to_be_visible()
+    expect(dialog.locator('#music-library-count')).to_have_text('0')
+    with page.expect_response('**/search/songs/save') as response:
+        held.pop().continue_()
+    assert response.value.json()['state'] == 'saved'
+    expect(dialog.locator('[data-library-video="exact-song"]')).to_be_visible()
+    expect(field).to_have_value('favorite artist song')
+    assert catalog.writes == [['private-add-token']]
+    assert not errors
+
+
 @pytest.mark.parametrize('reload_saved_set', [True])
 def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_app, store, page, reload_saved_set):
     from tests.browser.welcome_support import dismiss_welcome
@@ -314,11 +349,11 @@ def test_playlist_control_uses_shared_dialog_and_preserves_search(
     # and wakes mirror work; run that queued reconciliation with the fake client.
     assert catalog.added == []
     wake.assert_called()
-    assert playlist in store.playlists.repository.mirror_batch()
-    assert settle_mirror(store.playlists, playlist, {1: catalog}) == 'confirmed'
+    assert playlist in store.youtube.mirror_batch()
+    assert settle_mirror(store.youtube, playlist, {1: catalog}) == 'confirmed'
     assert catalog.added == [('DEST', ['exact-song'])]
     assert [row['videoId'] for row in catalog.get_playlist('DEST')['tracks']] == ['exact-song']
-    assert store.playlists.playback_plan(playlist) == {
+    assert store.youtube.playback_plan(playlist) == {
         'kind': 'provider', 'provider_id': 'DEST', 'first_video_id': 'exact-song'}
     assert store.charts.playlist_tracks_detail(playlist) == saved
     if source == 'catalog':

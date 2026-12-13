@@ -19,7 +19,7 @@ from yt_playlist.util.genre_catalog import canonical_name, family_label
 
 
 def _axis_rows(prefix, shares, weights, standing, leans, fparams, session=None):
-    """One row per facet on an axis, carrying the EXACT multiplier chain `scoring._axis_mult` applies:
+    """One row per facet on an axis, carrying the EXACT multiplier chain `score_weights._axis_mult` applies:
 
         effective = permanent_weight x standing_lean x transient_mult
 

@@ -55,7 +55,7 @@ def test_live_home_reads_metadata_changes_on_the_next_request(browser_store, mai
     tracks = publish_live_mix_inputs(store)
     returning_listener(store, 'mixes', now=1000)
     track = next(track for track in tracks if track['video_id'].startswith('live-wheelhouse-'))
-    previous_head = store.recommendations.head('home')['id']
+    previous_head = store.recommendations.pool('home', 'all', 'wheelhouse')
     with client_for(store) as client:
         store._evidence_maintenance = int(maintenance)
         first = client.get('/')
@@ -69,18 +69,18 @@ def test_live_home_reads_metadata_changes_on_the_next_request(browser_store, mai
         cards = client.get('/home/cards').text
         assert 'Corrected title' in cards
         assert track['title'] not in cards
-        assert store.recommendations.head('home')['id'] == previous_head
+        assert store.recommendations.pool('home', 'all', 'wheelhouse') == previous_head
 
 
 @pytest.mark.parametrize('background_commit', [False, True])
 def test_home_reuses_version_memberships_within_each_response_during_evidence_maintenance(
         browser_store, monkeypatch, background_commit):
-    from yt_playlist.repos import recording_relationships
+    from yt_playlist.repos import recording_versions
 
     store = browser_store
     publish_live_mix_inputs(store)
     returning_listener(store, 'mixes', now=1000)
-    original = recording_relationships.policy
+    original = recording_versions.policy
     calls = []
 
     def policy(*args, **kwargs):
@@ -93,7 +93,7 @@ def test_home_reuses_version_memberships_within_each_response_during_evidence_ma
         return original(*args, **kwargs)
 
     with client_for(store) as client:
-        monkeypatch.setattr(recording_relationships, 'policy', policy)
+        monkeypatch.setattr(recording_versions, 'policy', policy)
         store._evidence_maintenance = 1
         counts = []
         for _ in range(2):
@@ -128,8 +128,8 @@ def test_home_ignores_expired_tuning_before_coordinator_cleanup(browser_store):
 def test_failed_home_visit_does_not_advance_only_some_cards(file_backed_store, caplog):
     store = file_backed_store
     returning_listener(store, 'mixes', now=1000)
-    store.conn.execute("CREATE TEMP TRIGGER interrupt_visit BEFORE INSERT ON settings "
-                       f"WHEN NEW.key='{recommendation_impressions.PREFIX + recommendation_impressions.CARD}' "
+    store.conn.execute("CREATE TEMP TRIGGER interrupt_visit BEFORE INSERT ON recommendation_exposure_counts "
+                       f"WHEN NEW.surface='{recommendation_impressions.CARD}' "
                        "BEGIN SELECT RAISE(ABORT,'Interrupted visit accounting'); END")
     with client_for(store) as client:
         assert client.get('/').status_code == 200

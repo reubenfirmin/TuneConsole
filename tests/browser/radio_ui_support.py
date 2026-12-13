@@ -25,7 +25,7 @@ def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True
     # This fixture offers an already prepared Radio menu. Match the observed
     # readiness used by native Home navigation, as well as the mocked API.
     with store.conn:
-        store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",1,0]]'")
+        store.conn.execute('UPDATE recordings SET first_enriched_at=1, last_enriched_at=1')
     store.settings.set_setting('radio_seed_offer', json.dumps({'tracks': tracks, 'menu_id': 'seeds'}))
     # This is a returning listener's unlocked launcher. Prepared output alone
     # does not establish that a fresh account has reached Radio on the journey.

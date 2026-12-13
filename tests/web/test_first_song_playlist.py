@@ -3,14 +3,14 @@ import logging
 import threading
 
 from yt_playlist.core.activity import Activity
-from yt_playlist.web import first_song_playlist
+from yt_playlist.controllers.youtube import first_song_playlist
 
 
 def test_timeout_defers_without_traceback_and_unexpected_error_keeps_traceback(caplog):
     release = threading.Event()
     activity = Activity()
     try:
-        with caplog.at_level(logging.INFO, logger='yt_playlist.web.first_song_playlist'):
+        with caplog.at_level(logging.INFO, logger='yt_playlist.controllers.youtube.first_song_playlist'):
             result = first_song_playlist._bounded(
                 activity,
                 lambda: release.wait(5),

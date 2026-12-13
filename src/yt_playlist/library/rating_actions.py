@@ -1,8 +1,10 @@
 """Save frontend ratings on the writer; process their durable follow-ups separately."""
 import logging
 from math import inf, nextafter
+import time
 
 from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.controllers.youtube.ratings import confirm_rating
 from yt_playlist.core.playback_inbox import inbox
 from yt_playlist.core.worker_coordinator import finalizer, require_compute_phase
 from yt_playlist.library import rating_projection
@@ -74,8 +76,7 @@ def _project(store, row):
             rating_projection.reconcile_recordings(store, {key})
         if (not remote_changed and (previous_device or {}).get('status', 'INDIFFERENT') != data['status']
                 and data['status'] in {'LIKE', 'DISLIKE'}):
-            from yt_playlist.library.command_hooks import emit
-            emit(store, data['status'].lower(), recording_id=recording, at=now)
+            store.command_hooks.emit(data['status'].lower(), recording_id=recording, at=now)
     if recording is not None:
         status = store.tracks.repository.recording_rating_status(recording)
     elif account is not None and videos:
@@ -126,13 +127,68 @@ def _record_rating_advance(store, row, recording, context):
         '{"rating_advance":true}', context['at'], capture_id='rating-advance:' + row['capture_id'])
 
 
-def deliver(store, clients, *, mirror=None, limit=8):
+_RATING_FILE_PREFIX = 'recording_rating-'
+
+
+def _deferred_blocked(entry, capture_id, latest, clients, now_mono):
+    account = entry['account_id']
+    if not any(latest.get((account, video)) == capture_id for video in entry['videos']):
+        return False
+    if entry['waiting_client']:
+        return clients.get(account) is None
+    return entry['retry_at'] > now_mono
+
+
+def deliver(store, clients, *, mirror=None, limit=8, provider_cooldown=0.0, has_more=None):
     """Provider calls own no writer. An unavailable early item cannot block later ones."""
+    from yt_playlist.core import fao
+    from yt_playlist.core.work_errors import WorkBudgetExceeded
+
     require_compute_phase()
     queue, completed = inbox(store), 0
-    rows = list(queue.file.rows(kind='recording_rating'))
-    latest = {(row['account_id'], video): row['capture_id']
-              for row in rows for video in row['body']['data']['videos']}
+    deferred = getattr(queue, '_deferred_ratings', None)
+    if deferred is None:
+        deferred = queue._deferred_ratings = {}
+    if provider_cooldown <= 0:
+        deferred.clear()
+
+    entries_on_disk = [
+        (name, name[21 + len(_RATING_FILE_PREFIX):-5])
+        for name in queue.file.names()
+        if name[21:].startswith(_RATING_FILE_PREFIX)
+    ]
+    present_ids = {cid for _, cid in entries_on_disk}
+    for stale in set(deferred) - present_ids:
+        deferred.pop(stale, None)
+
+    unread_names = [name for name, cid in entries_on_disk if cid not in deferred]
+    loaded = ({row['capture_id']: row for row in queue.file.rows(kind='recording_rating', names=unread_names)}
+              if unread_names else {})
+
+    latest = {}
+    for _, cid in entries_on_disk:
+        if (info := deferred.get(cid)) is not None:
+            account, videos = info['account_id'], info['videos']
+        elif (row := loaded.get(cid)) is not None:
+            account, videos = row['account_id'], row['body']['data']['videos']
+        else:
+            continue
+        for video in videos:
+            latest[account, video] = cid
+
+    if deferred:
+        now_mono = time.monotonic()
+        woken_names = []
+        for name, cid in entries_on_disk:
+            info = deferred.get(cid)
+            if info is not None and not _deferred_blocked(info, cid, latest, clients, now_mono):
+                deferred.pop(cid, None)
+                woken_names.append(name)
+        if woken_names:
+            for row in queue.file.rows(kind='recording_rating', names=woken_names):
+                loaded[row['capture_id']] = row
+
+    rows = list(loaded.values())
     cursor = getattr(queue, '_rating_delivery_cursor', 0)
     rows.sort(key=lambda row: (row['sequence'] <= cursor, row['sequence']))
     for row in rows[:limit]:
@@ -144,7 +200,7 @@ def deliver(store, clients, *, mirror=None, limit=8):
         data, account = row['body']['data'], row['account_id']
         recording = store.tracks.resolve_recording(data['recording_id']) if data['recording_id'] is not None else None
         videos = [video for video in data['videos']
-                  if latest[account, video] == row['capture_id']
+                  if latest.get((account, video)) == row['capture_id']
                   and (data['recording_id'] is None or recording is not None
                        and store.tracks.recording_for_source(video) == recording)
                   and (store.tracks.item_rating(account, video) or {}).get('status') == data['status']]
@@ -155,12 +211,30 @@ def deliver(store, clients, *, mirror=None, limit=8):
             if not row.get('projected'):
                 attribute(store, row)
                 queue.file.mark_projected(row)
-            if videos and client is None:
-                continue
+        except (fao.FileChanged, WorkBudgetExceeded):
+            continue
+        except Exception:
+            if provider_cooldown > 0:
+                deferred[row['capture_id']] = {
+                    'account_id': account,
+                    'videos': tuple(data['videos']),
+                    'waiting_client': False,
+                    'retry_at': time.monotonic() + provider_cooldown,
+                }
+            logger.warning('Rating delivery retained: capture=%s', row['capture_id'], exc_info=True)
+            continue
+        if videos and client is None:
+            if provider_cooldown > 0:
+                deferred[row['capture_id']] = {
+                    'account_id': account,
+                    'videos': tuple(data['videos']),
+                    'waiting_client': True,
+                    'retry_at': 0.0,
+                }
+            continue
+        try:
             for video in videos:
-                result = client.rate_song(video, data['status'])
-                if isinstance(result, dict) and result.get('status', 'STATUS_SUCCEEDED') != 'STATUS_SUCCEEDED':
-                    raise RuntimeError('Provider rejected rating')
+                confirm_rating(client, video, data['status'])
                 # A later click may have arrived during the provider call.
                 newer = any(candidate['sequence'] > row['sequence'] and candidate['account_id'] == account
                             and video in candidate['body']['data']['videos']
@@ -174,8 +248,19 @@ def deliver(store, clients, *, mirror=None, limit=8):
                     mirror(video, data['status'], account, data.get('advance', False),
                            playlist=playlist, queue_index=queue_index)
         except Exception:
+            if provider_cooldown > 0:
+                deferred[row['capture_id']] = {
+                    'account_id': account,
+                    'videos': tuple(data['videos']),
+                    'waiting_client': False,
+                    'retry_at': time.monotonic() + provider_cooldown,
+                }
             logger.warning('Rating delivery retained: capture=%s', row['capture_id'], exc_info=True)
             continue
+        deferred.pop(row['capture_id'], None)
         queue.acknowledge(row['capture_id'])
         completed += 1
+    if (has_more is not None and not store.activity_paused
+            and any(row.get('frontend_applied') for row in rows[limit:])):
+        has_more()
     return completed

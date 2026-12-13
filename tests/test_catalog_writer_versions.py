@@ -13,7 +13,7 @@ from tests.test_catalog_work_search import provider_recording
 from yt_playlist.composition.store import Store
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.rec import catalog_work_grooming
-from yt_playlist.repos import catalog_grooming, recording_relationships, worker_settings
+from yt_playlist.repos import catalog_grooming, recording_relationships, recording_versions, worker_settings
 
 
 def credit_pair(store, monkeypatch, *, shared=True):
@@ -85,7 +85,7 @@ def test_same_writers_and_shared_identity_link_different_complete_credits_during
     assert [len(row['performing_credit']) for row in evidence['sources']] == [2, 1]
     assert evidence['sources'][1]['songwriter_credit']['supplied_writers'] == ['A. Writer/B. Composer']
     with closing(Store(store._db_path).conn) as restarted:
-        assert recording_relationships.policy(restarted) == store.tracks.version_policy()
+        assert recording_versions.policy(restarted) == store.tracks.version_policy()
     work_state = json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE, '{}'))
     assert 'retries' not in work_state
 

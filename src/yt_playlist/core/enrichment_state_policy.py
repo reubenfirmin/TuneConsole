@@ -80,7 +80,7 @@ def runtime_observations(row, data, after_id):
     # those values through the same paged reader, before the current heads.
     # A wide per-source cursor leaves room for continuing enrichment without
     # overlapping the next source's IDs.
-    provider, scope, entity = json.loads(row['source_key'])
+    provider, scope, entity = row['provider'], row['scope'], row['entity_id']
     history = []
     for item in data.get('history', ()):
         field, value, kind, unit, first_run, first_at, last_run, last_at, count = item[:9]

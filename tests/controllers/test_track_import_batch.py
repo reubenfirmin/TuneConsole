@@ -144,8 +144,8 @@ def test_one_local_comparison_on_reader_leaves_writer_available(store, monkeypat
         assert resume.wait(10)
         return []
 
-    monkeypatch.setattr(tracks.repository, 'has_local_sources', lambda: True)
-    monkeypatch.setattr(tracks.repository, 'local_youtube_metadata_sources', sources)
+    monkeypatch.setattr(tracks.local_sources, 'has_local_sources', lambda: True)
+    monkeypatch.setattr(tracks.local_sources, 'local_youtube_metadata_sources', sources)
     batch = coordinator.submit(lambda: tracks.upsert_tracks_batch([song('one'), song('two')]))
     try:
         assert entered.wait(10)

@@ -269,6 +269,12 @@ def test_vibe_and_enrichment_queries_exclude_out_of_scope_recordings(store):
         "VALUES ('out-of-scope|artist','Out','Artist',0,0,0)"
     ).lastrowid
     with store.conn:
+        # Give the excluded recording the same current credits, so scope is
+        # the only reason it cannot become a donor.
+        from yt_playlist.repos import track_sources
+        out_entry = track_sources.create(store.conn, out_rec, 'out-vid', None, 'Out', 'Artist', notify=False)
+        artist = store.artists.track_credits(in_entry)[0]['artist_id']
+        store.conn.execute("INSERT INTO entry_artists VALUES (?,0,?,'Artist','fixture')", (out_entry, artist))
         # Retry state on out-of-scope recording must not appear in retry_status_inputs.
         store.conn.execute(
             "INSERT INTO enrichment_provider_state(recording_id,provider,cycle,status,failures,at,retry_at,error) "
@@ -281,14 +287,16 @@ def test_vibe_and_enrichment_queries_exclude_out_of_scope_recordings(store):
             "INSERT INTO measurements(recording_id,vibe,score,support,source,input_digest,measured_at) "
             "VALUES (?,'relax',0.99,1.0,'audio_measurement','d2',1)", (out_rec,)).lastrowid
         store.conn.executemany(
-            "INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id,artist_key) "
-            "VALUES (?,'relax',?,1.0,'audio_measurement',?,'[1]')",
+            "INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id) "
+            "VALUES (?,'relax',?,1.0,'audio_measurement',?)",
             [(in_rec, 0.8, m_in), (out_rec, 0.99, m_out)],
         )
     assert store.enrichment_state.repository.retry_status_inputs() is None
-    assert [r['recording_id'] for r in vibe_model_queries.training_rows(store.conn, 'relax', 10)] == [in_rec]
+    artists = {row[0] for row in store.conn.execute('SELECT artist_id FROM entry_artists WHERE entry_id=?', (in_entry,))}
+    groups = vibe_model_queries.training_rows(store.conn, ('relax', 'release'), 10, artists)
+    assert [r['recording_id'] for r in groups['relax']] == [in_rec]
+    assert groups['release'] == []
     assert [r['recording_id'] for r in store.vibe_predictions.repository.ranked('relax', 10)] == [in_rec]
-    assert [r[0] for r in store.vibe_predictions.repository.cohort_rows(json.dumps(['artist', '[1]', None]), (0, ''), 10)] == [in_rec]
 
 
 def test_chunked_in_queries_handle_over_1000_parameters(store):

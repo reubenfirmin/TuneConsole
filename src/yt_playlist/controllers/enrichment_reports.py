@@ -143,7 +143,7 @@ class EnrichmentReports:
         run_accounting = dict.fromkeys(accounting, 0)
         has_prior = False
         for recording, entries in by_recording.items():
-            history = json.loads(entries[0].get('enrichment_run_history', '[]'))
+            history = entries[0].get('enrichment_runs', ())
             has_prior |= any(event[0] != facts.get('run_id') for event in history)
             current = ([index for index, event in enumerate(history)
                         if event[0] == facts.get('run_id') and event[2] == 1]
@@ -160,7 +160,7 @@ class EnrichmentReports:
                 source = facts['overrides'][latest['id'], 'genre']
             # Explicit recording corrections take precedence over installed
             # YouTube source choices, just as they do when materializing track metadata.
-            corrections = json.loads(entries[0].get('metadata_corrections', '[]'))
+            corrections = entries[0].get('metadata_corrections', ())
             correction = next((event for event in reversed(corrections) if event[2] == 'genre'), None)
             if correction is not None:
                 source = (facts['sources'].get((recording, None, 'genre'))
@@ -186,14 +186,16 @@ class EnrichmentReports:
                 # It is prerequisite work, not a completed external check.
                 counts['deferred'] = len(waiting_for_recording)
                 continue
-            outcomes = json.loads(state.get('outcomes', '[]'))
+            outcomes = list(state.get('outcomes') or ())
             if not outcomes and state['status'] in ('found', 'no_match'):
                 answer = self._outcome_answer(facts, state, retained_answers)
                 # The durable status still records a successful match when its
                 # detailed answer has expired. Do not invent a genre from it.
                 matched = has_suggestions(answer['fields']) if answer is not None else state['status'] == 'found'
-                outcomes = [[state.get('at', 0), matched, answer['fields'].get('genre') if answer else None]]
-                prepared.append((json.dumps(outcomes), state['recording_id'], state['provider'], state.get('at', 0)))
+                completed_at = state.get('at', 0)
+                offered_genre = answer['fields'].get('genre') if answer else None
+                outcomes = [(completed_at, bool(matched), offered_genre)]
+                prepared.append((state['recording_id'], state['provider'], completed_at, bool(matched), offered_genre))
             if not outcomes:
                 continue
             _, _, genre = outcomes[-1]

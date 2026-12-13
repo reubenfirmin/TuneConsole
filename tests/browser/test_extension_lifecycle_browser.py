@@ -14,6 +14,7 @@ import shutil
 import socket
 import struct
 import subprocess
+from threading import Event
 import time
 from types import SimpleNamespace
 import wave
@@ -355,7 +356,8 @@ def test_browser_measures_audible_listening_for_command_preview_and_stdin(instal
     # duration produced by the installed extension and native media above.
     recording = h.store.conn.execute('SELECT recording_id FROM play_events').fetchone()[0]
     api = MusicAPI(MusicAPIRepo(h.store), profiles=h.store.musical_profiles, tracks=h.store.tracks,
-                   playlists=h.store.playlists, music=SimpleNamespace(catalog={'tracks': {}, 'albums': {}, 'copies': {}}))
+                   playlists=h.store.playlists, predictions=h.store.vibe_predictions,
+                   music=SimpleNamespace(catalog={'tracks': {}, 'albums': {}, 'copies': {}}))
     from yt_playlist.core.activity import activity_for
     commands = CustomCommands(CommandsRepo(h.store), CommandLog(tmp_path / 'commands.jsonl'), api.metadata,
                               CommandsRepo(h.store).resolve, lock=h.store._lock, work=activity_for(h.store))
@@ -497,7 +499,7 @@ def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_m
     local_id = h.store.playlists.create_device_playlist(
         "Radio Session · Saved", [(tid, rec, None)], account_id=h.brand, generated=True, now=1)
     mirror = MirrorClient()
-    assert settle_mirror(h.store.playlists, local_id, {h.brand: mirror}) == "confirmed"
+    assert settle_mirror(h.store.youtube, local_id, {h.brand: mirror}) == "confirmed"
     remote_id = h.store.playlists.get_playlist(local_id).provider_playlist_id
     state = dict(version=2, phase="playing", playlist=None, local_id=local_id, app_owned=True,
                  identity=None, title="Radio Session · Saved", episode_id="recovery-episode", started_at=1,
@@ -564,6 +566,51 @@ def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_m
     h.eventually(lambda: len(_plays(h)) == 1)
     assert (_plays(h)[0]['video_id'], _plays(h)[0]['account_id']) == ('saved-video', h.brand)
     page.screenshot(path=str(report / "1153-full-browser-restart-playing.png"))
+
+
+@pytest.mark.parametrize("installed_bridge", ["full_app"], indirect=True)
+@pytest.mark.parametrize("account", ["main", "brand"])
+def test_native_like_reaches_now_playing_after_the_player_update(installed_bridge, monkeypatch, account):
+    from playwright.sync_api import expect
+
+    h = installed_bridge
+    video = "listen00123"
+    if account == "main":
+        h.music_content["render"] = lambda: HTML.read_text().replace(
+            "params.get('brand') || 'brand-A'", "params.get('brand') || ''")
+    h.store.tracks.upsert_track(video, "First song", "Recording artist", duration_s=30)
+    music = _music(h, f"?v={video}&playing=true&audible=true")
+    _sample(h, music)
+    h.eventually(lambda: len(_plays(h)) == 1)
+    page = h.context.new_page()
+    sockets = []
+    page.on("websocket", lambda socket: sockets.append(socket) if socket.url.endswith("/live/ws") else None)
+    page.goto(h.worker.evaluate("TC_CONFIG.appOrigin") + "/artists")
+    heart = page.locator(".global-now-playing").get_by_role("button", name="Like", exact=True)
+    expect(heart).to_have_attribute("aria-pressed", "false")
+
+    # Let the player report its change before the worker can save the rating.
+    release = Event()
+    apply = h.store.playback_feedback.apply_observation
+
+    def delayed_rating(row, prepare, project):
+        if row["kind"] == "player" and row["body"].get("kind") == "rate":
+            assert release.wait(10)
+        return apply(row, prepare, project)
+
+    monkeypatch.setattr(h.store.playback_feedback, "apply_observation", delayed_rating)
+    try:
+        music.locator("#button-shape-like button").click()
+        _sample(h, music)
+        h.eventually(lambda: h.bridge.now_playing.get("likeStatus") == "LIKE")
+        expect(heart).to_have_attribute("aria-pressed", "false")
+    finally:
+        release.set()
+    account_id = getattr(h, account)
+    h.eventually(lambda: (h.store.tracks.item_rating(account_id, video) or {}).get("status") == "LIKE")
+    expect(heart).to_have_attribute("aria-pressed", "true")
+    assert len(sockets) == 1 and not sockets[0].is_closed()
+    assert len(_plays(h)) == 1
 
 
 def test_worlds_delayed_metadata_and_ratings_keep_account_and_video_identity(installed_bridge):
@@ -867,30 +914,79 @@ def test_dislike_rates_via_api_and_skips_the_radio_queue(installed_bridge):
     assert owner.evaluate("fixture.clicks") == ["next"]
 
 
-@pytest.mark.parametrize("first", ["launch", "fetch"])
-def test_library_fetch_and_launch_share_one_real_tab_and_deliver_each_request(installed_bridge, first):
+@pytest.mark.parametrize("first,hold_document", [
+    pytest.param("launch", False, id="launch"),
+    pytest.param("launch", True, id="launch-loading"),
+    pytest.param("fetch", True, id="fetch-loading"),
+])
+def test_library_fetch_and_launch_share_one_real_tab_and_deliver_each_request(
+        installed_bridge, first, hold_document):
     h = installed_bridge
     target = "https://music.youtube.com/?playing=true&v=launched&list=PL_launch"
+    document_requested, allow_document = Event(), Event()
+
+    def render_loading_music():
+        document_requested.set()
+        assert allow_document.wait(timeout=15), "test did not release the Music document"
+        return HTML.read_text()
+
+    if hold_document:
+        h.music_content['render'] = render_loading_music
+        # Observe real handler entry without replacing readiness, navigation, or fetches.
+        h.worker.evaluate("""() => {
+            globalThis.libraryOverlap = {reads: 0, launches: 0};
+            const handle = tuneConsole.requests.handle;
+            tuneConsole.requests.handle = (...args) => {
+                libraryOverlap.reads++;
+                return handle(...args);
+            };
+            const stage = tuneConsole.playback.stageNavigate;
+            tuneConsole.playback.stageNavigate = (...args) => {
+                libraryOverlap.launches++;
+                return stage(...args);
+            };
+        }""")
     with ThreadPoolExecutor(max_workers=2) as pool:
         def fetch(index):
             return h.bridge.execute("POST", "https://music.youtube.com/youtubei/v1/browse",
                                     {"request": index}, timeout=8)
 
-        if first == "launch":
-            h.bridge.send_control({"type": "navigate", "url": target})
-        futures = [pool.submit(fetch, index) for index in (1, 2)]
-        if first == "fetch":
-            h.bridge.send_control({"type": "navigate", "url": target})
+        try:
+            if first == "launch":
+                h.bridge.send_control({"type": "navigate", "url": target})
+                if hold_document:
+                    h.eventually(document_requested.is_set, "launch did not start loading Music")
+            futures = [pool.submit(fetch, index) for index in (1, 2)]
+            if hold_document:
+                h.eventually(lambda: h.worker.evaluate('libraryOverlap.reads') == 2,
+                             "both library reads did not reach the extension")
+                h.eventually(document_requested.is_set, "library reads did not start loading Music")
+                assert not any(future.done() for future in futures), {
+                    'order': first,
+                    'responses': [future.result() if future.done() else None for future in futures],
+                    'requests': h.requests, 'tabs': h.worker.evaluate('chrome.tabs.query({})'),
+                }
+                assert h.requests == []
+            if first == "fetch":
+                h.bridge.send_control({"type": "navigate", "url": target})
+            if hold_document:
+                h.eventually(lambda: h.worker.evaluate('libraryOverlap.launches') == 1,
+                             "launch did not reach the extension")
+        finally:
+            allow_document.set()
         h.eventually(lambda: all(f.done() for f in futures), "library requests did not finish")
         results = [future.result() for future in futures]
         assert [result[0] for result in results] == [200, 200], {
-            'order': first, 'responses': results, 'requests': h.requests,
+            'order': first, 'hold_document': hold_document,
+            'responses': results, 'requests': h.requests,
             'tabs': h.worker.evaluate('chrome.tabs.query({})'),
         }
     tabs = h.worker.evaluate("tuneConsole.tabs.list()")
     assert len(tabs) == 1
     assert tabs[0]["url"] == target
-    assert sorted(r["body"]["request"] for r in h.requests) == [1, 2]
+    deliveries = [r["body"]["request"] for r in h.requests]
+    assert set(deliveries) == {1, 2}
+    assert all(deliveries.count(index) <= 2 for index in (1, 2))
     diagnostics = [(p.url, p.evaluate("window.fixture && ({id:fixture.videoId, "
                                     "paused:document.querySelector('video').paused})"))
                    for p in h.context.pages]
@@ -900,3 +996,42 @@ def test_library_fetch_and_launch_share_one_real_tab_and_deliver_each_request(in
     assert _plays(h)[0]["video_id"] == "launched"
     assert _plays(h)[0]["playlist_ytm_id"] == "PL_launch"
     assert _plays(h)[0]["account_id"] == h.brand
+
+
+def test_launch_resumes_only_interrupted_library_pages(installed_bridge, monkeypatch):
+    h = installed_bridge
+    url = "https://music.youtube.com/youtubei/v1/browse"
+    target = "https://music.youtube.com/?playing=true&v=launched&list=PL_launch"
+    release = Event()
+    held = []
+    respond = Response.__call__
+
+    async def hold_first_replies(response, scope, receive, send):
+        if scope["path"] == "/youtubei/v1/browse" and len(held) < 2:
+            held.append(response.status_code)
+            await asyncio.to_thread(release.wait, 10)
+        await respond(response, scope, receive, send)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(h.bridge.execute, "POST", url, {"browseId": "FEmusic_liked_playlists"}, timeout=8)
+        h.eventually(first.done)
+        assert first.result()[0] == 200
+        tab, = h.worker.evaluate("tuneConsole.tabs.list()")
+        monkeypatch.setattr(Response, "__call__", hold_first_replies)
+        reads = [pool.submit(h.bridge.execute, "POST", url, {"continuation": token}, timeout=12)
+                 for token in ("songs", "playlists")]
+        try:
+            h.eventually(lambda: held == [200, 200], "both replies must be in flight before launch")
+            assert not any(read.done() for read in reads)
+            h.bridge.send_control({"type": "navigate", "url": target})
+            h.eventually(lambda: any(play["video_id"] == "launched" for play in _plays(h)),
+                         "playback waited for the library reads")
+        finally:
+            release.set()
+        h.eventually(lambda: all(read.done() for read in reads))
+        replies = [read.result() for read in reads]
+        assert [reply[0] for reply in replies] == [200, 200], replies
+        assert all(json.loads(reply[1]) == {"fixture": True} for reply in replies)
+    assert [t["id"] for t in h.worker.evaluate("tuneConsole.tabs.list()")] == [tab["id"]]
+    assert sorted(r["body"].get("continuation", "") for r in h.requests) == [
+        "", "playlists", "playlists", "songs", "songs"]

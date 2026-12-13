@@ -8,33 +8,33 @@ from yt_playlist.rec.eligibility import comfort_tracks, home_exclusions
 from yt_playlist.repos.group_ordering import GroupOrderingRepo
 
 
-def source(generation, lane):
-    return 'home', generation, 'all', 'explore' if lane == 'temporal' else lane
+def source(lane):
+    return 'home', 'all', 'explore' if lane == 'temporal' else lane
 
 
-def lane_candidates(generation, ranks, lane):
-    tracks = ranks.get(source(generation, lane), ())
+def lane_candidates(ranks, lane):
+    tracks = ranks.get(source(lane), ())
     if lane != 'temporal':
         return tracks
     familiar = {row['key']: position for position, row in enumerate(
-        ranks.get(source(generation, 'wheelhouse'), ()))}
+        ranks.get(source('wheelhouse'), ()))}
     return sorted((row for row in tracks if row.get('year') is not None),
                   key=lambda row: (familiar.get(row['key'], float('inf')), row['key']))
 
 
 @contextmanager
-def selection(store, generation, now):
+def selection(store, now):
     # Keep current membership and ranked pool files pinned through selection.
     if not getattr(store, '_read_only', False):
         with store.read_view(pinned=True) as reader:
-            yield Selection(reader, generation, now)
+            yield Selection(reader, now)
     else:
-        yield Selection(store, generation, now)
+        yield Selection(store, now)
 
 
 class Selection:
-    def __init__(self, reader, generation, now, ordering=None):
-        self.reader, self.generation, self.now, self.ordering = reader, generation, now, ordering
+    def __init__(self, reader, now, ordering=None):
+        self.reader, self.now, self.ordering = reader, now, ordering
         self.preset = home_vibe.current(reader, now)
         self.muted = reader.rec_model.muted_artists()
         self.weights = reader.rec_model.get_weights(now=now)
@@ -77,14 +77,14 @@ class Selection:
         return tracks
 
     def source(self, lane):
-        return source(self.generation, lane)
+        return source(lane)
 
     def sources(self, lanes):
         return list(dict.fromkeys([*(self.source(lane) for lane in lanes),
                                   *([self.source('wheelhouse')] if 'temporal' in lanes else [])]))
 
     def lane_tracks(self, ranks, lane):
-        return lane_candidates(self.generation, ranks, lane)
+        return lane_candidates(ranks, lane)
 
     def load_lanes(self, lanes, mix_candidates=None, memberships=None, *, scored_only=True):
         slots = self.sources(lanes)

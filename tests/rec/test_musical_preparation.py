@@ -111,10 +111,16 @@ def test_source_slice_tracks_only_its_source_and_referenced_metadata(store, monk
         captures.append(dependencies)
         return original(dependencies)
     monkeypatch.setattr(store._snapshot_revisions, 'capture', capture)
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
     assert musical_preparation.source_step(store, 1000)
-    expected = {(table, 'key:' + key) for table in (
-        'rec_musical_sources', 'rec_musical_links')}
-    expected.add(('collection_file_writes', 'key:' + owner_key('native', (key,))))
+    provider, scope, entity = store.conn.execute(
+        'SELECT provider,scope,entity_id FROM rec_musical_sources WHERE id=?', (key,)
+    ).fetchone()
+    expected = {
+        ('rec_musical_sources', f'key:{key}'),
+        ('rec_musical_links', f'key:source:{key}'),
+        ('collection_file_writes', 'key:' + owner_key('native', (native_source_key(provider, scope, entity),))),
+    }
     # Pinning records a scalar serial; only publication seeks consumed inputs.
     assert captures == [expected]
 
@@ -132,7 +138,7 @@ def test_unrelated_metadata_arrival_does_not_discard_a_source_slice(store, monke
     with monkeypatch.context() as patch:
         patch.setattr(profiles, 'source_profile', change)
         assert musical_preparation.source_step(store, 1000)
-    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE source_key=?',
+    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE id=?',
                               (key,)).fetchone()[0]
     drain(store)
     assert get(store, 'one|artist')['intensity']['value'] > .5
@@ -163,7 +169,7 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     from contextlib import closing
     import sqlite3
 
-    from yt_playlist.repos import audio_vibe_metadata, metadata_runtime_files
+    from yt_playlist.repos import audio_vibe_metadata
     from yt_playlist.repos import metadata_native
     from yt_playlist.repos import audio_vibe_inputs
     from yt_playlist.core.metadata_file_contract import record_path
@@ -179,7 +185,7 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     assert reference.get('file')
     root = store.musical_profiles.metadata.runtime_root
     assert record_path(root, reference['file'][0]).is_file()
-    assert not (root / metadata_runtime_files.relative('native', (key,), reference['revision'])).exists()
+    assert not (root / 'native').exists()
     with closing(sqlite3.connect(store._db_path)) as observer:
         observer.row_factory = sqlite3.Row
         assert metadata_native.source_reference(observer, key) == reference
@@ -196,7 +202,7 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     with monkeypatch.context() as patch:
         patch.setattr(profiles, 'source_profile', unrelated)
         assert musical_preparation.source_step(store, 1000)
-    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE source_key=?',
+    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE id=?',
                               (key,)).fetchone()[0]
 
 

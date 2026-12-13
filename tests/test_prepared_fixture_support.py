@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 
 import pytest
+from tests.recommendation_support import current_lists
 
 from tests.prepared_fixture_support import capture_template, coordinates, historical_template, prepared_template, roots
 from tests.rec.test_home_prepared import service
@@ -381,8 +382,8 @@ def test_shared_home_templates_use_the_test_model(home_seed_template, home_prepa
     from yt_playlist.rec import home_vibe
 
     for template in (home_seed_template, home_prepared_template):
-        assert template.source.recommendations.head('home') is not None
-        heads = template.source.recommendations.heads()
+        assert template.source.recommendations.available('home')
+        heads = current_lists(template.source)
         assert {head['surface'] for head in heads} >= {'vibe:' + preset for preset in home_vibe.PRESETS}
     assert home_seed_template.source.rec_proposals.get_proposals('home_prepared') is None
     result = home_prepared_template.result
@@ -432,7 +433,7 @@ def test_home_seed_templates_keep_matching_unprepared_inputs(
         # connections directly to check what backup and relocation left behind.
         with reader._lock:
             inputs = (reader.rec_query.tracks_by_keys(keys), reader.discovery.discovered_tracks_by_keys(keys),
-                      profile_inputs(reader, keys), reader.recommendations.heads())
+                      profile_inputs(reader, keys), current_lists(reader))
             if reader is template.source:
                 library, discovery, (profile_heads, _), _ = inputs
                 assert set(library) | set(discovery) == keys
@@ -441,7 +442,7 @@ def test_home_seed_templates_keep_matching_unprepared_inputs(
                 expected_inputs = inputs
             else:
                 assert inputs == expected_inputs
-            assert (reader.recommendations.head('home') is not None) == published
+            assert (reader.recommendations.available('home')) == published
             assert reader.rec_proposals.get_proposals('home_prepared') is None
             assert reader.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 18 * tracks_per_lane
             assert reader.conn.execute(
@@ -497,7 +498,7 @@ def test_home_candidate_templates_keep_private_complete_inputs(
         library = reader.rec_query.tracks_by_keys(keys)
         discovery = reader.discovery.discovered_tracks_by_keys(keys)
         home = reader.rec_proposals.get_proposals('home_prepared')
-        heads = reader.recommendations.heads()
+        heads = current_lists(reader)
         accounts = reader.accounts.get_accounts()
     assert set(library) | set(discovery) == keys
     if template_name == 'adaptive_library_template':
@@ -516,7 +517,7 @@ def test_home_candidate_templates_keep_private_complete_inputs(
     for target in (store, file_backed_store):
         assert target._fixture_bundle_payload == bundle
         with target.read_view() as reader:
-            assert reader.recommendations.heads() == heads
+            assert current_lists(reader) == heads
             assert reader.rec_query.tracks_by_keys(keys) == library
             assert reader.discovery.discovered_tracks_by_keys(keys) == discovery
             assert reader.rec_proposals.get_proposals('home_prepared') == home
@@ -573,7 +574,7 @@ def test_radio_genre_template_keeps_complete_private_inputs(
         'SELECT video_id,genre,mb_year FROM catalog_tracks ORDER BY video_id')]
     assert metadata == sorted((row['video_id'], row['genre'], row['year'])
                               for rows in first.values() for row in rows)
-    heads = template.source.recommendations.heads()
+    heads = current_lists(template.source)
     group_head = template.source.taste_groups.head(members=True)
     assert {group['group_id'] for group in group_head['groups']} == set(first)
     for target in (template.source, store, file_backed_store):
@@ -581,7 +582,7 @@ def test_radio_genre_template_keeps_complete_private_inputs(
         # Compare each complete immutable copy through one real private reader.
         with target.read_view() as reader:
             assert reader.rec_query.tracks_by_keys(keys) == library
-            assert reader.recommendations.heads() == heads
+            assert current_lists(reader) == heads
             assert [tuple(row) for row in reader.conn.execute(
                 'SELECT video_id,genre,mb_year FROM catalog_tracks ORDER BY video_id')] == metadata
             assert reader.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 108
@@ -627,7 +628,7 @@ def test_radio_genre_template_keeps_complete_private_inputs(
 
 
 def measured_bundle_keys(bundle):
-    from yt_playlist.rec import home_vibe, musical_character, mode_inputs as mode_surfaces
+    from yt_playlist.rec import home_vibe, musical_character, mode_rules as mode_surfaces
 
     assert set(bundle['_vibes']['pools']) == set(home_vibe.PRESETS)
     for mid in range(6):
@@ -648,7 +649,7 @@ def test_measured_sounds_catalog_keeps_complete_unpublished_inputs(measured_soun
     assert source.conn.execute('SELECT count(*) FROM recordings').fetchone()[0] == 480
     assert len(source.rec_query.library_keys()) == 360
     assert len(source.discovery.discovered_tracks_by_keys(keys)) == 120
-    assert not source.recommendations.heads()
+    assert not current_lists(source)
     assert not source.musical_profiles.by_keys(keys)
     assert not source.conn.execute('PRAGMA foreign_key_check').fetchall()
 
@@ -659,7 +660,7 @@ def test_measured_sounds_source_publishes_the_complete_catalog(measured_sounds_t
     source = measured_sounds_template.source
     keys = measured_bundle_keys(measured_sounds_template.bundles)
     assert set(source.musical_profiles.by_keys(keys)) == keys
-    heads = source.recommendations.heads()
+    heads = current_lists(source)
     assert {head['surface'] for head in heads} >= {'vibe:' + preset for preset in home_vibe.PRESETS}
     assert not source.accounts.get_accounts()
     assert not source.rec_proposals.get_proposals('home_prepared')
@@ -682,7 +683,7 @@ def test_measured_sounds_template_keeps_complete_private_inputs(
     expected_inputs = None
     for reader in (template.source, first, second):
         with reader._lock:
-            inputs = (profile_inputs(reader, keys), reader.recommendations.heads(),
+            inputs = (profile_inputs(reader, keys), current_lists(reader),
                       reader.rec_proposals.get_proposals('home_prepared'))
             (profile_heads, _), heads, home = inputs
             if reader is template.source:

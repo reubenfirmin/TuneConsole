@@ -49,13 +49,14 @@ class PendingCommands:
 
 
 class ModelCommands:
-    def __init__(self, store, now, stage, preparation, fit_cache, stopping, logger):
+    def __init__(self, store, now, stage, preparation, fit_cache, stopping, logger, *, rebuild):
         self.store, self.now, self.stage = store, now, stage
         self.preparation, self.fit_cache, self.stopping = preparation, fit_cache, stopping
+        self.rebuild = rebuild
         self.logger = logger
 
     def fit(self):
-        from yt_playlist.rec import model_refresh, model_selection
+        from yt_playlist.rec import model_calculations, model_selection
         restore = self.store.settings.get_setting('rec_selection_restore')
         restored = False
         if restore:
@@ -68,9 +69,9 @@ class ModelCommands:
         def calculate():
             try:
                 with cancellable_work(self.stopping):
-                    return model_refresh.rebuild(self.store, self.now(), keep_collaborative=restored,
+                    return self.rebuild(self.now(), keep_collaborative=restored,
                         memory_bytes=self.preparation.budget.full_memory_bytes, fit_cache=self.fit_cache)
-            except model_refresh.MemoryBudgetExceeded:
+            except model_calculations.MemoryBudgetExceeded:
                 self.store.maintenance_diagnostics.record('deferred', reasons=('full-fit-memory-budget',))
             except WorkBudgetExceeded:
                 self.store.maintenance_diagnostics.record('deferred', reasons=('full-fit-time-budget',))
@@ -139,16 +140,6 @@ class MaintenanceCommands:
     def full_due(self, dirty=False):
         return ((dirty or self.store.rec_refresh.has_pending_changes())
                 and self.preparation.full_due(self.now()))
-
-    def bundles_due(self):
-        from yt_playlist.rec import candidate_refresh
-        now = self.now()
-        if candidate_refresh.check_due(self.store, now):
-            if (not self.store.recommendations.head('home')
-                    or candidate_refresh.due(self.store, now)):
-                return True
-            candidate_refresh.checked(self.store, now)
-        return False
 
     def choices_due(self):
         """Check retained choices on every scheduled pass, without gating publication."""

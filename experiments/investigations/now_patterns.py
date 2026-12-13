@@ -13,7 +13,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from yt_playlist.core.evidence_ledger import EvidenceLedger
+from yt_playlist.core.evidence_record_files import EvidenceRecordFiles
+from yt_playlist.repos import choice_evidence_files, evidence_file_writes
 from yt_playlist.rec import choice_attribution, group_viz, layers
 from yt_playlist.repos import group_queries, research_listening
 
@@ -389,7 +390,8 @@ def main():
         zones = research_listening.confirmed_calendars(db, account)
         generations = research_listening.generation_publications(db)
         head = research_listening.published_generation(db)
-        ledger = EvidenceLedger(args.database.with_name(args.database.name + '.evidence'), 0)
+        ledger = EvidenceRecordFiles(choice_evidence_files.directory(db), 0,
+                                     references=evidence_file_writes.references(db))
         history = episodes(db, account, args.captured)
         linked, audit = linked_choices(ledger, history, args.captured)
         responses = choice_attribution.observed_responses(ledger.records('response'), args.captured)

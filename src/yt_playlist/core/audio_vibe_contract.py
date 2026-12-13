@@ -9,6 +9,13 @@ development collection/inspection and model training/evaluation paths.
 
 TAXONOMY_VERSION = 'audio-session-targets-1'
 ACOUSTICBRAINZ_ESTIMATE = 'acousticbrainz_estimate'
+ACOUSTICBRAINZ_VIBES = ('cruise', 'release', 'relax', 'uplift', 'energize', 'concentrate')
+ACOUSTICBRAINZ_COLUMNS = tuple('acousticbrainz_' + vibe for vibe in ACOUSTICBRAINZ_VIBES)
+ACOUSTICBRAINZ_CLASSIFIER_FIELDS = (
+    'danceability', 'mood_party', 'mood_aggressive', 'mood_happy',
+    'mood_sad', 'mood_relaxed', 'mood_acoustic', 'instrumental',
+)
+ACOUSTICBRAINZ_CLASSIFIER_COLUMNS = tuple('classifier_' + field for field in ACOUSTICBRAINZ_CLASSIFIER_FIELDS)
 POOLED_SOURCES = ('artist_genre', 'artist', 'genre')
 JOINT_AUDIO_POLICY = 'sampled-audio-only-1'
 EXCERPT_SUPPORT_POLICY = 'excerpt-fraction-1'

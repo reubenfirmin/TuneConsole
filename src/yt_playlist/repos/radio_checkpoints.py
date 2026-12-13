@@ -1,9 +1,10 @@
 """SQL checkpoint owners, queue references and revision admission for Radio."""
-import json
 
 from yt_playlist.repos import radio_provenance, radio_storage
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.repos import collection_file_writes
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos.state_document_files import PLAYBACK
 
 
 class RadioCheckpointRepo(Repo):
@@ -20,36 +21,41 @@ class RadioCheckpointRepo(Repo):
 
     @lookup_read
     def first_sounds(self):
-        row = self.conn.execute('SELECT first_sounds FROM radio_sessions WHERE first_sounds IS NOT NULL').fetchone()
-        return json.loads(row[0]) if row else None
+        row = self.conn.execute('SELECT id FROM radio_sessions WHERE first_sounds_active=1').fetchone()
+        return PLAYBACK.read(self.conn, f'first-sounds:{row[0]}') if row else None
 
     @synchronized
     def save_first_sounds(self, value, *, new=False):
         episode = value['episode_id']
-        encoded = json.dumps(value, sort_keys=True)
-        with self.conn.atomic():
+        with self.conn.atomic(), collection_recovery_epoch.changing(
+                self.conn, 'radio_sessions', 'first_sounds_active=1 AND id<>?', (episode,)):
             if new:
-                self.conn.execute('DELETE FROM radio_sessions WHERE first_sounds IS NOT NULL AND id<>?', (episode,))
-                self.conn.execute("INSERT INTO radio_sessions(id,status,first_sounds) VALUES (?,'reserved',?)",
-                                  (episode, encoded))
+                for old, in self.conn.execute('SELECT id FROM radio_sessions WHERE first_sounds_active=1 AND id<>?', (episode,)):
+                    PLAYBACK.clear(self.conn, f'first-sounds:{old}')
+                self.conn.execute('DELETE FROM radio_sessions WHERE first_sounds_active=1 AND id<>?', (episode,))
+                self.conn.execute("INSERT INTO radio_sessions(id,status,first_sounds_active) VALUES (?,'reserved',1)", (episode,))
             else:
-                changed = self.conn.execute('UPDATE radio_sessions SET first_sounds=? WHERE id=? AND first_sounds IS NOT NULL',
-                                            (encoded, episode)).rowcount
+                changed = self.conn.execute('UPDATE radio_sessions SET first_sounds_active=1 WHERE id=? AND first_sounds_active=1',
+                                            (episode,)).rowcount
                 if changed != 1:
                     raise ValueError('First sounds checkpoint no longer owns playback')
+            PLAYBACK.write(self.conn, f'first-sounds:{episode}', value)
 
     @lookup_read
     def launch_receipts(self):
-        return dict(self.conn.execute('SELECT launch.value,s.id FROM radio_sessions s,json_each(s.launch_ids) launch'))
+        return dict(self.conn.execute('SELECT launch_id,id FROM radio_sessions WHERE launch_id IS NOT NULL'))
 
     def _record_launch(self, launch_id, episode):
+        if not isinstance(launch_id, str) or not launch_id:
+            raise ValueError('Radio launch token must be a non-empty string')
         return self.conn.execute("""
-            INSERT INTO radio_sessions(id,status,launch_ids)
-            SELECT ?,'reserved',json_array(?) WHERE NOT EXISTS (
-                SELECT 1 FROM radio_sessions s,json_each(s.launch_ids) launch WHERE launch.value=?
+            INSERT INTO radio_sessions(id,status,launch_id)
+            SELECT ?,'reserved',? WHERE NOT EXISTS (
+                SELECT 1 FROM radio_sessions WHERE launch_id=?
             )
-            ON CONFLICT(id) DO UPDATE SET launch_ids=json_insert(launch_ids,'$[#]',?)
-        """, (episode, launch_id, launch_id, launch_id)).rowcount == 1
+            ON CONFLICT(id) DO UPDATE SET launch_id=excluded.launch_id
+            WHERE radio_sessions.launch_id IS NULL AND radio_sessions.first_sounds_active=0
+        """, (episode, launch_id, launch_id)).rowcount == 1
 
     @synchronized
     def reserve_launch(self, launch_id, episode):
@@ -96,11 +102,10 @@ class RadioCheckpointRepo(Repo):
         ''', (start, end, scope, mirror, scope))
         feedback = self.conn.execute('''
             SELECT account_id,video_id,kind,at,
-                CASE WHEN json_valid(payload) THEN payload->>'rating_advance' END AS rating_advance,
-                CASE WHEN json_valid(payload) THEN payload->>'status' END AS status
+                rating_advance,rating_status AS status
             FROM player_events WHERE at BETWEEN ? AND ?
             AND kind IN ('next','ended','track_exit','bye','confirmed_rating')
-            AND (kind!='bye' OR CASE WHEN json_valid(payload) THEN payload->>'continuation' END IS NOT 1)
+            AND (kind!='bye' OR continuation IS NOT 1)
             AND (playlist_ytm_id IN (?,?) OR (kind='confirmed_rating' AND playlist_ytm_id IS NULL))
             ORDER BY at,id
         ''', (start, end, scope, mirror))
@@ -121,6 +126,8 @@ class RadioCheckpointRepo(Repo):
             head = self.conn.execute(radio_storage.SELECTED_REVISION).fetchone()
             if (tuple(head) if head else None) != expected:
                 raise ValueError('Radio session changed in another worker; reload its checkpoint')
+            owners = (owner, head[0] if head else owner)
+            before = collection_recovery_epoch.references(self.conn, 'radio_sessions', 'id IN (?,?)', owners)
             collection_file_writes.complete(self.conn, file_id, 'radio-session', owner, reference)
             # The app playlist can acquire a YouTube mirror account without
             # changing the accountless Radio episode that owns this scope.
@@ -131,7 +138,7 @@ class RadioCheckpointRepo(Repo):
                 raise ValueError('Radio app playlist no longer exists')
             scope = row[0]
             radio_storage.write_checkpoint(self.conn, owner, account, scope, phase, revision, reference, now,
-                                           observed=head[0] if head else None)
+                                           observed=head[0] if head else None, notify=False)
             self._publish_queue(owner, queue, new_session=head is None or head[0] != owner)
             if head is None or head[0] != owner:
                 if archive is not None:
@@ -143,9 +150,30 @@ class RadioCheckpointRepo(Repo):
                         (*archived, previous))
                     self.conn.execute('DELETE FROM radio_queue_items WHERE session_id=?', (previous,))
                 radio_storage.select_session(self.conn, owner)
+            if before != collection_recovery_epoch.references(self.conn, 'radio_sessions', 'id IN (?,?)', owners):
+                collection_recovery_epoch.changed(self.conn)
         return owner, revision
 
+    @synchronized
+    def update_archived(self, owner, revision, reference, updated_at, *, file_id):
+        with self.conn.atomic(join=True):
+            before = collection_recovery_epoch.references(self.conn, 'radio_sessions', 'id=?', (owner,))
+            collection_file_writes.complete(self.conn, file_id, 'radio-session', owner, reference)
+            changed = self.conn.execute("""
+                UPDATE radio_sessions
+                SET status='stopped', revision=revision+1,
+                    recovery_filename=?, recovery_digest=?, recovery_bytes=?,
+                    updated_at=MAX(COALESCE(updated_at, ?), ?)
+                WHERE id=? AND selected=0 AND revision=?
+            """, (*reference, updated_at, updated_at, owner, revision)).rowcount
+            if changed != 1:
+                raise ValueError('Archived Radio session changed in another worker')
+            if before != collection_recovery_epoch.references(self.conn, 'radio_sessions', 'id=?', (owner,)):
+                collection_recovery_epoch.changed(self.conn)
+            return True
+
     def _publish_queue(self, owner, queue, *, new_session):
+        import sqlite3
         if not new_session:
             current = [tuple(row) for row in self.conn.execute(
                 'SELECT position,recording_id,entry_id,video_id,state FROM radio_queue_items '
@@ -154,6 +182,17 @@ class RadioCheckpointRepo(Repo):
                 return
             self.conn.execute('DELETE FROM radio_queue_items WHERE session_id=?', (owner,))
         if queue:
+            for _position, recording_id, entry_id, video_id, _state in queue:
+                if video_id is not None and not self.conn.execute(
+                    'SELECT 1 FROM track_sources WHERE video_id=? AND recording_id=?',
+                    (video_id, recording_id),
+                ).fetchone():
+                    raise sqlite3.IntegrityError('Radio source belongs to another recording')
+                if entry_id is not None and not self.conn.execute(
+                    'SELECT 1 FROM track_sources WHERE id=? AND recording_id=? AND video_id IS ?',
+                    (entry_id, recording_id, video_id),
+                ).fetchone():
+                    raise sqlite3.IntegrityError('Radio source belongs to another recording')
             self.conn.execute('INSERT INTO radio_queue_items VALUES ' + ','.join('(?,?,?,?,?,?)' for _ in queue),
                               [value for row in queue for value in (owner, *row)])
 

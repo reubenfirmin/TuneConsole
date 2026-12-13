@@ -3,7 +3,8 @@ from dataclasses import replace
 
 import pytest
 
-from tests.test_youtube_release_year import known_source, supplied_year, RELEASE, VIDEO
+from tests.test_youtube_release_year import supplied_year, RELEASE, VIDEO, ARTIST
+from tests.core.predecessor_catalog import seed_entry
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 
@@ -18,7 +19,11 @@ def test_upgrade_adds_an_empty_check_time(tmp_path, monkeypatch, interrupted):
             predecessor.setattr(regular, 'CHANGES', regular.CHANGES[:287])
             migrate(store.conn)
         store._bind_repositories()
-        entry = known_source(store)
+        entry = seed_entry(store.conn, VIDEO, 'Game Over (Extended Mix)', 'Club Caviar', duration_s=421)
+        with store.conn.atomic():
+            store.conn.execute('UPDATE track_sources SET album=?,artist_browse_id=?,album_browse_id=?,video_type=? '
+                               'WHERE id=?', ('Game Over', ARTIST, RELEASE, 'MUSIC_VIDEO_TYPE_ATV', entry))
+        store.metadata_choices.select(entry, 'mb_year', '2000', 'musicbrainz', now=11)
         store.tracks.retain_youtube_year(entry, VIDEO, '2001', album_browse_id=RELEASE, now=100)
 
         def columns():
@@ -38,7 +43,9 @@ def test_upgrade_adds_an_empty_check_time(tmp_path, monkeypatch, interrupted):
                     migrate(store.conn)
             assert columns() == before
 
-        migrate(store.conn)
+        with monkeypatch.context() as target:
+            target.setattr(regular, 'CHANGES', regular.CHANGES[:288])
+            migrate(store.conn)
         assert columns() == [*before, 'metadata_checked_at']
         assert not store.conn.execute('SELECT 1 FROM track_sources WHERE metadata_checked_at IS NOT NULL').fetchone()
         assert supplied_year(store, entry) == '2001'

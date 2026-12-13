@@ -14,9 +14,10 @@ def read_facts(conn, video_id, *, store=None):
         return {'metadata': {}, 'choices': {}, 'sources': []}
     result = dict(zip(('entry_id', 'identity_key', 'recording_id', *_SELECTED), row, strict=True))
     # These native classifiers are supplied by provider observations.
-    sources = conn.execute('SELECT s.source_key FROM rec_musical_links l '
-        'JOIN rec_musical_sources s ON s.source_key=l.source_key '
-        "WHERE l.recording_id=? AND s.scope='recording' ORDER BY s.source_key LIMIT 64",
+    sources = conn.execute('SELECT s.id FROM rec_musical_links l '
+        'JOIN rec_musical_sources s ON s.id=l.source_id '
+        "WHERE l.recording_id=? AND s.scope='recording' "
+        'ORDER BY s.provider,s.scope,s.entity_id LIMIT 64',
         (result['recording_id'],))
-    references = [metadata_native.source_reference(conn, source, store=store) for source, in sources]
+    references = [metadata_native.source_reference(conn, source_id, store=store) for source_id, in sources]
     return {'metadata': result, 'choices': {}, 'sources': references}

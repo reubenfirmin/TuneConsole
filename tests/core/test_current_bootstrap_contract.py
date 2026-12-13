@@ -13,13 +13,13 @@ import pytest
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core import destination_schema
 from yt_playlist.composition.store import Store
-from yt_playlist.repos import credit_retention
-from yt_playlist.repos import association_work
 from yt_playlist.core.metadata_contract import ACTIVE, EXPIRY
 from yt_playlist.core.migrations import Migration, current, registry, regular, schema_definition, schema_bootstrap
 from yt_playlist.core.migrations import recording_relationship_storage, retire_playlist_export
 from yt_playlist.repos import content_preparation_state as content
 from yt_playlist.repos import recording_selection
+from yt_playlist.repos import worker_documents
+from yt_playlist.repos.state_document_files import CHOICES, LOCAL
 
 
 def _forbid_historical_schema(patch):
@@ -35,39 +35,46 @@ def _forbid_historical_schema(patch):
 def _assert_fresh_settings(conn):
     settings = dict(conn.execute('SELECT key,value FROM settings'))
     assert settings.pop(ACTIVE) == '1'
-    assert settings.pop(association_work.SERIAL) == '0'
+    assert 'recording_association_serial' not in settings
     assert settings.pop(recording_relationship_storage.REVISION) == '0'
-    assert json.loads(settings.pop(EXPIRY)) == {'gc_cursor': 0, 'gc_after': 0, 'gc_shard': 0}
-    assert json.loads(settings.pop(credit_retention.CHECKPOINT)) == {
-        'enabled': 0, 'cursor': 0, 'completed': 0, 'next_scan_at': 0}
-    for key in ('playlist_recipe_id_high_water', 'playlist_canvas_id_high_water',
-                'home_display_files_id_high_water', 'listening_output_files_id_high_water',
-                'choice_learning_id_high_water', 'content_pending_serial', 'prepared_home_id_high_water',
-                'prepared_listening_id_high_water', 'prepared_report_id_high_water'):
+    assert EXPIRY not in settings
+    assert json.loads(worker_documents.get(conn, EXPIRY)) == {'gc_cursor': 0, 'gc_after': 0}
+    assert not CHOICES.read(conn, 'sequence')
+    assert LOCAL.read(conn, 'local_music') is None
+    assert 'artist_credit_retention' not in settings
+    for key in ('playlist_recipe_id_high_water', 'playlist_canvas_id_high_water'):
         assert settings.pop(key) == '0'
+    for retired_key in (
+        'home_display_files_id_high_water',
+        'listening_output_files_id_high_water',
+        'prepared_home_id_high_water',
+        'prepared_listening_id_high_water',
+        'prepared_report_id_high_water',
+    ):
+        assert retired_key not in settings
     assert settings == current.SEED_SETTINGS | {
         content.REFRESH_REVISION: '1', content.ACKNOWLEDGED: '0',
         recording_selection.READY: '0', 'group_input_serial': '0',
-        'local_music': '{}',
     }
 
 
 def _assert_fresh_schema(conn):
     _assert_fresh_settings(conn)
-    assert credit_retention.state(conn) == dict(enabled=0, cursor=0, completed=0, next_scan_at=0.0)
     assert tuple(conn.execute('SELECT position,group_key,revision,cursor FROM rec_vibe_pending WHERE position>0'
                               ).fetchone()) == (1, '*', 2, '')
     assert conn.execute("SELECT 1 FROM genre_catalog WHERE name='Techno'").fetchone()
     objects = dict(conn.execute('SELECT name,type FROM sqlite_schema'))
     retired = ('album_menu_controls', 'metadata_runtime_state', 'taste_mode_retention',
                'model_selection_heads', 'taste_mode_retired_payloads', 'content_full_checkpoint',
-               'group_preparation_state', 'mood_events', 'legacy_mode_payloads', 'taste_mode_offers')
+               'group_preparation_state', 'mood_events', 'legacy_mode_payloads', 'taste_mode_offers',
+               'prepared_display_manifests')
     assert not set(retired).intersection(objects)
     expected = schema_definition._schema_contract(destination_schema.statements())
-    for name, kind in (('accounts', 'table'), ('listening_days', 'view'), ('playlists_scope_insert', 'trigger')):
+    for name, kind in (('accounts', 'table'), ('listening_days', 'view'), ('content_refreshes', 'view')):
         assert expected[name][0] == objects[name] == kind
+    assert not [name for name, kind in objects.items() if kind == 'trigger']
     assert objects['ix_genre_catalog_name'] == 'index'
-    assert {row[1]: row[3] for row in conn.execute('PRAGMA table_info(measurements)')}['model_version_id'] == 0
+    assert 'model_version_id' not in {row[1] for row in conn.execute('PRAGMA table_info(measurements)')}
     assert not conn.execute('PRAGMA foreign_key_check').fetchall()
     assert 'schema_migrations' not in objects
     assert list(map(tuple, conn.execute('SELECT version,name FROM schema_changes ORDER BY version'))) == [

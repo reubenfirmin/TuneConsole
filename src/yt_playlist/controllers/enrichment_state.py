@@ -59,11 +59,11 @@ class EnrichmentState:
             self._record_native_source(inputs, provider, scope, entity, values, run_id, at)
 
     def _record_native_source(self, subject, provider, scope, entity, values, run_id, now):
-        key = native.source_key(provider, scope, entity)
+        file_key = native.source_key(provider, scope, entity)
         with self.files.retained():
-            inputs = self.repository.native_source_inputs(subject, key)
+            inputs = self.repository.native_source_inputs(subject, provider, scope, entity)
             source = inputs['source']
-            previous = self.files.read('native', (key,), source['revision'],
+            previous = self.files.read('native', (file_key,), source['revision'],
                 **({'reference': inputs['file']} if inputs.get('file') else {})) if source else {}
             head = inputs['head']
             update = native.runtime_update(subject, provider, source, previous, head, values, run_id, now)
@@ -71,13 +71,13 @@ class EnrichmentState:
                 return
             record = None
             if update['revision'] is not None:
-                record = describe('native', (key,), update['revision'], update['document'])
+                record = describe('native', (file_key,), update['revision'], update['document'])
                 record['file_id'] = self.repository.reserve_file(record)
             with self.files.write_reserved([record]) if record else nullcontext():
                 with self.repository.state_transaction():
-                    if self.repository.native_source_inputs(subject, key) != inputs:
+                    if self.repository.native_source_inputs(subject, provider, scope, entity) != inputs:
                         raise SubjectChanged('Native metadata source changed during file publication')
-                    self.repository.store_native_source(subject, key, provider, scope, entity, update, run_id,
+                    self.repository.store_native_source(subject, provider, scope, entity, update, run_id,
                         **({'file_record': record} if record else {}))
 
     def source_observation(self, entry_id, provider, scope, entity, field):
@@ -94,12 +94,12 @@ class EnrichmentState:
 
     def _source_fact(self, entry_id, provider, scope, entity, field):
         subject = self.repository.capture_inputs(entry_id)
-        key = native.source_key(provider, scope, entity)
+        file_key = native.source_key(provider, scope, entity)
         with self.files.retained():
-            inputs = self.repository.native_source_inputs(subject, key)
+            inputs = self.repository.native_source_inputs(subject, provider, scope, entity)
             if inputs['source'] is None:
                 return None
-            document = self.files.read('native', (key,), inputs['source']['revision'],
+            document = self.files.read('native', (file_key,), inputs['source']['revision'],
                 reference=inputs['file'])
             observation = document.get('observations', {}).get(field)
             if observation is None:
@@ -131,7 +131,7 @@ class EnrichmentState:
             inputs = self.repository.observation_inputs(identity_key, after_id=after_id, limit=limit)
             result, used = [], 0
             for row in inputs['rows']:
-                data = self.files.read('native', (row['source_key'],), row['revision'],
+                data = self.files.read('native', (row['file_key'],), row['revision'],
                     **({'reference': row['file']} if row.get('file') else {}))
                 for observation in policy.runtime_observations(row, data, after_id):
                     used += len(canonical({'value': observation['value'], 'provenance': observation['provenance']}))
@@ -279,9 +279,7 @@ class EnrichmentState:
             state = self.repository.expiry_state()
             # Current provider answers and unresolved offers are metadata
             # provenance. Only superseded revisions can be collected.
-            removed, shard = self.repository.collect_orphan_alternatives(
-                self.files, state['gc_shard'], now)
-            self.repository.store_expiry_shard(shard)
+            removed = 0
             receipt_deadline = time.monotonic() + 0.5
             while True:
                 unselected = self.repository.unselected_metadata_receipts(limit=256)
@@ -304,11 +302,10 @@ class EnrichmentState:
                 for conflict in row['conflicts']:
                     removed += self._prune_conflict_revisions(conflict)
                 for source in row['sources']:
-                    owner, keep = (source['source_key'],), (source['revision'],)
+                    owner, keep = (source['file_key'],), (source['revision'],)
                     identities = self.repository.retire_file_revisions('native', owner, keep)
                     removed += self.files.delete_reserved(identities)
                     self.repository.delete_metadata_receipts(identities)
-                    removed += self.files.prune_revisions('native', owner, keep)
                 alt_ids = self.repository.retire_recording_alternatives(
                     row['recording_id'], row.get('alternatives', ()))
                 if isinstance(alt_ids, (list, tuple)) and alt_ids:
@@ -325,7 +322,7 @@ class EnrichmentState:
         identities = self.repository.retire_file_revisions('conflicts', (identity,), keep)
         removed = self.files.delete_reserved(identities)
         self.repository.delete_metadata_receipts(identities)
-        return removed + self.files.prune_revisions('conflicts', (identity,), keep)
+        return removed
 
     def enrichment_cooldowns(self):
         return self.repository.enrichment_cooldowns()

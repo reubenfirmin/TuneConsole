@@ -6,10 +6,9 @@ from yt_playlist.controllers.discovery_preparation import DiscoveryArtists, Disc
 from yt_playlist.library import album_catalog, artist_neighbors
 from yt_playlist.providers import lastfm, genres
 from yt_playlist.rec import artist_model, artist_bridges, embedding_vectors, rec_params
-from yt_playlist.core.accounts import catalog_client, main_client
+from yt_playlist.controllers.youtube.accounts import account_access, catalog_client, main_client
 from yt_playlist.core.activity import WorkClosing, activity_for
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
-from yt_playlist.rec.scoring import playlist_taste
+from yt_playlist.rec.taste_context import playlist_taste
 from yt_playlist.util import net
 
 
@@ -17,8 +16,8 @@ def catalog(ctx):
     if (command := getattr(ctx, 'discovery_catalog', None)) is not None:
         return command
     store = ctx.store
-    ctx.discovery_catalog = DiscoveryCatalog(catalog=lambda: YouTubeMusicAccess.for_client(catalog_client(ctx.client_provider())),
-        radio_client=lambda: YouTubeMusicAccess.for_client(main_client(store, ctx.client_provider())),
+    ctx.discovery_catalog = DiscoveryCatalog(catalog=lambda: account_access(catalog_client(ctx.client_provider())),
+        radio_client=lambda: account_access(main_client(store, ctx.client_provider())),
         collection=store.collection,
         discovery=store.discovery, query=store.rec_query, tracks=store.tracks, charts=store.charts,
         settings=store.settings, rebuild=lambda: embedding_vectors.build_discovered_content_vectors(store),
@@ -43,7 +42,7 @@ def artists(ctx):
             store.artists.track_keys(library=True), played)
 
     def client():
-        return YouTubeMusicAccess.for_client(catalog_client(ctx.client_provider())) if hasattr(ctx, 'client_provider') else None
+        return account_access(catalog_client(ctx.client_provider())) if hasattr(ctx, 'client_provider') else None
 
     def thumbnail(name):
         try:

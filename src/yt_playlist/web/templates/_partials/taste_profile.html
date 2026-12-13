@@ -1,3 +1,5 @@
+{% from "charts/meters.html" import meter_fill %}
+{% from "charts/bars.html" import comparison_bar %}
 <article class="taste-profile">
   {% include '_partials/taste_eclecticism.html' %}
   <section class="taste-liked-map" aria-labelledby="taste-liked-heading">
@@ -12,7 +14,7 @@
         <h3>{{ 'Genre families' if lens == 'genre' else 'Music groups' }}</h3>
         {% if liked_landscape.total %}
         <div class="taste-liked-coverage" aria-label="{{ known }} of {{ liked_landscape.total }} liked songs {{ 'have a known genre family' if lens == 'genre' else 'are placed in a music group' }}">
-          <span style="width: {{ 100 * known / liked_landscape.total }}%"></span>
+          {{ meter_fill(100 * known / liked_landscape.total) }}
         </div>
         <p class="taste-liked-coverage-label">{% if lens == 'group' %}{{ '{:,}'.format(known) }} of {{ '{:,}'.format(liked_landscape.total) }} likes · {{ liked_landscape.group_count }} groups{% else %}{{ '{:,}'.format(known) }} of {{ '{:,}'.format(liked_landscape.total) }} liked songs have a known genre family.{% endif %}</p>
         {% else %}
@@ -49,7 +51,7 @@
                     <span class="taste-liked-comparison-name" x-text="group.name"></span>
                     <strong x-text="group.score"></strong>
                     <span class="taste-liked-comparison-count" x-text="group.likes + (group.likes === 1 ? ' liked song' : ' liked songs')"></span>
-                    <span class="taste-liked-comparison-bar" aria-hidden="true"><i :style="{width: group.fill, opacity: group.opacity}"></i></span>
+                    {{ comparison_bar() }}
                   </button>
                 </li>
               </template>
@@ -72,7 +74,7 @@
           <li class="{{ 'taste-liked-other' if row.other else '' }}">
             <span class="taste-liked-bar-label" title="{{ row.name }}">{{ row.name }}</span>
             <span class="taste-liked-bar-count">{{ row.count }}</span>
-            <span class="taste-liked-bar-track" aria-label="{{ '%.1f'|format(row.share) }} percent of known genres"><span style="width: {{ row.share }}%"></span></span>
+            <span class="taste-liked-bar-track" aria-label="{{ '%.1f'|format(row.share) }} percent of known genres">{{ meter_fill(row.share) }}</span>
           </li>
           {% endfor %}
         </ol>

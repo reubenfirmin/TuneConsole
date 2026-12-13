@@ -247,19 +247,20 @@ def test_artist_pool_shows_round_thumbnails_and_preserves_missing_art_space(live
     page.wait_for_function('(image) => image.complete && image.naturalWidth > 0', arg=image.element_handle())
     for artist in ('Artist without artwork', 'Artist with unavailable artwork'):
         expect(table.locator('tbody tr').filter(has_text=artist).locator('img')).to_have_count(0)
+    # The page entrance translates the table by fractional pixels.
+    page.locator('main').evaluate('''main => Promise.all(main.getAnimations()
+        .filter(animation => animation.animationName === 'rise').map(animation => animation.finished))''')
     evidence = Path(request.config.getoption('output'))
     evidence.mkdir(parents=True, exist_ok=True)
     for width in (1440, 1024):
         page.set_viewport_size({'width': width, 'height': 1000})
-        slots = table.locator('.pl-cover').evaluate_all('''slots => slots.map(slot => ({
-          width: slot.getBoundingClientRect().width,
-          height: slot.getBoundingClientRect().height,
-          radius: getComputedStyle(slot).borderRadius,
-          left: slot.getBoundingClientRect().left
-        }))''')
-        assert len(slots) == 3
-        assert all(slot['width'] == slot['height'] > 0 and slot['radius'] == '50%' for slot in slots)
-        assert len({slot['left'] for slot in slots}) == 1
+        slots = table.locator('.pl-cover').evaluate_all('''slots => slots.map(slot => {
+          const {width, height, left} = slot.getBoundingClientRect();
+          return {width, height, left, radius: getComputedStyle(slot).borderRadius};
+        })''')
+        assert len(slots) == 3, (width, slots)
+        assert all(slot['width'] == slot['height'] > 0 and slot['radius'] == '50%' for slot in slots), (width, slots)
+        assert len({slot['left'] for slot in slots}) == 1, (width, slots)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         page.screenshot(path=evidence / f'discovery-artists-{width}.png', full_page=True)
     assert all(row['offered_count'] == 0 for row in store.discovery.get_discovered_artists())

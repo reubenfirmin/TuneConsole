@@ -19,6 +19,8 @@ def install(conn, _context):
 
 
 def validate(conn):
+    if conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_action_recovery_guards'").fetchone():
+        return
     row = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (TRIGGER,)).fetchone()
     if row is None or NEW_WHEN not in row[0]:
         raise MigrationError('Settled action history retention rule is unavailable')

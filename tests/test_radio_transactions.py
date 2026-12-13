@@ -120,7 +120,7 @@ def test_saved_queue_and_preparation_survive_provider_failure(poc, monkeypatch, 
     assert all(branch['tracks'] for branch in controller.status()['directions'])
     assert controller.ctx.bridge.now_playing is None
     assert controller.persistence.load()['local_id'] == session.local_id
-    assert controller.ctx.store.playlists.mirror_state(session.local_id) is not None
+    assert controller.ctx.store.youtube.mirror_state(session.local_id) is not None
 
 
 def test_repeated_launch_id_reads_one_saved_queue_without_replaying_dispatch(poc):

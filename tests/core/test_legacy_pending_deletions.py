@@ -81,7 +81,7 @@ def test_current_unsent_intent_survives_repair_and_admits_keeper_write(
         assert dict(_step(store,action.id))==step
         _merge(store,account,memberships,client,3)
         for pid in memberships:
-            store.playlists.reconcile_mirror(pid, {account: client})
+            store.youtube.reconcile_mirror(pid, {account: client})
         assert not client.attempts
         assert [[row['videoId'] for row in client._tracks[remote]] for remote in ('SOURCE','KEEP')]==[
             ['a','b','c'],['a','b','c']]

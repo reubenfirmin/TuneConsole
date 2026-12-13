@@ -5,6 +5,7 @@ first resolver uses recordings; artist-connected long-form videos can share the
 same pool without pretending that a concert or set is a single recording.
 """
 from collections import Counter, defaultdict
+from functools import partial
 import hashlib
 import json
 import math
@@ -86,7 +87,7 @@ def seed_tracks(store, now, offset=0):
 
 def _ranked_seed_keys(store, limit):
     """Read ranks together and give each mode a turn in the search seed order."""
-    slots = [('home', None, None, lane) for lane in ('wheelhouse', 'comfort', 'explore')]
+    slots = [('home', None, lane) for lane in ('wheelhouse', 'comfort', 'explore')]
     ranked = defaultdict(list)
     for row in store.recommendations.complete_ranks(slots):
         ranked[row['slot'], row['mode_key']].append(row)
@@ -274,18 +275,24 @@ class Preparation(TVPoolPreparation):
             requested=lambda: getattr(store, '_tv_refresh_requested', 0),
             publish=lambda payload, now: store.rec_proposals.publish_prepared_home(
                 json.dumps(payload, separators=(',', ':')), now, surface=SURFACE),
-            record=store.tv_preparation.record, prepare=_prepare,
+            record=store.tv_preparation.record, prepare=partial(_prepare, store, tv_visual.Inspector()),
             expiry=lambda reader, now: reader.rec_model.next_suppression_change(now),
             current_expiry=lambda now: store.rec_model.next_suppression_change(now),
             tuning=mix_tuning.remaining, max_age=lambda: MAX_AGE, retry_seconds=lambda: SEARCH_RETRY_S,
-            candidate_head=lambda: store.recommendations.head('home'),
+            candidate_head=lambda: store.recommendations.available('home'),
             filter_payload=lambda payload, now: _filter_publish_payload(store, payload, now))
 
 
-def _prepare(reader, client, now, previous, publish):
+def _prepare(store, inspector, reader, client, now, previous, publish):
     recovering = not previous.get('items')
     if recovering:
         previous = {**previous, 'items': _saved_videos(reader, now)}
+    more_checks = inspector.inspect_pool(store, client, valid_items(previous['items']), now, MAX_SEEDS)
+    inspect = partial(inspector.inspect, store, client, now=now)
+    return _search_pool(reader, client, now, previous, publish, recovering, inspect) or more_checks
+
+
+def _search_pool(reader, client, now, previous, publish, recovering, inspect):
     offset = previous.get('offset', 0)
     seeds = seed_tracks(reader, now, offset)
     if not seeds:
@@ -345,7 +352,13 @@ def _prepare(reader, client, now, previous, publish):
         raise
     check_cancellable_work()
     seen = {t['video_id'] for t in items}
-    items.extend(t for t in found if t['video_id'] not in seen)
+    for item in found:
+        if item['video_id'] in seen:
+            continue
+        check_cancellable_work()
+        result = inspect(item)
+        if result['verdict'] != 'static':
+            items.append(item)
     attempted.update(t['key'] for t in batch)
     payload = {'schema': SCHEMA, 'key': key,
         'at': previous['at'] if reusable else now, 'items': items[-MAX_POOL:],

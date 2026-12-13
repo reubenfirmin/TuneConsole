@@ -48,10 +48,12 @@ def ticker(facts, dim):
 
 
 def rankings(facts):
-    return {'songs': facts['songs'], 'tickers': {
-        dim: {**ticker(inputs, dim), 'close_days': facts['close_days'], 'span_days': facts['span_days'],
-              'compare': dim in ('genre', 'year', 'artist')}
-        for dim, inputs in facts['tickers'].items()}}
+    if 'songs' in facts:
+        return {'songs': facts['songs']}
+    dim = facts['dimension']
+    return {'dimension': dim, 'chart': {
+        **ticker(facts['ticker'], dim), 'close_days': facts['close_days'], 'span_days': facts['span_days'],
+        'compare': dim in ('genre', 'year', 'artist')}}
 
 
 def artist(facts):

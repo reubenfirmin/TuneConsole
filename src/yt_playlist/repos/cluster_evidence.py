@@ -4,14 +4,14 @@ These reads know about catalogue joins and evidence eligibility. They do not
 choose explanation kinds, rank explanations, or construct surface responses.
 """
 from yt_playlist.core.cluster_models import (
-    AlbumNeighbor, ConnectionEvidence, PlaylistNeighbor, SeedGroup, SeedMatches, SeedSong,
+    AlbumNeighbor, ConnectionEvidence, MAX_EVIDENCE_PLAYLIST, PlaylistNeighbor, SeedGroup, SeedMatches, SeedSong,
 )
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.recording_library import library_playback_sources_sql
 from yt_playlist.repos import genre_identity
 from yt_playlist.repos import embedding_file_references
 
-from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.base import GENERATED_GROUP, Repo, synchronized
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
 from yt_playlist.util.matching import search_squash
 from yt_playlist.core.sql import in_placeholders
@@ -19,7 +19,8 @@ from yt_playlist.core.sql import in_placeholders
 
 class ClusterEvidenceRepo(Repo):
     @synchronized
-    def connection(self, key, path_keys, *, max_playlist, exclude_quarantined, generated_group) -> ConnectionEvidence:
+    def connection(self, key, path_keys, *, max_playlist=MAX_EVIDENCE_PLAYLIST,
+                   exclude_quarantined=True, generated_group=GENERATED_GROUP) -> ConnectionEvidence:
         """Relationships to distinct other tracks, without interpreting the facts.
 
         The caller supplies playlist size and quarantine criteria.
@@ -82,7 +83,7 @@ class ClusterEvidenceRepo(Repo):
             path_families=tuple(genre_identity.family(self.conn, r['genre']) for r in genres))
 
     @synchronized
-    def seed_matches(self, query, *, limit, generated_group) -> SeedMatches:
+    def seed_matches(self, query, *, limit=8, generated_group=GENERATED_GROUP) -> SeedMatches:
         """Vector-backed groups and songs, with database relevance order intact.
 
         Normalization is shared with searchnorm(): punctuation, whitespace, and

@@ -1,31 +1,12 @@
+{% import "charts/bars.html" as bars %}
+{% import "charts/radial.html" as radial %}
 {% if influence.show %}
 <section id="taste-playlist-influence" class="taste-profile-section" aria-labelledby="taste-playlist-influence-title">
 <h2 class="section section-flush" id="taste-playlist-influence-title">Taste influences</h2>
-<div class="playlist-influence"
-     x-data='{ selected: null, hover: null, shares: {{ influence.segments|map(attribute="percent_label")|list|tojson }}, get active() { return this.hover ?? this.selected; } }'
-     @keydown.escape="selected = null; hover = null">
+<div class="playlist-influence" {{ radial.influence_state(influence.segments) }}>
   <div class="playlist-influence-layout">
     <figure class="playlist-blend">
-      <div class="playlist-blend-chart">
-        <svg viewBox="-112 -112 224 224" role="img" aria-label="Recommendation influence by source" class="playlist-blend-ring">
-          <circle r="105" class="playlist-blend-guide"/>
-          <circle r="82" class="playlist-blend-track"/>
-          {% for c in influence.segments %}
-          {% set pc = 'var(--faint)' if c.is_other else 'var(--rose-' ~ loop.index0 ~ ')' %}
-          <circle r="82" pathLength="100" class="playlist-blend-segment" style="--playlist-c:{{ pc }}"
-                  stroke-dasharray="{{ '%.6f'|format(c.percent) }} {{ '%.6f'|format(100 - c.percent) }}" stroke-dashoffset="{{ '%.6f'|format(-c.offset) }}"
-                  :class="{ 'is-muted': active !== null &amp;&amp; active !== {{ loop.index0 }} }"
-                  @mouseenter="hover = {{ loop.index0 }}" @mouseleave="hover = null">
-            <title>{{ c.title }}: {{ c.percent_label }}</title>
-          </circle>
-          {% endfor %}
-          <circle r="61" class="playlist-blend-inner"/>
-        </svg>
-        <div class="playlist-blend-center" aria-hidden="true">
-          <strong x-text="active === null ? '100%' : shares[active]">100%</strong>
-          <span x-text="active === null ? 'total influence' : 'of influence'">total influence</span>
-        </div>
-      </div>
+      {{ radial.influence_donut(influence.segments, 'Recommendation influence by source') }}
       <figcaption class="playlist-blend-caption">
         <div x-show="active === null">
           <dl class="playlist-blend-stats">
@@ -50,11 +31,8 @@
       <div class="playlist-influence-columns" aria-hidden="true"><span>Source</span><span>Support</span><span>Influence</span></div>
       <ol class="playlist-influence-list" aria-label="Sources ranked by recommendation influence">
         {% for c in influence.segments %}
-        {% set pc = 'var(--faint)' if c.is_other else 'var(--rose-' ~ loop.index0 ~ ')' %}
-        <li style="--playlist-c:{{ pc }}">
-          <button type="button" class="playlist-influence-row" :class="{ 'is-active': active === {{ loop.index0 }} }"
-                  :aria-pressed="selected === {{ loop.index0 }}" @click="selected = selected === {{ loop.index0 }} ? null : {{ loop.index0 }}"
-                  @mouseenter="hover = {{ loop.index0 }}" @mouseleave="hover = null" @focus="hover = {{ loop.index0 }}" @blur="hover = null">
+        <li style="--playlist-c:{{ radial.influence_color(c, loop.index0) }}">
+          <button type="button" class="playlist-influence-row" {{ radial.influence_button(loop.index0) }}>
             <span class="playlist-influence-identity">
               <span class="playlist-influence-swatch" aria-hidden="true"></span>
               <span><span class="playlist-influence-title">{{ c.title }}</span>
@@ -62,7 +40,7 @@
             </span>
             <span class="playlist-influence-plays">{% if c.is_other %}Varies{% elif c.listens is not none %}{{ '{:,}'.format(c.listens) }} <span class="playlist-influence-unit">matched plays</span>{% elif c.source is defined and c.source.kind in ['albums', 'mixes', 'radio'] %}{{ c.source.episodes }} <span class="playlist-influence-unit">episodes</span>{% elif c.source is defined and c.source.kind == 'album' %}{{ c.source.return_days }} <span class="playlist-influence-unit">listening days</span>{% else %}History{% endif %}</span>
             <span class="playlist-influence-share">{{ c.percent_label }}{% if c.comparison is defined %}<span class="playlist-influence-comparison">{{ c.comparison }}</span>{% endif %}</span>
-            <span class="playlist-influence-bar" aria-hidden="true"><i style="width:{{ '%.6f'|format(c.percent) }}%"></i></span>
+            {{ bars.percent_bar('%.6f'|format(c.percent), 'playlist-influence-bar') }}
           </button>
         </li>
         {% endfor %}

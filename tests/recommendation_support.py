@@ -4,7 +4,12 @@ import json
 
 from tests.conftest import seed_catalog_track
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.rec import mode_inputs as mode_surfaces
+from yt_playlist.repos import individual_rankings
+from yt_playlist.repos.state_document_files import PREPARATION
+
+
+def current_lists(store):
+    return [dict(row) for row in store.conn.execute('SELECT * FROM recommendation_pools ORDER BY id')]
 
 
 def mark_video_unavailable(store, video, *, now):
@@ -43,7 +48,25 @@ def seed_compact_group_history(store):
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key,has_saved_source) VALUES (?,?,1)',
                                [(1, 'one'), (2, 'two')])
-    if any(row[1] == 'current_definition' for row in store.conn.execute('PRAGMA table_info(taste_groups)')):
+    cols = {row[1] for row in store.conn.execute('PRAGMA table_info(taste_groups)')}
+    if 'name' in cols:
+        from yt_playlist.repos import live_group_queries
+
+        with store.conn:
+            store.conn.executemany(
+                'INSERT INTO taste_groups(external_key,created_at,name,display) VALUES(?,?,?,1)',
+                [('first-leaf', 1, 'first'), ('second-leaf', 2, 'second')],
+            )
+            live_group_queries._write_extras(
+                store.conn,
+                {'first-leaf': {'rep_keys': ['one']}, 'second-leaf': {'rep_keys': ['two']}},
+            )
+            groups = dict(store.conn.execute('SELECT external_key,id FROM taste_groups '
+                                             "WHERE external_key IN ('first-leaf','second-leaf')"))
+            store.conn.executemany('INSERT INTO group_members(recording_id,group_id) VALUES (?,?)',
+                                   [(1, groups['first-leaf']), (2, groups['second-leaf'])])
+        return {'generation': None, 'groups': []}
+    if 'current_definition' in cols:
         with store.conn:
             store.conn.executemany('''INSERT INTO taste_groups(external_key,created_at,current_definition)
                 VALUES(?,?,?)''', [('first-leaf', 1, json.dumps({'name': 'first', 'rep_keys': ['one']})),
@@ -118,6 +141,11 @@ def seed_publication_subjects(store, items, *, discoveries=(), unowned=(), now=1
             rows = [(*row, 'youtube') for row in rows]
         store.conn.executemany(
             f'INSERT INTO track_sources({columns}) VALUES ({",".join("?" for _ in columns.split(","))})', rows)
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, [rid for rid, _ in subjects])
+        if 'has_saved_source' in {row[1] for row in store.conn.execute('PRAGMA table_info(recordings)')}:
+            store.conn.executemany('UPDATE recordings SET has_saved_source=? WHERE id=?',
+                                  [(int(rid in library_ids), rid) for rid, _item in subjects])
         store.conn.executemany("INSERT INTO recording_aliases VALUES (?,?,'fixture')",
                                [(item['key'], rid) for rid, item in subjects])
         if discovered:
@@ -162,24 +190,63 @@ def seed_bundle_subjects(store, bundle, *, fresh=()):
 
 def publish_bundles(store, bundle, now=1000, *, fresh=(), vibes=False,
                     retain_vibe_readiness=True, genre_reserves=True, retain_payload=True):
-    with store.read_snapshot() as snapshot:
-        if vibes:
-            from yt_playlist.rec import vibe_pools
-            vibe_pools.prepare(snapshot.store, bundle, now)
-        if not retain_vibe_readiness:
-            # Publish genuine prepared candidates without the optional summary
-            # in one transition; callers still exercise real typed publication.
-            bundle.get('_meta', {}).pop('vibe_readiness', None)
-        prepared = bundle
-        if '_vibes' in prepared and not genre_reserves:
-            prepared = {**prepared, '_vibes': {**prepared['_vibes'], 'genres': {}}}
-        from yt_playlist.library import onboarding_evidence
-        generation = mode_surfaces._publish_typed_bundles(store, snapshot, prepared,
-            list(fresh), {}, now, on_published=onboarding_evidence.ranked)
-    assert generation is not None
+    if vibes:
+        with store.read_view() as reader:
+            from tests import vibe_ranking_support
+            vibe_ranking_support.prepare(reader, bundle, now)
+    if not retain_vibe_readiness:
+        bundle.get('_meta', {}).pop('vibe_readiness', None)
+    with atomic_write(store):
+        for pool, in store.conn.execute("SELECT id FROM recommendation_pools WHERE surface NOT LIKE 'home_pool:%'").fetchall():
+            individual_rankings.remove(store.conn, pool)
+        for mode, lanes in bundle.items():
+            if not mode.startswith('_'):
+                for lane, items in lanes.items():
+                    seed_list(store, 'home', mode, lane, items, now)
+        seed_list(store, 'fresh', 'all', 'fresh', fresh, now)
+        radio = bundle.get('_radio', {})
+        for mode, keys in radio.get('members', {}).items():
+            clusters = radio.get('intensity', {}).get('clusters', {}).get(mode, {})
+            bands = {key: (int(i), genre) for i, genres in clusters.items()
+                     for genre, members in genres.items() for key in members}
+            seed_list(store, 'radio', mode, 'membership',
+                      [{'key': key, 'score': radio.get('scores', {}).get(key)} for key in keys], now, bands)
+        for mode, keys in bundle.get('_ppr', {}).items():
+            seed_list(store, 'radio', mode, 'ppr', [{'key': key} for key in keys], now)
+        for preset, lanes in bundle.get('_vibes', {}).get('pools', {}).items():
+            for lane, items in lanes.items():
+                more = bundle['_vibes'].get('genres', {}).get(preset, {}).get(lane, {}) if genre_reserves else {}
+                seed_list(store, 'vibe:' + preset, '', lane,
+                          [*items, *(row for rows in more.values() for row in rows)], now)
+        meta = bundle.get('_meta', {})
+        store.conn.execute("""UPDATE recommendation_pools SET year_low=?,year_high=?
+            WHERE surface='home' AND pool_key='explore'""", meta.get('year_cuts') or (None, None))
+        if meta.get('vibe_readiness'):
+            PREPARATION.write(store.conn, 'vibe-readiness:current', meta['vibe_readiness'])
+        else:
+            PREPARATION.clear(store.conn, 'vibe-readiness:current')
+    from yt_playlist.library import onboarding_evidence
+    ranks = dict(bundle.get('all', {}))
+    if fresh:
+        ranks['fresh'] = fresh
+    onboarding_evidence.ranked(store, now, {**bundle, 'all': ranks})
     if retain_payload:
         retained = bundle
         if not genre_reserves and '_vibes' in bundle:
             retained = {**bundle, '_vibes': {**bundle['_vibes'], 'genres': {}}}
         store._fixture_bundle_payload = deepcopy(retained)
-    return generation
+    return now
+
+
+def seed_list(store, surface, mode, lane, items, now, bands=None):
+    pool = individual_rankings.ensure(store.conn, surface, mode, lane)
+    tracks = {t['key']: t for t in items}
+    ids = store.recommendations.repository.recording_ids(list(tracks))
+    store.conn.executemany("""INSERT INTO recommendation_candidates
+        (pool_id,recording_id,order_key,score,reason,lane,intensity_band,genre_key,evaluated_at)
+        VALUES (?,?,?,?,?,?,?,?,?)""",
+        ((pool, ids[key], i, track.get('score'), track.get('reason'), track.get('lane'),
+          *(bands or {}).get(key, (None, None)), now)
+         for i, (key, track) in enumerate(tracks.items()) if key in ids))
+    store.conn.execute('UPDATE recommendation_pools SET eligible_count=? WHERE id=?', (len(ids), pool))
+    return pool

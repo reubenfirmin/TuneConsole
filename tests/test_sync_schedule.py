@@ -508,7 +508,7 @@ def test_slow_update_check_cannot_delay_an_extension_connection(store, monkeypat
     ctx = app.state.ctx
     ctx.setup = None
     worker = SimpleNamespace(start_ticker=lambda: None,
-        trigger=synced.set, shutdown=lambda: None, join=lambda timeout: None)
+        trigger=synced.set, shutdown=lambda: None, finish_shutdown=lambda: None)
     ctx.rec_worker = ctx.enrich_worker = worker
     monkeypatch.setattr(ctx.radio, "prepare", lambda: None)
     ctx.logger = logging.getLogger(__name__)

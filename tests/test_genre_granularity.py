@@ -21,12 +21,12 @@ def test_family_members_include_known_subgenres_and_unknown_family_is_empty():
 
 
 def test_subgenre_lean_is_independent_of_family(no_database):
-    from yt_playlist.rec import scoring
+    from yt_playlist.rec import score_weights
     s = transient_repository_store(
         rec_query={'track_genres': {'a|x': 'minimal techno', 'b|y': 'dub techno'}},
         rec_model={'get_leans': {'genre:minimal techno': 1.6}},
         genres={'feature_axes': {'minimal techno': ('techno', 'minimal techno'),
                                  'dub techno': ('techno', 'dub techno')}},
     )
-    mult = scoring._axis_weights_for(s, ["a|x", "b|y"], now=1000.0)
+    mult = score_weights._axis_weights_for(s, ["a|x", "b|y"], now=1000.0)
     assert mult["a|x"] > mult["b|y"]   # only the minimal-techno track is lifted; both share family techno

@@ -114,7 +114,9 @@ class RadioPersistence:
         self.last_saved = None
         self.replaced = None
         self.lock = threading.RLock()
-        _, self.revision = checkpoints.load()
+        state, self.revision = checkpoints.load()
+        self.unjoined_playlist_id = (state.get('local_id') if state and state.get('app_owned')
+                                     and state.get('phase') not in {Phase.STOPPING, Phase.STOPPED} else None)
 
     def launch_receipts(self):
         return self.checkpoints.launch_receipts()
@@ -177,18 +179,37 @@ class RadioPersistence:
                 self._write(encoded)
 
     @finalizer
-    def stop_saved(self, launch_id: str | None = None, *, episode_id: str):
-        """Cancel saved recovery without requiring a live native player."""
+    def stop_saved(self, launch_id: str | None = None, *, episode_id: str,
+                   reason: str | None = None, ending: dict | None = None, at: float | None = None):
+        """Cancel saved recovery or record a final exit without requiring a live native player."""
         with self.lock:
+            if ending and at is not None and self.replaced and self.replaced[0] == episode_id:
+                radio_journal.finish(self.replaced[1], at=at, **ending)
             state = self.load()
-            if (not state or state.get('stopped')
-                    or state.get('episode_id') != episode_id
-                    or (launch_id is not None and state.get('launch_id') != launch_id)):
+            if not state or state.get('episode_id') != episode_id:
+                if ending and at is not None and not self.paused() and hasattr(self.checkpoints, 'finish'):
+                    self.checkpoints.finish(episode_id, ending, at=at)
                 return
+            if launch_id is not None and state.get('launch_id') != launch_id:
+                return
+            if state.get('stopped'):
+                if not ending or at is None:
+                    return
+                journal = state.get('journal') if isinstance(state.get('journal'), list) else radio_journal.historical(state)
+                if not radio_journal.finish(journal, at=at, **ending):
+                    return
+                state['journal'] = journal
+                self._write(json.dumps(state, sort_keys=True))
+                return
+            self.unjoined_playlist_id = None
+            if ending and at is not None:
+                journal = state.get('journal') if isinstance(state.get('journal'), list) else radio_journal.historical(state)
+                radio_journal.finish(journal, at=at, **ending)
+                state['journal'] = journal
             # Retain the saved queue and history; the ordinary compare-and-save
             # token prevents overwriting a concurrent replacement.
             logger.info('Radio stopped: reason=%s episode=%s local_playlist=%s playlist=%s position=%s phase=%s',
-                        'cancel_saved_launch' if launch_id else 'stop_saved_request',
+                        reason or ('cancel_saved_launch' if launch_id else 'stop_saved_request'),
                         state.get('episode_id'), state.get('local_id'), state.get('playlist'),
                         state.get('position'), state.get('phase'))
             state.update(phase=Phase.STOPPED, stopped=True, halted=False)

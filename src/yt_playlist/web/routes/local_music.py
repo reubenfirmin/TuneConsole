@@ -14,7 +14,7 @@ from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from yt_playlist.library.local_music import AUDIO_FORMATS, open_registered_audio, read_artwork
+from yt_playlist.library.local_audio_files import AUDIO_FORMATS, open_registered_audio, read_artwork
 from yt_playlist.library import local_filename_formats
 from yt_playlist.providers import acoustid
 from yt_playlist.library.device_queue import youtube_entry

@@ -21,7 +21,8 @@ class RecCandidatesRepo(Repo):
         Twenty recorded plays gives a song the longer, six-month rest.
         """
         return self._quiet_favorites(criteria, maximum_duration=maximum_duration, keys=keys,
-                                     order='COALESCE(h.plays,0),h.last_played,n.key', limit=limit)
+                                     order='COALESCE(h.plays,0),h.last_played,n.key', limit=limit,
+                                     scoped_listening=True)
 
     def _quiet_favorites(self, criteria, *, maximum_duration, keys, order, limit, scoped_listening=False):
         restriction = ''
@@ -66,6 +67,11 @@ class RecCandidatesRepo(Repo):
                    f'ORDER BY {order} LIMIT ?') if criteria else ''
         cutoffs = (criteria.repeated_plays, criteria.long_rest_plays, criteria.half_year,
                    criteria.month, limit) if criteria else ()
+        if scoped_listening and not getattr(self.conn, '_is_reader', False):
+            scoped_listening = self.conn.execute(
+                "SELECT 1 FROM sqlite_temp_schema WHERE type='view' "
+                "AND name IN ('play_event_subjects','listening_days') LIMIT 1"
+            ).fetchone() is None
         if scoped_listening:
             # Probe only the prepared recordings and their unresolved aliases.
             exact_plays = ('SELECT n.key,p.id,p.account_id,p.played_at FROM names n '
@@ -111,7 +117,7 @@ class RecCandidatesRepo(Repo):
         """Liked or repeatedly heard favorites with no listening during their rest."""
         return self._quiet_favorites(criteria, maximum_duration=maximum_duration,
                                      keys=keys, order='COALESCE(h.plays,0) DESC,h.last_played,n.key',
-                                     limit=limit, scoped_listening=keys is not None)
+                                     limit=limit, scoped_listening=True)
 
     @snapshot_read
     def comfort_facts(self, *, maximum_duration, keys):

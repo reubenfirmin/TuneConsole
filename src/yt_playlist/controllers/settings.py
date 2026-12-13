@@ -142,6 +142,13 @@ class Settings:
     def spotify_import_status(self):
         return self.repository.import_job_status()
 
+    def spotify_import_header(self):
+        row = self.repository.import_job_document()
+        return spotify_job_state.restore(row, {}, token=True) if row else None
+
+    def save_spotify_import_header(self, job):
+        return self.repository.update_spotify_import_header(self._prepare_job(job))
+
     def save_spotify_import_job(self, job):
         prepared = self._prepare_job(job)
         with self.recovery.retained():

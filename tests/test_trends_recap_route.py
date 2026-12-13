@@ -166,18 +166,20 @@ def _client(_pristine_current_schema, tmp_path, monkeypatch):
 
 def _story_output(story, directory):
     from yt_playlist.controllers.home_outputs import HomeOutputs
-    from yt_playlist.repos import home_outputs, recommendation_outputs
+    from yt_playlist.core.recommendation_files import RecommendationFiles
+    from yt_playlist.repos import home_outputs
     from yt_playlist.repos.home_cache import HomeCacheRepo
 
     cache = Mock(spec_set=HomeCacheRepo)
     manifest = None
     if story is not None:
         prepared = home_outputs.prepare('trend_rollups', json.dumps({'story': story}), _NOW)
-        parts = [(str(position), *recommendation_outputs.publish(directory, part))
+        files = RecommendationFiles(directory)
+        parts = [(str(position), *files.publish_reserved(position + 1, part, expected=files.describe(part)))
                  for position, part in enumerate(prepared.parts)]
         manifest = home_outputs.Manifest(1, prepared.digest, prepared.byte_size, parts)
     cache.document.return_value = manifest
-    return HomeOutputs(cache, None, Mock(retained=nullcontext), home_outputs.read_manifest)
+    return HomeOutputs(cache, Mock(retained=nullcontext), home_outputs.read_manifest)
 
 
 @pytest.fixture

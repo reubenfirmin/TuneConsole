@@ -3,15 +3,15 @@ import numpy as np
 import pytest
 
 from tests.repository_mock_support import no_database, transient_repository_store
-from yt_playlist.rec import surfaces, scoring, discover, rec_params
-from yt_playlist.rec.scoring import PlaylistTaste
+from yt_playlist.rec import surfaces, score_weights, discover, rec_params
+from yt_playlist.rec.taste_context import PlaylistTaste
 
 
 @pytest.fixture
 def candidate_store(no_database):
     return transient_repository_store(
         discovery={'get_discovered_tracks': []},
-        musical_profiles={'by_keys': {}},
+        musical_profiles={'profile_pages': []},
         rec_model={'get_rec_vectors': [('library|artist', np.array([1., 0.], dtype=np.float32).tobytes())],
                    'content_generation': {'model': None, 'library': [], 'discovered': []},
                    'suppressed_keys': set(), 'muted_artists': set()},
@@ -75,7 +75,7 @@ def test_genre_controls_keep_their_direction_and_bound(monkeypatch, candidate_st
     store.discovery.get_discovered_tracks.return_value = pool
     _patch(monkeypatch, Projection())
     # Exercise repository preference outputs and the real discovery overlay, including the public cap.
-    monkeypatch.setattr(surfaces, "discovery_facet_weight", scoring.discovery_facet_weight)
+    monkeypatch.setattr(surfaces, "discovery_facet_weight", score_weights.discovery_facet_weight)
     before = [t.key for t in surfaces.cold_candidates(store, 100.0)]
     assert before == ["a|a", "b|b", "c|c", "d|d", "n|n"]
     store.rec_model.get_weights.return_value = {'genre:techno': weight}

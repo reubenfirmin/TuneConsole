@@ -6,6 +6,7 @@ from yt_playlist.repos import spotify_records
 from yt_playlist.repos import action_backup_inventory
 from yt_playlist.repos.state_document_files import OWNERS as DOCUMENT_OWNERS
 from yt_playlist.repos import model_state
+from yt_playlist.repos import taste_control_state
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.collection_owners import OWNERS, OWNER_KEYS, PLAYLIST_DOCUMENTS, TASTE_CONTROLS
 from yt_playlist.repos.collection_recovery_epoch import revision
@@ -20,7 +21,6 @@ FILE_OWNERS = (
       and table not in PLAYLIST_DOCUMENTS and table not in TASTE_CONTROLS
       and table not in spotify_records.ARCHIVE_PREFIXES),
     *(('playlist_scopes', f'{prefix}_recovery_filename', ('id',)) for prefix in PLAYLIST_DOCUMENTS.values()),
-    ('actions', action_backup_inventory.COLUMN, ('id',)),
 )
 
 
@@ -40,10 +40,10 @@ class OwnershipScan:
             self.reset()
             self._epoch = epoch
         self._owned.update(reference[0] for _, reference in model_state.references(conn) if reference[0] in names)
-        self._owned.update(filename for filename, in conn.execute(
-            "SELECT value->>'recovery_filename' FROM settings WHERE key IN (?,?,?)",
-            (*TASTE_CONTROLS.values(), sync_state.ATTEMPT))
-            if filename in names)
+        sync_filename = (sync_state.head(conn) or {}).get('recovery_filename')
+        if sync_filename in names:
+            self._owned.add(sync_filename)
+        self._owned.update(reference[0] for reference in taste_control_state.references(conn) if reference[0] in names)
         self._owned.update(filename for prefix in spotify_records.FILE_PREFIXES
                            for _, _, filename, _, _ in spotify_records.references(conn, prefix) if filename in names)
         marks = in_placeholders(names)
@@ -54,11 +54,16 @@ class OwnershipScan:
             ordered = ','.join(key + ' DESC' for key in keys)
             seek = (f'WHERE ({fields}) > ({in_placeholders(keys)}) '
                     if self._after is not None else '')
+            if table == 'actions':
+                actions = conn.execute(f'WITH page AS MATERIALIZED (SELECT id FROM actions {seek} ORDER BY id LIMIT ?) '
+                    'SELECT page.id FROM page JOIN collection_file_writes w ON w.kind=? '
+                    "AND w.owner_id='action:'||page.id AND w.file_status='ready'",
+                    (*(self._after or ()), page_size, 'action-backup-inventories')).fetchall()
+                self._owned.update(item['retained_filename'] for action, in actions
+                                   for item in action_backup_inventory.records(conn, action)
+                                   if item.get('retained_filename') in names)
             source = 'page'
             retained = filename
-            if filename == action_backup_inventory.COLUMN:
-                source = f'page JOIN json_each(page.{filename}) AS item'
-                retained = "item.value->>'retained_filename'"
             rows = conn.execute(
                 f'WITH page AS MATERIALIZED (SELECT {fields},{filename} FROM {table} '
                 f'{seek}ORDER BY {fields} LIMIT ?) '
@@ -116,7 +121,7 @@ class CollectionRetentionRepo(Repo):
                 marks = in_placeholders(batch)
                 removed += self.conn.execute(
                     f'DELETE FROM collection_file_writes WHERE id IN ({marks}) '
-                    "AND id>0 AND display_key IS NULL AND chunk_id IS NULL AND selected=0 "
+                    "AND id>0 AND display_key IS NULL AND selected=0 "
                     f"AND kind NOT IN ({in_placeholders(DOCUMENT_OWNERS)}) "
                     "AND kind NOT IN ('playlist-backup','runtime-metadata','listening-evidence',"
                     "'profile','prediction-provenance','vibe-model','recommendation-output')",

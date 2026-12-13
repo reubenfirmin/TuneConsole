@@ -112,6 +112,34 @@ def test_inspector_fetches_one_sheet_caches_static_and_excludes_it_from_tv(store
     assert not store.rec_model.suppressed_keys('for_you', 2), 'Static is a video property, not musical feedback'
 
 
+def test_preparation_sweeps_a_cached_pool_even_when_search_is_idle(store, monkeypatch):
+    items = [video(i) for i in range(tv.MAX_SEEDS + 2)]
+    seeds = [{'key': item['source_key'], 'group': item['group']} for item in items]
+    monkeypatch.setattr(tv, 'seed_tracks', lambda *_: seeds)
+    store.rec_proposals.put_proposals(tv.SURFACE, {
+        'schema': tv.SCHEMA, 'key': 'previous', 'at': 1000, 'items': items,
+        'attempted': [seed['key'] for seed in seeds], 'retry_at': 1500}, 1000)
+    store.tv.publish_visual(items[1]['video_id'], {
+        'version': tv_visual.VERSION, 'verdict': 'moving', 'at': 1000}, 1000)
+    calls = []
+
+    def previews(vid):
+        calls.append(vid)
+        return {} if len(calls) <= tv.MAX_SEEDS else storyboard(vid)
+
+    client = SimpleNamespace(get_video_storyboard=previews)
+    monkeypatch.setattr(tv_visual, '_read_image', lambda *_: sheet())
+    assert tv.prepare(store, client, 1001)
+    assert calls == ['visual00000', 'visual00002', 'visual00003']
+    assert not tv.prepare(store, client, 1002)
+    assert calls[3:] == ['visual00004']
+    assert {t['video_id'] for t in tv.queue(store, 1002)} == {t['video_id'] for t in items[:-1]}
+    tv.refresh(store)
+    assert not tv.prepare(store, client, 1001 + tv_visual.RETRY_S)
+    assert calls[4:] == calls[:3]
+    assert [item['video_id'] for item in tv.queue(store, 1301)] == ['visual00001']
+
+
 @pytest.mark.parametrize('failure', ['network', 'truncated', 'missing', 'short', 'decoder'])
 def test_inconclusive_analysis_is_unknown_and_retryable(store, monkeypatch, failure):
     def read(*args):

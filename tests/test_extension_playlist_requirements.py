@@ -19,7 +19,7 @@ def test_extension_owns_playlist_requirements():
 
 
 def test_sdk_cancels_pending_membership_before_deleting_the_same_account_playlist():
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 
     operations = []
 
@@ -53,14 +53,14 @@ def test_normal_mirror_dispatch_has_no_provider_acknowledgement(store, loop, rep
     from tests.test_playlist_mirroring import MirrorClient, _playlist, _video, settle_mirror
     from yt_playlist.core.bridge import Bridge
     from yt_playlist.core.worker_coordinator import URGENT, WorkerCoordinator
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
     from yt_playlist.repos import track_sources
 
     account = store.accounts.upsert_account('main', 'brand', True)
     original = ['one', 'one'] if repeated else ['one']
     playlist = _playlist(store, account, *original)
     provider = MirrorClient()
-    assert settle_mirror(store.playlists, playlist, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist, {account: provider}) == 'confirmed'
     two = _video(store, 'two')
     _video(store, 'alternate-two')
     with store.conn:
@@ -85,7 +85,7 @@ def test_normal_mirror_dispatch_has_no_provider_acknowledgement(store, loop, rep
 
     coordinator = WorkerCoordinator(store)
     try:
-        result = coordinator.submit(lambda: store.playlists.reconcile_mirror(playlist, {account: BrowserClient()}))
+        result = coordinator.submit(lambda: store.youtube.reconcile_mirror(playlist, {account: BrowserClient()}))
         assert result.result(2) == 'pending_update'
         assert sent.wait(2)
         frame, = frames
@@ -122,10 +122,10 @@ def test_known_source_presence_cannot_trigger_a_backend_add(store, monkeypatch, 
         [one, one, two] if repeated else [one, two], account_id=account, generated=True)
     browser = MirrorClient()
     monkeypatch.setattr(browser, 'ensure_playlist_items', lambda identity, items, *, exact=False: None)
-    assert store.playlists.reconcile_mirror(playlist, {account: browser}) == 'pending_update'
+    assert store.youtube.reconcile_mirror(playlist, {account: browser}) == 'pending_update'
     browser.add_playlist_items('PL_MIRROR_1', ['one', 'alternate-two'])
     writes = browser.writes
 
-    assert store.playlists.reconcile_mirror(playlist, {account: browser}) == 'pending_update'
+    assert store.youtube.reconcile_mirror(playlist, {account: browser}) == 'pending_update'
     assert browser.writes == writes
     assert [row['videoId'] for row in browser.playlists['PL_MIRROR_1']['tracks']] == ['one', 'alternate-two']

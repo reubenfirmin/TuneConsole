@@ -192,9 +192,10 @@ class RecommendationModel:
         if reference is not None:
             return self.recovery.read(reference, kind='taste-settings', owner=owner)
 
-    def recording_encoder(self) -> str | None:
+    def recording_encoder(self, *, state: RecordingModelState | None = None) -> str | None:
         with self.recovery.retained():
-            return self._encoder(self.recording_state().reference, 'recording')
+            resolved = self.recording_state() if state is None else state
+            return self._encoder(resolved.reference, 'recording')
 
     def artist_encoder(self) -> str | None:
         with self.recovery.retained():
@@ -277,10 +278,10 @@ class RecommendationModel:
     def collaborative_basis(self):
         return self.vectors.head('rec_vectors')
 
-    def content_generation(self, *, keys=None):
+    def content_generation(self, *, keys=None, state=None, encoder=...):
         with self.guard(), self.vectors.retained(), self.recovery.retained():
-            state = self.recording_state()
-            encoder = self._encoder(state.reference, 'recording')
+            state = self.recording_state() if state is None else state
+            encoder = self._encoder(state.reference, 'recording') if encoder is ... else encoder
             result = {'generation': state.generation or '', 'model': encoder,
                 'revision': state.genre_revision, 'inputs': state.input_fingerprint,
                 'library_basis': self.vectors.head('rec_content_vectors'),
@@ -321,10 +322,11 @@ class RecommendationModel:
             result.update(self.vectors.rows('rec_vectors', keys=keys[start:start + 500]))
         return result
 
-    def content_vector_pools(self, keys):
+    def content_vector_pools(self, keys, *, encoder=...):
         keys, pools = list(dict.fromkeys(keys)), {'library': {}, 'discovered': {}}
         with self.guard(), self.vectors.retained():
-            expected = embeddings.version('rec_content_vectors', {'rec_content_model': self.recording_encoder()})
+            resolved_encoder = self.recording_encoder() if encoder is ... else encoder
+            expected = embeddings.version('rec_content_vectors', {'rec_content_model': resolved_encoder})
             tables = {'library': 'rec_content_vectors', 'discovered': 'rec_discovered_content_vectors'}
             heads = {scope: self.vectors.head(table) for scope, table in tables.items()}
             for scope, table in tables.items():

@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from tests.store_fixture_support import file_consumer_store  # noqa: F401
-from tests.test_catalog_work_search import install, install_credits, provider_recording, source
+from tests.test_catalog_work_search import install, install_credits, peer_upload, provider_recording, source
 from yt_playlist.composition.store import Store
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.rec import catalog_work_grooming, rec_worker
@@ -20,11 +20,21 @@ def _observed(store):
     return {
         'checkpoint': json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE, '{}')),
         'served_memberships': store.tracks.version_policy()['confirmed_memberships'],
-        'current_work_proof': [dict(row) for row in store.conn.execute(f'''
-            SELECT l.recording_id,l.work_id,l.status,l.evidence FROM recording_relationships l
-            WHERE l.kind='performance_of' AND {recording_relationships.CURRENT}
-            ORDER BY l.recording_id,l.id
-        ''')],
+        'current_work_proof': [
+            {
+                'recording_id': row['recording_id'],
+                'work_id': row['work_id'],
+                'status': row['status'],
+                'evidence': recording_relationships.relationship_evidence(
+                    store.conn, row['recording_id'], row['id']
+                ),
+            }
+            for row in store.conn.execute(f'''
+                SELECT l.id,l.recording_id,l.work_id,l.status FROM recording_relationships l
+                WHERE l.kind='performance_of' AND {recording_relationships.CURRENT}
+                ORDER BY l.recording_id,l.id
+            ''')
+        ],
     }
 
 
@@ -50,11 +60,15 @@ def test_later_musicbrainz_work_is_not_blocked_by_disconnected_early_credits(
         file_consumer_store, monkeypatch, record_property, initial_connection):
     store = file_consumer_store
     early = source(store, 'early-credit', 'First')
+    # Catalog work investigates shared song families. Give the initial song a
+    # peer so its retained proof exists before the later official recordings.
+    peer = peer_upload(store)
     clients, _, _, _ = install_credits(monkeypatch, [early])
     # A completed first cycle establishes real retained proof. The ordinary
     # revisit will reconsider it after independently processable songs arrive.
     assert catalog_work_grooming.run_one(store, 30, clients=clients)
-    assert not catalog_work_grooming.run_one(store, 31, clients=clients)
+    assert catalog_work_grooming.run_one(store, 31, clients=clients)
+    assert not catalog_work_grooming.run_one(store, 32, clients=clients)
     prior = _observed(store)
     assert prior['current_work_proof']
     later = [source(store, video, artist) for video, artist in
@@ -77,7 +91,8 @@ def test_later_musicbrainz_work_is_not_blocked_by_disconnected_early_credits(
         return get_credits(reference)
 
     youtube.get_song_credits = credits
-    before_restart = _poll_catalog(store, current_clients, clock, 3)
+    turns = len([early, peer, *later])
+    before_restart = _poll_catalog(store, current_clients, clock, turns)
     before_restart['metadata_searches'] = list(searches)
     # Reopen through a separate real Store. No queue or cursor is rewritten.
     restarted = Store(store._db_path)
@@ -87,11 +102,11 @@ def test_later_musicbrainz_work_is_not_blocked_by_disconnected_early_credits(
             key: before_restart[key] for key in
             ('checkpoint', 'served_memberships', 'current_work_proof')}
         searches.clear()
-        after_restart = _poll_catalog(restarted, current_clients, clock, 3)
+        after_restart = _poll_catalog(restarted, current_clients, clock, turns)
         after_restart['metadata_searches'] = list(searches)
         connection['mode'] = 'connected-control'
         searches.clear()
-        reconnected = _poll_catalog(restarted, current_clients, clock, 3)
+        reconnected = _poll_catalog(restarted, current_clients, clock, turns)
         reconnected['metadata_searches'] = list(searches)
     report = {
         'initial_connection': initial_connection,

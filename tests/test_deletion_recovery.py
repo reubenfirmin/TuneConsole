@@ -15,9 +15,10 @@ from tests.test_undo_recovery import RecoveryClient
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, without_query_timing
 from yt_playlist.core import fao
 from yt_playlist.composition.store import Store
-from yt_playlist.library import executor, playlist_backups, playlist_deletion, playlist_undo
+from yt_playlist.library import executor, playlist_backups, playlist_undo
+from yt_playlist.controllers.youtube import playlist_deletion
 from yt_playlist.library import generated_acquisition as playlist_generated
-from yt_playlist.library.playlist_snapshot import PlaylistAbsenceUncertain
+from yt_playlist.controllers.youtube.playlist_snapshot import PlaylistAbsenceUncertain
 from yt_playlist.rec.actions import take_action
 from yt_playlist.web.app import create_app
 
@@ -490,7 +491,7 @@ def test_failed_intent_commit_never_authorizes_transport(deletion, monkeypatch):
 
 
 def test_merge_interruption_keeps_one_owner_with_keeper_and_source_recovery(deletion, monkeypatch):
-    from yt_playlist.library.playlist_deletion import run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
 
     store, database, identity, source, keeper, client = deletion
     for pid, vids in ((keeper, ["a", "b"]), (source, ["a", "b"])):
