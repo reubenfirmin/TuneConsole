@@ -229,7 +229,7 @@ def test_local_edge_revision_does_not_rewrite_unrelated_neighborhoods():
 def test_partial_first_graph_sweep_does_not_mark_other_grouped_tracks_as_gaps():
     with closing(sqlite3.connect(':memory:')) as conn:
         conn.executescript('''
-            CREATE TABLE settings(key TEXT,value TEXT);
+            CREATE TABLE collection_file_writes(kind TEXT,owner_id TEXT,file_status TEXT);
             CREATE TABLE taste_groups(id INTEGER,name TEXT);
             CREATE TABLE group_members(group_id INTEGER,recording_id INTEGER);
             CREATE TABLE recording_neighbor_edges(recording_a_id INTEGER,recording_b_id INTEGER);
@@ -240,5 +240,7 @@ def test_partial_first_graph_sweep_does_not_mark_other_grouped_tracks_as_gaps():
         query = f'SELECT {graph_gap.sql("t")} FROM (SELECT ? recording_id) t'
         assert conn.execute(query, (2,)).fetchone()[0] == 0
         assert conn.execute(query, (4,)).fetchone()[0] == 1
-        conn.execute("INSERT INTO settings VALUES ('graph_initial_sweep_complete','1')")
+        conn.execute(
+            "INSERT INTO collection_file_writes VALUES ('worker-documents','graph_initial_sweep_complete','ready')"
+        )
         assert conn.execute(query, (2,)).fetchone()[0] == 1

@@ -15,7 +15,7 @@ from yt_playlist.util import genre_catalog
 def liked_landscape(store, now):
     rows = store.listening_analytics.liked_landscape(now)
     # Read the current relationships between groups with likes once.
-    groups = {group_id: definition for _family, group_id, definition, _count in rows if group_id is not None}
+    groups = {group_id: group_name for _family, group_id, group_name, _count in rows if group_id is not None}
     crossings = store.listening_analytics.liked_group_crossings(groups) if groups else []
     landscape = taste_analysis.liked_landscape(rows, family_labels=genre_catalog.family_labels())
     if landscape['group_mapped']:

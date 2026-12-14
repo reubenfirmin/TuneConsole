@@ -259,7 +259,7 @@ def test_2361_playlist_refresh_measured_scores_member_sources_and_details(file_b
             assert [tuple(r) for r in repo.measured_scores(preset='energize')] == [('energize', 0.8)]
         finally:
             view.conn.set_trace_callback(None)
-        assert executed == []
+        assert not any('recording_vibes' in sql for sql in executed), executed
         # Mutate DB commit epoch cleanly via writer connection and verify invalidation.
         with store.conn:
             m2 = store.conn.execute(

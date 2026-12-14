@@ -1,7 +1,6 @@
 """SQL records for taste weights, feedback, standing controls and checkpoints."""
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.core.db_revisions import column_group_reads, setting_reads
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import recording_library
 from yt_playlist.repos import artist_catalog as artists, catalog_keys as catalog, genre_identity
 from yt_playlist.repos import taste_axes, taste_control_state
@@ -22,13 +21,11 @@ class RecModelRepo(Repo):
     def artist_state(self):
         return model_state.artist(self.conn)
 
-    @finalizer
     @synchronized
     def reserve_encoder(self, owner, integrity):
         with self.conn.atomic():
             return collection_file_writes.reserve(self.conn, 'taste-settings', owner, integrity)
 
-    @finalizer
     @synchronized
     def publish_model_state(self, recording, artist, *, file_writes, related_settings):
         with self.conn.atomic():
@@ -41,7 +38,6 @@ class RecModelRepo(Repo):
             if related_settings:
                 SettingsRepo(self._store).publish_values(related_settings)
 
-    @finalizer
     @synchronized
     def reserve_checkpoint_file(self, integrity):
         with self.conn.atomic():
@@ -76,7 +72,6 @@ class RecModelRepo(Repo):
                                     'WHERE id=? AND weight IS NOT NULL', (taste_axes.identity(self.conn, axis),)).fetchone()
             return dict(row) if row else None
 
-    @finalizer
     @synchronized
     def put_weight(self, axis, weight, now):
         with self.conn.atomic():
@@ -98,20 +93,17 @@ class RecModelRepo(Repo):
             return dict(self.conn.execute('SELECT key,value FROM settings WHERE key IN ('
                                           + in_placeholders(keys) + ')', keys))
 
-    @finalizer
     @synchronized
     def publish_checkpoint(self, revision, saved_at, weights, reference, *, file_id):
         with self.conn.atomic():
             collection_file_writes.complete(self.conn, file_id, 'taste-checkpoint', 1, reference)
             taste_control_state.save_checkpoint(self.conn, revision, saved_at, reference, weights)
 
-    @finalizer
     @synchronized
     def checkpoint_axes(self, positions):
         with self.conn.atomic():
             return taste_control_state.checkpoint_axes(self.conn, positions)
 
-    @finalizer
     @synchronized
     def replace_weights(self, weights):
         with self.conn.atomic():
@@ -164,7 +156,6 @@ class RecModelRepo(Repo):
                 'WHERE item_key IN (' + in_placeholders(batch) + ')', batch))
         return result
 
-    @finalizer
     @synchronized
     def publish_ratings(self, deleted, actions, inserted):
         with self.conn.atomic(join=True):
@@ -181,7 +172,6 @@ class RecModelRepo(Repo):
                 reason=reason, scope='', until=until, created_at=at))
         return changed
 
-    @finalizer
     @synchronized
     def publish_association_ratings(self, deleted, actions, inserted, ages, guards, *, association=None):
         with self.conn.atomic(join=True):
@@ -270,7 +260,6 @@ class RecModelRepo(Repo):
         row = self.conn.execute("SELECT reason FROM rec_feedback WHERE kind='like' AND item_key=? AND scope=''", (key,)).fetchone()
         return row[0] if row else None
 
-    @finalizer
     @synchronized
     def mark_graduated_once(self, key, kind, now):
         with self.conn.atomic(join=True):
@@ -286,7 +275,6 @@ class RecModelRepo(Repo):
         return [(row[0], float(row[1])) for row in self.conn.execute(
             "SELECT item_key,created_at FROM rec_feedback WHERE kind='dislike' ORDER BY created_at DESC")]
 
-    @finalizer
     @synchronized
     def set_lean(self, axis, value, now):
         reference = taste_axes.identity(self.conn, axis, create=True)
@@ -313,7 +301,6 @@ class RecModelRepo(Repo):
                 'lean_updated_at updated_at,lean_last_graduated_day last_graduated_day '
                 'FROM taste_axes a WHERE lean IS NOT NULL').fetchall()
 
-    @finalizer
     @synchronized
     def set_lean_graduated_day(self, axis, day):
         self.conn.execute('UPDATE taste_axes SET lean_last_graduated_day=? WHERE id=? AND lean IS NOT NULL',

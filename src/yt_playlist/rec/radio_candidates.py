@@ -6,24 +6,23 @@ any model. The current-listening layer is sampled by a background worker and
 cached; playback picks and status polls never load the library embedding matrix.
 """
 from contextlib import nullcontext
-from collections import defaultdict
 from copy import copy, deepcopy
 import logging
-import math
 import random
 
 import numpy as np
 
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.rec import (group_learning, musical_character, rec_params,
-                             radio_catalog, radio_intensity, radio_ranking, radio_rotation, radio_tuning, score_weights,
-                             radio_selection, radio_tuned, vector_math)
+                             radio_catalog, radio_intensity, radio_intensity_pools,
+                             radio_ranking, radio_rotation, radio_seed_offers,
+                             radio_tuning, score_weights, radio_selection, vector_math)
 from yt_playlist.rec.radio_candidate_inputs import prepared_inputs
 from yt_playlist.rec.radio_genres import GenrePolicy
 from yt_playlist.rec.radio_identity import excluded as track_excluded
 from yt_playlist.rec.radio_ranking import GENRE_POOL_LIMIT
 from yt_playlist.rec.radio_streams import StreamPlanner
-from yt_playlist.rec.radio_startup import allowed_seed, recurring_context, replayed_seed_keys, seed_artist, startup_shortlist
+from yt_playlist.rec.radio_startup import allowed_seed, recurring_context
 from yt_playlist.rec.stored_radio import initial_pool as _initial_pool, LOOKAHEAD as CLUSTER_POOL_LIMIT
 from yt_playlist.repos import live_group_queries
 from yt_playlist.util import genre_map
@@ -152,15 +151,14 @@ class RadioCandidates:
         plan.vectors, plan.vector_reads = dict(self.vectors), set(self.vector_reads)
         plan.affinities = dict(self.affinities)
         plan.tracks, plan.index = list(self.tracks), dict(self.index)
-        same_comfort = plan.tuning['comfort'] == self.tuning['comfort']
-        if same_comfort:
+        plan._tuning_read = bool(self.lazy_modes and self.cluster_members)
+        plan._scoped_axes = plan._tuning_read or self._scoped_axes
+        if plan.tuning['comfort'] == self.tuning['comfort']:
             plan.loaded, plan.rotated = set(self.loaded), set(self.rotated)
             plan.catalog_pools = {k: list(v) for k, v in self.catalog_pools.items()}
             plan.intensity_pools = {k: list(v) for k, v in self.intensity_pools.items()}
             plan.pools = {mode: [dict(t) for t in pool] for mode, pool in self.pools.items()}
             plan.prior = {mode: dict(scores) for mode, scores in self.prior.items()}
-            plan._tuning_read = self._tuning_read
-            plan._scoped_axes = self._scoped_axes
             plan.axes = dict(self.axes)
         else:
             plan.loaded, plan.rotated = set(), set()
@@ -169,8 +167,6 @@ class RadioCandidates:
                           for mode, pool in self.pools.items()}
             plan.prior = {mode: dict(scores) for mode, scores in self.prior.items()
                           if mode not in self.lazy_modes}
-            plan._tuning_read = bool(self.lazy_modes and self.cluster_members)
-            plan._scoped_axes = plan._tuning_read or self._scoped_axes
             plan.axes = {} if plan._tuning_read else dict(self.axes)
         return plan
 
@@ -263,218 +259,43 @@ class RadioCandidates:
 
     def _fresh_reserve(self, excluded, used, genres):
         """Supplement owned leaves with ranked, currently eligible discoveries."""
-        allowed = lambda track: self._allowed(track) and (genres is None or genres.allows(track))
-        fresh = self.shared_fresh
-        if fresh is None:
-            fresh = self.prepared.planning_fact('shared-fresh', lambda: self.prepared.tracks(
-                self.prepared.fresh_surface, 'all', 'fresh', allowed=self._allowed))
-        tracks = [dict(track) for track in fresh if track['key'] not in used
-                  and not track_excluded(track, excluded) and allowed(track)]
-        self._rotation_facts(tracks)
-        tracks = [track for track in tracks if track['_radio_rotation'] == 'new']
-        if len(tracks) < CLUSTER_POOL_LIMIT // 2:
-            used = used | {track['key'] for track in tracks}
-            genre = genres.key(genres.current) if genres and genres.pinned else None
-
-            def load():
-                return self.prepared.tracks(self.prepared.fresh_surface, 'all', 'fresh',
-                    excluded=excluded, used=used, allowed=allowed, limit=CLUSTER_POOL_LIMIT - len(tracks),
-                    unheard_discoveries=True)
-
-            key = ('fresh-reserve', genre, frozenset(excluded), frozenset(used))
-            tracks += self.prepared.planning_fact(key, load)
-        return [{**track, '_radio_fresh': True, '_radio_catalog_score': 1 - i / CLUSTER_POOL_LIMIT}
-                for i, track in enumerate(tracks)]
+        return radio_intensity_pools.fresh_reserve(self, excluded, used, genres)
 
     def _rotation_group_tracks(self, eligible, history, order, *, prefetched=False):
         """Prefer tracks from a nearby group supplying the due category within the same fit tier."""
-        if not prefetched:
-            self._rotation_facts([*eligible, *history[-radio_rotation.WINDOW:]])
-        wanted = radio_rotation.next_kind(history, self.tuning['comfort'])
-        source = [track for track in eligible if track['_radio_rotation'] == wanted] or eligible
-        mid = min((self.cluster_for(track) for track in source), key=order.index)
-        return [track for track in eligible if self.cluster_for(track) == mid]
+        return radio_intensity_pools.rotation_group_tracks(
+            self, eligible, history, order, prefetched=prefetched,
+        )
 
     def _ordered_track_groups(self, current):
         """Themed starts inside its current leaf; its genre pin governs fallback."""
-        others = [mid for mid in self.pools if mid != current]
-        nearby = self.tuning['theme'] >= .5
-        others.sort(key=lambda mid: self._track_group_priority(current, mid, nearby))
-        if self.tuning['theme'] == 1:
-            return [current, *others]
-        if self.tuning['theme'] > 0:
-            others = others[:NEIGHBOUR_COUNT]
-            # Intermediate settings progressively change the chance of leaving
-            # the current region, rather than exhausting it at every dial value.
-            return ([current, *others] if self.rng.random() < self.tuning['theme']
-                    else [*others, current])
-        return [*others, current]
+        return radio_intensity_pools.ordered_track_groups(
+            self, current, neighbour_count=NEIGHBOUR_COUNT,
+        )
 
     def _intensity_group_order(self, current, genres, excluded):
-        if self._tuning_read and self.prepared.has_intensity:
-            return self._ordered_track_groups(current)
-        if (genres.breadth == 1 and self.group_head
-                or not self.cluster_members and (genres.pinned or genres.breadth == 1)):
-            return self._genre_modes(genres, excluded)
-        return self._ordered_track_groups(current)
+        return radio_intensity_pools.intensity_group_order(self, current, genres, excluded)
 
     def _intensity_candidates(self, history, excluded, genres, group_order, preference, *, reserved=()):
         """Compare prepared fit across track groups before hydrating at most four pools."""
-        if (self.cluster_members and preference.share < radio_intensity.NEUTRAL
-                and callable(getattr(self.prepared, 'tuning_ranks', None))):
-            # Persisted max(Energize,Release) headings cannot bound Relax or
-            # confidence. Rank the current light SQL rows before hydrating the
-            # shortlist, just as the shared live fill does.
-            with self.prepared.planning_read():
-                self.refresh_exclusions()
-                rows = radio_tuned.tuned_group_shortlist(self, history, excluded, genres, group_order, preference)
-                if rows is not None:
-                    used = {track['key'] for track in history} | self.blocked
-                    return self._selection_tier(rows, history, excluded, genres, used,
-                                                group_order, preference, reserved)
-        if self.prepared.has_intensity:
-            with self.prepared.planning_read():
-                return self._stored_intensity_candidates(history, excluded, genres, group_order, preference,
-                                                         reserved=reserved)
-        self.refresh_exclusions()
-        self.genre_weights = self.read_store.rec_model.get_weights(now=max(self.prepared_at, self.now_sampled_at))
-        used = {t['key'] for t in history} | self.blocked
-        used.update(self.by_video[v]['key'] for v in excluded if v in self.by_video)
-        order = list(dict.fromkeys([*group_order, *self.pools]))
-        if self._scoped_axes and self._has_genre_exclusions():
-            labels = [{'genre': label} for mid in order for bands in (self.intensity_index.get(mid),) if bands
-                      for _, group_labels in radio_intensity.ordered_bands(bands, preference)
-                      for label in group_labels]
-            if labels:
-                reader = self.read_store
-                with (self.inputs.read_view() if reader is self.store else nullcontext(reader)) as reader:
-                    self._page_axes(reader, labels)
-        options = []
-        for rank, mid in enumerate(order):
-            bands = self.intensity_index.get(mid)
-            if bands:
-                for priority, labels in radio_intensity.ordered_bands(bands, preference):
-                    if any(self._genre_allowed(label) and genres.allows({'genre': label})
-                           and any(key not in used for key in keys) for label, keys in labels.items()):
-                        options.append((priority, rank, mid))
-                        break
-            else:
-                rows = [t for t in self._initial_track_group_pool(mid)
-                        if t['key'] not in used and not track_excluded(t, excluded) and self._allowed(t) and genres.allows(t)]
-                if rows:
-                    priority = min(radio_intensity.track_priority(t, preference) for t in rows)
-                    options.append((priority, rank, mid))
-                elif self.cluster_members.get(mid):
-                    options.append((radio_intensity.priority(radio_intensity.NEUTRAL, preference),
-                                    rank, mid))
-        eligible = []
-        for _, _, mid in sorted(options)[:GENRE_POOL_LIMIT]:
-            bands = self.intensity_index.get(mid)
-            if bands:
-                token = (mid, preference)
-                pool = [t for t in self.intensity_pools.get(token, []) if t['key'] not in used
-                        and not track_excluded(t, excluded) and self._allowed(t) and genres.allows(t)]
-                if len(pool) < 24:
-                    keys = (key for _, labels in radio_intensity.ordered_bands(bands, preference)
-                            for label, members in labels.items() if self._genre_allowed(label)
-                            and genres.allows({'genre': label}) for key in members)
-                    pool = radio_catalog.cluster_pool(self.read_store, keys, excluded, used,
-                        lambda t: self._allowed(t) and genres.allows(t), limit=CLUSTER_POOL_LIMIT)
-                    for track in pool:
-                        track['_radio_mode'] = mid
-                        self.membership[track['key']] = mid
-                    self.retain(pool)
-                    self._read_vectors([t['key'] for t in pool])
-                    self._cache_intensity_pool(token, pool)
-            else:
-                pool = (self._cluster_pool(mid, history, excluded, genres=genres)
-                        if self.cluster_members else self._load(mid))
-            eligible += [t for t in pool if not track_excluded(t, excluded) and t['key'] not in used
-                         and self._allowed(t) and genres.allows(t)]
-        return self._selection_tier(eligible, history, excluded, genres, used, order, preference, reserved)
+        return radio_intensity_pools.intensity_candidates(
+            self, history, excluded, genres, group_order, preference, reserved=reserved,
+        )
 
-    def _stored_intensity_candidates(self, history, excluded, genres, group_order, preference, *, heads=False, reserved=()):
-        def eligibility():
-            self.refresh_exclusions()
-            return self.read_store.rec_model.get_weights(now=max(self.prepared_at, self.now_sampled_at))
-        self.genre_weights = self.prepared.planning_fact('radio-genre-weights', eligibility)
-        used = {t['key'] for t in history} | self.blocked
-        used.update(self.by_video[video]['key'] for video in excluded if video in self.by_video)
-        order = list(dict.fromkeys([*group_order, *self.pools]))
-        if self._tuning_read and (genres.pinned or genres.breadth or genres.focus or self._has_genre_exclusions()):
-            headings = self.prepared.intensity_headings()
-            self._page_axes(self.read_store, ({'genre': label} for bands in headings.values()
-                                             for labels in bands.values() for label in labels))
-        allowed = lambda track: self._allowed(track) and genres.allows(track)
-        genre_matches = {}
-
-        def genre_allowed(label):
-            if label not in genre_matches:
-                genre_matches[label] = self._genre_allowed(label) and genres.allows({'genre': label})
-            return genre_matches[label]
-
-        criteria = dict(allowed=allowed, genre_allowed=genre_allowed, excluded=excluded, used=used)
-        eclectic = self.group_head and genres.breadth == 1
-        options = radio_intensity.rank_prepared_track_groups(
-            self.prepared, order, preference, criteria, limit=GENRE_POOL_LIMIT, eclectic=eclectic,
-            contrast=genres.contrast if genres.recent else None)
-        eligible = []
-        for _, _, mid, witness in options:
-            if not self._tuning_read:
-                self._initial_track_group_pool(mid)
-            token = (mid, preference)
-            pool = [track for track in self.intensity_pools.get(token, []) if track['key'] not in used
-                    and not track_excluded(track, excluded) and allowed(track)]
-            if len(pool) < 24:
-                _, pool = self.prepared.intensity_pool(mid, preference, **criteria,
-                                                      limit=16 if heads else CLUSTER_POOL_LIMIT)
-                if not pool:
-                    pool = self.prepared.tracks('radio', mid, 'membership', allowed=allowed, excluded=excluded,
-                                                used=used, include_display=False, prepare_page=self._page_axes,
-                                                limit=16 if heads else CLUSTER_POOL_LIMIT)
-                for track in pool:
-                    track['_radio_mode'] = mid
-                    self.membership[track['key']] = mid
-                self.retain(pool)
-                self._read_vectors([track['key'] for track in pool])
-                self._cache_intensity_pool(token, pool)
-            if eclectic:
-                # A rotating lookahead can miss the recording used to admit this leaf.
-                witness['_radio_mode'] = mid
-                self.membership[witness['key']] = mid
-                self.retain([witness])
-                pool = [witness, *(track for track in pool if track['key'] != witness['key'])][:CLUSTER_POOL_LIMIT]
-            eligible.extend(pool)
-        if heads:
-            wanted = radio_rotation.next_kind(history, self.tuning['comfort'])
-            if wanted == 'new' and not any(track['_radio_rotation'] == wanted for track in eligible):
-                fresh = self._fresh_reserve(excluded, used | {track['key'] for track in eligible}, genres)
-                self.retain(fresh)
-                self._read_vectors([track['key'] for track in fresh])
-                eligible.extend(fresh)
-            return eligible
-        return self._selection_tier(eligible, history, excluded, genres, used, order, preference, reserved)
+    def _stored_intensity_candidates(self, history, excluded, genres, group_order, preference, *,
+                                     heads=False, reserved=()):
+        return radio_intensity_pools.stored_intensity_candidates(
+            self, history, excluded, genres, group_order, preference,
+            heads=heads, reserved=reserved,
+        )
 
     def _cache_intensity_pool(self, token, pool):
-        # A softer slot depends on its preceding song. Retain only the current
-        # shortlists, rather than one full pool for every song heard all day.
-        self.intensity_pools[token] = pool
-        while len(self.intensity_pools) > GENRE_POOL_LIMIT * 2:
-            self.intensity_pools.pop(next(iter(self.intensity_pools)))
+        return radio_intensity_pools.cache_intensity_pool(self, token, pool)
 
     def _selection_tier(self, eligible, history, excluded, genres, used, order, preference, reserved):
-        wanted = radio_rotation.next_kind(history, self.tuning['comfort'])
-        if self.group_head and (wanted == 'new' or not eligible):
-            fresh = self._fresh_reserve(excluded, used | {track['key'] for track in eligible}, genres)
-            self.retain(fresh)
-            eligible.extend(fresh)
-        eligible = radio_intensity.narrow(eligible, preference)
-        if reserved:
-            eligible = [track for track in eligible if not track_excluded(track, reserved)] or eligible
-        # Eclectic compares contrast across groups in the selected energy tier.
-        if self.cluster_members and eligible and not (self.group_head and genres.breadth == 1):
-            return self._rotation_group_tracks(eligible, history, order)
-        return eligible
+        return radio_intensity_pools.selection_tier(
+            self, eligible, history, excluded, genres, used, order, preference, reserved,
+        )
 
     def refresh_now(self, now):
         """Called by preparation/maintenance workers, never by a playback pick or status."""
@@ -878,35 +699,10 @@ class RadioCandidates:
 
     def gap_pick(self, history, *, excluded=(), mix_position=None):
         """Give an unconnected Library recording an occasional listening opportunity."""
-        if not history or len(history) % GAP_EXPLORATION_INTERVAL != GAP_EXPLORATION_INTERVAL // 2:
-            return None
-        excluded = set(excluded) | {track['key'] for track in history}
-        used = {track['key'] for track in history} | self.blocked
-        genres = GenrePolicy(self.tuning['theme'], history, axes=self.axes)
-        preference = radio_intensity.preference(self.tuning['energy'], mix_position, history[-1], rng=self.rng)
-        with self.prepared.planning_read():
-            # Alternate owned Unplayed gaps with unheard Discovery gaps. Both
-            # pages use actual queue offers, so weak evidence cannot hide one
-            # recording indefinitely behind taste-ranked candidates.
-            sources = ('gap_library_tracks', 'gap_discovery_tracks')
-            if len(history) // GAP_EXPLORATION_INTERVAL % 2:
-                sources = tuple(reversed(sources))
-            for source in sources:
-                rows = getattr(self.read_store.radio_catalog, source)(excluded=used)
-                eligible = [row for row in rows if not track_excluded(row, excluded)
-                            and self._allowed(row) and genres.allows(row)]
-                self._artist_credits([*eligible, *history[-radio_rotation.ARTIST_GAP:]])
-                spaced = radio_rotation.spaced(eligible, history)
-                pool = spaced or eligible
-                self.retain(pool)
-                # Choose the intensity band before taking the least-offered
-                # recording inside it. A one-row probe bypasses the mix bias.
-                for row in radio_intensity.narrow(pool, preference):
-                    pick = radio_ranking.choose(self, [row], history, None, None, genres,
-                                        sequence=True, preference=preference)
-                    if pick is not None:
-                        return pick
-        return None
+        return radio_seed_offers.gap_pick(
+            self, history, excluded=excluded, mix_position=mix_position,
+            interval=GAP_EXPLORATION_INTERVAL,
+        )
 
     def _live_group(self, track):
         if not track or not self.group_head or not self.modes or track.get('_radio_fresh'):
@@ -934,61 +730,14 @@ class RadioCandidates:
 
     def _themed_pool(self, label, genres, excluded, used):
         """Refill an exhausted genre from the catalog with current suppressions."""
-        eligible = [t for t in self.catalog_pools.get(label, ())
-                    if not track_excluded(t, excluded) and t["key"] not in used
-                    and self._allowed(t) and genres.allows(t)]
-        if eligible:
-            return eligible
-        pool = radio_catalog.themed_pool(self.read_store, genres, excluded, used, self._allowed,
-                                        limit=CLUSTER_POOL_LIMIT)
-        self.catalog_pools[label] = pool
-        for track in pool:
-            self.by_key[track["key"]] = track
-            if video := track.get('video_id'):
-                self.by_video[video] = track
-            if track["key"] not in self.index:
-                self.index[track["key"]] = len(self.tracks)
-                self.tracks.append(track)
-        self._energy(pool)
-        self._read_vectors([t["key"] for t in pool])
-        return pool
+        return radio_seed_offers.themed_pool(self, label, genres, excluded, used)
 
     def _fallback_catalog_pool(self, excluded, used, genres):
-        store = self.read_store
-        if getattr(store, 'radio_catalog', None) is None:
-            return []
-        allowed = lambda t: (t['key'] not in used and not track_excluded(t, excluded)
-                             and self._allowed(t) and (genres is None or genres.allows(t)))
-        try:
-            tracks = radio_catalog.fallback_pool(store, allowed, limit=CLUSTER_POOL_LIMIT)
-        except Exception:
-            return []
-        if tracks:
-            self.retain(tracks)
-            self._read_vectors([t['key'] for t in tracks])
-            self._energy(tracks)
-        return tracks
+        return radio_seed_offers.fallback_catalog_pool(self, excluded, used, genres)
 
     def startup_tracks(self, history, count):
         """Fill the initial queue from one shortlist per visited prepared group."""
-        # The untuned shortcut has no intensity policy. A steered session uses
-        # the ordinary picker so startup cannot bypass its range and balance.
-        if self.tuning['energy'] != .5 or not self.lazy_modes or not self.cluster_members:
-            return None
-        selected = []
-        seed_group = self.cluster_for(history[0])
-        neighbours = self._neighbours(seed_group)
-        with self.prepared.planning_read():
-            self.refresh_exclusions()
-            for group in (seed_group, *neighbours):
-                if group not in self.cluster_members:
-                    continue
-                selected.extend(startup_shortlist(self.prepared, self.read_store, group, count-len(selected),
-                    [*history, *selected], allowed=self._allowed, axes=self._page_axes,
-                    sample=self.cluster_members[group] > 24))
-                if len(selected) == count:
-                    break
-        return selected
+        return radio_seed_offers.startup_tracks(self, history, count)
 
     @property
     def prepared_streams(self):
@@ -1012,73 +761,13 @@ class RadioCandidates:
             return self._seed_offer(n)
 
     def _seed_offer(self, n):
-        self._load_taxonomy()
-        self.refresh_exclusions()
-        captured, recurring = self.recurring_now('radio_seed', self.prepared_at)
-        self.seed_recurring = captured, recurring
-        modes = list(self.pools)
-        self.rng.shuffle(modes)
-        if self.group_allocation or recurring:
-            context_scores = self._recurring_group_scores(modes, recurring) if recurring else {}
-            modes.sort(key=lambda mid: self._seed_priority(mid) * math.exp(-context_scores.get(mid, 0.)))
-        if self.cluster_members:
-            for mid in modes[:min(n, GENRE_POOL_LIMIT)]:
-                self._cluster_pool(mid, [], set())
-        pools = {}
-        replayed = set()
-        initial_batch = modes[:n]
-        for mid in initial_batch:
-            pools[mid] = self._initial_track_group_pool(mid)
-        if pools:
-            replayed.update(replayed_seed_keys(
-                self.read_store, [track for pool in pools.values() for track in pool], self.eligibility_at))
-        selected, used, artists = [], set(), defaultdict(int)
-        for repeat in range(n):
-            while len(selected) < n:
-                added = False
-                for mid in modes:
-                    if mid not in pools:
-                        pools[mid] = self._initial_track_group_pool(mid)
-                        if pools[mid]:
-                            replayed.update(replayed_seed_keys(self.read_store, pools[mid], self.eligibility_at))
-                    eligible = [t for t in pools[mid]
-                                if t['key'] not in used and t['key'] not in replayed and self._allowed(t)
-                                and artists[seed_artist(t) or f"unknown:{t['key']}"] == repeat]
-                    if not eligible:
-                        continue
-                    # The seed establishes the genre; an empty history cannot pin it.
-                    genres = GenrePolicy(.5, [], axes=self.axes)
-                    track = radio_ranking.choose(self, eligible, selected, None, None, genres,
-                                         recurring=recurring, record_recurring=True)
-                    if track is None:
-                        continue
-                    selected.append(track)
-                    used.add(track['key'])
-                    artists[seed_artist(track) or f"unknown:{track['key']}"] += 1
-                    added = True
-                    if len(selected) == n:
-                        break
-                if not added:
-                    break
-            if len(selected) == n:
-                break
-        return selected
+        return radio_seed_offers.seed_offer(self, n)
 
     def _recurring_group_scores(self, groups, recurring):
-        from yt_playlist.rec import recurring_choices
-
-        groups = [key for key in groups if key in self.modes]
-        if not groups:
-            return {}
-        self._load_taxonomy()
-        return {key: recurring.score(recurring_choices.group_cues(self.modes[key], self.axes), genre_only=True)
-                for key in groups}
+        return radio_seed_offers.recurring_group_scores(self, groups, recurring)
 
     def _seed_priority(self, mid):
-        # Keep every group in the rotation, but spend the earliest slots in
-        # proportion to adaptive allocation when groups outnumber the offer.
-        weight = .1 / len(self.pools) + .9 * self.group_allocation.get(mid, 0.)
-        return -math.log(max(self.rng.random(), 1e-12)) / weight
+        return radio_seed_offers.seed_priority(self, mid)
 
     def next_track(self, history, *, excluded=(), target=None, feedback=None, current=None,
                    destination=(), recipe=None, policy='source', mix_position=None, reserved=(),

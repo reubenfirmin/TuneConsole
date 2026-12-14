@@ -18,7 +18,9 @@ MODELS = (
           "src/yt_playlist/providers/musicbrainz.py", "src/yt_playlist/library/observation_projection.py",
           "src/yt_playlist/controllers/artists.py", "src/yt_playlist/repos/artists.py",
           "src/yt_playlist/core/sqlite_database.py", "src/yt_playlist/providers/artist_identity.py",
-          "src/yt_playlist/repos/recording_relationships.py", "src/yt_playlist/controllers/recording_associations.py",
+          "src/yt_playlist/repos/recording_relationships.py",
+          "src/yt_playlist/repos/recording_work_references.py",
+          "src/yt_playlist/controllers/recording_associations.py",
           "src/yt_playlist/util/version_policy.py", "src/yt_playlist/util/song_versions.py",
           "src/yt_playlist/library/generated_acquisition.py"),
          technical_notes="Selection reads exclude superseded relationship history before resolving recording identities. Repeated membership reads share results within one response; the next response reads current data. Destination recordings remain specific to each selection. "

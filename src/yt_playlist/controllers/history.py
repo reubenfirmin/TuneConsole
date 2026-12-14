@@ -11,7 +11,7 @@ from yt_playlist.core.history_policy import (
 )
 from yt_playlist.repos.listening_writes import machine_timezone
 from yt_playlist.core.listening_calendar import zone, day_at
-from yt_playlist.core.worker_coordinator import checkpoint, finalizer
+from yt_playlist.core.worker_coordinator import checkpoint, finalize, finalizer
 from yt_playlist.repos.base import GENERATED_GROUP
 
 logger = logging.getLogger(__name__)
@@ -308,14 +308,14 @@ class History:
                 sources[uri] = {**sources.get(uri, {}), **{key: row[key]
                     for key in ('title', 'artist', 'album', 'artists', 'duration_s', 'provider_title') if row.get(key)}}
             integrity = self.source_files.describe('spotify-import', account, sources)
-            identity = self.repository.reserve_spotify_source(account, integrity)
+            identity = finalize(self.repository.reserve_spotify_source, account, integrity)
             reference = self.source_files.publish_reserved(identity, 'spotify-import', account,
                                                           sources, expected=integrity)
-            self.repository.save_spotify_source(account, identity, reference)
+            finalize(self.repository.save_spotify_source, account, identity, reference)
 
     def reconcile_spotify(self, matcher_factory):
         """Attach newly identifiable receipts through the original dated event path."""
-        signature = self.repository.spotify_reconcile_inputs()
+        signature = finalize(self.repository.spotify_reconcile_inputs)
         if isinstance(signature, tuple) and self._last_spotify_reconcile_inputs == (matcher_factory, signature):
             return 0
         added = 0
@@ -346,7 +346,7 @@ class History:
         if lookup_failed:
             self._last_spotify_reconcile_inputs = None
         elif isinstance(signature, tuple):
-            settled = self.repository.spotify_reconcile_inputs() if added else signature
+            settled = finalize(self.repository.spotify_reconcile_inputs) if added else signature
             if isinstance(settled, tuple):
                 self._last_spotify_reconcile_inputs = (matcher_factory, settled)
         return added

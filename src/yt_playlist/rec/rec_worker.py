@@ -50,7 +50,6 @@ class RecWorker:
         from yt_playlist.composition.vibe_readiness_pass import ReadinessPass
         self._group_rankings = GroupPass()
         self._vibe_readiness = ReadinessPass()
-        self._mix_selection_prepared = False
         self.work = activity_for(ctx)
         limit_native_threads()
         from yt_playlist.rec.maintenance import Projections
@@ -88,7 +87,6 @@ class RecWorker:
                 ('album feedback', self._poll_album_feedback),
                 ('evidence storage', self._poll_evidence_storage),
                 ('retention', self._poll_retention),
-                ('mix selection', self._poll_mix_selection),
                 ('catalog grooming', self._poll_catalog_groom),
                 ('projections', self.projections.poll)):
             self._periodic(name, target, 5.0, .5)
@@ -229,16 +227,6 @@ class RecWorker:
                 return personal_scores.prepare(self.ctx.store, self.ctx.now_fn())
 
         return self.work.worker('personal_scores', refresh, skip_empty=True)()
-
-    def _poll_mix_selection(self):
-        from yt_playlist.repos import recording_selection
-
-        store = self.ctx.store
-        if self._mix_selection_prepared or not self._accepting():
-            return
-        with cancellable_work(self._stop.is_set):
-            if self.work.worker('mix_selection', recording_selection.prepare, store)():
-                self._mix_selection_prepared = True
 
     def _poll_catalog_groom(self):
         if not self._accepting() or time.monotonic() < self._catalog_groom_check:

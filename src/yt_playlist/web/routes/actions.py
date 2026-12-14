@@ -15,11 +15,20 @@ from yt_playlist.library.undo_conflicts import UNDO_NOTICES
 from yt_playlist.controllers.youtube.playlist_deletion import queue_retry_playlist_delete
 
 
-def build(ctx) -> APIRouter:
-    router = APIRouter()
-    store, now_fn, templates, logger = ctx.store, ctx.now_fn, ctx.templates, ctx.logger
+def _when(ts):
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError):
+        return ""
 
-    def _undo_desc(original, playlists):
+
+class ActionHandlers:
+    """Route handlers for the action log and undo workflow."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def _undo_desc(self, original, playlists):
         if original is None or original.kind == UNDO:
             return 'Undid a playlist change'
         try:
@@ -30,9 +39,9 @@ def build(ctx) -> APIRouter:
             return f"Restored playlist “{params['title']}”" if params.get('title') else 'Restored a playlist'
         if original.kind == COPY_PLAYLIST:
             return f"Undid playlist copy to “{params['title']}”" if params.get('title') else 'Undid a playlist copy'
-        return 'Undid the change: ' + _action_desc(original, playlists)
+        return 'Undid the change: ' + self._action_desc(original, playlists)
 
-    def _action_desc(action, playlists, originals=None, *, params=None):
+    def _action_desc(self, action, playlists, originals=None, *, params=None):
         # Human summary of what an action touched, surviving pruned playlists (fall back to ytm id).
         if params is None:
             params = {}
@@ -44,7 +53,7 @@ def build(ctx) -> APIRouter:
         contents_notice = (f"The kept playlist is missing {missing} required track(s). The source was kept."
                            if type(missing) is int and missing > 0 else None)
         if action.kind == UNDO:
-            return _undo_desc((originals or {}).get(params.get('undid')), playlists)
+            return self._undo_desc((originals or {}).get(params.get('undid')), playlists)
         if action.kind == APPLY_MERGE:
             kept = params.get("kept")
             deleted = params.get("deleted") or []
@@ -117,18 +126,11 @@ def build(ctx) -> APIRouter:
             return f"move “{src_name}” into “{tgt_name}”, delete source"
         return f"merge “{src_name}” into “{tgt_name}”"
 
-    def _when(ts):
-        try:
-            return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
-        except (TypeError, ValueError, OSError):
-            return ""
-
-    @router.get("/actions")
-    def actions(request: Request):
+    def actions(self, request: Request):
         rows = []
-        captured, playlists = ctx.action_queries().listing()
+        captured, playlists = self.ctx.action_queries().listing()
         originals = {action.id: action for action in captured}
-        now = now_fn()
+        now = self.ctx.now_fn()
         for a in captured:
             try:
                 undo = json.loads(a.undo_json or "{}")
@@ -158,7 +160,7 @@ def build(ctx) -> APIRouter:
                 recovery_notice = UNDO_NOTICES.get(recovery.get('reason'),
                     'Undo incomplete. Progress is saved; resume this Undo to continue.')
             deletions = undo.get("deletions", [])
-            rows.append({"a": a, "desc": _action_desc(a, playlists, originals, params=params),
+            rows.append({"a": a, "desc": self._action_desc(a, playlists, originals, params=params),
                          "undoable": (is_undoable(a.kind) and not retry_action
                                       and not action_policy.undo_expired(a, now)
                                       and (a.kind != DELETE_PLAYLIST or
@@ -178,34 +180,31 @@ def build(ctx) -> APIRouter:
                          "unattempted": sum(len(e.get("unattempted", [])) for e in additions),
                          "recovery_progress": f"{sum(s.get('phase') == 'complete' for s in steps)}/{len(steps)}",
                          "recovered": [s["created_id"] for s in steps if s.get("created_id")]})
-        return templates.TemplateResponse(request, "actions.html", {
+        return self.ctx.templates.TemplateResponse(request, "actions.html", {
             "rows": rows, "flash": request.query_params.get("flash")})
 
-    @router.get("/actions/{action_id}/deletions/{entry_index}/snapshot-report")
-    def deletion_snapshot_report(action_id: int, entry_index: int):
+    def deletion_snapshot_report(self, action_id: int, entry_index: int):
         """Inspect saved intent even when sync has removed its local playlist row."""
         try:
-            report = ctx.ops().deletion_snapshot_report(action_id, entry_index)
+            report = self.ctx.ops().deletion_snapshot_report(action_id, entry_index)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
         if report is None:
             raise HTTPException(404, "Saved deletion not found")
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
-    @router.post("/actions/{action_id}/recheck-deletion")
-    def recheck_deletion(action_id: int):
+    def recheck_deletion(self, action_id: int):
         try:
-            action = ctx.ops().recheck_deletion(action_id)
+            action = self.ctx.ops().recheck_deletion(action_id)
         except Exception:
-            logger.exception("deletion recheck %s failed", action_id)
+            self.ctx.logger.exception("deletion recheck %s failed", action_id)
             return RedirectResponse(f"/actions?action={action_id}&notice=recheck", status_code=303)
         message = ("Deletion confirmed; the backup is ready for Undo." if action.status == "executed"
                    else "The playlist still exists. No deletion was retried; the backup is saved.")
         return RedirectResponse(f"/actions?flash={quote(message)}", status_code=303)
 
-    @router.post('/actions/{action_id}/retry-deletion')
-    def retry_deletion(action_id: int):
-        action = store.actions.get_action(action_id)
+    def retry_deletion(self, action_id: int):
+        action = self.ctx.store.actions.get_action(action_id)
         if action is None or action.kind != DELETE_PLAYLIST or action.status != 'delete_failed':
             raise HTTPException(404, 'Deletion retry unavailable')
         try:
@@ -218,24 +217,32 @@ def build(ctx) -> APIRouter:
             raise HTTPException(404, 'Deletion retry unavailable')
 
         try:
-            queue_retry_playlist_delete(store, action_id, now_fn())
+            queue_retry_playlist_delete(self.ctx.store, action_id, self.ctx.now_fn())
         except ValueError:
             raise HTTPException(409, 'Deletion retry unavailable') from None
-        ctx.wake_deletions()
+        self.ctx.wake_deletions()
         return RedirectResponse('/', status_code=303)
 
-    @router.post("/undo/{action_id}")
-    def undo(action_id: int):
-        act, playlists = ctx.action_queries().action(action_id)
+    def undo(self, action_id: int):
+        act, playlists = self.ctx.action_queries().action(action_id)
         if act is None:
             raise HTTPException(404, "Action not found")
-        desc = _undo_desc(act, playlists)
+        desc = self._undo_desc(act, playlists)
         try:
-            ctx.ops().undo(action_id)   # reverts + best-effort targeted refresh of the target
+            self.ctx.ops().undo(action_id)   # reverts + best-effort targeted refresh of the target
         except Exception:  # noqa: BLE001
-            logger.exception("undo %s failed", action_id)
+            self.ctx.logger.exception("undo %s failed", action_id)
             return RedirectResponse(f"/actions?action={action_id}&notice=undo", status_code=303)
         return RedirectResponse(f"/actions?flash={quote(desc)}",
                                 status_code=303)
 
+
+def build(ctx) -> APIRouter:
+    router = APIRouter()
+    handlers = ActionHandlers(ctx)
+    router.get("/actions")(handlers.actions)
+    router.get("/actions/{action_id}/deletions/{entry_index}/snapshot-report")(handlers.deletion_snapshot_report)
+    router.post("/actions/{action_id}/recheck-deletion")(handlers.recheck_deletion)
+    router.post('/actions/{action_id}/retry-deletion')(handlers.retry_deletion)
+    router.post("/undo/{action_id}")(handlers.undo)
     return router

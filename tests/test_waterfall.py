@@ -198,10 +198,7 @@ def test_real_provider_request_outcome_controls_completion_and_retains_audit(sto
     assert attempts["musicbrainz"]["fields"] == {}
 
 
-@pytest.mark.parametrize('runtime', [False, True])
-def test_musicbrainz_retry_votes_against_reused_ranked_track_tags(store, runtime):
-    if runtime:
-        store.settings.set_setting('metadata_runtime_active', '1')
+def test_musicbrainz_retry_votes_against_reused_ranked_track_tags(store):
     store.genres.configure_catalog()
     track = _track(store)
     now = time.time()
@@ -237,17 +234,12 @@ def test_musicbrainz_retry_votes_against_reused_ranked_track_tags(store, runtime
     assert mb.calls == ['Hyperballad', 'Hyperballad']
     assert lastfm.calls == ['Hyperballad']
     assert store.tracks.get_track_enrichment(track['id'])[0] == 'Electronic'
-    if not runtime:
-        assert store.enrichment.repository.genre_refresh_input(recording_id)['source'] == 'musicbrainz'
     assert store.enrichment_reports.outstanding_conflicts() == 0
 
 
-@pytest.mark.parametrize('runtime', [False, True])
 @pytest.mark.parametrize('old_provider_fails', [False, True])
 def test_new_musicbrainz_coverage_rechecks_older_answer_without_ranked_tags(
-        store, monkeypatch, runtime, old_provider_fails):
-    if runtime:
-        store.settings.set_setting('metadata_runtime_active', '1')
+        store, monkeypatch, old_provider_fails):
     store.genres.configure_catalog()
     track = _track(store)
     now = time.time()

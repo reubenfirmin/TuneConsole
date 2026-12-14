@@ -4,7 +4,6 @@ from pydantic import BaseModel, Field
 from typing import Literal
 from uuid import UUID, uuid4
 from yt_playlist.core.music_api_contract import PlayMusic
-from yt_playlist.composition.search_composition import library_search
 from yt_playlist.rec import search_choices
 from yt_playlist.web.routes.music_api import play_music
 
@@ -36,7 +35,7 @@ def build(ctx) -> APIRouter:
 
     @router.get("/search/omni")
     def omni(request: Request, q: str = '', song_source: Literal['all', 'local', 'youtube'] = 'all'):
-        result = library_search(ctx, q)
+        result = store.search.omni_search(q)
         return templates.TemplateResponse(request, "_partials/omni_results.html", result)
 
     @router.get('/search/catalog')

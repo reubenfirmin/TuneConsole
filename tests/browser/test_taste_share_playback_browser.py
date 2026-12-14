@@ -5,13 +5,13 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.playback_script_support import load_playback_controller
 from tests.web.test_taste_share import profile
 from yt_playlist.library.taste_share import encode_profile
 from yt_playlist.web.app import create_app
 
 
 pytestmark = pytest.mark.browser
-PLAYER_SCRIPT = Path(__file__).parents[2] / 'src/yt_playlist/web/static/playback-controller.js'
 
 
 def test_guest_radio_occurrence_starts_without_a_saved_playlist(page):
@@ -39,7 +39,7 @@ def test_guest_radio_occurrence_starts_without_a_saved_playlist(page):
 
     page.route('http://localhost/share/continue', continue_radio)
     page.goto('http://localhost/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
 
     result = page.evaluate('''async () => {
         const started = [];
@@ -110,7 +110,7 @@ def test_guest_steering_keeps_the_playing_occurrence_and_refills_through_the_pla
 
         page.route('http://localhost/share/continue', continue_radio)
         page.goto('http://localhost/')
-        page.add_script_tag(path=PLAYER_SCRIPT)
+        load_playback_controller(page, use_path=True)
         page.evaluate('''async first => {
             const started = [];
             let complete;

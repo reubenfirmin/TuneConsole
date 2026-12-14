@@ -88,7 +88,7 @@ def test_uncertain_later_batch_retains_earlier_confirmed_accounting():
 
 def test_uncertain_cross_account_move_keeps_full_local_membership_and_undo(store, monkeypatch):
     from tests.conftest import FakeClient, _track
-    from yt_playlist.library import executor
+    from yt_playlist.library import playlist_commands
 
     source_identity = store.accounts.upsert_account("Source", None, True)
     target_identity = store.accounts.upsert_account("Target", None, False)
@@ -113,7 +113,7 @@ def test_uncertain_cross_account_move_keeps_full_local_membership_and_undo(store
 
     monkeypatch.setattr(destination, "add_playlist_items", partial_commit)
     with pytest.raises(PlaylistAddUncertain) as failure:
-        executor.copy_or_move_playlist(store, source, target_identity, source_client,
+        playlist_commands.copy_or_move_playlist(store, source, target_identity, source_client,
                                       destination, 10, delete_source=True)
     assert calls == [["v1", "v2"]]
     assert failure.value.confirmed == ("v1",)
@@ -153,7 +153,7 @@ def test_uncertain_batch_distinguishes_later_unattempted_items():
 def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, operation):
     import json
     from tests.conftest import FakeClient, _track
-    from yt_playlist.library import executor
+    from yt_playlist.library import playlist_commands
 
     identity = store.accounts.upsert_account("Main", None, True)
     tracks = [_track("v1", "One", "Artist"), _track("v2", "Two", "Artist")]
@@ -184,7 +184,7 @@ def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, o
         assert store.playlists.is_quarantined_playlist(state['playlist_scope_id'])
         return
     with pytest.raises(PlaylistAddUncertain) as failure:
-        executor.add_tracks_to_playlist(store, target, [
+        playlist_commands.add_tracks_to_playlist(store, target, [
             {"videoId": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
             for t in tracks], destination, 10)
     assert calls == [["v1", "v2"]]

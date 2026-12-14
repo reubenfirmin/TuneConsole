@@ -247,9 +247,12 @@ def test_restart_and_external_import_are_not_lost_and_shutdown_stops_admission(s
         now = [timestamp('2026-10')]
         worker = worker_for(store, monkeypatch, now)
         tick(worker)
-        with sqlite3.connect(path) as writer:
-            writer.execute("INSERT INTO settings(key,value) VALUES ('takeout_imported_at','123') "
-                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        external = Store(path)
+        try:
+            external._bind_repositories()
+            external.settings.set_setting('takeout_imported_at', '123')
+        finally:
+            external.conn.close()
         worker.projections.retry_at.clear()
         worker.projections.poll()
         assert worker.jobs.has('trends') and worker.jobs.has('cleanup')

@@ -24,7 +24,8 @@ class Projections:
     def request(self, kind):
         with self.lock:
             self.requested.add(kind)
-            self.retry_at.pop(kind, None)
+            if not self.failures.get(kind):
+                self.retry_at.pop(kind, None)
         self.poll(kinds=(kind,))
 
     def failed(self, kind):

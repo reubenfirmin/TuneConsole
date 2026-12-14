@@ -132,11 +132,16 @@ class EvidenceLedger(ABC):
 
     def generation(self):
         """Constant-size event revision, read under the publication lock across processes."""
-        with self._budget():
+        return self.storage_state()[0]
+
+    def storage_state(self):
+        """Return (generation, used_bytes, budget_bytes) under one publication lock."""
+        with self._budget() as (used, _save):
             try:
-                return (self.directory / '.events').read_bytes().hex()
+                gen = (self.directory / '.events').read_bytes().hex()
             except FileNotFoundError:
-                return 'legacy'
+                gen = 'legacy'
+            return gen, used, self.byte_budget
 
     def _advance_generation(self):
         # Advance before changing events while holding the publication lock.

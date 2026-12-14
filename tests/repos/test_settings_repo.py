@@ -52,13 +52,16 @@ def test_internal_document_updates_preserve_caller_rollback(store, key, before, 
 
 @pytest.mark.parametrize('method', ['set_setting', 'set_values', 'publish_values'])
 def test_import_stamps_use_named_setting_through_all_settings_writers(store, method):
+    from yt_playlist.repos import sync_state
+
     write = getattr(store.settings, method)
     if method == 'set_setting':
         write('takeout_imported_at', '123')
     else:
         write({'takeout_imported_at': '123'})
     assert store.settings.get_setting('takeout_imported_at') == '123'
-    assert store.conn.execute("SELECT value FROM settings WHERE key='takeout_imported_at'").fetchone()[0] == '123'
+    assert sync_state.stamp(store.conn, 'takeout_imported_at') == '123'
+    assert store.conn.execute("SELECT 1 FROM settings WHERE key='takeout_imported_at'").fetchone() is None
 
 
 def test_namespace_lookup_treats_sql_pattern_characters_literally(store):

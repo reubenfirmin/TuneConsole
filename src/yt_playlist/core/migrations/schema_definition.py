@@ -11,7 +11,8 @@ from ..schema_contract import MigrationError, table_clauses, tokens as _tokens
 
 VERSION = 107
 DEFINITIONS = (destination_schema.RELEASE_DEFINITION, destination_schema.DEFINITION)
-SEED_SETTINGS = {
+SEED_SETTINGS = {}
+_LEGACY_SEED_SETTINGS = {
     'catalog_identity_version': '2',
     'discovery_enrichment_audit_requeued': '1',
     'enrich_ts_backfilled': '1',
@@ -295,6 +296,10 @@ def validate(conn, *, foreign_keys=True, data=True):
     from . import taste_group_and_graduation_cutover
     from . import file_receipt_and_publication_cutover
     from . import optimize_listening_and_playback_queries
+    from . import optimize_eligible_listening_evidence
+    from . import retire_settings_json_and_runtime_state
+    from . import optimize_charts_panel_indexes
+    from . import retire_orphan_settings_keys
 
     applied = _applied_changes(conn)
     if len(applied) < destination_schema.RELEASE_CHANGE:
@@ -302,6 +307,12 @@ def validate(conn, *, foreign_keys=True, data=True):
     statements = (tuple(destination_schema.statements()) if 'retire_metadata_evidence' in applied
                   else _metadata_predecessor_statements())
     if 'retire_metadata_evidence' in applied:
+        if optimize_charts_panel_indexes.NAME not in applied:
+            statements = optimize_charts_panel_indexes.predecessor(statements)
+        if retire_settings_json_and_runtime_state.NAME not in applied:
+            statements = retire_settings_json_and_runtime_state.predecessor(statements)
+        if optimize_eligible_listening_evidence.NAME not in applied:
+            statements = optimize_eligible_listening_evidence.predecessor(statements)
         if optimize_listening_and_playback_queries.NAME not in applied:
             statements = optimize_listening_and_playback_queries.predecessor(statements)
         if file_receipt_and_publication_cutover.NAME not in applied:
@@ -781,10 +792,25 @@ def validate(conn, *, foreign_keys=True, data=True):
             elif recommendation_policy_retirement.NAME not in applied:
                 expected[name] = baseline[name]
 
-    _validate(conn, expected, foreign_keys=foreign_keys, data=data)
+    _validate(
+        conn,
+        expected,
+        foreign_keys=foreign_keys,
+        data=data,
+        retired_settings_done=retire_settings_json_and_runtime_state.NAME in applied,
+        retired_orphans_done=retire_orphan_settings_keys.NAME in applied,
+    )
 
 
-def _validate(conn, expected_contract, *, foreign_keys=True, data=True):
+def _validate(
+    conn,
+    expected_contract,
+    *,
+    foreign_keys=True,
+    data=True,
+    retired_settings_done=True,
+    retired_orphans_done=True,
+):
     from yt_playlist.repos import metadata_runtime, metadata_selections
     from yt_playlist.repos.schema_inspection import catalog_rows
 
@@ -823,14 +849,21 @@ def _validate(conn, expected_contract, *, foreign_keys=True, data=True):
                 raise MigrationError(f'Incompatible current {kind}: {name}')
     if foreign_keys and conn.execute('PRAGMA foreign_key_check').fetchone():
         raise MigrationError('Invalid current foreign-key reference')
-    keys = tuple(SEED_SETTINGS)
-    slots = ','.join('?' for _ in keys)
-    initialized = dict(conn.execute('SELECT key,value FROM settings WHERE key IN (' + slots + ')', keys).fetchall())
-    for key in keys:
-        if key not in initialized:
-            raise MigrationError(f'Missing initialized schema setting: {key}')
-    if initialized['catalog_identity_version'] != '2':
-        raise MigrationError('Incompatible initialized catalog identity version')
+    if not retired_settings_done:
+        keys = tuple(_LEGACY_SEED_SETTINGS)
+        slots = ','.join('?' for _ in keys)
+        initialized = dict(conn.execute('SELECT key,value FROM settings WHERE key IN (' + slots + ')', keys).fetchall())
+        for key in keys:
+            if key not in initialized:
+                raise MigrationError(f'Missing initialized schema setting: {key}')
+        if initialized['catalog_identity_version'] != '2':
+            raise MigrationError('Incompatible initialized catalog identity version')
+    else:
+        from .retire_settings_json_and_runtime_state import validate as validate_retired_settings
+        validate_retired_settings(conn)
+    if retired_orphans_done:
+        from .retire_orphan_settings_keys import validate as validate_orphan_settings
+        validate_orphan_settings(conn)
     if data:
         _validate_data(conn)
     for table, column in (('rec_musical_sources', 'payload'),

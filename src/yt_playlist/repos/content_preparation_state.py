@@ -2,14 +2,22 @@
 import json
 from math import isfinite
 
-from yt_playlist.core.content_checkpoint_contract import CONFIG, FIELDS, KEYS, MODES, PHASES
 from yt_playlist.repos.worker_settings import read, save
 from yt_playlist.repos.state_document_files import PREPARATION
 
+KEYS = {'rec_preparation_basis': 'basis', 'rec_preparation_full': 'full', 'rec_preparation_fit': 'fit'}
+FIELDS = {
+    'rec_preparation_basis': ('serial', 'rows', 'at', 'reason', 'estimated_bytes', 'dimensions', 'input_fingerprint'),
+    'rec_preparation_full': ('content', 'rows', 'at'),
+    'rec_preparation_fit': ('state', 'reason', 'attempted_at', 'attempts', 'since', 'next_attempt_at',
+                            'memory_bytes', 'estimated_bytes', 'rows', 'dimensions', 'max_rows'),
+}
+MODES = ('mode_count', 'mode_min_members', 'mode_match_threshold')
+CONFIG = ('embed_method', 'dimensions_setting', 'cooc_weighting', 'restore_run')
+PHASES = ('encoding', 'clustering', 'publication')
+
 
 CHECKPOINTS = {key: f'content_preparation_{phase}' for key, phase in KEYS.items()}
-REFRESH_REVISION = 'recommendation_refresh_revision'
-ACKNOWLEDGED = 'recommendation_refresh_acknowledged'
 FIT_VERSION = 'content_fit_version'
 
 

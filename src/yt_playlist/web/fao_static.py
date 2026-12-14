@@ -12,17 +12,22 @@ from .fao_response import response
 
 APP_SHELL_SCRIPTS = (
     'detail-links', 'vendor/htmx.min', 'theme', 'read-recovery',
-    'playback-status', 'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
+    'playback-status', 'playback-sources', 'playback-storage', 'playback-radio',
+    'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
     'music-client-player', 'setup-status',
     'playback-controls', 'album-player', 'album-library', 'app',
     'music-search', 'app-navigation', 'rating-actions', 'player-card', 'album-listening',
     'onboarding-playback', 'song-actions', 'custom-commands', 'visualization-tooltips',
     'app-update',
 )
+_LISTENING_ANCHOR = APP_SHELL_SCRIPTS.index('app-navigation') + 1
+_UPDATE_ANCHOR = APP_SHELL_SCRIPTS.index('app-update')
 HOME_SHELL_SCRIPTS = (
-    *APP_SHELL_SCRIPTS[:17], 'listening-choices', *APP_SHELL_SCRIPTS[17:24],
+    *APP_SHELL_SCRIPTS[:_LISTENING_ANCHOR],
+    'listening-choices',
+    *APP_SHELL_SCRIPTS[_LISTENING_ANCHOR:_UPDATE_ANCHOR],
     'table-controls', 'track-detail', 'track-tables', 'playlist-generation', 'home',
-    APP_SHELL_SCRIPTS[24],
+    *APP_SHELL_SCRIPTS[_UPDATE_ANCHOR:],
 )
 STATIC_BUNDLES = {
     'app-shell.js': (APP_SHELL_SCRIPTS, '.js', b'\n;\n', 'text/javascript'),

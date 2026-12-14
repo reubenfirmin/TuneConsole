@@ -4,7 +4,7 @@ import pytest
 from tests.store_fixture_support import initialize_consumer, without_query_timing
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.composition.store import Store
-from yt_playlist.library import executor
+from yt_playlist.library import executor, playlist_commands
 
 
 @pytest.fixture(autouse=True)
@@ -13,7 +13,7 @@ def controlled_provider_retry_clock(monkeypatch):
 
     # Preserve all actual failed reads and bounded retries. Provider backoff
     # time is below the uncertain-write/readback boundary exercised here.
-    monkeypatch.setattr(executor, 'with_retry',
+    monkeypatch.setattr(playlist_commands, 'with_retry',
                         lambda fn, **options: with_retry(fn, sleep=lambda delay: None, **options))
 
 
@@ -70,7 +70,7 @@ def test_current_unsent_intent_survives_repair_and_admits_keeper_write(
         with monkeypatch.context() as patch:
             patch.setattr(store.actions,'begin_deletion',before_admission)
             with pytest.raises(SystemExit,match='before admission'):
-                executor.delete_playlist(store,memberships[0],client,2)
+                playlist_commands.delete_playlist(store,memberships[0],client,2)
         action, = store.actions.get_actions()
         step = dict(_step(store,action.id))
         assert (step['phase'],step['outcome'])==('pending','not_sent')

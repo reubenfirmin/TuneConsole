@@ -3,11 +3,11 @@ from collections import defaultdict
 from uuid import uuid4
 
 from yt_playlist.core.sql import chunked, in_placeholders
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import REDIRECTS
 from yt_playlist.util.version_policy import VersionSelection
 
 
-REVISION = 'recording_relationship_revision'
+RELATIONSHIP_REVISION = 'relationship_revision'
 RECORDING_KINDS = ('live_of', 'remix_of', 'edit_of', 'alternate_take_of', 'cover_of', 'samples', 'references')
 WHOLE_RECORDING_KINDS = RECORDING_KINDS[:5]
 CURRENT = 'NOT EXISTS (SELECT 1 FROM recording_relationships n WHERE n.previous_id=l.id)'
@@ -57,7 +57,10 @@ def target_recordings_cte(count=1):
 
 
 def revision(conn):
-    return worker_settings.read(conn, REVISION, '0')
+    if not REDIRECTS.available(conn):
+        return '0'
+    value = REDIRECTS.read(conn, RELATIONSHIP_REVISION)
+    return '0' if value is None else str(value)
 
 
 def policy(conn, *, destination=()):

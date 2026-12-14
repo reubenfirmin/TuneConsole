@@ -116,7 +116,8 @@ def activate(conn):
 
     changed = not active(conn)
     replace_views(conn, entry_owner='track_sources', selection_relation=metadata_selections.VIEW)
-    conn.execute("UPDATE settings SET value='1' WHERE key=?", (ACTIVE,))
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='metadata_deliveries'").fetchone() is not None:
+        conn.execute("UPDATE settings SET value='1' WHERE key=?", (ACTIVE,))
     if changed:
         source_metadata.refresh_range(conn)
 
@@ -148,9 +149,14 @@ def copy_provider_answers(conn, previous_recording, target_recording):
         record['file_id'] = metadata_file_writes.reserve(conn, record)
         with port.write_reserved([record]):
             conn.execute('INSERT INTO enrichment_provider_state '
-                         '(recording_id,provider,cycle,at,status,failures,retry_at,error,queued,outcomes) '
-                         'SELECT ?,provider,cycle,at,status,failures,retry_at,error,queued,outcomes '
+                         '(recording_id,provider,cycle,at,status,failures,retry_at,error,queued) '
+                         'SELECT ?,provider,cycle,at,status,failures,retry_at,error,queued '
                          'FROM enrichment_provider_state WHERE recording_id=? AND provider=?',
+                         (target_recording, previous_recording, provider))
+            conn.execute('INSERT OR IGNORE INTO enrichment_provider_outcomes '
+                         '(recording_id,provider,position,completed_at,found,offered_genre) '
+                         'SELECT ?,provider,position,completed_at,found,offered_genre '
+                         'FROM enrichment_provider_outcomes WHERE recording_id=? AND provider=?',
                          (target_recording, previous_recording, provider))
             metadata_file_writes.complete(conn, record, kind='alternatives',
                                           owner=(target_recording, identity), revision=at)

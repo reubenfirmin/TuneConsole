@@ -3,9 +3,9 @@ import json
 import uuid
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.core.db_revisions import column_group_reads, setting_reads
+from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.metadata_contract import CAUGHT_UP, clock
-from yt_playlist.repos import graph_gap
+from yt_playlist.repos import graph_gap, worker_settings
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos.enrichment_sql import LASTFM_READY, WIKIDATA_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED, TRACKS_CTE, pending_coverage
 from yt_playlist.repos.catalog_query import enrichment_tracks_sql
@@ -64,11 +64,11 @@ def _resweep_eligibility(conn):
 
 class EnrichmentQueueRepo(Repo):
     def _active_run(self):
-        row = self.conn.execute('SELECT value FROM settings WHERE key=?', (_ACTIVE_RUN,)).fetchone()
-        if row is not None:
-            return row['value']
+        run_id = worker_settings.read(self.conn, _ACTIVE_RUN)
+        if run_id is not None:
+            return run_id
         run_id = uuid.uuid4().hex
-        self.conn.execute('INSERT INTO settings(key,value) VALUES (?,?)', (_ACTIVE_RUN, run_id))
+        worker_settings.save(self.conn, _ACTIVE_RUN, run_id)
         return run_id
 
     @synchronized
@@ -80,20 +80,19 @@ class EnrichmentQueueRepo(Repo):
     @synchronized
     def finish_run(self):
         with self.conn.atomic(join=True):
-            self.conn.execute('DELETE FROM settings WHERE key=?', (_ACTIVE_RUN,))
+            worker_settings.save(self.conn, _ACTIVE_RUN, None)
 
     @lookup_read
     def caught_up_at(self):
-        with setting_reads(self._store, (CAUGHT_UP,)):
-            row = self.conn.execute('SELECT value FROM settings WHERE key=?', (CAUGHT_UP,)).fetchone()
-            return float(row[0]) if row is not None else None
+        value = worker_settings.read(self.conn, CAUGHT_UP)
+        return float(value) if value is not None else None
 
     @synchronized
     def save_caught_up_at(self, now, *, initialize=False):
         with self.conn.atomic(join=True):
-            self.conn.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) '
-                              'DO UPDATE SET value=excluded.value WHERE NOT ? AND value IS NOT excluded.value',
-                              (CAUGHT_UP, str(clock(now)), initialize))
+            if initialize and worker_settings.read(self.conn, CAUGHT_UP) is not None:
+                return
+            worker_settings.save(self.conn, CAUGHT_UP, str(clock(now)))
 
     @synchronized
     def mark_recordings_enriched(self, recording_ids, now):

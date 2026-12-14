@@ -26,7 +26,6 @@ from yt_playlist.controllers.recommendation_evidence import RecommendationEviden
 from yt_playlist.controllers.recommendation_query import RecommendationQuery
 from yt_playlist.controllers.recap import Recap
 from yt_playlist.controllers.trends import Trends
-from yt_playlist.controllers.rec_signals import RecommendationSignals
 from yt_playlist.controllers.summary_inputs import SummaryInputs
 from yt_playlist.controllers.sync import LibrarySync
 from yt_playlist.controllers.charts import Charts
@@ -261,7 +260,7 @@ def bind(self):
         self.model_selection = ModelSelection(ModelSelectionRepo(self), self.settings,
             self.embeddings, self.rec_model, lambda: self._lock)
         self.album_descriptions = AlbumDescriptions(AlbumDescriptionsRepo(self))
-        self.rec_signals = RecommendationSignals(RecSignalsRepo(self))
+        self.rec_signals = RecSignalsRepo(self)
         self.artist_similarity = ArtistSimilarity(ArtistSimilarityRepo(self), self.artists)
         self.rec_refresh = RecommendationRefresh(RecRefreshRepo(self))
         self.prepared_content = PreparedContent(PreparedContentRepo(self), self.discovery, self.rec_refresh)

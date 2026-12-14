@@ -13,7 +13,9 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.history_imports import HistoryImports
 from yt_playlist.controllers.history_loading import SpotifyHistory, TakeoutHistory
-from yt_playlist.controllers.spotify_library import recording_match, album_candidates, SpotifyLibrary
+from yt_playlist.controllers.spotify_library import SpotifyLibrary
+from yt_playlist.controllers.spotify_library_albums import album_candidates
+from yt_playlist.controllers.spotify_library_parse import recording_match
 from yt_playlist.controllers.spotify_transfer import SpotifyTransfer, TransferReports, TransferRejected
 from yt_playlist.controllers.sync_commands import SyncCommands
 from yt_playlist.core.activity import WorkClosing

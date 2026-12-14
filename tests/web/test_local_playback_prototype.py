@@ -127,8 +127,9 @@ def install_old_local_registry(store, snapshot):
     local_state_files.install(store.conn, None)
     for name in local_source_cutover.source_locators.ALBUM_GUARDS:
         store.conn.execute(f'DROP TRIGGER {name}')
-    from yt_playlist.core.migrations import local_source_files
+    from yt_playlist.core.migrations import enrichment_results_and_musical_sources_cutover, local_source_files
     local_source_files.install(store.conn, None)
+    enrichment_results_and_musical_sources_cutover._migrate_artwork_releases(store.conn)
     store.conn.commit()
     store.init_schema()
 

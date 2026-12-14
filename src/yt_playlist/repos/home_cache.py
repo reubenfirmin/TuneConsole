@@ -1,26 +1,24 @@
 """SQL metadata and atomic heads for the Home mix cache."""
 from yt_playlist.repos import home_outputs
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import publication_files
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from . import home_display_records, recommendation_file_writes
 
 
 class HomeCacheRepo(Repo):
-    @finalizer
     @synchronized
     def input_revision(self, dependencies):
-        revisions = self._store._snapshot_revisions
-        external = self.conn.execute('PRAGMA data_version').fetchone()[0]
-        return revisions, external, revisions.capture(dependencies)
+        captured = self._store.capture_revisions(dependencies)
+        if captured is None:
+            return None
+        rev_id, generation, revisions, external = captured
+        return rev_id, external, (generation, revisions)
 
-    @finalizer
     @synchronized
     def reserve_file(self, surface, chunk_key, integrity):
         with self.conn.atomic():
             return recommendation_file_writes.reserve(self.conn, 'home_display_files', surface, chunk_key, integrity)
 
-    @finalizer
     @synchronized
     def discard_pending_files(self, identities):
         with self.conn.atomic():
@@ -37,16 +35,15 @@ class HomeCacheRepo(Repo):
         row = publication_files.fields(self.conn, home_outputs.PREFIX + surface, 'built_at')
         return bool(row and row[0] is not None and row[0] > started_at)
 
-    @synchronized
+    @lookup_read
     def document(self, surface):
         return home_outputs.manifest(self.conn, surface)
 
-    @synchronized
+    @lookup_read
     def publication_id(self, surface):
         row = publication_files.fields(self.conn, home_outputs.PREFIX + surface, 'id')
         return row[0] if row else None
 
-    @finalizer
     @synchronized
     def publish(self, prepared, filenames, *, input_revision=None, file_ids=()):
         with self.conn.atomic(join=True):

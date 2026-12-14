@@ -5,7 +5,7 @@ from yt_playlist.repos import metadata_history, metadata_writes as metadata, met
 from yt_playlist.repos import recording_library, catalog_query
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.repos.enrichment_sql import TRACKS_CTE, pending_coverage
-from yt_playlist.repos import metadata_file_writes, local_document_state
+from yt_playlist.repos import metadata_file_writes, local_document_state, worker_settings
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.metadata_file_contract import revision_key
 from yt_playlist.core.native_metadata_policy import source_key as native_source_key
@@ -145,10 +145,10 @@ class EnrichmentReportsRepo(Repo):
                     head['file'] = tuple(row[key] for key in ('file_address', 'content_digest', 'byte_size'))
         configuration = dict(self.conn.execute(
             'SELECT provider,status FROM enrichment_provider_config WHERE status IS NOT NULL'))
-        run = self.conn.execute("SELECT value FROM settings WHERE key='enrich_active_run_id'").fetchone()
+        run = worker_settings.read(self.conn, 'enrich_active_run_id')
         return {'states': states, 'tracks': tracks, 'sources': sources, 'overrides': overrides,
                 'choice_order': choice_order, 'runtime': True, 'configuration': configuration,
-                'run_id': run[0] if run else None}
+                'run_id': run}
 
     @synchronized
     def save_missing_provider_outcomes(self, outcomes):

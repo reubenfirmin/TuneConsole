@@ -375,8 +375,13 @@ def test_persistence_and_playlist_primitives_do_not_import_their_consumers():
         imports = set(_imports(tree, name))
         if name.startswith("yt_playlist.repos."):
             assert not _persistence_consumers(tree, name), name
+            assert not {
+                dependency for dependency in imports
+                if dependency == "yt_playlist.core.worker_coordinator"
+                or dependency.startswith("yt_playlist.core.worker_coordinator.")
+            }, name
         if name in playlist_primitives:
-            assert "yt_playlist.library.executor" not in imports, name
+            assert not imports & {"yt_playlist.library.executor", "yt_playlist.library.playlist_commands"}, name
         if name == "yt_playlist.rec.ordering":
             assert not imports & {"yt_playlist.rec.journeys", "yt_playlist.rec.surfaces"}
 
@@ -459,7 +464,7 @@ def test_refresh_notifications_do_not_write_model_or_serving_state():
     for name in ("yt_playlist.repos.models", "yt_playlist.core.recommendation_settings"):
         assert not _persistence_consumers(modules[name], name), name
     ledger = modules["yt_playlist.repos.rec_refresh"]
-    owned = {"settings"}
+    owned = {"rec_vibe_pending"}
     for node in ast.walk(ledger):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             match = re.match(r"\s*(?:INSERT (?:OR IGNORE )?INTO|DELETE FROM|UPDATE) (\w+)", node.value)

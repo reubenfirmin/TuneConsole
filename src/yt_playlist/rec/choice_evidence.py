@@ -11,6 +11,7 @@ import uuid
 from copy import deepcopy
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
+from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core import album_choice_capture as albums, mix_choice_policy as mix_choices
 from yt_playlist.controllers.choice_context import ChoiceContexts
@@ -348,13 +349,16 @@ def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), sh
         if last is not None:
             last_gen, last_used, last_budget, last_day, last_mono = last
             state = store.evidence_files.maintenance_state()
+            cur_gen, cur_used, cur_budget = store.rec_ledger.evidence().storage_state()
             if (int(now // 86400) == last_day
                     and time.monotonic() - last_mono < 3600
-                    and last_used < last_budget * .75
+                    and cur_gen == last_gen
+                    and cur_used == last_used
+                    and cur_budget == last_budget
+                    and cur_used < cur_budget * .75
                     and state.get('phase') == 'inventory'
-                    and not state.get('pending')
-                    and store.rec_ledger.evidence().generation() == last_gen):
-                return {'skipped': True, 'deferred': False, 'used_bytes': last_used, 'budget_bytes': last_budget}
+                    and not state.get('pending')):
+                return {'skipped': True, 'deferred': False, 'used_bytes': cur_used, 'budget_bytes': cur_budget}
     # Pending work is scheduling intent, not an unsafe installed format. The
     # domain admission/read leases fence publication and collection per turn.
     with store._evidence_state_lock:
@@ -363,7 +367,7 @@ def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), sh
         store._evidence_maintenance = getattr(store, '_evidence_maintenance', 0) + 1
         store._evidence_recovery_pending = True
     try:
-        store.evidence_files.update_maintenance(pending=True)
+        finalize(store.evidence_files.update_maintenance, pending=True)
         # Inventory/checkpoint/retention already commit durable prefixes. A
         # deadline inside a prefix rolls it back and repeats its reads next time.
         # Publication admission is taken inside the final critical section only,
@@ -372,7 +376,7 @@ def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), sh
                                    protected_artifacts=protected_artifacts, should_yield=should_yield)
         store._evidence_recovery_failed = False
         if not result.get('deferred'):
-            store.evidence_files.update_maintenance(pending=False, phase='inventory')
+            finalize(store.evidence_files.update_maintenance, pending=False, phase='inventory')
             store._evidence_recovery_pending = False
             if 'used_bytes' in result and 'budget_bytes' in result:
                 store._last_clean_evidence_maintenance = (

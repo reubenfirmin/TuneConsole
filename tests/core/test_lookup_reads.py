@@ -351,7 +351,8 @@ def test_home_reads_keep_owned_changes_and_finish_before_a_busy_writer(file_back
             store.tracks.upsert_track('v2', 'Second', 'Artist', None, 100, thumbnail='/second.png')
             read = lambda: [(row['video_id'], row['thumbnail']) for row in
                             store.charts.video_tracks_detail(['v2', 'absent', 'v1', 'v2'])]
-            change = ("UPDATE track_sources SET thumbnail='/uncommitted.png' WHERE video_id='v1'", ())
+            change = ("UPDATE track_sources SET thumbnail='/uncommitted.png', effective_thumbnail='/uncommitted.png' "
+                      "WHERE video_id='v1'", ())
             committed = [('v2', '/second.png'), ('v1', '/committed.png'), ('v2', '/second.png')]
             uncommitted = [('v2', '/second.png'), ('v1', '/uncommitted.png'), ('v2', '/second.png')]
         else:

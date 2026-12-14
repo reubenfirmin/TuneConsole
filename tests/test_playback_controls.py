@@ -30,7 +30,12 @@ const context = vm.createContext({window,document,fetch: (url,options) => {
   setTimeout: (fn,ms) => {deadlines.set(++timerId,{fn,ms}); return timerId;},
   clearTimeout: id => deadlines.delete(id)});
 const source = fs.readFileSync('src/yt_playlist/web/static/playback-controls.js','utf8');
-const controllerSource = fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8');
+const controllerSource = [
+  'playback-sources.js',
+  'playback-storage.js',
+  'playback-radio.js',
+  'playback-controller.js',
+].map(file => fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8')).join('\n;\n');
 vm.runInContext(controllerSource,context);
 const controller = window.playbackController;
 vm.runInContext(controllerSource,context);
@@ -207,7 +212,9 @@ const CustomEvent = class extends Event { constructor(type, options = {}) { supe
 const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, AbortSignal, AbortController,
   performance: {now: () => performance.now() + elapsed},
   setTimeout: (fn, ms) => setTimeout(fn, ms === 8000 ? 50 : ms), clearTimeout, console});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const local = {
   async start(entry, onEnded) {
     assert.equal(remotePlaying, null);
@@ -394,7 +401,9 @@ const fetch = async (url, {signal}) => {
 };
 const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController, AbortSignal, performance,
   setTimeout, clearTimeout, console});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const local = {async start() {
   assert(!sent, 'local can only start after the remote stop is confirmed');
   operations.push('local play');
@@ -464,7 +473,9 @@ const fetch = async url => {
 const CustomEvent = class extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
 const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, AbortController, AbortSignal,
   performance, setTimeout, clearTimeout, console, crypto});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const source = {
   async start(entry, finish) { starts.push(entry.recordingId); ended = finish; },
   async stop() {}, async setPaused() {}, async pauseIfPlaying() {},
@@ -553,7 +564,9 @@ window.playbackStatus = {
 };
 const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController,
   setTimeout, clearTimeout, console});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controls.js', 'utf8'), context);
 const pressSpace = () => {
   const event = new Event('keydown', {cancelable: true});
@@ -664,7 +677,9 @@ const context = vm.createContext({
   window, document, fetch, URLSearchParams, AbortController, AbortSignal,
   performance: fakePerformance, setTimeout, clearTimeout, console, CustomEvent,
 });
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const controller = new window.playbackController.constructor();
 (async () => {
   await controller.play([{source: 'youtube', videoId: 'vid-1'}]);

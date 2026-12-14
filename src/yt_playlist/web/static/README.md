@@ -48,8 +48,10 @@ before publishing an async result. Camera movement remains outside the curation 
 
 Scripts remain classic globals because server-rendered Alpine expressions call their factories.
 `app.js` is the shell entry: topbar measurement, auth banner, omni-search and HTMX
-confirmation/error handling. `playback-controller.js` owns playback commands, queue state
-and handoff between browser audio and YouTube. `playback-status.js` reads extension
+confirmation/error handling. `playback-sources.js`, `playback-storage.js`, and
+`playback-radio.js` load before `playback-controller.js`, which owns playback
+commands, queue state, and handoff between browser audio and YouTube.
+`playback-status.js` reads extension
 telemetry. The dock, playback links, keyboard shortcuts and media keys use the controller.
 `song-actions.js` owns the shared song dialogs, metadata editing and genre lookup progress.
 Only library/table pages load `table-controls.js`; playlist detail pages load

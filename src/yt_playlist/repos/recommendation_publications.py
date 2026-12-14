@@ -262,8 +262,13 @@ class RecommendationPublicationsRepo(Repo):
                     SELECT {source_order}s.slot,m.mode_key,m.pool_key AS purpose,m.id AS pool_id
                     FROM requested s JOIN recommendation_pools m
                     ON m.surface=s.surface AND m.pool_key=s.purpose AND (s.mode_key IS NULL OR m.mode_key=s.mode_key)
-                ){scores}, positions AS (
-                    SELECT * FROM resolved_recommendation_candidates WHERE pool_id IN (SELECT pool_id FROM pools)
+                ){scores}, positions AS MATERIALIZED (
+                    SELECT pool_id, recording_id, score, rank FROM (
+                        SELECT c.pool_id, c.recording_id, c.score,
+                               row_number() OVER (PARTITION BY c.pool_id ORDER BY c.order_key, c.recording_id)-1 AS rank
+                        FROM (SELECT DISTINCT pool_id FROM pools) p
+                        CROSS JOIN recommendation_candidates c ON c.pool_id=p.pool_id
+                    ) WHERE recording_id IS NOT NULL
                 ), ranked AS NOT MATERIALIZED (
                     SELECT p.*, c.recording_id, c.rank, c.score
                     FROM {ranked_source}
@@ -515,8 +520,7 @@ class RecommendationPublicationsRepo(Repo):
                 SELECT recording_id, {', '.join(rank_sources)}
                 FROM ranked GROUP BY recording_id
             )'''
-        ready = recording_selection.ready(self.conn)
-        use_cached = ready and not vibe
+        use_cached = not vibe
         has_local = use_cached and self.conn.execute(
             f'SELECT 1 FROM track_sources s WHERE {local_playable_sql("s")} LIMIT 1').fetchone() is not None
         # The compact partial index covers YouTube sources. A local-only recording can

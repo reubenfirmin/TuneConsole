@@ -15,9 +15,8 @@ from yt_playlist.core import destination_schema
 from yt_playlist.composition.store import Store
 from yt_playlist.core.metadata_contract import ACTIVE, EXPIRY
 from yt_playlist.core.migrations import Migration, current, registry, regular, schema_definition, schema_bootstrap
-from yt_playlist.core.migrations import recording_relationship_storage, retire_playlist_export
-from yt_playlist.repos import content_preparation_state as content
-from yt_playlist.repos import recording_selection
+from yt_playlist.core.migrations import retire_playlist_export, retire_settings_json_and_runtime_state
+from yt_playlist.repos import recording_versions
 from yt_playlist.repos import worker_documents
 from yt_playlist.repos.state_document_files import CHOICES, LOCAL
 
@@ -34,17 +33,19 @@ def _forbid_historical_schema(patch):
 
 def _assert_fresh_settings(conn):
     settings = dict(conn.execute('SELECT key,value FROM settings'))
-    assert settings.pop(ACTIVE) == '1'
-    assert 'recording_association_serial' not in settings
-    assert settings.pop(recording_relationship_storage.REVISION) == '0'
-    assert EXPIRY not in settings
+    assert recording_versions.revision(conn) == '0'
+    assert tuple(conn.execute(
+        'SELECT refresh_revision, refresh_acknowledged FROM rec_vibe_pending WHERE position=0'
+    ).fetchone()) == (1, 0)
+    assert worker_documents.get(conn, EXPIRY)
     assert json.loads(worker_documents.get(conn, EXPIRY)) == {'gc_cursor': 0, 'gc_after': 0}
     assert not CHOICES.read(conn, 'sequence')
     assert LOCAL.read(conn, 'local_music') is None
-    assert 'artist_credit_retention' not in settings
-    for key in ('playlist_recipe_id_high_water', 'playlist_canvas_id_high_water'):
-        assert settings.pop(key) == '0'
+    for retired_key in retire_settings_json_and_runtime_state.RETIRED_SETTINGS:
+        assert retired_key not in settings
     for retired_key in (
+        'recording_association_serial',
+        'artist_credit_retention',
         'home_display_files_id_high_water',
         'listening_output_files_id_high_water',
         'prepared_home_id_high_water',
@@ -52,10 +53,7 @@ def _assert_fresh_settings(conn):
         'prepared_report_id_high_water',
     ):
         assert retired_key not in settings
-    assert settings == current.SEED_SETTINGS | {
-        content.REFRESH_REVISION: '1', content.ACKNOWLEDGED: '0',
-        recording_selection.READY: '0', 'group_input_serial': '0',
-    }
+    assert settings == current.SEED_SETTINGS == {}
 
 
 def _assert_fresh_schema(conn):

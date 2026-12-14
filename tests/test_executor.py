@@ -30,7 +30,7 @@ def test_serialize_deserialize_roundtrip(store):
 
 @pytest.mark.parametrize("move", [False, True])
 def test_copy_and_move_record_creation_date_and_undo_removes_new_row(store, tmp_path, monkeypatch, move):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     source = store.accounts.upsert_account("source", None, True)
     target = store.accounts.upsert_account("target", None, False)
@@ -52,7 +52,7 @@ def test_copy_and_move_record_creation_date_and_undo_removes_new_row(store, tmp_
 
 
 def test_cross_account_transfer_without_exact_tracks_creates_no_empty_mirror(store):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
     from yt_playlist.core.action_errors import ActionInputError
 
     source_account = store.accounts.upsert_account('source', None, True)
@@ -66,7 +66,7 @@ def test_cross_account_transfer_without_exact_tracks_creates_no_empty_mirror(sto
 
 
 def test_cross_account_copy_retry_does_not_create_second_mirror_after_local_failure(store, monkeypatch):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -99,7 +99,7 @@ def test_cross_account_copy_retry_does_not_create_second_mirror_after_local_fail
 
 @pytest.mark.parametrize('status', [400, 401, 403])
 def test_cross_account_copy_recovers_after_account_rejects_create(store, status):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -137,7 +137,7 @@ def test_cross_account_copy_recovers_after_account_rejects_create(store, status)
 
 @pytest.mark.parametrize('created_before_timeout', [False, True])
 def test_cross_account_copy_rejected_retry_keeps_uncertain_create(store, created_before_timeout):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -188,7 +188,7 @@ def test_cross_account_copy_rejected_retry_keeps_uncertain_create(store, created
 
 
 def test_cross_account_copy_retry_keeps_remote_after_uncertain_addition(store):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
     from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 
     source_account = store.accounts.upsert_account('source', None, True)
@@ -221,7 +221,7 @@ def test_cross_account_copy_retry_keeps_remote_after_uncertain_addition(store):
 
 
 def test_cross_account_copy_retry_does_not_confirm_a_newer_local_edit(store, monkeypatch):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -251,7 +251,7 @@ def test_cross_account_copy_retry_does_not_confirm_a_newer_local_edit(store, mon
 
 
 def test_cross_account_copy_keeps_rejected_repeats_and_local_pins(store):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -491,7 +491,7 @@ def test_undo_apply_merge_restores(store, monkeypatch, tmp_path):
 
 def test_undo_delete_empty_recreates(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    from yt_playlist.library.executor import delete_empty_playlist
+    from yt_playlist.library.playlist_commands import delete_empty_playlist
     from yt_playlist.library.playlist_undo import undo_action
     from tests.conftest import FakeClient
     iid = store.accounts.upsert_account("main", None, True)

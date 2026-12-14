@@ -292,7 +292,7 @@ def test_orphan_grace_is_independent_of_choice_retention_and_protects_components
     scan = Inventory.scan
     reads = []
 
-    def readable_inventory(inventory):
+    def readable_inventory(inventory, *, should_yield=None):
         # A serving reader can acquire its lifetime and read useful evidence
         # while maintenance performs its expensive inventory.
         def read():
@@ -301,7 +301,7 @@ def test_orphan_grace_is_independent_of_choice_retention_and_protects_components
 
         with ThreadPoolExecutor(1) as workers:
             reads.append(workers.submit(read).result(2))
-        return scan(inventory)
+        return scan(inventory, should_yield=should_yield)
 
     monkeypatch.setattr(Inventory, 'scan', readable_inventory)
     result = ledger.maintain(50, protected_artifacts=[prepared], orphan_before=900)

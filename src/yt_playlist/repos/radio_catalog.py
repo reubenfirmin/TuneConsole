@@ -117,7 +117,7 @@ class RadioCatalogRepo(Repo):
                      LEFT JOIN members m ON m.recording_id=l.recording_id
                      LEFT JOIN connected c ON c.recording_id=l.recording_id
                      WHERE m.recording_id IS NULL
-                        OR ({graph_gap.ready_sql()} AND c.recording_id IS NULL)
+                        OR ({graph_gap.ready_sql(self.conn)} AND c.recording_id IS NULL)
                  )
             SELECT t.id,t.recording_id,t.identity_key AS key,t.video_id,t.title,t.artist,
                    t.album,t.album_browse_id,t.thumbnail,t.duration_s AS duration,

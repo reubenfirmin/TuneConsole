@@ -77,7 +77,7 @@ def test_repeated_search_rows_do_not_make_a_release_ambiguous():
 
 
 def test_album_accepts_grouped_complete_credits_but_not_another_performer():
-    from yt_playlist.controllers.spotify_library import album_candidates
+    from yt_playlist.controllers.spotify_library_albums import album_candidates
     source = {'title': 'Uninvisible', 'artist': 'Medeski, Martin & Wood'}
     candidates = album_candidates([
         {'browseId': 'right', 'title': 'Uninvisible', 'artists': [{'name': 'Medeski Martin & Wood'}]},
@@ -87,7 +87,12 @@ def test_album_accepts_grouped_complete_credits_but_not_another_performer():
 
 
 def test_redundant_album_artist_prefix_is_recognized_in_matching_and_saved_scope():
-    from yt_playlist.controllers.spotify_library import album_candidates, _album_skip_reason, _album_title, _album_artist
+    from yt_playlist.controllers.spotify_library_albums import (
+        _album_artist,
+        _album_skip_reason,
+        _album_title,
+        album_candidates,
+    )
     source = {'title': 'John Digweed - Live in South Beach', 'artist': 'John Digweed'}
     candidates = album_candidates([
         {'browseId': 'right', 'title': 'Live in South Beach', 'artists': [{'name': 'John Digweed'}]},
@@ -111,7 +116,7 @@ def test_album_import_rejects_unidentified_deleted_occurrence_before_provider_wr
 @pytest.mark.parametrize('title', ['Siamese Dream (2011 - Remaster)',
                                  'Siamese Dream (2025 30th Anniversary Remaster)'])
 def test_numbered_remaster_suffix_is_a_release_edition(title):
-    from yt_playlist.controllers.spotify_library import album_candidates
+    from yt_playlist.controllers.spotify_library_albums import album_candidates
     candidate, = album_candidates([{'browseId': 'remaster', 'title': title,
         'artists': [{'name': 'Smashing Pumpkins'}]}],
         {'title': 'Siamese Dream', 'artist': 'The Smashing Pumpkins'})

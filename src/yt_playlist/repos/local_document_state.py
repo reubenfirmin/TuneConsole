@@ -4,7 +4,7 @@ import json
 from yt_playlist.core import fao
 from yt_playlist.repos.state_document_files import LOCAL
 
-KEYS = frozenset(LOCAL.names)
+KEYS = frozenset((*LOCAL.names, 'local_filename_formats'))
 FILE_COLUMNS = ('f.file_address AS local_file_address,f.content_digest AS local_file_digest,'
                 'f.byte_size AS local_file_bytes')
 FILE_JOIN = ("LEFT JOIN collection_file_writes f ON f.kind='local-library-state' "

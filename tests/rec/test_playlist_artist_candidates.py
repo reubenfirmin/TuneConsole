@@ -107,8 +107,9 @@ def test_completion_uses_the_same_artist_and_genre_rules_for_every_storage_type(
                     'local_id': f'file-{index}', 'local_root': str(tmp_path),
                     'local_path': str(tmp_path / f'{index}.flac'),
                     'local_file': {'revision': [1, 2, 3, 4], 'details': {}}, 'local_present': 1})
-            store.conn.execute('UPDATE track_sources SET available=1 WHERE id=?', (entry,))
-            store.conn.execute('UPDATE track_sources SET available=0 WHERE id=?', (entries[index],))
+            store.conn.execute('UPDATE track_sources SET available=1, effective_available=1 WHERE id=?', (entry,))
+            store.conn.execute('UPDATE track_sources SET available=0, effective_available=0 WHERE id=?',
+                               (entries[index],))
             store.conn.execute('''INSERT INTO entry_artists(entry_id,position,artist_id,credit,source)
                 SELECT ?,position,artist_id,credit,source FROM entry_artists WHERE entry_id=?''',
                 (entry, entries[index]))

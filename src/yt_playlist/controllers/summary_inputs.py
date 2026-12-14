@@ -42,7 +42,6 @@ for dependencies in DEPENDENCIES.values():
 for table in ('playlists', 'playlist_scopes'):
     DEPENDENCIES['trends'].remove((table, ''))
     DEPENDENCIES['trends'].add((table, 'group:recap'))
-DEPENDENCIES['trends'].add(('settings', 'key:takeout_imported_at'))
 DEPENDENCIES['analytics'].update(('player_events', 'key:' + kind) for kind in (*PLAYER_KINDS, 'next', CONFIRMED_RATING))
 DEPENDENCIES['analytics'].add(('settings', 'key:listening_timezone'))
 DEPENDENCIES['model_health'].update(('settings', 'key:' + key) for key in (
@@ -65,6 +64,12 @@ class SummaryInputs:
         revisions, external, present = self.repository.capture(dependencies, surfaces)
         zone = (self.settings.get_setting('listening_timezone')
                 if 'analytics' in kinds or 'eclecticism' in kinds else None)
-        return {kind: (tuple(sorted((table, revision) for (table, key), revision in revisions.items()
-                                   if (table, key) in DEPENDENCIES[kind])), external,
-                       SURFACES[kind] in present) for kind in kinds}, zone
+        takeout_stamp = (self.settings.get_setting('takeout_imported_at') if 'trends' in kinds else None)
+        out = {}
+        for kind in kinds:
+            revs = sorted((table, revision) for (table, key), revision in revisions.items()
+                          if (table, key) in DEPENDENCIES[kind])
+            if kind == 'trends':
+                revs.append(('takeout_imported_at', takeout_stamp))
+            out[kind] = (tuple(revs), external, SURFACES[kind] in present)
+        return out, zone

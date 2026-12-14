@@ -258,7 +258,9 @@ MODELS = (
          "Eligible relationship baskets and current group members that occur in the graph.",
          "Build the listening graph once per pass. Update one group per turn using its current members, keeping all other groups available.",
          "New listening relationships enter on the next pass through the groups.",
-         ("src/yt_playlist/rec/ppr.py", "src/yt_playlist/rec/group_ranking.py", "src/yt_playlist/rec/radio_candidates.py",
+         ("src/yt_playlist/rec/ppr.py", "src/yt_playlist/rec/group_ranking.py",
+          "src/yt_playlist/rec/radio_candidates.py", "src/yt_playlist/rec/radio_intensity_pools.py",
+          "src/yt_playlist/rec/radio_seed_offers.py",
           "src/yt_playlist/repos/experiment_decision_state.py")),
 )
 

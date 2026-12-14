@@ -243,7 +243,11 @@ def mock_snapshot_coordinator(store, monkeypatch):
 
     @finalizer
     def publish(target, **kwargs):
-        target()
+        if store.conn.in_transaction:
+            target()
+        else:
+            with store.conn:
+                target()
         return True
 
     with reuse_reporting_reader(store, monkeypatch) as reader:

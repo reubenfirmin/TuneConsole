@@ -56,7 +56,13 @@ def test_normal_upgrade_queues_refresh_once_without_rewinding_work(tmp_path, mon
                 'genre_catalog_state', 'genre_default_baseline',
                 'playlist_merge_dismissals', 'playlist_merge_dismissal_members',
                 'player_event_seeds', 'play_event_sources',
-                'mix_choice_options', 'mix_choice_descriptor_genres'})
+                'mix_choice_options', 'mix_choice_descriptor_genres',
+                'artist_credit_members', 'source_association_events',
+                'field_metadata_selections', 'recording_enrichment_runs',
+                'recording_metadata_events', 'source_metadata_choices',
+                'discovery_impressions', 'discovery_origin_fetches',
+                'enrichment_provider_outcomes', 'paid_description_access',
+                'track_source_artwork_releases', 'taste_axis_graduations'})
 
         # Simulate worker progress before shutting down. Reopen must retain it.
         with conn.atomic():

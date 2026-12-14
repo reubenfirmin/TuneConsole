@@ -60,15 +60,19 @@ class RoadTripTransitions:
     def __init__(self, inputs):
         self.inputs = inputs
 
+    def _capture(self, facts, state, now, *, own_pool=None, families=False, versions=None):
+        own = facts.own(state, now) if own_pool is None else own_pool
+        if versions is None and facts.version_policy:
+            versions = facts.version_policy()
+        known = facts.recording_keys(state)
+        return policy.DraftInputs(own, facts.axes(state, own), facts.families() if families else {},
+                                  version_policy=versions, version_keys=known,
+                                  version_snapshot=capture(versions) if versions else None,
+                                  ranking=facts.ranking(state, own, now), excluded=facts.excluded(state, now))
+
     def capture(self, state, now, *, own_pool=None, families=False):
         with self.inputs() as facts:
-            own = facts.own(state, now) if own_pool is None else own_pool
-            versions = facts.version_policy() if facts.version_policy else None
-            known = facts.recording_keys(state)
-            return policy.DraftInputs(own, facts.axes(state, own), facts.families() if families else {},
-                                      version_policy=versions, version_keys=known,
-                                      version_snapshot=capture(versions) if versions else None,
-                                      ranking=facts.ranking(state, own, now), excluded=facts.excluded(state, now))
+            return self._capture(facts, state, now, own_pool=own_pool, families=families)
 
     def repick(self, state, now, *, own_pool=None):
         return policy.repick_values(state, self.capture(state, now, own_pool=own_pool))
@@ -95,6 +99,8 @@ class RoadTripTransitions:
             stale = (versions and not state.get('saved_playlist_id') and not state.get('building')
                      and state.get('picked') and freshness_key(preview) != freshness_key(versions)
                      and (versions['membership_revision'] != '0' or preview))
+            if stale:
+                return policy.repick_values(state, self._capture(facts, state, now, versions=versions))
             axes = facts.axes(state)
             own = None
             ranking = TrackRanking()
@@ -105,8 +111,6 @@ class RoadTripTransitions:
                 ranking = facts.ranking(state, own, now)
                 known = facts.recording_keys(state)
             excluded = facts.excluded(state, now)
-        if stale:
-            return self.repick(state, now, own_pool=own)
         return policy.normalized_values(state, policy.DraftInputs(
             own, axes, {}, ranking=ranking, excluded=excluded, version_keys=known))
 

@@ -2,14 +2,28 @@
 from collections import Counter
 from copy import deepcopy
 import json
-from yt_playlist.controllers.spotify_library import (
-    SpotifyLibrary, SpotifyLibraryFormatError, SPOTIFY_REPORT_SCHEMA,
-    load_spotify_library, find_album_candidates, recording_match, album_candidates,
-    _playlist_transfers, _fingerprint, _song_key, playlist_fingerprint,
-    _album_title, _album_artist, _album_skip_reason, _album_fingerprint,
+from yt_playlist.controllers.spotify_library import SpotifyLibrary
+from yt_playlist.controllers.spotify_library_albums import (
+    _album_artist,
+    _album_fingerprint,
+    _album_skip_reason,
+    _album_title,
+    album_candidates,
+    find_album_candidates,
+)
+from yt_playlist.controllers.spotify_library_parse import (
+    SPOTIFY_REPORT_SCHEMA,
+    SpotifyLibraryFormatError,
+    _fingerprint,
+    _playlist_transfers,
+    _song_key,
     _spotify_url,
+    load_spotify_library,
+    playlist_fingerprint,
+    recording_match,
 )
 from yt_playlist.controllers import spotify_library as acquisition
+from yt_playlist.controllers import spotify_library_albums as album_acquisition
 from yt_playlist.library import album_writes
 from yt_playlist.providers import spotify
 
@@ -86,4 +100,4 @@ def current_report(store, job):
 
 
 def _save_album(store, client, candidate, account_id):
-    return acquisition._save_album(commands(store), client, candidate, account_id)
+    return album_acquisition._save_album(commands(store), client, candidate, account_id)

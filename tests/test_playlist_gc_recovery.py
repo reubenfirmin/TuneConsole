@@ -526,13 +526,13 @@ def test_cleanup_state_on_shared_playlist_keeps_accounts_independent(case):
 
 
 def test_explicit_manual_retry_keeps_existing_semantics_despite_automatic_backoff(case):
-    from yt_playlist.library import executor
+    from yt_playlist.library import playlist_commands
 
     failed_attempt(case, kind=DELETE_PLAYLIST)
     collect(case)
     assert playlist_gc_retry.states(case.store)
 
-    executor.delete_playlist(case.store, case.pid, case.client, NOW + 1)
+    playlist_commands.delete_playlist(case.store, case.pid, case.client, NOW + 1)
 
     assert case.client.writes == ["SOURCE"]
     assert case.store.playlists.get_playlist(case.pid) is None

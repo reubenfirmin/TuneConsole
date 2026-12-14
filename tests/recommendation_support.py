@@ -148,6 +148,11 @@ def seed_publication_subjects(store, items, *, discoveries=(), unowned=(), now=1
                                   [(int(rid in library_ids), rid) for rid, _item in subjects])
         store.conn.executemany("INSERT INTO recording_aliases VALUES (?,?,'fixture')",
                                [(item['key'], rid) for rid, item in subjects])
+        if store.conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name IN ('content_refresh_queue','content_refreshes')"
+        ).fetchone():
+            from yt_playlist.repos import content_work
+            content_work.enqueue(store.conn, [item['key'] for _rid, item in subjects])
         if discovered:
             for rid, item in subjects:
                 if item['key'] in discovered:

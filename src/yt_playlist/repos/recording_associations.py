@@ -1,6 +1,6 @@
 """Persist source corrections, recording redirects and their recovery steps."""
 from yt_playlist.repos import association_work, catalog_keys, discovery_sources, metadata_runtime
-from yt_playlist.repos import recording_library, recording_relationships, track_sources
+from yt_playlist.repos import recording_library, recording_work_references, track_sources
 from yt_playlist.repos import prepared_inputs
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
 
@@ -55,7 +55,7 @@ class RecordingAssociationsRepo(Repo):
             group, evidence = prepared_inputs.retire(self.conn, (previous, target), notify=False)
             discovery_sources.prepare_reassociation(self.conn, video, previous)
             reassigned = track_sources.reassign(self.conn, video, target)
-            recording_relationships.source_reassociated(self.conn, previous, target)
+            recording_work_references.source_reassociated(self.conn, previous, target)
             self.conn.execute('UPDATE radio_queue_items SET recording_id=? WHERE video_id=?', (target, video))
             self.conn.execute('UPDATE main.play_events SET recording_id=?,unresolved_subject_key=NULL WHERE video_id=?',
                               (target, video))
@@ -74,7 +74,7 @@ class RecordingAssociationsRepo(Repo):
     def redirect_recording(self, previous, target, source, evidence_json, *, association=None):
         with self.conn.atomic(join=True):
             catalog_keys.redirect(self.conn, previous, target, source, evidence_json)
-            recording_relationships.source_reassociated(self.conn, previous, target)
+            recording_work_references.source_reassociated(self.conn, previous, target)
             aliases = [dict(row) for row in self.conn.execute('SELECT alias,source FROM recording_aliases WHERE recording_id=?', (previous,))]
             self.conn.executemany('INSERT OR IGNORE INTO recording_aliases VALUES (?,?,?)',
                 [(row['alias'], target, row['source']) for row in aliases])

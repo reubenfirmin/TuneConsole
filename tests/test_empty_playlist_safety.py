@@ -7,14 +7,14 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from yt_playlist.core import fao
-from yt_playlist.library import executor
+from yt_playlist.library import playlist_commands
 from yt_playlist.util.retry import with_retry
 
 
 @pytest.fixture
 def empty_playlist(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    monkeypatch.setattr(executor, "with_retry", lambda fn: with_retry(fn, sleep=lambda _: None))
+    monkeypatch.setattr(playlist_commands, "with_retry", lambda fn: with_retry(fn, sleep=lambda _: None))
     iid = store.accounts.upsert_account("Main", None, True)
     pid = store.playlists.upsert_playlist(iid, "EMPTY", "Empty at last sync", 0, "", 1)
     return SimpleNamespace(store=store, pid=pid, client=FakeClient(), home=tmp_path)
@@ -43,7 +43,7 @@ def test_failed_read_cannot_delete_playlist_that_gained_remote_tracks(empty_play
 
     monkeypatch.setattr(t.client, "get_playlist", unreadable)
     with pytest.raises(ValueError, match="Couldn't confirm.*empty on YouTube"):
-        executor.delete_empty_playlist(t.store, t.pid, t.client, 2)
+        playlist_commands.delete_empty_playlist(t.store, t.pid, t.client, 2)
     assert reads == [("EMPTY", None)] * 3
     assert t.client._tracks["EMPTY"] == [gained]
     _assert_preserved(t)
@@ -59,7 +59,7 @@ def test_uncertain_response_cannot_authorize_empty_deletion(empty_playlist, monk
     t = empty_playlist
     monkeypatch.setattr(t.client, "get_playlist", lambda playlist, limit=None: detail)
     with pytest.raises(ValueError, match="Couldn't confirm"):
-        executor.delete_empty_playlist(t.store, t.pid, t.client, 2)
+        playlist_commands.delete_empty_playlist(t.store, t.pid, t.client, 2)
     _assert_preserved(t)
 
 
@@ -67,7 +67,7 @@ def test_remote_track_overrides_cached_emptiness(empty_playlist):
     t = empty_playlist
     t.client._tracks["EMPTY"] = [_track("new", "Added elsewhere", "Artist")]
     with pytest.raises(ValueError, match="isn't empty anymore"):
-        executor.delete_empty_playlist(t.store, t.pid, t.client, 2)
+        playlist_commands.delete_empty_playlist(t.store, t.pid, t.client, 2)
     _assert_preserved(t)
 
 
@@ -80,7 +80,7 @@ def test_confirmed_empty_response_still_backs_up_deletes_and_records_action(empt
         return get(playlist, limit) if playlist in t.client.deleted else detail
 
     monkeypatch.setattr(t.client, "get_playlist", read)
-    backup = executor.delete_empty_playlist(t.store, t.pid, t.client, 2)
+    backup = playlist_commands.delete_empty_playlist(t.store, t.pid, t.client, 2)
     assert json.loads(fao.read(backup).bytes)["tracks"] == []
     assert t.client.deleted == ["EMPTY"]
     assert t.store.playlists.get_playlist(t.pid) is None
@@ -110,9 +110,9 @@ def test_transient_failure_uses_successful_retry_to_decide(empty_playlist, monke
     monkeypatch.setattr(t.client, "get_playlist", transient)
     if gained_tracks:
         with pytest.raises(ValueError, match="isn't empty anymore"):
-            executor.delete_empty_playlist(t.store, t.pid, t.client, 2)
+            playlist_commands.delete_empty_playlist(t.store, t.pid, t.client, 2)
         _assert_preserved(t)
     else:
-        executor.delete_empty_playlist(t.store, t.pid, t.client, 2)
+        playlist_commands.delete_empty_playlist(t.store, t.pid, t.client, 2)
         assert t.client.deleted == ["EMPTY"]
     assert reads == [("EMPTY", None)] * 2

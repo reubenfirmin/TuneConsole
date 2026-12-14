@@ -73,7 +73,7 @@ class EnrichmentStateRepo(Repo):
 
     @lookup_read
     def genre_work(self, recording_id, reference):
-        from yt_playlist.repos.recording_relationships import genre_work
+        from yt_playlist.repos.recording_work_references import genre_work
         return genre_work(self.conn, recording_id, reference)
 
     def _check_subject(self, inputs):

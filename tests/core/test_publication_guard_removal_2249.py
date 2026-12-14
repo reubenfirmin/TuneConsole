@@ -1,6 +1,7 @@
 """Repository-owned publication rules and the five trigger-only cutovers."""
 from contextlib import closing
 from dataclasses import replace
+import json
 import sqlite3
 from types import SimpleNamespace
 
@@ -28,7 +29,7 @@ CUTOVERS = (remove_recommendation_publication_guards, remove_embedding_publicati
 
 def publish_predecessor(store, prepared):
     """Seed a selected, shared pair of lists using the installed schema."""
-    from yt_playlist.repos import recommendation_outputs, recommendation_file_writes
+    from yt_playlist.repos import recommendation_outputs
     conn = store.conn
     with conn.atomic():
         generation = conn.execute("""INSERT INTO recommendation_generations
@@ -52,11 +53,18 @@ def publish_predecessor(store, prepared):
         for output in prepared.outputs:
             key = output.chunk_key
             integrity = files.describe(output.encoded)
-            receipt = recommendation_file_writes.reserve_output(conn, 'prepared_outputs', 'home', key, integrity)
+            seq = (conn.execute(
+                "SELECT COALESCE(seq,0)+1 FROM sqlite_sequence WHERE name='collection_file_writes'"
+            ).fetchone() or (1,))[0]
+            receipt = conn.execute(
+                "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) "
+                "VALUES ('recommendation-output',?,?,?,'pending')",
+                (json.dumps([seq, 'prepared_outputs', 'home', key], separators=(',', ':')), *integrity),
+            ).lastrowid
             reference = files.publish_reserved(receipt, output.encoded, expected=integrity)
-            recommendation_file_writes.complete(conn, receipt, 'prepared_outputs', 'home', key, reference)
-            conn.execute("""UPDATE collection_file_writes SET chunk_id=?,chunk_generation_id=?,chunk_filename=?,
-                chunk_built_at=10 WHERE file_address=?""", (receipt, generation, reference[0], receipt))
+            conn.execute("""UPDATE collection_file_writes SET file_status='ready',chunk_id=?,chunk_generation_id=?,
+                chunk_filename=?,chunk_built_at=10 WHERE file_address=?""",
+                (receipt, generation, reference[0], receipt))
         conn.execute("UPDATE recommendation_generations SET status='published',published_at=11 WHERE id=?", (generation,))
         conn.execute("UPDATE recommendation_generation_surfaces SET selected=1 WHERE generation_id=?", (generation,))
     return SimpleNamespace(generation_id=generation)

@@ -1130,7 +1130,9 @@ def test_server_side_observation_rotates_and_replenishes_on_air_without_ui_tab(s
         # Advance tracks 0..5 purely from server-side bridge observations without any /radio/rotate request.
         for pos in range(6):
             bridge.observe_player({**base, 'video_id': f'bg-rotate-{pos:02d}'}, seen_at=time.monotonic())
-            assert radio._observe_recording_progress(s) is True
+            deadline = time.monotonic() + 3.0
+            while s.position < pos and time.monotonic() < deadline:
+                time.sleep(0.01)
             assert _wait_prepared(radio)
             assert s.position == pos
             assert len(store.playlists.device_playlist(s.local_id)['entries']) >= pos + 3

@@ -141,7 +141,7 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
     if rating_request:
         from yt_playlist.library import rating_actions
 
-        startup, delivered = threading.Event(), threading.Event()
+        delivered = threading.Event()
         deliver = rating_actions.deliver
 
         def observe_rating_delivery(*args, **kwargs):
@@ -149,7 +149,6 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
             # A completed delivery includes acknowledgement of the saved rating.
             if count:
                 delivered.set()
-            startup.set()
             return count
 
         monkeypatch.setattr(rating_actions, 'deliver', observe_rating_delivery)
@@ -190,10 +189,6 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
         # the fixture closes its database, including requests that start jobs.
         async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url='http://127.0.0.1') as client:
-            # Startup warms its own database reads. Hold the lock only after
-            # they finish so the request is tested against a live contention.
-            if rating_request:
-                assert await asyncio.to_thread(startup.wait, 5), 'Initial rating scan did not finish'
             holder = threading.Thread(target=hold_connection)
             holder.start()
             try:

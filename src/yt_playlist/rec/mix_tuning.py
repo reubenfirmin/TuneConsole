@@ -19,10 +19,11 @@ PUBLICATION_INPUTS = frozenset({
     ('collection_file_writes', 'key:owner:' + HOME_GENRE),
     ('collection_file_writes', 'key:owner:' + GENRE_RESET),
     ('collection_file_writes', 'key:owner:' + HOME_VIBE),
+    ('collection_file_writes', 'key:owner:home_mix_vibe'),
+    ('collection_file_writes', 'key:owner:' + UPDATED_AT_SETTING),
+    ('collection_file_writes', 'key:owner:' + VIBE_UPDATED_AT_SETTING),
     *(('collection_file_writes', 'key:owner:' + name) for name in SESSION_FILES.values()),
     *(('settings', 'key:' + key) for key in (
-        UPDATED_AT_SETTING, VIBE_UPDATED_AT_SETTING,
-        'home_mix_vibe',
         rec_params.SETTING_PREFIX + 'breadth_bias', rec_params.SETTING_PREFIX + 'erosion_view_cap')),
 })
 

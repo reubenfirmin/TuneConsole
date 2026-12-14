@@ -394,15 +394,24 @@ def _legacy_save_choice(conn, entry_id, field_code, identity, provider, revision
     serial_key = 'metadata_choice_id_high_water'
     latest = int(worker_settings.read(conn, serial_key, '0'))
     if identity > latest:
-        worker_settings.save(conn, serial_key, str(identity))
+        conn.execute(
+            'INSERT INTO settings(key,value) VALUES (?,?) '
+            'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            (serial_key, str(identity)),
+        )
 
 
 def _next_legacy_choice_identity(conn):
-    from yt_playlist.repos import runtime_metadata_choices, worker_settings
+    from yt_playlist.repos import worker_settings
 
-    latest = int(worker_settings.read(conn, runtime_metadata_choices.SERIAL, '0'))
+    serial_key = 'metadata_choice_id_high_water'
+    latest = int(worker_settings.read(conn, serial_key, '0'))
     identity = latest + 1
-    worker_settings.save(conn, runtime_metadata_choices.SERIAL, str(identity))
+    conn.execute(
+        'INSERT INTO settings(key,value) VALUES (?,?) '
+        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+        (serial_key, str(identity)),
+    )
     return identity
 
 

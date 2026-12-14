@@ -18,6 +18,7 @@ from yt_playlist.composition import vibe_models
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap, vibe_file_layout
 from yt_playlist.core.migrations import action_history_retention, consolidate_schema_triggers
+from yt_playlist.core.migrations.schema_definition import _LEGACY_SEED_SETTINGS
 from yt_playlist.core.migrations import audio_file_layout, metadata_file_layout
 from yt_playlist.core.migrations import drop_dead_schema_columns, optimize_schema_views, query_index_cleanup
 from yt_playlist.core.migrations import radio_command_retirement, retire_legacy_modes_and_mood_events
@@ -46,9 +47,17 @@ from yt_playlist.composition.store import Store
 def predecessor_seeds(document):
     for sql in document['destination_seeds']:
         if sql.startswith('INSERT INTO "collection_file_writes" VALUES('):
-            # The old receipt also had eight nullable recommendation chunk fields.
-            sql = sql.removesuffix(');') + ',NULL' * 8 + ');'
+            sql = 'INSERT INTO "collection_file_writes"(id,ownership_revision,selected) VALUES(0,4,0);'
+        elif sql.startswith('INSERT INTO "rec_vibe_pending" VALUES('):
+            sql = sql.replace(
+                'INSERT INTO "rec_vibe_pending" VALUES(',
+                'INSERT INTO "rec_vibe_pending"(position,group_key,revision,cursor,evidence_revision,accuracy_revision) VALUES(',
+                1,
+            ).removesuffix(',1,0);') + ');'
         yield sql
+    for key, value in _LEGACY_SEED_SETTINGS.items():
+        escaped = value.replace("'", "''")
+        yield f'INSERT OR IGNORE INTO "settings" VALUES(\'{key}\',\'{escaped}\');'
 
 
 def before_file_documents(statements):
@@ -161,9 +170,7 @@ def test_label_removal_rolls_back_and_preserves_mixed_scores_without_reprocessin
         document = destination_schema.definition()
         statements = retire_credit_checkpoint.predecessor(before_file_documents(document['destination_statements']))
         with conn.atomic():
-            seeds = [sql.replace('INSERT INTO "rec_vibe_pending" VALUES(',
-                'INSERT INTO "rec_vibe_pending"(position,group_key,revision,cursor,evidence_revision,accuracy_revision) VALUES(')
-                for sql in predecessor_seeds(document)]
+            seeds = list(predecessor_seeds(document))
             schema_bootstrap.install(conn, vibe_version_removal.grooming(statements),
                                      seeds, document['regular_history'][:change.version-1], 1.)
         raw = json.dumps({'relax': [.72, 'old-provider'], 'cruise': .12345678901234568})
@@ -269,8 +276,6 @@ def test_database_that_already_completed_old_cutover_still_opens(tmp_path, monke
             statements = radio_command_retirement.predecessor(statements)
         seeds = [
             sql.replace(');', ',NULL);') if sql.startswith('INSERT INTO "vibe_definitions" VALUES(') else sql
-            .replace('INSERT INTO "rec_vibe_pending" VALUES(',
-                'INSERT INTO "rec_vibe_pending"(position,group_key,revision,cursor,evidence_revision,accuracy_revision) VALUES(')
             for sql in predecessor_seeds(document)
             if not sql.startswith('INSERT INTO "genre_catalog_state" ')
         ]

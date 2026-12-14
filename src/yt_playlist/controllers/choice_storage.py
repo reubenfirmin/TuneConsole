@@ -1,5 +1,6 @@
 """Resume evidence maintenance and capture protection without owning storage mechanics."""
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.worker_coordinator import finalize
 
 
 class EvidenceProtection:
@@ -60,7 +61,7 @@ class ChoiceStorage:
                 if should_yield is not None and should_yield():
                     return {'deferred': True}
                 check_cancellable_work()
-            self.evidence_files.update_maintenance(phase='checkpoint')
+            finalize(self.evidence_files.update_maintenance, phase='checkpoint')
             phase = 'checkpoint'
             self.phase(phase)
         if phase == 'checkpoint':
@@ -71,7 +72,7 @@ class ChoiceStorage:
                 if should_yield is not None and should_yield():
                     return {'deferred': True}
                 check_cancellable_work()
-            self.evidence_files.update_maintenance(phase='retention')
+            finalize(self.evidence_files.update_maintenance, phase='retention')
         protected, opportunities = self.pending()
         protected, opportunities = set(protected) | set(protected_artifacts), set(opportunities)
         # The context ends before ledger collection takes its exclusive file fence.

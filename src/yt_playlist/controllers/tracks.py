@@ -126,7 +126,7 @@ class Tracks:
             return None
         self.associate_youtube_item(actual, entry['recording_id'], source='youtube_playback_substitution',
             evidence={**evidence, 'requested_video_id': original}, now=now, same_recording=True)
-        return self.repository.prefer_playback_source(original, actual)
+        return finalize(self.repository.prefer_playback_source, original, actual)
 
     def match_recording(self, title, artist):
         match = self.recording_matcher().catalog({'title': title, 'artist': artist})['match']

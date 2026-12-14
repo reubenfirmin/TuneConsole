@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import os
 import threading
 
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.repos import home_outputs
 
 _READ_CACHE_LOCK = threading.Lock()
@@ -47,7 +48,7 @@ class HomeOutputs:
             for position, encoded in enumerate(prepared.parts):
                 key = str(position)
                 integrity = self.files.describe(encoded)
-                identity = self.repository.reserve_file(surface, key, integrity)
+                identity = finalize(self.repository.reserve_file, surface, key, integrity)
                 file_ids.append(identity)
                 reference = self.files.publish_reserved(identity, encoded, expected=integrity)
                 filenames.append((surface, key, *reference))
@@ -62,10 +63,11 @@ class HomeOutputs:
                 self.files.delete_file(entry[2])
         if file_ids and hasattr(self.repository, 'discard_pending_files'):
             try:
-                self.repository.discard_pending_files(file_ids)
+                finalize(self.repository.discard_pending_files, file_ids)
             except Exception:
                 pass
 
+    @finalizer
     def publish(self, publication, *, input_revision=None):
         return self.repository.publish(publication.prepared, publication.filenames,
                                        input_revision=input_revision, file_ids=publication.file_ids)
@@ -113,5 +115,6 @@ class HomeOutputs:
     def published_after(self, surface, started_at):
         return self.repository.published_after(surface, started_at)
 
+    @finalizer
     def input_revision(self, dependencies):
         return self.repository.input_revision(dependencies)

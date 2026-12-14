@@ -220,10 +220,10 @@ def test_profile_liked_landscape_keeps_all_groups_in_a_compact_card(store, page,
     from yt_playlist.rec import taste_analysis
 
     rows = [('jazz' if index < 30 else 'techno' if index < 37 else None,
-             index, f'{{"name":"Region {index}"}}', 5 if index < 10 else 1)
+             index, f'Region {index}', 5 if index < 10 else 1)
             for index in range(127)]
-    rows[0] = ('jazz', 0, '{"name":"Wide WWWWWW music group with a long name"}', 5)
-    rows[1] = ('jazz', 1, '{"name":"Instrumental indie & alternative rock / classic rock"}', 5)
+    rows[0] = ('jazz', 0, 'Wide WWWWWW music group with a long name', 5)
+    rows[1] = ('jazz', 1, 'Instrumental indie & alternative rock / classic rock', 5)
     links = [(index, index + 1, .9 - index * .025, .8) for index in range(0, 20, 2)]
     links += [(0, index, .8 - index * .001, .8) for index in range(3, 127, 2)]
     landscape = taste_analysis.liked_landscape(rows, family_labels={'jazz': 'Jazz', 'techno': 'Techno'})
@@ -315,7 +315,7 @@ def test_liked_heatmap_ranks_supported_comparisons_and_keeps_scores_unchanged(st
     from yt_playlist.rec import taste_analysis
 
     names = ['Selected music group', 'Thin evidence', 'Strong evidence', 'Almost identical but barely measured']
-    rows = [(None, index + 1, json.dumps({'name': name}), 3) for index, name in enumerate(names)]
+    rows = [(None, index + 1, name, 3) for index, name in enumerate(names)]
     links = [(1, 2, .9, .01), (1, 3, .9, .8), (1, 4, .99, .001)]
     landscape = taste_analysis.liked_landscape(rows, family_labels={})
     graph = taste_analysis.liked_group_graph(landscape, [(row[1], row[2]) for row in rows], links)
@@ -386,10 +386,10 @@ def test_liked_heatmap_handles_no_likes_and_a_single_group(store, page, request,
 def test_liked_heatmap_keeps_zero_resemblance_distinct_from_missing_comparisons(store, page, request, monkeypatch):
     from yt_playlist.rec import taste_analysis
 
-    rows = [(None, index, f'{{"name":"Area {index}"}}', 2) for index in (1, 2, 3)]
+    rows = [(None, index, f'Area {index}', 2) for index in (1, 2, 3)]
     landscape = taste_analysis.liked_landscape(rows, family_labels={})
     graph_data = taste_analysis.liked_group_graph(landscape,
-        [(row[1], row[2]) for row in rows] + [(4, '{"name":"Unliked bridge"}')], [(1, 2, 0, .8)])
+        [(row[1], row[2]) for row in rows] + [(4, 'Unliked bridge')], [(1, 2, 0, .8)])
     monkeypatch.setattr(taste_analysis, 'liked_landscape', lambda *args, **kwargs: landscape)
     monkeypatch.setattr(taste_analysis, 'liked_group_graph', lambda *args: graph_data)
     live_app = request.getfixturevalue('live_app')

@@ -119,7 +119,12 @@ def test_installed_state_documents_upgrade_refresh_and_restart(tmp_path):
         assert reopened.rec_proposals.get_proposals('home_shown') == window
         assert {name: LISTENER.read(reopened.conn, name) for name in LISTENER.names} == listener
         assert CommandsRepo(reopened).definitions() == original
+        remaining_settings = dict(reopened.conn.execute('SELECT key, value FROM settings'))
+        for key, value in remaining_settings.items():
+            if value and value.lstrip().startswith(('{', '[')):
+                raise AssertionError(f'Unexpected JSON setting remains on actual library: {key}')
         report.update(preserved_documents=len(saved), captured_contexts=contexts, command_count=len(commands),
+                      remaining_settings_keys=sorted(remaining_settings),
                       preserved_counts=counts, patterns_before_id=patterns['id'] if patterns else None,
                       patterns_after_id=refreshed['id'], upgrade='passed', restart='passed', refresh='passed',
                       target_schema=reopened.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0])

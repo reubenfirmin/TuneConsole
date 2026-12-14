@@ -1,7 +1,7 @@
 """Persist typed accepted content inputs independently of provider updates."""
 import math
 from yt_playlist.core.sql import in_placeholders
-from yt_playlist.repos import vibe_model_queries, worker_settings
+from yt_playlist.repos import vibe_model_queries
 
 
 SCOPES = ('library', 'discovered')
@@ -113,8 +113,6 @@ def publish_changes(conn, *, group=False, evidence=False):
     """Publish the completed input operation, without gating useful worker results."""
     if not conn.in_transaction:
         raise RuntimeError('Prepared input publication requires the outer transaction')
-    if group:
-        worker_settings.increment(conn, 'group_input_serial')
     if evidence:
         vibe_model_queries.evidence_changed(conn)
 

@@ -15,7 +15,7 @@ from tests.test_undo_recovery import RecoveryClient
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, without_query_timing
 from yt_playlist.core import fao
 from yt_playlist.composition.store import Store
-from yt_playlist.library import executor, playlist_backups, playlist_undo
+from yt_playlist.library import executor, playlist_backups, playlist_commands, playlist_undo
 from yt_playlist.controllers.youtube import playlist_deletion
 from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.controllers.youtube.playlist_snapshot import PlaylistAbsenceUncertain
@@ -205,7 +205,7 @@ def test_first_backup_syncs_directory_ancestors_and_file_before_intent_and_delet
         return delete(playlist_id)
 
     client.delete_playlist = delete_after_publication
-    executor.delete_playlist(store, source, client, 3)
+    playlist_commands.delete_playlist(store, source, client, 3)
     assert client.deleted == ['SOURCE']
 
 
@@ -252,7 +252,7 @@ def test_parent_sync_failure_prevents_delete_and_retry_resyncs_existing_director
 
     monkeypatch.setattr(client, 'delete_playlist', delete_after_intent)
     with pytest.raises(OSError, match='parent sync failed'):
-        executor.delete_playlist(store, source, client, 3)
+        playlist_commands.delete_playlist(store, source, client, 3)
     assert events == [('initial', 'sync_failed')]
     assert backups.is_dir()
     assert client.deleted == []
@@ -260,7 +260,7 @@ def test_parent_sync_failure_prevents_delete_and_retry_resyncs_existing_director
     assert store.playlists.get_playlist(source) is not None
 
     attempt = 'retry'
-    executor.delete_playlist(store, source, client, 4)
+    playlist_commands.delete_playlist(store, source, client, 4)
     retry_stages = [stage for run, stage in events if run == 'retry']
     assert retry_stages[-2:] == ['intent', 'delete']
     assert retry_stages[:-2] and set(retry_stages[:-2]) == {'synced'}
@@ -351,11 +351,11 @@ def test_backup_and_intent_are_committed_before_transport_and_survive_lost_reply
         aid = executor.store_plan(store, executor.MergePlan(source, keeper, [], []), "delete", "SOURCE", 2)
         run = lambda: executor.execute_planned(store, aid, {identity: client}, 3)
     elif operation == "empty":
-        run = lambda: executor.delete_empty_playlist(store, source, client, 3)
+        run = lambda: playlist_commands.delete_empty_playlist(store, source, client, 3)
     elif operation == "generated":
         run = lambda: playlist_generated.gc_generated_playlists(store, {identity: client}, 10 * 86400, grace_days=1)
     else:
-        run = lambda: executor.delete_playlist(store, source, client, 3)
+        run = lambda: playlist_commands.delete_playlist(store, source, client, 3)
     if operation == "generated":
         assert run() == []
     else:
@@ -393,7 +393,7 @@ def test_restart_after_remote_delete_recovers_local_or_completion_failure(deleti
                 return update(action_id, undo, *args, **kwargs)
             patch.setattr(store.actions, "save_deletion_progress", fail)
         with pytest.raises((OSError, SystemExit)):
-            executor.delete_playlist(store, source, client, 2)
+            playlist_commands.delete_playlist(store, source, client, 2)
     action, = store.actions.get_actions()
     assert action.status == "delete_pending"
     assert json.loads(action.undo_json)["deletions"][0]["phase"] == "remote_complete"
@@ -411,8 +411,8 @@ def test_repeated_manual_request_reconciles_lost_reply_without_deleting_again(de
     store, _, _, source, _, client = deletion
     client.lose_delete = True
     with pytest.raises(TimeoutError):
-        executor.delete_playlist(store, source, client, 2)
-    backup = executor.delete_playlist(store, source, client, 3)
+        playlist_commands.delete_playlist(store, source, client, 2)
+    backup = playlist_commands.delete_playlist(store, source, client, 3)
     assert Path(backup).is_file()
     assert len(store.actions.get_actions()) == 1 and client.deleted == ["SOURCE"]
 
@@ -430,7 +430,7 @@ def test_collection_sees_intent_created_mid_sweep_without_loading_history(deleti
             raise TimeoutError("Deletion reply lost")
         # A different request starts deleting the next playlist during this sweep.
         with pytest.raises(TimeoutError, match="reply lost"):
-            executor.delete_playlist(store, keeper, client, 2)
+            playlist_commands.delete_playlist(store, keeper, client, 2)
         return result
 
     def no_history():
@@ -461,7 +461,7 @@ def test_unreadable_outcome_blocks_undo_then_preserves_surviving_original(deleti
 
     monkeypatch.setattr(client, "delete_playlist", lose_request)
     with pytest.raises(TimeoutError):
-        executor.delete_playlist(store, source, client, 2)
+        playlist_commands.delete_playlist(store, source, client, 2)
     action, = store.actions.get_actions()
     with monkeypatch.context() as patch:
         def unreadable(*args, **kwargs):
@@ -486,7 +486,7 @@ def test_failed_intent_commit_never_authorizes_transport(deletion, monkeypatch):
 
     monkeypatch.setattr(store.actions, "record_action", unavailable)
     with pytest.raises(OSError):
-        executor.delete_playlist(store, source, client, 2)
+        playlist_commands.delete_playlist(store, source, client, 2)
     assert client.deleted == [] and store.playlists.get_playlist(source) is not None
 
 
@@ -521,7 +521,7 @@ def test_action_log_recovers_pending_deletion_on_startup(deletion):
     store, _, identity, source, _, client = deletion
     client.lose_delete = True
     with pytest.raises(TimeoutError):
-        executor.delete_playlist(store, source, client, 2)
+        playlist_commands.delete_playlist(store, source, client, 2)
     action, = store.actions.get_actions()
     with TestClient(create_app(store, lambda: {identity: client}, now_fn=lambda: 3),
                     base_url="http://127.0.0.1") as web:

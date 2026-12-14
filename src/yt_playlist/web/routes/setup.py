@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from yt_playlist.library.takeout import TakeoutFormatError, _ZIP_MEMBER_CAP as TAKEOUT_UPLOAD_CAP
 from yt_playlist.library.spotify_data import SpotifyDataFormatError, _TOTAL_CAP as SPOTIFY_DATA_UPLOAD_CAP
 from yt_playlist.library.spotify_library import SpotifyLibraryFormatError
-from yt_playlist.controllers.spotify_library import _TOTAL_CAP as SPOTIFY_LIBRARY_UPLOAD_CAP
+from yt_playlist.controllers.spotify_library_parse import _TOTAL_CAP as SPOTIFY_LIBRARY_UPLOAD_CAP
 from yt_playlist.composition.spotify_transfer_composition import commands as transfer_commands
 from yt_playlist.controllers.spotify_transfer import TransferRejected
 from yt_playlist.providers import acoustid, discogs, enrichment, lastfm

@@ -1,4 +1,5 @@
 """Ordered diagnostic publication and bounded recommendation-event maintenance."""
+from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.repos import served_facts
 
 RETENTION_BATCH_SIZE = 256
@@ -14,11 +15,11 @@ class RecommendationImpressions:
         traces = [row[7] for row in rows]
         facts = [served_facts.extract(trace) for trace in traces]
         with self.files.retained():
-            reserved = self.repository.reserve_impression_ids(rows)
+            reserved = finalize(self.repository.reserve_impression_ids, rows)
             self.files.publish_many([(identity, rows[index][8], traces[index]) for identity, index in reserved])
             prepared = [(identity, (*rows[index][:7], rows[index][8]),
                          facts[index]) for identity, index in reserved]
-            self.repository.insert_reserved_impressions(prepared)
+            finalize(self.repository.insert_reserved_impressions, prepared)
 
     def facts(self, impression_id):
         with self.files.retained():
@@ -37,9 +38,9 @@ class RecommendationImpressions:
         with self.files.collector() as admitted:
             if not admitted:
                 return True
-            expired = self.repository.expire_diagnostics(cutoff, limit=RETENTION_BATCH_SIZE)
-            self.repository._prune_impression_batch(before)
-            self.repository._prune_response_batch(before)
+            expired = finalize(self.repository.expire_diagnostics, cutoff, limit=RETENTION_BATCH_SIZE)
+            finalize(self.repository._prune_impression_batch, before)
+            finalize(self.repository._prune_response_batch, before)
             if expired:
                 self.files.delete_many(expired)
             state = {'more': False}

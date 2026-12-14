@@ -65,8 +65,8 @@ read/write, prepared publication, deletion and content materialization.
 
 ## Preparation commands
 
-Runtime preparation is scheduled by `rec/progressive.py`. It receives bounded
-source commands from `library/preparation_composition.py` and publishes through
+Runtime preparation is scheduled by `rec/progressive.py`. It uses bounded
+source commands to publish through
 feature controllers and their SQL and file capabilities. The storage CLI in
 `core/migrations/__main__.py` frames connections and results for read-only audit
 and bounded regular upgrade. The pre-release preparation CLI, its conversion

@@ -19,6 +19,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, expect
 from tests.browser.test_extension_lifecycle_browser import installed_bridge, _music, _sample  # noqa: F401
 from tests.live_server import LiveServer
 from tests.metadata_provenance_support import provider_result
+from tests.playback_script_support import load_playback_controller
 from yt_playlist.integrations.acoustid import FingerprintMatch
 from yt_playlist.composition import mode_composition
 from yt_playlist.library import local_identification, local_audio_files, local_music
@@ -27,7 +28,6 @@ from yt_playlist.web.app import create_app
 
 
 pytestmark = pytest.mark.browser
-PLAYER_SCRIPT = Path(__file__).parents[2] / 'src/yt_playlist/web/static/playback-controller.js'
 
 
 @lru_cache(maxsize=16)
@@ -73,7 +73,6 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
             page.get_by_label('Music folder', exact=True).fill(str(music))
             page.get_by_role('button', name='Scan folder').click()
             expect(page.get_by_role('tabpanel', name='Local music').get_by_role('status')).to_have_text('Folder scanned.')
-            recording_selection.prepare(store)
             if feature == 'radio':
                 page.goto(f'{base}/?panel=radio')
                 expect(page.locator('.radio-seed-start').first).to_be_visible()
@@ -260,7 +259,6 @@ def test_playlist_radio_replacement_preserves_interrupted_audible_play(store, tm
             page.get_by_label('Music folder', exact=True).fill(str(music))
             page.get_by_role('button', name='Scan folder').click()
             expect(page.get_by_role('tabpanel', name='Local music').get_by_role('status')).to_have_text('Folder scanned.')
-            recording_selection.prepare(store)
 
             rows = store.conn.execute(
                 "SELECT id AS source_id, recording_id FROM track_sources WHERE source_type='local' ORDER BY id"
@@ -366,7 +364,7 @@ def test_mixed_queue_waits_for_one_audio_owner_at_each_boundary(page, sources):
 
     page.route('https://mixed.test/**', response)
     page.goto('https://mixed.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''sources => {
         const media = [...document.querySelectorAll('audio')];
         const events = window.recorded = [];
@@ -424,7 +422,7 @@ def test_missing_playlist_sources_keep_the_failed_occurrence_until_retry_or_next
 
     page.route('https://missing-source.test/**', respond)
     page.goto('https://missing-source.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''({source, count}) => {
         const adapter = {
             async start(entry, ended) { window.started.push(entry.occurrenceId); window.endSong = ended; },
@@ -484,7 +482,7 @@ def test_local_listen_survives_a_temporary_backend_outage(page):
 
     page.route('https://local-listen.test/**', respond)
     page.goto('https://local-listen.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''() => {
         window.testController = new window.playbackController.constructor({
             youtube: {pauseIfPlaying() {}},
@@ -526,7 +524,7 @@ def test_pending_local_listen_is_retried_after_browser_restart(page):
 
     page.route('https://local-listen.test/**', respond)
     page.goto('https://local-listen.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''() => {
         window.testController = new window.playbackController.constructor({youtube: {pauseIfPlaying() {}}});
         document.querySelector('#play').onclick = () => window.testController.play([{
@@ -547,7 +545,7 @@ def test_pending_local_listen_is_retried_after_browser_restart(page):
 
     page.reload()
     recovered[0] = True
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))')
     assert submissions[-1]['capture'] == capture
     assert not page.locator('audio').count()  # Replaying evidence does not restart playback.
@@ -571,7 +569,7 @@ def test_local_listen_waits_for_source_recovery(page):
 
     page.route('https://local-listen.test/**', respond)
     page.goto('https://local-listen.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''() => {
         window.testController = new window.playbackController.constructor({youtube: {pauseIfPlaying() {}}});
         document.querySelector('#play').onclick = () => window.testController.play([{
@@ -609,7 +607,7 @@ def test_local_listen_retains_an_older_capture_until_source_recovers(page):
             pending: {capture, recording: 'recording', audible: 2, generated: false,
                 completed: false, timezone: 'America/Costa_Rica'}}))''', capture)
     with page.expect_response('**/playback/local-listen/fixture'):
-        page.add_script_tag(path=PLAYER_SCRIPT)
+        load_playback_controller(page, use_path=True)
     page.wait_for_function('window.playbackController !== undefined')
     for step in (400, 800):
         with page.expect_response('**/playback/local-listen/fixture'):
@@ -640,7 +638,7 @@ def test_local_listen_discards_a_confirmed_invalid_capture(page):
         JSON.stringify({mediaUrl: '/local-audio/fixture', pending: {
             capture, recording: 'recording', audible: 2, generated: false,
             completed: false, timezone: 'America/Costa_Rica'}}))''', capture)
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))')
     assert len(submissions) == 1
     assert submissions[0]['capture'] == capture
@@ -650,7 +648,7 @@ def test_pause_during_handoff_defers_the_next_source_until_play(page):
     page.route('http://localhost/', lambda route: route.fulfill(content_type='text/html', body='<main></main>'))
     page.route('http://localhost/radio/status', lambda route: route.fulfill(json={'active': False}))
     page.goto('http://localhost/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''async () => {
         window.started = [];
         const stop = new Promise(resolve => { window.finishStop = resolve; });
@@ -991,14 +989,11 @@ def test_unavailable_source_policy_cannot_be_saved_again_as_playable(mixed_app, 
 
 
 def test_generated_redirect_without_a_mirror_starts_the_complete_local_playlist(mixed_app, page, store):
-    from yt_playlist.repos import recording_selection
-
     base, _, music = mixed_app
     for index, path in enumerate(sorted(music.rglob('*.wav'))):
         path.write_bytes(audio_fixture(60 + index))
     scan_folder(page, base, music)
     page.goto(f'{base}/library/local')
-    recording_selection.prepare(store)
     tracks = sorted(store.tracks.local_sources.local_playback_sources(), key=lambda row: row['id'])
     assert len(tracks) == 2
     assert len({row['recording_id'] for row in tracks}) == 2

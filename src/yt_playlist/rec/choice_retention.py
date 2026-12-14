@@ -2,6 +2,7 @@
 import hashlib
 
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.core.evidence_ledger import canonical, EvidenceBudgetExceeded, EvidenceConflict
 from yt_playlist.core.choice_checkpoints import CORRECTION_CONTRACT
 from yt_playlist.core.choice_contexts import correction_context
@@ -29,7 +30,7 @@ class _Scan:
 
     def advance(self, store, *, already_checkpointed=False):
         if not already_checkpointed:
-            store.evidence_files.update_maintenance(checkpoint_after=self.path.stem)
+            finalize(store.evidence_files.update_maintenance, checkpoint_after=self.path.stem)
         self.path = next(self.paths, None)
         self.identity = self.context = None
 
@@ -97,7 +98,7 @@ def _acknowledge(store, now, publish):
             scan.acknowledged.add(identity)
         scan.advance(store)
     if scan.path is None:
-        store.evidence_files.update_maintenance(checkpoint_after='')
+        finalize(store.evidence_files.update_maintenance, checkpoint_after='')
         store._choice_retention_scan = None
         store._choice_retention_more = False
     return scan.acknowledged

@@ -5,7 +5,7 @@ import logging
 from time import monotonic
 
 from yt_playlist.core.activity import WorkBudgetExceeded, cancellable_work, work_budget
-from yt_playlist.core.worker_coordinator import checkpoint
+from yt_playlist.core.worker_coordinator import checkpoint, finalize
 from yt_playlist.rec import group_graph, group_grooming, group_names, live_group_seed
 from yt_playlist.repos import (group_neighbor_inputs, live_group_queries,
                               recording_neighbor_edges, worker_settings)
@@ -106,6 +106,39 @@ class _LazyDescriptions(dict):
         return super().__getitem__(key)
 
 
+def _discard_staged_descriptions(store, staged):
+    if staged is None or staged[0] != 'reserved':
+        return
+
+    def _discard():
+        with store._lock:
+            live_group_queries.discard_reserved_descriptions(store.conn, staged[1])
+
+    try:
+        finalize(_discard)
+    except Exception:
+        pass
+
+
+def _stage_descriptions(store, reader, definitions, descriptions, new_fissions):
+    prepared = live_group_queries.prepare_descriptions(reader.conn, definitions, descriptions, new_fissions)
+    if prepared is None or prepared[0] == 'unchanged':
+        return prepared
+    _, encoded, digest, size = prepared
+
+    def _reserve():
+        with store._lock:
+            return live_group_queries.reserve_descriptions(store.conn, digest, size)
+
+    identity, path = finalize(_reserve)
+    try:
+        live_group_queries.write_reserved_descriptions(path, encoded, digest)
+    except BaseException:
+        _discard_staged_descriptions(store, ('reserved', identity, digest, size))
+        raise
+    return ('reserved', identity, digest, size)
+
+
 def _groom_batch(store, now):
     """Commit edge revisions, supported moves and exploration progress together."""
     # Grooming is cyclic: always apply completed work. Listens, provider updates
@@ -171,8 +204,9 @@ def _groom_batch(store, now):
 
         fission_keys = [_uuid.uuid4().hex for _ in fissions]
         staged_descriptions = (
-            live_group_queries.stage_descriptions(
+            _stage_descriptions(
                 store,
+                reader,
                 definitions,
                 descriptions,
                 list(zip(fission_keys, (description for _source, _cohort, description, _proposal in fissions))),
@@ -222,7 +256,7 @@ def _groom_batch(store, now):
             published = snapshot.publish(publish)
         finally:
             if not published:
-                live_group_queries.discard_staged_descriptions(store, staged_descriptions)
+                _discard_staged_descriptions(store, staged_descriptions)
         if published:
             store.command_hooks.groups_changed(before)
             log.info('Group grooming published: %s recordings (%s first visits), '

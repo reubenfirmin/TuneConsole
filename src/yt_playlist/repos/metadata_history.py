@@ -4,14 +4,14 @@ An optional ninth event member retains the evidence for a source-field repair
 in managed files; the eight relational fields keep the history view invariant.
 """
 import math
+import sqlite3
 
 from yt_playlist.core.metadata_values import CANONICAL_FIELDS, corrected_field_bit
-from yt_playlist.repos import catalog_metadata, recording_selection, worker_settings
+from yt_playlist.repos import catalog_metadata, recording_selection
 from yt_playlist.repos.state_document_files import REDIRECTS
 
 TABLE = 'recording_metadata_events'
 VIEW = 'recording_metadata_history'
-SERIAL = 'metadata_history_high_water'
 
 
 def _split_value(value):
@@ -38,11 +38,17 @@ def _normalize_timestamp(at):
 
 
 def _next_identity(conn):
-    latest = int(worker_settings.read(conn, SERIAL, '0'))
     max_id = conn.execute(f'SELECT COALESCE(MAX(id), 0) FROM {TABLE}').fetchone()[0]
-    identity = max(latest, max_id) + 1
-    worker_settings.save(conn, SERIAL, str(identity))
-    return identity
+    try:
+        pending = conn.execute(
+            "SELECT COALESCE(MAX(subject_id), 0) FROM collection_file_writes "
+            "WHERE kind='runtime-metadata' AND receipt_subkind='history'"
+        ).fetchone()[0]
+    except sqlite3.OperationalError as error:
+        if 'no such' not in str(error):
+            raise
+        pending = 0
+    return max(max_id, pending) + 1
 
 
 def _row_value(row):

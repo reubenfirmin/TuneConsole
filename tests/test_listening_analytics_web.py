@@ -36,7 +36,7 @@ def test_editorial_exposure_is_queued_only_for_current_edition_stories(store, mo
     import json
     store.listening_analytics.publish(json.dumps({'id':'current','stories':[{'id':'lead'},{'id':'support'}]}),1,'listening_edition')
     app = create_app(store, lambda: {})
-    monkeypatch.setattr(store.choice_capture, 'wake', lambda: None)
+    monkeypatch.setattr(app.state.ctx, '_apply_observations', lambda: None)
     with TestClient(app,base_url='http://127.0.0.1') as client:
         assert client.post('/charts/listening-impressions',json={'edition':'old','stories':['lead']}).status_code==204
         assert client.post('/charts/listening-impressions',json={'edition':'current','stories':['unknown']}).status_code==204

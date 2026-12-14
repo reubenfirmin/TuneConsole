@@ -1,32 +1,18 @@
-"""Planned merge/copy execution and edits of existing playlists."""
+"""Planned merge execution and remote verification helpers."""
 import json
 import logging
-from collections import Counter, deque
-from contextlib import ExitStack
+from collections import deque
 from dataclasses import dataclass, asdict
-from types import SimpleNamespace
-from yt_playlist.controllers.youtube.transfer import transfer_destination
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.util.matching import fuzzy_ratio, normalize, track_artist
-from yt_playlist.util.music_catalog import source_fields
-from yt_playlist.util.retry import with_retry
 from yt_playlist.library.playlist_backups import backup_playlist, backup_playlist_local
-from yt_playlist.library.playlist_catalog import fetch_song_duration
-from yt_playlist.controllers.youtube.playlist_positions import cancel_insertions, retry_insertions
-from yt_playlist.controllers.youtube.playlist_mutation import (
-    rename_remote, remove_remote, reorder_remote)
-from yt_playlist.controllers.youtube.playlist_snapshot import playlist_if_present, validate_playlist, read_playlist, saved_video
+from yt_playlist.controllers.youtube.playlist_positions import cancel_insertions
+from yt_playlist.controllers.youtube.playlist_snapshot import read_playlist, saved_video
 from yt_playlist.controllers.youtube.playlist_deletion import (
-    delete_backed_up, deletion_status, pending_deletion, resume_pending_deletion, reconcile_deletion)
-from yt_playlist.library.undo_capture import capture_copy
-from yt_playlist.controllers.youtube.playlist_writes import (
-    add_items_resilient, account_additions,
-    PlaylistAddUncertain, retain_addition_snapshot, observe_snapshot_sources)
-from yt_playlist.util.action_kinds import (
-    PLAN, APPLY_MERGE, MOVE_IDENTITY, DELETE_EMPTY, DELETE_PLAYLIST,
-    ADD_TRACKS, REMOVE_TRACK, RENAME_PLAYLIST, REMOVE_LOCAL_PLAYLIST)
+    delete_backed_up, pending_deletion)
+from yt_playlist.util.action_kinds import APPLY_MERGE, PLAN
 from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 
 logger = logging.getLogger(__name__)
@@ -216,13 +202,7 @@ def _merged_keeper_entries(store, keeper_entries, all_entries, *, ordered_tids=N
     return merged, added, removed
 
 
-def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *,
-                 reviewed_draft=None, ordered_tids=None) -> dict:
-    """Instant local-first N-way merge; background workers mirror keepers and delete remote sources.
-
-    keep == "all": set every playlist in playlist_ids to the result (keep them all).
-    keep == <playlist id>: set that one to the result and retire the others (each backed up first).
-    """
+def _validate_merge_playlists(store, playlist_ids, keep):
     pls = [store.playlists.get_playlist(pid) for pid in playlist_ids]
     if any(p is None for p in pls) or len(pls) < 2:
         raise ActionInputError('playlist_missing')
@@ -248,17 +228,18 @@ def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *,
     if any(p.provider_playlist_id in SYSTEM_PLAYLIST_IDS for p in droppers):
         raise ActionInputError('playlist_system_removal')
 
-    saved_by_id = {}
-    all_entries = []
+    saved_by_id, all_entries = {}, []
     for pl in pls:
         saved = store.playlists.device_playlist(pl.id)
         if saved is None:
             raise ActionInputError('playlist_missing')
         saved_by_id[pl.id] = saved
         all_entries.extend(saved['entries'])
+    return pls, keepers, droppers, saved_by_id, all_entries
 
-    keeper_plans = []
-    total_added, total_removed = 0, 0
+
+def _prepare_keeper_plans(store, keepers, saved_by_id, all_entries, now, *, ordered_tids, result_video_ids):
+    keeper_plans, total_added, total_removed = [], 0, 0
     for pl in keepers:
         keeper_entries = saved_by_id[pl.id]['entries']
         merged_entries, added, removed = _merged_keeper_entries(
@@ -269,7 +250,10 @@ def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *,
         keeper_backup = backup_playlist_local(store, pl.id, now)
         prev_videos = [e['primary_video_id'] for e in keeper_entries if e.get('primary_video_id')]
         keeper_plans.append((pl, merged_entries, keeper_backup, prev_videos))
+    return keeper_plans, total_added, total_removed
 
+
+def _prepare_dropper_deletions(store, droppers, now):
     backups, deletions, deleted_titles = [], [], []
     for pl in droppers:
         dropper_backup = backup_playlist_local(store, pl.id, now)
@@ -284,7 +268,81 @@ def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *,
                 'playlist_id': pl.id,
             })
         deleted_titles.append(pl.title)
+    return backups, deletions, deleted_titles
 
+
+@finalizer
+def _publish_merge_result(store, pls, droppers, keeper_plans, backups, deletions, summary,
+                          plan_videos, keep, now, reviewed_draft):
+    restored = []
+    with atomic_write(store):
+        for pl, merged_entries, keeper_backup, prev_videos in keeper_plans:
+            cancel_insertions(store, pl.id, now)
+            post_revision = store.playlists.replace_device_playlist(pl.id, merged_entries, now=now)
+            if post_revision is None:
+                raise ActionInputError('playlist_missing')
+            updated = store.playlists.device_playlist(pl.id)
+            post_videos = [e['primary_video_id'] for e in (updated['entries'] if updated else ())
+                           if e.get('primary_video_id')]
+            restored.append({
+                'playlist_id': pl.id,
+                'ytm': pl.provider_playlist_id,
+                'identity': pl.account_id,
+                'prev': prev_videos,
+                'post': post_videos,
+                'post_local_revision': post_revision,
+                'backup': keeper_backup,
+                'phase': 'complete',
+                'local': True,
+            })
+        for pl in droppers:
+            store.playlists.remove_playlist(pl.id)
+        params = json.dumps({
+            'kept': summary['kept_title'],
+            'kept_ytm': summary['kept_ytm'],
+            'deleted': summary['deleted'],
+            'added': summary['added'],
+            'removed': summary['removed'],
+            'skipped': 0,
+            'members': [p.title for p in pls],
+        })
+        plan = json.dumps({
+            'members': [
+                {
+                    'id': p.id,
+                    'account_id': p.account_id,
+                    'provider_playlist_id': p.provider_playlist_id,
+                    'playlist_scope_id': p.playlist_scope_id,
+                    'title': p.title,
+                }
+                for p in pls
+            ],
+            'videos': plan_videos,
+            'keep': keep,
+            'draft_revision': reviewed_draft[1] if reviewed_draft else None,
+        })
+        undo = {'restored': restored, 'backups': backups}
+        if deletions:
+            undo['deletions'] = deletions
+        status = 'delete_pending' if deletions else 'executed'
+        store.actions.record_action(
+            APPLY_MERGE, params, plan, status, json.dumps(undo), now,
+            reviewed_draft=reviewed_draft)
+
+
+def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *,
+                 reviewed_draft=None, ordered_tids=None) -> dict:
+    """Instant local-first N-way merge; background workers mirror keepers and delete remote sources.
+
+    keep == "all": set every playlist in playlist_ids to the result (keep them all).
+    keep == <playlist id>: set that one to the result and retire the others (each backed up first).
+    """
+    pls, keepers, droppers, saved_by_id, all_entries = _validate_merge_playlists(
+        store, playlist_ids, keep)
+    keeper_plans, total_added, total_removed = _prepare_keeper_plans(
+        store, keepers, saved_by_id, all_entries, now,
+        ordered_tids=ordered_tids, result_video_ids=result_video_ids)
+    backups, deletions, deleted_titles = _prepare_dropper_deletions(store, droppers, now)
     plan_videos = list(dict.fromkeys(v for v in result_video_ids if v))
     summary = {
         'added': total_added,
@@ -295,342 +353,10 @@ def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *,
         'kept_title': keepers[0].title,
         'has_remote_deletions': bool(deletions),
     }
-
-    @finalizer
-    def publish():
-        restored = []
-        with atomic_write(store):
-            for pl, merged_entries, keeper_backup, prev_videos in keeper_plans:
-                cancel_insertions(store, pl.id, now)
-                post_revision = store.playlists.replace_device_playlist(pl.id, merged_entries, now=now)
-                if post_revision is None:
-                    raise ActionInputError('playlist_missing')
-                updated = store.playlists.device_playlist(pl.id)
-                post_videos = [e['primary_video_id'] for e in (updated['entries'] if updated else ())
-                               if e.get('primary_video_id')]
-                restored.append({
-                    'playlist_id': pl.id,
-                    'ytm': pl.provider_playlist_id,
-                    'identity': pl.account_id,
-                    'prev': prev_videos,
-                    'post': post_videos,
-                    'post_local_revision': post_revision,
-                    'backup': keeper_backup,
-                    'phase': 'complete',
-                    'local': True,
-                })
-            for pl in droppers:
-                store.playlists.remove_playlist(pl.id)
-            params = json.dumps({
-                'kept': summary['kept_title'],
-                'kept_ytm': summary['kept_ytm'],
-                'deleted': summary['deleted'],
-                'added': summary['added'],
-                'removed': summary['removed'],
-                'skipped': 0,
-                'members': [p.title for p in pls],
-            })
-            plan = json.dumps({
-                'members': [
-                    {
-                        'id': p.id,
-                        'account_id': p.account_id,
-                        'provider_playlist_id': p.provider_playlist_id,
-                        'playlist_scope_id': p.playlist_scope_id,
-                        'title': p.title,
-                    }
-                    for p in pls
-                ],
-                'videos': plan_videos,
-                'keep': keep,
-                'draft_revision': reviewed_draft[1] if reviewed_draft else None,
-            })
-            undo = {'restored': restored, 'backups': backups}
-            if deletions:
-                undo['deletions'] = deletions
-            status = 'delete_pending' if deletions else 'executed'
-            store.actions.record_action(
-                APPLY_MERGE, params, plan, status, json.dumps(undo), now,
-                reviewed_draft=reviewed_draft)
-
-    publish()
+    _publish_merge_result(
+        store, pls, droppers, keeper_plans, backups, deletions, summary,
+        plan_videos, keep, now, reviewed_draft)
     return summary
-
-def copy_or_move_playlist(store, playlist_id, target_account_id, source_client, target_client, now,
-                          *, delete_source=False) -> dict:
-    """Recreate a playlist under another identity (copy); optionally delete the original (move).
-
-    Only exact playable YouTube sources enter the target YouTube copy. Every source
-    occurrence, including a video the target rejects, stays in its local row.
-    A move only deletes the source after fresh remote reads verify every required video.
-    An incomplete or uncertain transfer stays a copy, with the source kept and an undoable action.
-    """
-    src = store.playlists.get_playlist(playlist_id)
-    if src is None:
-        raise ValueError("playlist no longer exists")
-    if src.account_id == target_account_id:
-        raise ValueError("the source and target identity are the same")
-    projected, source_count = store.youtube.transfer_projection(playlist_id)
-    if not projected:
-        raise ActionInputError('playlist_transfer_no_exact_tracks')
-    db_pid, attempt, create_remote = store.playlists.prepare_transfer_copy(
-        playlist_id, target_account_id, src.title, now, projected)
-    video_ids = [item['video_id'] for item in attempt['projection']]
-    unresolved = source_count - len(projected)
-    new_pid, description, addition = transfer_destination(
-        store.youtube, db_pid, target_client, src.title, video_ids, attempt, create_remote)
-    added, skipped = addition.added, addition.skipped
-    undo = capture_copy(target_client, new_pid, target_account_id,
-                      [v for v in video_ids if v not in skipped],
-                      title=src.title, description=description, addition=addition)
-    # The constrained readback supplies the mirror baseline. If it is missing,
-    # keep the full local copy and stop remote writes until the transfer is resolved.
-    db_pid = store.playlists.publish_transfer_copy(
-        db_pid, target_account_id, new_pid, attempt['marker'], src.title, now, undo.get('post'),
-        pending=bool(addition.failure))
-    if addition.failure and addition.failure.snapshot is not None:
-        # The transfer's local playlist already includes every source occurrence,
-        # including local-only gaps. Enrich its sources without replacing membership
-        # with the partial remote readback.
-        observe_snapshot_sources(store, addition.failure.snapshot)
-    if addition.failure:
-        addition.failure.local_playlist_id = db_pid
-        addition.failure.account_id = target_account_id
-    deleted, delete_error, missing_required = False, None, None
-    backups = []
-    action_id = None
-
-    def _record_move():
-        nonlocal action_id
-        params = json.dumps({"src_ytm": src.provider_playlist_id, "title": src.title,
-                             "target_identity": target_account_id, "new_ytm": new_pid,
-                             "deleted": deleted, "added": added, "skipped": len(skipped),
-                             "unresolved": unresolved, "addition": addition.diagnostics(),
-                             "partial": bool(addition.failure), "delete_error": delete_error,
-                             "missing_required": missing_required,
-                             "source_backup": backups[0] if backups else None})
-        if action_id is None:
-            action_id = store.actions.record_action(
-                MOVE_IDENTITY, params, "{}", "executed", json.dumps(undo), now)
-        else:
-            action = store.actions.get_action(action_id)
-            if action.status in ("executed", "delete_pending", "delete_failed"):
-                store.actions.update_action(action_id, action.status, now, params_json=params)
-
-    if delete_source and unresolved == 0 and not skipped and not addition.failure:
-        _record_move()  # preserve destination recovery before beginning source deletion
-        try:
-            # Not every playlist is deletable (auto-generated/system playlists 400 here). The copy
-            # already succeeded, so a failed delete must not strip the copy. Keep both and report.
-            _verify_and_delete(store, playlist_id, source_client, target_client, new_pid, now,
-                               retained_video_ids=video_ids, backups=backups,
-                               action_id=action_id)
-            deleted = True
-        except Exception as e:  # noqa: BLE001
-            logger.warning("move: keeping source %s: %s", src.provider_playlist_id, e)
-            delete_error = str(e) or type(e).__name__
-            if isinstance(e, _MissingRequiredTracks):
-                missing_required = e.count
-    _record_move()
-    addition.finish()
-    return {"added": added, "skipped": len(skipped), "unresolved": unresolved, "deleted": deleted,
-            "title": src.title, "delete_error": delete_error}
-
-def forget_empty_playlist(store, playlist_id, now, *, reason="user_requested") -> None:
-    """Drop only an empty local membership, leaving YouTube and durable curation untouched."""
-    pl = store.playlists.get_playlist(playlist_id)
-    if pl is None:
-        raise ActionInputError('playlist_missing')
-    if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
-        raise ActionInputError('playlist_system_removal')
-    store.playlists.remove_playlist(playlist_id, require_empty=True)
-    store.actions.record_action(
-        REMOVE_LOCAL_PLAYLIST,
-        json.dumps({"ytm": pl.provider_playlist_id, "title": pl.title, "reason": reason}),
-        "{}", "executed", "{}", now)
-
-
-def delete_empty_playlist(store, playlist_id, client, now) -> str | None:
-    """Delete only after a fresh remote read confirms emptiness; back up and prune the row.
-
-    Some empty playlists fail to parse, but that failure cannot prove emptiness: the same failure
-    can hide newly added tracks. Cached track counts never authorize deletion after a failed read.
-    An explicit remote 404 only removes an empty local entry, without a remote write or backup.
-    """
-    pl = store.playlists.get_playlist(playlist_id)
-    if pl is None:
-        raise ActionInputError('playlist_missing')
-    if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
-        raise ActionInputError('playlist_system_removal')
-    resumed = resume_pending_deletion(store, pl, client, now)
-    if resumed is not None:
-        return resumed
-    try:
-        snapshot = with_retry(lambda: playlist_if_present(client, pl.provider_playlist_id))
-    except Exception as exc:
-        raise ValueError(f"Couldn't confirm “{pl.title}” is empty on YouTube. "
-                         "Re-sync and try again. Nothing was changed.") from exc
-    if snapshot is None:
-        forget_empty_playlist(store, playlist_id, now, reason="remote_missing")
-        return None
-    if snapshot["tracks"]:
-        raise ActionInputError('playlist_not_empty')
-    backup_path = backup_playlist(store, playlist_id, now, client, snapshot=snapshot)
-    logger.warning("deleting empty playlist %s (backup at %s)", pl.provider_playlist_id, backup_path)
-    delete_backed_up(store, pl, client, backup_path, now, kind=DELETE_EMPTY)
-    return backup_path
-
-def delete_playlist(store, playlist_id, client, now) -> str:
-    """Delete a playlist outright (any size). Backs up first, prunes the row, records an undoable action.
-
-    Unlike delete_empty_playlist, this does not require the playlist to be empty. It's the
-    Playlists-tab bulk delete. System playlists are refused by backup_playlist.
-    """
-    pl = store.playlists.get_playlist(playlist_id)
-    if pl is None:
-        raise ValueError("playlist no longer exists")
-    resumed = resume_pending_deletion(store, pl, client, now, recheck_failed=True)
-    if resumed is not None:
-        return resumed
-    backup_path = backup_playlist(store, playlist_id, now, client)
-    logger.warning("deleting playlist %s (backup at %s)", pl.provider_playlist_id, backup_path)
-    delete_backed_up(store, pl, client, backup_path, now, kind=DELETE_PLAYLIST)
-    return backup_path
-
-
-def add_tracks_to_playlist(store, playlist_id, tracks, client, now, after_video_id=None, *,
-                           prior_tracks=None, allow_version_conflict=False, suggestion=False) -> dict:
-    """Append the given tracks (full metadata dicts) to an existing playlist on YouTube, then seed
-    the store directly from what we added (no racing read-back). When `after_video_id` is an existing
-    track, the freshly-added tracks are then slotted just below it (preserving their order) rather than
-    left at the end. Returns counts."""
-    pl = store.playlists.get_playlist(playlist_id)
-    if pl is None:
-        raise ActionInputError('playlist_missing')
-    if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
-        raise ActionInputError('playlist_regular_required')
-    items = [t for t in tracks if t.get("videoId")]
-    if not items:
-        raise ActionInputError('playlist_tracks_required')
-    if after_video_id and store.charts.playlist_track_detail(playlist_id, after_video_id) is None:
-        raise ActionInputError('playlist_song_missing')
-    if not allow_version_conflict and callable(policy := getattr(store.tracks, 'version_policy', None)):
-        from yt_playlist.util.version_policy import VersionSelection
-        current = policy()
-        if current['confirmed_memberships']:
-            videos = [t['videoId'] for t in items]
-            keys = store.tracks.identity_keys_for_videos(videos)
-            if any(key in current['confirmed_memberships'] for key in keys.values()):
-                if prior_tracks is None:
-                    prior_tracks = read_playlist(client, pl.provider_playlist_id)['tracks']
-                present = {t['videoId'] for t in prior_tracks}
-                existing = store.tracks.identity_keys_for_videos(present)
-                selection = VersionSelection(current, existing=existing.values())
-                if any(not selection.take(keys.get(video)) for video in dict.fromkeys(videos) if video not in present):
-                    raise ActionInputError('version_destination_changed' if suggestion else 'version_conflict')
-    handles = {}
-    addition = account_additions(add_items_resilient, client, pl.provider_playlist_id,
-                                 [t["videoId"] for t in items], set_video_ids=handles,
-                                 prior_tracks=prior_tracks)
-    added, skipped = addition.added, addition.skipped
-    confirmed = Counter(addition.confirmed)
-    existing = store.playlists.get_playlist_track_ids(playlist_id)
-    new_ids, titles = [], []
-    for t in items:
-        if not confirmed[t["videoId"]]:
-            continue
-        confirmed[t["videoId"]] -= 1
-        # The track time may be missing (search often omits it). Fetch it now, but only for the
-        # handful of tracks actually being added, so the playlist row shows a real duration (#26).
-        dur = t.get("duration")
-        if dur is None:
-            dur = fetch_song_duration(client, t["videoId"])
-        fields = source_fields(t)
-        fields['duration_s'] = fields['duration_s'] or dur
-        new_ids.append(store.tracks.upsert_track(
-            t["videoId"], t.get("title", ""), t.get("artist") or track_artist(t),
-            **fields, thumbnail=t.get("thumbnail")))
-        titles.append(t.get("title", ""))
-    # Show the requested order immediately, but retain a durable pending move until YouTube confirms.
-    new_occurrences = new_ids
-    insert_at = len(existing)
-    if after_video_id:
-        anchor_tid = store.tracks.track_ids_for_videos([after_video_id]).get(after_video_id)
-        if anchor_tid in existing:
-            insert_at = existing.index(anchor_tid) + 1
-    combined = existing[:insert_at] + new_occurrences + existing[insert_at:]
-    store.playlists.set_playlist_tracks(playlist_id, combined)
-    store.playlists.set_playlist_track_count(playlist_id, len(combined), now)
-    store.playlists.ensure_playlist_thumbnail(playlist_id)
-    retain_addition_snapshot(store, playlist_id, addition, now)
-    position_plan = {}
-    if after_video_id and new_occurrences and not addition.failure:
-        tmap = store.tracks.track_ids_for_videos([t["videoId"] for t in items])
-        video_ids = [t["videoId"] for t in items if t["videoId"] in confirmed
-                     and tmap.get(t["videoId"]) in new_occurrences]
-        position_plan = {"playlist_id": playlist_id, "after_video_id": after_video_id,
-                         "video_ids": list(dict.fromkeys(video_ids)), "set_video_ids": handles}
-    store.actions.record_action(ADD_TRACKS,
-                        json.dumps({"playlist": pl.title, "added": added, "titles": titles,
-                                    "partial": bool(addition.failure), "skipped": len(skipped),
-                                    "addition": addition.diagnostics()}),
-                        json.dumps(position_plan), "pending" if position_plan else "executed",
-                        json.dumps({"addition": addition.diagnostics(),
-                            "snapshot": addition.failure.snapshot if addition.failure else None}), now)
-    addition.finish()
-    pending = retry_insertions(store, playlist_id, client, now) if position_plan else 0
-    return {"added": added, "skipped": len(skipped), "count": len(combined), "position_pending": pending}
-
-
-def rename_playlist(store, playlist_id, title, client, now) -> dict:
-    """Rename a playlist on YouTube and in the store."""
-    pl = store.playlists.get_playlist(playlist_id)
-    if pl is None:
-        raise ActionInputError('playlist_missing')
-    if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
-        raise ActionInputError('playlist_regular_required')
-    title = (title or "").strip()
-    if not title:
-        raise ActionInputError('playlist_name_required')
-    rename_remote(client, pl.provider_playlist_id, title)
-    store.playlists.set_playlist_title(playlist_id, title, now)
-    store.actions.record_action(RENAME_PLAYLIST,
-                        json.dumps({"from": pl.title, "to": title}), "{}", "executed", "{}", now)
-    return {"title": title}
-
-
-def remove_track(store, playlist_id, video_id, client, now) -> dict:
-    """Remove a single track from a real playlist (YouTube + store). Liked Music is handled upstream
-    by LikedMusic.remove (an unlike), so by here a system playlist is always a hard error."""
-    pl = store.playlists.get_playlist(playlist_id)
-    if pl is None:
-        raise ActionInputError('playlist_missing')
-    if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
-        raise ActionInputError('playlist_regular_required')
-    verified_snapshot = remove_remote(client, pl.provider_playlist_id, video_id)
-    cancel_insertions(store, playlist_id, now)
-    store.youtube.accept_confirmed_remote_edit(playlist_id, verified_snapshot)
-    ids = store.playlists.get_playlist_track_ids(playlist_id)
-    store.actions.record_action(REMOVE_TRACK,
-                        json.dumps({"playlist": pl.title, "video_id": video_id}),
-                        "{}", "executed", "{}", now)
-    return {"count": len(ids)}
-
-
-def reorder_track(store, playlist_id, video_id, before_video_id, client, now) -> dict:
-    """Move `video_id` so it sits just before `before_video_id` (or to the end if that's empty),
-    on YouTube and in the store. One move per call. Matches a single drag-and-drop."""
-    pl = store.playlists.get_playlist(playlist_id)
-    if pl is None:
-        raise ValueError("playlist no longer exists")
-    if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
-        raise ValueError("can't reorder a system playlist")
-    if not video_id or video_id == before_video_id:
-        return {"ok": True}
-    snapshot = reorder_remote(client, pl.provider_playlist_id, video_id, before_video_id)
-    cancel_insertions(store, playlist_id, now)
-    store.youtube.accept_confirmed_remote_edit(playlist_id, snapshot)
-    return {"ok": True}
 
 
 def execute_planned(store, action_id, clients, now) -> None:

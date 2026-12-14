@@ -1,6 +1,5 @@
 """Invalidate stored recommendation projections in the caller's transaction."""
-from yt_playlist.repos.content_preparation_state import REFRESH_REVISION
-from yt_playlist.repos.worker_settings import increment
+import sqlite3
 
 SERVING_SURFACES = ('album_prepared', 'home_discovery',
                     'home_revisit', 'into_recently', 'trend_rollups', 'cleanup')
@@ -12,7 +11,14 @@ SOURCE_INPUTS = frozenset({'recording_id', 'video_id', 'available', 'title', 'ar
 
 def queue_refresh(conn):
     """Record that recommendation inputs changed in the caller's transaction."""
-    increment(conn, REFRESH_REVISION)
+    try:
+        conn.execute('UPDATE rec_vibe_pending SET refresh_revision=refresh_revision+1 WHERE position=0')
+    except sqlite3.OperationalError as error:
+        if 'no such column: refresh_revision' not in str(error):
+            raise
+        conn.execute(
+            "UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='recommendation_refresh_revision'"
+        )
 
 
 def recordings_changed(conn, recordings, *, content=True):

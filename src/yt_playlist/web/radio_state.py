@@ -8,9 +8,14 @@ from uuid import uuid4
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_policy import CandidateView, FeedbackContext, FeedbackUpdate, PlaybackHistory
-from yt_playlist.web.radio_edits import RadioEdits
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RadioEdits:
+    """Retained saved tails used only to identify retired output for presentation."""
+    recent_states: list = field(default_factory=list)
 
 
 class Phase(StrEnum):
@@ -95,6 +100,8 @@ class Session:
     now_refreshing: bool = False
     now_requested_at: float | None = None
     last_rotation_at: float = 0.0
+    # Substituted YouTube video IDs observed playing for saved occurrences.
+    observed_slot_videos: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     def candidate_view(self):
         future_start = max(0, self.position, self.furthest) + 1

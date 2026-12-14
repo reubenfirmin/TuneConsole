@@ -1,4 +1,4 @@
-"""Eliminate full eligible_listening_evidence scans across listening summary views (#2385, #2361)."""
+"""Eliminate full eligible_listening_evidence scans across listening summary views (issues 2385 and 2361)."""
 import re
 
 from yt_playlist.core.schema_contract import MigrationError

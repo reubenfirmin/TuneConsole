@@ -103,6 +103,10 @@ from . import taste_group_and_graduation_cutover
 from . import recheck_untyped_youtube_sources
 from . import file_receipt_and_publication_cutover
 from . import optimize_listening_and_playback_queries
+from . import optimize_eligible_listening_evidence
+from . import retire_settings_json_and_runtime_state
+from . import optimize_charts_panel_indexes
+from . import retire_orphan_settings_keys
 from . import individual_rankings
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
@@ -378,6 +382,18 @@ POST_RELEASE_CHANGES = (
     Change(380, optimize_listening_and_playback_queries.NAME,
            optimize_listening_and_playback_queries.install,
            optimize_listening_and_playback_queries.validate),
+    Change(381, optimize_eligible_listening_evidence.NAME,
+           optimize_eligible_listening_evidence.install,
+           optimize_eligible_listening_evidence.validate),
+    Change(382, retire_settings_json_and_runtime_state.NAME,
+           retire_settings_json_and_runtime_state.install,
+           retire_settings_json_and_runtime_state.validate),
+    Change(383, optimize_charts_panel_indexes.NAME,
+           optimize_charts_panel_indexes.install,
+           optimize_charts_panel_indexes.validate),
+    Change(384, retire_orphan_settings_keys.NAME,
+           retire_orphan_settings_keys.install,
+           retire_orphan_settings_keys.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES

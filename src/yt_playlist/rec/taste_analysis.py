@@ -1,7 +1,6 @@
 """Taste analysis: summaries of the library's taste, covering breadth, era spread,
 the Home fingerprint, and per-playlist facets/diversity. A leaf below scoring (imports no scoring)."""
 import math
-import json
 
 from yt_playlist.rec import mix_tuning, rec_params, transient
 
@@ -262,8 +261,8 @@ def liked_group_graph(landscape, definitions, crossings):
     imply liked territory or supply indirect comparisons between liked groups.
     """
     counts = {row['id']: row['count'] for row in landscape['groups']}
-    nodes = [{'id': group_id, 'name': json.loads(definition)['name'], 'likes': counts.get(group_id, 0)}
-             for group_id, definition in definitions]
+    nodes = [{'id': group_id, 'name': group_name, 'likes': counts.get(group_id, 0)}
+             for group_id, group_name in definitions]
     ids = {node['id'] for node in nodes}
     edges = [[left, right, likeness, support]
              for left, right, likeness, support in crossings

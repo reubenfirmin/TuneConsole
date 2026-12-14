@@ -13,14 +13,17 @@ PREFIXES = {'recipes': 'recipe', 'canvases': 'canvas'}
 REFERENCE = ('recovery_filename', 'recovery_digest', 'recovery_bytes')
 HEADER = ('id', 'revision', 'created_at', *REFERENCE)
 RECIPE_FIELDS = (*playlist_recipe_policy.FIELDS, 'facets')
-COUNTERS = {prefix: 'playlist_' + prefix + '_id_high_water' for prefix in PREFIXES.values()}
 
 
 def reserve_identity(conn, scope, prefix):
     identity = conn.execute(f'SELECT {prefix}_id FROM playlist_scopes WHERE id=?', (scope,)).fetchone()[0]
     if identity is None:
-        identity = conn.execute('UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key=? '
-                                'RETURNING CAST(value AS INTEGER)', (COUNTERS[prefix],)).fetchone()[0]
+        max_scope = conn.execute(f'SELECT COALESCE(MAX({prefix}_id), 0) FROM playlist_scopes').fetchone()[0]
+        max_write = conn.execute(
+            'SELECT COALESCE(MAX(CAST(owner_id AS INTEGER)), 0) FROM collection_file_writes WHERE kind=?',
+            (f'playlist-{prefix}',),
+        ).fetchone()[0]
+        identity = max(max_scope, max_write) + 1
         conn.execute(f'UPDATE playlist_scopes SET {prefix}_id=? WHERE id=?', (identity, scope))
     return identity
 

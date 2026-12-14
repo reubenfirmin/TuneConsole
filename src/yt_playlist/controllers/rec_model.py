@@ -93,7 +93,7 @@ class RecommendationModel:
             return value
 
     def set_weight(self, axis, weight, lo=WEIGHT_MIN, hi=WEIGHT_MAX, now=None):
-        self.repository.put_weight(axis, max(lo, min(hi, float(weight))), time.time() if now is None else now)
+        finalize(self.repository.put_weight, axis, max(lo, min(hi, float(weight))), time.time() if now is None else now)
 
     def reset_weights(self):
         return self.repository.reset_weights()
@@ -105,9 +105,9 @@ class RecommendationModel:
             params = self.repository.parameter_values(param_keys)
             weights = list(self.weight_records().values())
             integrity = self.recovery.describe('taste-checkpoint', 1, params)
-            file_id = self.repository.reserve_checkpoint_file(integrity)
+            file_id = finalize(self.repository.reserve_checkpoint_file, integrity)
             reference = self.recovery.publish_reserved(file_id, 'taste-checkpoint', 1, params, expected=integrity)
-            self.repository.publish_checkpoint(uuid.uuid4().hex, now, weights, reference, file_id=file_id)
+            finalize(self.repository.publish_checkpoint, uuid.uuid4().hex, now, weights, reference, file_id=file_id)
 
     def restore_taste_settings(self, param_keys):
         with self.recovery.retained():
@@ -119,7 +119,7 @@ class RecommendationModel:
             params = self.recovery.read(reference, kind='taste-checkpoint', owner=1)
             accepted = [row['position'] for row in facts['weights']
                         if not row['captured_axis'].startswith('lane:') or row['captured_axis'][5:] in LANE_NAMES]
-            weights = self.repository.checkpoint_axes(accepted)
+            weights = finalize(self.repository.checkpoint_axes, accepted)
             if len({row[0] for row in weights}) != len(weights):
                 raise ValueError('Merged checkpoint axes require an explicit choice before restoring')
             filtered = {key: value for key, value in params.items() if key in param_keys}
@@ -171,7 +171,7 @@ class RecommendationModel:
     def reassociate_rating_feedback(self, states, prior_feedback, *, association=None):
         rows = self.repository.rating_rows(list(states))
         changes = rating_feedback.association_changes(states, rows, prior_feedback)
-        self.repository.publish_association_ratings(*changes, association=association)
+        finalize(self.repository.publish_association_ratings, *changes, association=association)
 
     @finalizer
     def unban(self, identity_key, now):
@@ -211,7 +211,7 @@ class RecommendationModel:
             files = []
             recording_write = self._prepare_model_write('recording', recording, files)
             artist_write = self._prepare_model_write('artist', artist, files)
-            self.repository.publish_model_state(recording_write, artist_write,
+            finalize(self.repository.publish_model_state, recording_write, artist_write,
                 file_writes=files, related_settings=related_settings)
 
     def _prepare_model_write(self, owner, update, files):
@@ -222,7 +222,7 @@ class RecommendationModel:
         if not update.encoder:
             return update, None
         integrity = self.recovery.describe('taste-settings', owner, update.encoder)
-        identity = self.repository.reserve_encoder(owner, integrity)
+        identity = finalize(self.repository.reserve_encoder, owner, integrity)
         reference = self.recovery.publish_reserved(identity, 'taste-settings', owner, update.encoder,
                                                    expected=integrity)
         files.append((identity, owner, reference))
@@ -403,12 +403,14 @@ class RecommendationModel:
     def like_provenance(self, identity_key):
         return self.repository.like_provenance(identity_key)
 
+    @finalizer
     def mark_graduated_once(self, identity_key, kind, now):
         return self.repository.mark_graduated_once(identity_key, kind, now)
 
     def disliked_with_ts(self):
         return self.repository.disliked_with_ts()
 
+    @finalizer
     def set_lean(self, axis, value, now):
         return self.repository.set_lean(axis, value, now)
 
@@ -421,6 +423,7 @@ class RecommendationModel:
     def lean_rows(self):
         return self.repository.lean_rows()
 
+    @finalizer
     def set_lean_graduated_day(self, axis, day):
         return self.repository.set_lean_graduated_day(axis, day)
 

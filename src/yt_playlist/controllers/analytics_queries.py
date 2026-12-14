@@ -1,5 +1,5 @@
 """Complete analytics queries and commands, independent of HTTP and templates."""
-from yt_playlist.rec.ticker import periods as ticker_periods
+from yt_playlist.rec.ticker import periods as ticker_periods, ticker_rows
 
 
 class AnalyticsQueries:
@@ -46,18 +46,22 @@ class AnalyticsQueries:
                         key = f'@playlist:{pid}'
                         counts[key] = counts.get(key, 0) + 1
                 windows[label] = counts
+            corpus = reader.charts.corpus_distribution('playlist')
         else:
-            windows = {label: reader.charts.listen_distribution(dim, since=lo, until=hi)
-                       for label, (lo, hi) in periods}
-        return {'corpus': reader.charts.corpus_distribution(dim),
+            corpus, windows = reader.charts.ticker_distributions(dim, periods)
+        top_cats = [row['cat'] for row in ticker_rows(corpus, windows)['rows'] if row['high'] > 0][:100]
+        prefix = f'@{dim}:'
+        top_ids = ([int(cat.removeprefix(prefix)) for cat in top_cats if cat.startswith(prefix)]
+                   if dim in ('artist', 'album', 'playlist') else [])
+        labels = (reader.charts.album_labels(ids=top_ids) if dim == 'album' and top_ids else
+                  reader.charts.playlist_labels(ids=top_ids) if dim == 'playlist' and top_ids else
+                  reader.charts.artist_labels(ids=top_ids) if dim == 'artist' and top_ids else {})
+        return {'corpus': corpus,
             'windows': windows,
-            'browse': reader.charts.album_browse_ids() if dim == 'album' else {},
-            'playlists': {f'@playlist:{p.id}': p.id for p in reader.playlists.get_playlists()}
-                         if dim == 'playlist' else {},
-            'thumbnails': reader.charts.ticker_thumbnails(dim) if dim in ('artist', 'album', 'playlist') else {},
-            'labels': (reader.charts.album_labels() if dim == 'album' else
-                       reader.charts.playlist_labels() if dim == 'playlist' else
-                       reader.charts.artist_labels() if dim == 'artist' else {})}
+            'browse': reader.charts.album_browse_ids(ids=top_ids) if dim == 'album' and top_ids else {},
+            'playlists': {f'@playlist:{pid}': pid for pid in top_ids if f'@playlist:{pid}' in labels} if dim == 'playlist' else {},
+            'thumbnails': reader.charts.ticker_thumbnails(dim, ids=top_ids) if dim in ('artist', 'album', 'playlist') and top_ids else {},
+            'labels': labels}
 
     def rankings(self, dimension, days):
         now = self.now()

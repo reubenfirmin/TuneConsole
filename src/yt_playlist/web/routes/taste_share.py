@@ -140,11 +140,14 @@ def _artwork(guest):
             if isinstance(song.get('thumbnail'), str) and song['thumbnail'].startswith('https://')}
 
 
-def build(ctx):
-    router = APIRouter(prefix='/share')
+class TasteShareHandlers:
+    """Route handlers for taste share export, guest inspection, playback, and copying."""
 
-    def page(request, message=''):
-        guest = ctx.guest_profile
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def _page(self, request, message=''):
+        guest = self.ctx.guest_profile
         query = request.query_params.get('q', '').strip()[:100]
         index = request.query_params.get('page', '1')
         number = max(1, min(1000, int(index) if index.isdecimal() else 1))
@@ -185,11 +188,11 @@ def build(ctx):
                                                   and album['thumbnail'].startswith('https://')
                                                   else cover(album['tracks'])),
                                     'browse': album.get('browse')})
-        quarantined = ctx.store.playlists.quarantined_playlist_scope_ids()
-        destinations = [p for p in ctx.store.playlists.get_playlists()
+        quarantined = self.ctx.store.playlists.quarantined_playlist_scope_ids()
+        destinations = [p for p in self.ctx.store.playlists.get_playlists()
                         if p.provider_playlist_id not in SYSTEM_PLAYLIST_IDS and
                         p.playlist_scope_id not in quarantined]
-        return ctx.templates.TemplateResponse(request, 'taste_share.html', {
+        return self.ctx.templates.TemplateResponse(request, 'taste_share.html', {
             'guest': guest, 'message': message, 'destinations': destinations,
             'mix': guest.ranked(limit=40) if guest else [],
             'on_air': guest.radio_rows() if guest else [],
@@ -200,13 +203,11 @@ def build(ctx):
             'vibe_presets': home_vibe.PRESETS,
         })
 
-    @router.get('')
-    def share_page(request: Request):
-        return page(request)
+    def share_page(self, request: Request):
+        return self._page(request)
 
-    @router.get('/collection')
-    def collection_page(request: Request):
-        guest = ctx.guest_profile
+    def collection_page(self, request: Request):
+        guest = self.ctx.guest_profile
         source = request.query_params.get('source', '')
         if guest is None or not (source == 'liked' or re.fullmatch(r'(playlist|album):\d+', source)):
             return Response(status_code=404)
@@ -214,26 +215,24 @@ def build(ctx):
         number = max(1, min(1000, int(index) if index.isdecimal() else 1))
         rows = _source(guest, source)
         start = (number - 1) * 100
-        return ctx.templates.TemplateResponse(request, 'taste_share_collection_songs.html', {
+        return self.ctx.templates.TemplateResponse(request, 'taste_share_collection_songs.html', {
             'songs': rows[start:start + 100], 'next_page': number + 1 if len(rows) > start + 100 else None,
             'artwork': _artwork(guest),
         })
 
-    @router.get('/download')
-    def download():
-        data = encode_profile(build_profile(ctx.store, ctx.now()))
+    def download(self):
+        data = encode_profile(build_profile(self.ctx.store, self.ctx.now()))
         return Response(data, media_type='application/zip', headers={
             'Content-Disposition': 'attachment; filename="tuneconsole-taste.tctaste"'})
 
-    @router.post('/open')
-    async def open_share(request: Request):
+    async def open_share(self, request: Request):
         form = await request.form()
         share_file = form.get('file')
         if not share_file or not hasattr(share_file, 'read'):
-            return page(request, 'Choose a share file.')
+            return self._page(request, 'Choose a share file.')
         data = await share_file.read(MAX_SHARE_FILE + 1)
         if len(data) > MAX_SHARE_FILE:
-            return page(request, 'The share file is too large.')
+            return self._page(request, 'The share file is too large.')
         try:
             if (share_file.filename or '').lower().endswith('.txt'):
                 profile = _import_text(data, share_file.filename, form.get('kind', 'playlist'))
@@ -244,27 +243,25 @@ def build(ctx):
                     for row in profile['catalog']:
                         video = row['video_id']
                         if video not in resolved:
-                            track, _ = track_detail(ctx.store, ctx.clients, video, {}, logger)
+                            track, _ = track_detail(self.ctx.store, self.ctx.clients, video, {}, logger)
                             resolved[video] = {field: track.get(field) or '' for field in
                                                ('title', 'artist', 'thumbnail')}
                         row.update(resolved[video])
-                await activity_for(ctx).to_thread(resolve_tracks)
+                await activity_for(self.ctx).to_thread(resolve_tracks)
                 validate_profile(profile)
             else:
                 profile = decode_profile(data)
         except ValueError as exc:
-            return page(request, str(exc))
-        ctx.guest_profile = GuestProfile(profile)
+            return self._page(request, str(exc))
+        self.ctx.guest_profile = GuestProfile(profile)
         return RedirectResponse('/share', status_code=303)
 
-    @router.post('/leave')
-    def leave():
-        ctx.guest_profile = None
+    def leave(self):
+        self.ctx.guest_profile = None
         return RedirectResponse('/share', status_code=303)
 
-    @router.post('/focus')
-    async def focus(request: Request):
-        guest = ctx.guest_profile
+    async def focus(self, request: Request):
+        guest = self.ctx.guest_profile
         if guest is None:
             return RedirectResponse('/share', status_code=303)
         form = await request.form()
@@ -275,9 +272,8 @@ def build(ctx):
         guest.steer_radio()
         return RedirectResponse('/share', status_code=303)
 
-    @router.post('/vibe')
-    async def vibe(request: Request):
-        guest = ctx.guest_profile
+    async def vibe(self, request: Request):
+        guest = self.ctx.guest_profile
         if guest is None:
             return RedirectResponse('/share', status_code=303)
         form = await request.form()
@@ -286,15 +282,13 @@ def build(ctx):
         guest.steer_radio()
         return RedirectResponse('/share', status_code=303)
 
-    @router.post('/next')
-    def next_radio():
-        if ctx.guest_profile is not None:
-            ctx.guest_profile.next_radio_set()
+    def next_radio(self):
+        if self.ctx.guest_profile is not None:
+            self.ctx.guest_profile.next_radio_set()
         return RedirectResponse('/share', status_code=303)
 
-    @router.post('/continue')
-    async def continue_radio(request: Request):
-        guest = ctx.guest_profile
+    async def continue_radio(self, request: Request):
+        guest = self.ctx.guest_profile
         if guest is None:
             return JSONResponse({'entries': []}, status_code=409)
         body = await request.json()
@@ -303,9 +297,8 @@ def build(ctx):
             return JSONResponse({'entries': []}, status_code=409)
         return {'entries': _playback_entries(rows)}
 
-    @router.post('/play')
-    async def play(request: Request):
-        guest = ctx.guest_profile
+    async def play(self, request: Request):
+        guest = self.ctx.guest_profile
         if guest is None:
             return JSONResponse({'status': 'unavailable'}, status_code=409)
         form = await request.form()
@@ -319,52 +312,50 @@ def build(ctx):
             source = str(form.get('source') or '')
             rows = guest.radio_entries() if source == 'on_air' else _source(guest, source)
         queue = _playback_entries(rows)
-        if not queue or ctx.music_player is None:
+        if not queue or self.ctx.music_player is None:
             return {'status': 'unavailable'}
-        return await ctx.music_player.play(queue)
+        return await self.ctx.music_player.play(queue)
 
-    @router.post('/like')
-    async def like(request: Request):
-        guest = ctx.guest_profile
+    async def like(self, request: Request):
+        guest = self.ctx.guest_profile
         form = await request.form()
         video = str(form.get('video_id') or '')
         if guest is None or video not in _videos(guest):
             return JSONResponse({'status': 'unavailable'}, status_code=422)
+
         def _already_liked():
-            account, _ = client_for(ctx.store, ctx.clients())
-            rating = ctx.store.tracks.item_rating(account, video)
+            account, _ = client_for(self.ctx.store, self.ctx.clients())
+            rating = self.ctx.store.tracks.item_rating(account, video)
             return bool(rating and rating['status'] == 'LIKE')
 
         try:
             if await run_in_threadpool(_already_liked):
                 return {'status': 'already_present'}
-            result = await activity_for(ctx).to_thread(ctx.ops().set_liked, video, True)
+            result = await activity_for(self.ctx).to_thread(self.ctx.ops().set_liked, video, True)
         except Exception:
             logger.exception('Guest song like was not confirmed')
             return JSONResponse({'status': 'unconfirmed'}, status_code=503)
         return {'status': 'saved' if result['liked'] else 'unconfirmed'}
 
-    @router.post('/save-album')
-    async def save_album(request: Request):
-        guest = ctx.guest_profile
+    async def save_album(self, request: Request):
+        guest = self.ctx.guest_profile
         form = await request.form()
         browse = str(form.get('browse') or '')
         if guest is None or not browse or browse not in {
             album.get('browse') for album in guest.document['albums']}:
             return JSONResponse({'status': 'unavailable'}, status_code=422)
-        saved_albums = await run_in_threadpool(ctx.store.collection.saved_album_ids)
+        saved_albums = await run_in_threadpool(self.ctx.store.collection.saved_album_ids)
         if browse in saved_albums:
             return {'status': 'already_present'}
         try:
-            await activity_for(ctx).to_thread(ctx.collection_commands().save, browse)
+            await activity_for(self.ctx).to_thread(self.ctx.collection_commands().save, browse)
         except Exception:
             logger.exception('Guest album save was not confirmed')
             return JSONResponse({'status': 'unconfirmed'}, status_code=503)
         return {'status': 'saved'}
 
-    @router.post('/copy')
-    async def copy(request: Request):
-        guest = ctx.guest_profile
+    async def copy(self, request: Request):
+        guest = self.ctx.guest_profile
         if guest is None:
             return JSONResponse({'status': 'unavailable'}, status_code=409)
         form = await request.form()
@@ -374,7 +365,7 @@ def build(ctx):
         # A recipient's explicit unavailable observation can exclude a video.
         # Unknown videos remain eligible; the sender's catalog is not the recipient's.
         selected_videos = [row['video_id'] for row in selected if row.get('video_id')]
-        known = await run_in_threadpool(ctx.store.tracks.video_identity_and_availability, selected_videos)
+        known = await run_in_threadpool(self.ctx.store.tracks.video_identity_and_availability, selected_videos)
         unavailable_videos = {video for video, (_key, available) in known.items() if available == 0}
         target = str(form.get('target') or 'new')
         try:
@@ -388,9 +379,9 @@ def build(ctx):
                 if not rows:
                     return _copy_result({'id': None, 'title': name}, [], [], unavailable)
                 account = await run_in_threadpool(
-                    lambda: select_account_id(accounts=ctx.store.accounts.get_accounts()))
-                result = await activity_for(ctx).to_thread(create_playlist_from_tracks, ctx.store, name,
-                    rows, ctx.now(), account)
+                    lambda: select_account_id(accounts=self.ctx.store.accounts.get_accounts()))
+                result = await activity_for(self.ctx).to_thread(create_playlist_from_tracks, self.ctx.store, name,
+                    rows, self.ctx.now(), account)
                 destination = {'id': result['db_pid'], 'title': result['title']}
                 already = []
             else:
@@ -398,11 +389,11 @@ def build(ctx):
                     return JSONResponse({'status': 'unavailable'}, status_code=422)
 
                 def _read_target_playlist(pid):
-                    pl = ctx.store.playlists.get_playlist(pid)
+                    pl = self.ctx.store.playlists.get_playlist(pid)
                     if pl is None or pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS or (
-                        ctx.store.playlists.is_quarantined_playlist(pl.playlist_scope_id)):
+                        self.ctx.store.playlists.is_quarantined_playlist(pl.playlist_scope_id)):
                         return None, None
-                    return pl, {video for _, video, *_ in ctx.store.playlists.get_playlist_tracks_with_meta(pl.id)}
+                    return pl, {video for _, video, *_ in self.ctx.store.playlists.get_playlist_tracks_with_meta(pl.id)}
 
                 playlist, existing = await run_in_threadpool(_read_target_playlist, int(target))
                 if playlist is None:
@@ -416,10 +407,27 @@ def build(ctx):
                 destination = {'id': playlist.id, 'title': playlist.title}
                 if not rows:
                     return _copy_result(destination, [], already, unavailable)
-                result = await activity_for(ctx).to_thread(ctx.ops().add_tracks, destination['id'], rows)
+                result = await activity_for(self.ctx).to_thread(self.ctx.ops().add_tracks, destination['id'], rows)
         except Exception:
             logger.exception('Guest playlist copy was not confirmed')
             return JSONResponse({'status': 'unconfirmed'}, status_code=503)
         return _copy_result(destination, rows, already, unavailable)
 
+
+def build(ctx):
+    router = APIRouter(prefix='/share')
+    handlers = TasteShareHandlers(ctx)
+    router.get('')(handlers.share_page)
+    router.get('/collection')(handlers.collection_page)
+    router.get('/download')(handlers.download)
+    router.post('/open')(handlers.open_share)
+    router.post('/leave')(handlers.leave)
+    router.post('/focus')(handlers.focus)
+    router.post('/vibe')(handlers.vibe)
+    router.post('/next')(handlers.next_radio)
+    router.post('/continue')(handlers.continue_radio)
+    router.post('/play')(handlers.play)
+    router.post('/like')(handlers.like)
+    router.post('/save-album')(handlers.save_album)
+    router.post('/copy')(handlers.copy)
     return router

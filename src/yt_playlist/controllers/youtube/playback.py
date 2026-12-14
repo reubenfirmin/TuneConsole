@@ -43,6 +43,7 @@ class QueueDelivery:
     dirty: bool = False
     retries: int = 0
     projection_number: int = 0
+    observed_videos: Callable[[], dict[int, tuple[str, ...]]] | None = None
     lock: RLock = field(default_factory=RLock, repr=False)
 
 
@@ -95,7 +96,9 @@ class YouTubePlayback:
         with delivery.lock:
             delivery.projection_number += 1
             number = delivery.projection_number
-        request = self.request(delivery.playlist_id, mirror=mirror, seed_playback=delivery.seed)
+        observed = delivery.observed_videos() if delivery.observed_videos else None
+        extra = {'observed_videos': observed} if observed else {}
+        request = self.request(delivery.playlist_id, mirror=mirror, seed_playback=delivery.seed, **extra)
         if request is None or (delivery.require_seed and (
                 not delivery.seed or delivery.seed[0] not in request.video_ids)):
             return
@@ -172,7 +175,9 @@ class YouTubePlayback:
               brand_id='', brand_known=False):
         if not self.current(delivery):
             return False
-        request = self.request(delivery.playlist_id, seed_playback=delivery.seed)
+        observed = delivery.observed_videos() if delivery.observed_videos else None
+        extra = {'observed_videos': observed} if observed else {}
+        request = self.request(delivery.playlist_id, seed_playback=delivery.seed, **extra)
         if request is None or (playlist != request.playlist and
                 (playlist or not playback_id or delivery.seed != (video_id, playback_id))):
             return False
@@ -224,7 +229,8 @@ class YouTubePlayback:
             return False
 
 
-def native_queue_request(youtube, accounts, queue, playlist_id, *, mirror=None, seed_playback=None):
+def native_queue_request(youtube, accounts, queue, playlist_id, *, mirror=None, seed_playback=None,
+                         observed_videos=None):
     mirror = mirror or youtube.mirror_state(playlist_id)
     if not mirror or not mirror['provider_playlist_id']:
         return None
@@ -250,8 +256,13 @@ def native_queue_request(youtube, accounts, queue, playlist_id, *, mirror=None, 
     account = next((account for account in accounts.get_accounts()
                     if account.id == mirror['account_id']), None)
     entry_by_id = {entry['id']: entry for entry in mirror.get('entries', ())}
+    observed_videos = observed_videos or {}
     video_id_groups = tuple(
-        tuple(dict.fromkeys([item['video_id'], *(entry_by_id.get(item['local_id'], {}).get('youtube_ids') or ())]))
+        tuple(dict.fromkeys([
+            item['video_id'],
+            *(entry_by_id.get(item['local_id'], {}).get('youtube_ids') or ()),
+            *(observed_videos.get(item['local_id']) or ()),
+        ]))
         for item in projected
     )
     # Give the companion every safe native boundary. It must not need another

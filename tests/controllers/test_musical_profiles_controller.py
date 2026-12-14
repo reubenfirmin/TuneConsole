@@ -145,7 +145,7 @@ def test_large_recording_read_resolves_all_references_once(profiles):
 
 def test_recording_publication_removes_derived_vibes_and_notifies_after_sql(profiles):
     events = []
-    profiles.repository.publication_owners.return_value = {'song': 17}
+    profiles.repository.recording_publication_state.return_value = {'song': (17, None, None)}
     profiles.repository.reserve_files.side_effect = lambda *args: events.append('pending') or [257]
     profiles.files.write_reserved.side_effect = lambda *args: events.append('file') or ['reference']
     profiles.repository.publish_recordings.side_effect = lambda *args, **kwargs: events.append('sql') or True
@@ -156,21 +156,21 @@ def test_recording_publication_removes_derived_vibes_and_notifies_after_sql(prof
     assert events == ['pending', 'file', 'sql', 'notify']
     profiles.files.describe.assert_called_once_with('recording', [('song', 17, raw, 'v', digest)])
     profiles.repository.publish_recordings.assert_called_once_with(
-        [('song', raw, 'v', digest)], 10, references=['reference'])
+        (('song', raw, 'v', digest),), 10, references=['reference'])
 
 
 def test_unchanged_publication_does_not_notify(profiles):
-    profiles.repository.publication_owners.return_value = {}
+    profiles.repository.recording_publication_state.return_value = {}
     profiles.repository.publish_recordings.return_value = False
     profiles.publish_recordings([('gone', None, 'v', None)], 10)
     profiles.refresh.publish_notification.assert_not_called()
     profiles.files.write_reserved.assert_not_called()
     profiles.repository.publish_recordings.assert_called_once_with(
-        [('gone', None, 'v', None)], 10, references=[])
+        (('gone', None, 'v', None),), 10, references=[])
 
 
 def test_failed_recording_file_does_not_write_sql_or_notify(profiles):
-    profiles.repository.publication_owners.return_value = {'song': 17}
+    profiles.repository.recording_publication_state.return_value = {'song': (17, None, None)}
     profiles.files.write_reserved.side_effect = OSError('disk full')
     with pytest.raises(OSError, match='disk full'):
         profiles.publish_recordings([('song', '{}', 'v', 'digest')], 10)
@@ -186,7 +186,7 @@ def test_enclosing_transaction_is_rejected_before_file_work(profiles):
 
 
 def test_invalid_profile_description_does_not_reserve_sql_work(profiles):
-    profiles.repository.publication_owners.return_value = {'song': 17}
+    profiles.repository.recording_publication_state.return_value = {'song': (17, None, None)}
     profiles.files.describe.side_effect = ValueError('invalid body')
     with pytest.raises(ValueError, match='invalid body'):
         profiles.publish_recordings([('song', '{}', 'v', 'digest')], 10)

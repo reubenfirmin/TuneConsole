@@ -2,7 +2,6 @@
 import sqlite3
 
 from yt_playlist.core.db_revisions import setting_reads
-from yt_playlist.core.sql import in_placeholders
 from yt_playlist.repos import worker_documents
 
 _COLLECTION_STATE_KEYS = frozenset({
@@ -34,6 +33,55 @@ _TASTE_CONTROL_KEYS = frozenset({
     'taste_comparison_baseline_v2',
     'taste_settings_checkpoint_v1',
 })
+_RETIRED_SETTING_KEYS = frozenset({
+    'artist_start_music_draft',
+    'bridge_paired',
+    'catalog_identity_version',
+    'confirmed_rating_action_id_high_water',
+    'content_fit_version',
+    'discovery_enrichment_audit_requeued',
+    'enrich_active_run_id',
+    'enrich_caught_up_at',
+    'enrich_ts_backfilled',
+    'enrich_unattempted_batch_repaired',
+    'experiment_decision_history',
+    'graph_initial_sweep_complete',
+    'group_input_serial',
+    'home_mix_tuning_updated_at',
+    'home_mix_vibe',
+    'home_mix_vibe_updated_at',
+    'home_revisit_cursor',
+    'last_plays_sync_at',
+    'like_ratchet_repaired',
+    'local_filename_formats',
+    'metadata_choice_id_high_water',
+    'metadata_history_high_water',
+    'metadata_runtime_active',
+    'playlist_canvas_id_high_water',
+    'playlist_created_at_backfilled',
+    'playlist_recipe_id_high_water',
+    'radio_used_seed_menu',
+    'rec_selection_paused',
+    'recommendation_refresh_acknowledged',
+    'recommendation_refresh_revision',
+    'recording_mix_selection_ready',
+    'recording_relationship_revision',
+    'spotify_imported_at',
+    'spotify_library_imported_at',
+    'takeout_imported_at',
+    'taste_session_weights_v1',
+    'trend_spotlight_last_shown_at',
+    'trend_spotlight_last_signature',
+    'verified_imports_repaired',
+    'auto_sync_plays',
+    'bridge_token',
+    'discovery:album_cursor',
+    'home_stance',
+    'radio_active',
+    'rec_content_cov_bucket',
+    'repair_phantom_takeout_seen',
+})
+_RETIRED_SETTING_PREFIXES = ('discovery:scanned:',)
 
 
 def require_plain_setting_key(key):
@@ -49,19 +97,14 @@ def require_plain_setting_key(key):
         raise sqlite3.IntegrityError('Spotify import state requires its job owner')
     if key in _TASTE_CONTROL_KEYS:
         raise sqlite3.IntegrityError('Taste controls require their domain owner')
+    if key in _RETIRED_SETTING_KEYS or key.startswith(_RETIRED_SETTING_PREFIXES):
+        raise sqlite3.IntegrityError('Retired or file-owned setting cannot be written to settings')
     if key.startswith('musical_group_evidence:'):
         raise sqlite3.IntegrityError('Musical group evidence references are immutable')
 
 
 def number(conn, key):
     return int(read(conn, key))
-
-
-def numbers(conn, *keys):
-    marks = in_placeholders(keys)
-    with setting_reads(conn, keys):
-        values = dict(conn.execute(f'SELECT key,value FROM settings WHERE key IN ({marks})', keys))
-    return tuple(int(values[key]) for key in keys)
 
 
 def read(conn, key, default=None):

@@ -19,7 +19,7 @@ from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError
 from yt_playlist.library.album_catalog import remember_album
-from yt_playlist.library import executor
+from yt_playlist.library import playlist_commands
 from yt_playlist.rec import catalog_source_grooming, catalog_work_grooming, catalog_artist_grooming
 from yt_playlist.repos import metadata_history
 from yt_playlist.repos.catalog_grooming import REVISIT_SECONDS
@@ -137,7 +137,7 @@ def test_direct_playlist_add_retains_supplied_source_fields(store):
                                       {'name': 'Guest', 'id': 'guest'}])
     row['artist'] = 'Artist'
     row['duration'] = '3:20'
-    executor.add_tracks_to_playlist(store, playlist, [row], client, 100)
+    playlist_commands.add_tracks_to_playlist(store, playlist, [row], client, 100)
     source = store.conn.execute(
         'SELECT artist_browse_id,album_browse_id,video_type,available FROM track_sources WHERE video_id=?',
         ('selected',)).fetchone()

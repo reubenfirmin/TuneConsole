@@ -14,7 +14,7 @@ from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.metadata_values import corrected_field_bit
 from yt_playlist.composition.store import Store
 from yt_playlist.util.version_policy import VersionSelection, capture
-from yt_playlist.library.executor import add_tracks_to_playlist
+from yt_playlist.library.playlist_commands import add_tracks_to_playlist
 from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.providers.musicbrainz import PERFORMANCE_RELATION, work_candidate
 from yt_playlist.rec.cluster_selection import ring

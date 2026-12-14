@@ -73,13 +73,18 @@ def test_populated_file_batch_preserves_history_order_and_restart(file_batch_dat
     assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))[:len(history)] == history
     assert CHOICES.read(conn, 'sequence') == 100
     for key, owner, name, value in saved:
-        assert owner.read(conn, name) == value
+        # recheck_untyped_youtube_sources resets the legacy cursor to restart metadata_search sweeps.
+        expected = ({k: v for k, v in value.items() if k != 'cursor'}
+                    if key == 'catalog_provider_work_sweep' else value)
+        assert owner.read(conn, name) == expected
         assert not conn.execute('SELECT 1 FROM settings WHERE key=?', (key,)).fetchone()
     reopened = Store(path)
     try:
         reopened.init_schema()
-        for _, owner, name, value in saved:
-            assert owner.read(reopened.conn, name) == value
+        for key, owner, name, value in saved:
+            expected = ({k: v for k, v in value.items() if k != 'cursor'}
+                        if key == 'catalog_provider_work_sweep' else value)
+            assert owner.read(reopened.conn, name) == expected
         assert not reopened.conn.execute('PRAGMA foreign_key_check').fetchall()
     finally:
         reopened.conn.close()

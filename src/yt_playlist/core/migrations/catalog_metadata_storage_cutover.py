@@ -7,7 +7,7 @@ from yt_playlist.core.metadata_values import (
     corrected_field_bit,
 )
 from yt_playlist.core.schema_contract import MigrationError
-from yt_playlist.repos import metadata_history, metadata_selections, runtime_metadata_choices, worker_settings
+from yt_playlist.repos import metadata_selections, worker_settings
 from yt_playlist.repos.state_document_files import REDIRECTS
 
 NAME = 'catalog_metadata_storage_cutover'
@@ -432,8 +432,12 @@ def install(conn, _context):
             ') VALUES (?,?,?,?,?,?,?,?,?)',
             choice_rows,
         )
-    if max_choice_id > int(worker_settings.read(conn, runtime_metadata_choices.SERIAL, '0')):
-        worker_settings.save(conn, runtime_metadata_choices.SERIAL, str(max_choice_id))
+    if max_choice_id > int(worker_settings.read(conn, 'metadata_choice_id_high_water', '0')):
+        conn.execute(
+            'INSERT INTO settings(key,value) VALUES (?,?) '
+            'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            ('metadata_choice_id_high_water', str(max_choice_id)),
+        )
 
     # 2. field_metadata_selections <- recordings.metadata_selections & track_sources.metadata_selections
     rec_fields = metadata_selections.fields_sql('recording')
@@ -544,7 +548,7 @@ def install(conn, _context):
     )
 
     raw_events = []
-    max_event_id = int(worker_settings.read(conn, metadata_history.SERIAL, '0'))
+    max_event_id = int(worker_settings.read(conn, 'metadata_history_high_water', '0'))
     for recording_id, raw_provider, raw_corrections in conn.execute(
         "SELECT id, metadata_provider_history, metadata_corrections FROM recordings "
         "WHERE metadata_provider_history<>'[]' OR metadata_corrections<>'[]' ORDER BY id"
@@ -608,8 +612,12 @@ def install(conn, _context):
         )
     for recording_id, doc in evidence_docs.items():
         REDIRECTS.write(conn, f'metadata-events:{recording_id}', doc)
-    if max_event_id > int(worker_settings.read(conn, metadata_history.SERIAL, '0')):
-        worker_settings.save(conn, metadata_history.SERIAL, str(max_event_id))
+    if max_event_id > int(worker_settings.read(conn, 'metadata_history_high_water', '0')):
+        conn.execute(
+            'INSERT INTO settings(key,value) VALUES (?,?) '
+            'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            ('metadata_history_high_water', str(max_event_id)),
+        )
 
     # 5. Drop 20 metadata triggers, 3 JSON partial indexes, rewrite 5 views, and drop 6 retired JSON columns
     for name in DROPPED_TRIGGERS:

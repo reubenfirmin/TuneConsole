@@ -4,7 +4,12 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const controllerSource = fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8');
+const controllerSource = [
+  'playback-sources.js',
+  'playback-storage.js',
+  'playback-radio.js',
+  'playback-controller.js',
+].map(file => fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8')).join('\n;\n');
 const radioSource = fs.readFileSync('src/yt_playlist/web/static/radio.js', 'utf8');
 const radioQueueSource = fs.readFileSync('src/yt_playlist/web/static/radio-queue.js', 'utf8');
 const queueSlotDeliverySource = fs.readFileSync('src/yt_playlist/web/static/queue-slot-delivery.js', 'utf8');

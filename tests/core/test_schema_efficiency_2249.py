@@ -38,18 +38,18 @@ def test_consolidated_triggers_preserve_revisions_recovery_and_abort_messages(st
     entry = store.tracks.upsert_track('vid1', 'Song', 'Artist', None, 180)
     key = store.tracks.identity_key_for_video('vid1')
     with conn:
-        refresh_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
+        refresh_before = store.rec_refresh.revision()
         serial = "SELECT seq FROM sqlite_sequence WHERE name='content_refresh_queue'"
         pending_before = conn.execute(serial).fetchone()[0]
         track_sources.write_field(conn, entry, 'title', 'Renamed Song')
-    assert int(store.settings.get_setting('recommendation_refresh_revision')) == refresh_before + 1
+    assert store.rec_refresh.revision() == refresh_before + 1
     assert conn.execute(serial).fetchone()[0] == pending_before + 1
     assert conn.execute('SELECT count(*) FROM content_refreshes WHERE identity_key=?', (key,)).fetchone()[0] == 1
 
     # 2. The feedback repository requests one refresh after its complete write.
-    refresh_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
+    refresh_before = store.rec_refresh.revision()
     store.rec_model.record_feedback('home', key, 'dismiss', now=10.)
-    assert int(store.settings.get_setting('recommendation_refresh_revision')) == refresh_before + 1
+    assert store.rec_refresh.revision() == refresh_before + 1
     assert store.settings.get_setting('recommendation_evidence_revision') is None
 
     # 3. Repository settings guards preserve every exact abort message

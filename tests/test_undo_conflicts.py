@@ -5,7 +5,7 @@ import pytest
 from tests.conftest import FakeClient, _track
 from tests.test_undo_order import OccurrenceClient, isolated_data_dir
 from tests.test_playlist_mirroring import MirrorClient
-from yt_playlist.library import executor, playlist_undo, playlist_creation
+from yt_playlist.library import executor, playlist_commands, playlist_creation, playlist_undo
 from yt_playlist.library.undo_conflicts import playlist_state
 from tests.sync_support import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE, COPY_PLAYLIST
@@ -128,7 +128,7 @@ def test_edited_copy_destination_is_never_deleted(store, monkeypatch, tmp_path, 
             return {**result, 'title': title, 'description': description, **metadata}
 
         monkeypatch.setattr(client, 'get_playlist', detail)
-        executor.copy_or_move_playlist(store, pid, iid, source_client, client, 1, delete_source=True)
+        playlist_commands.copy_or_move_playlist(store, pid, iid, source_client, client, 1, delete_source=True)
         aid = store.actions.get_actions()[0].id
         created = json.loads(store.actions.get_action(aid).undo_json)['new_ytm']
         tracks = client._tracks[created]

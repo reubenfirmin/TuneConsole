@@ -74,7 +74,7 @@ function respond(payload, ok = true) {
   assert.equal(pending.length, 1, 'one actual pending request');
   pending.shift().resolve(Response.json(payload, {status: ok ? 200 : 503}));
 }
-for (const file of ['playback-controller.js', 'tv.js']) {
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'tv.js']) {
   vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
 }
 const model = tvHome();
@@ -168,7 +168,7 @@ global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({a
   url.endsWith('/refill') ? Promise.resolve(Response.json({preparing: true}, {status: 202})) :
   url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :
   new Promise(resolve => pending.push(resolve));
-for (const file of ['playback-controller.js', 'tv.js']) {
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'tv.js']) {
   vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
 }
 const model = tvHome();
@@ -230,7 +230,7 @@ global.location = {origin: 'http://127.0.0.1'};
 global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
   url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :
   new Promise(resolve => pending.push(resolve));
-for (const file of ['playback-controller.js', 'tv.js']) {
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'tv.js']) {
   vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
 }
 const model = tvHome();
@@ -297,7 +297,9 @@ window.YT = {Player: class {
 }};
 const root = 'src/yt_playlist/web/static/';
 vm.runInThisContext(fs.readFileSync(root + 'playback-status.js', 'utf8'));
-vm.runInThisContext(fs.readFileSync(root + 'playback-controller.js', 'utf8'));
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInThisContext(fs.readFileSync(root + file, 'utf8'));
+}
 vm.runInThisContext(fs.readFileSync(root + 'tv.js', 'utf8'));
 const model = tvHome();
 model.$refs = {player: {replaceChildren() {}}}; model.$nextTick = () => {};

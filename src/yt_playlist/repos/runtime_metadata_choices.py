@@ -1,9 +1,10 @@
 """Current explicit values and immutable file revision identities on sources."""
-from yt_playlist.repos import source_metadata, worker_settings
+import sqlite3
+
+from yt_playlist.repos import source_metadata
 
 TABLE = 'source_metadata_choices'
 VIEW = 'current_runtime_choices'
-SERIAL = 'metadata_choice_id_high_water'
 DETAILS = ('id', 'provider_id', 'revision', 'kind', 'text_value', 'number_value', 'genre_key')
 
 
@@ -15,23 +16,22 @@ def head(conn, entry_id, field_code):
 
 
 def next_identity(conn):
-    latest = int(worker_settings.read(conn, SERIAL, '0'))
-    max_id = (
-        conn.execute(f'SELECT COALESCE(MAX(id), 0) FROM {TABLE}').fetchone()[0]
-        if conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (TABLE,)).fetchone()
-        else 0
-    )
-    pending = (
-        conn.execute(
+    try:
+        max_id = conn.execute(f'SELECT COALESCE(MAX(id), 0) FROM {TABLE}').fetchone()[0]
+    except sqlite3.OperationalError as error:
+        if f'no such table: {TABLE}' not in str(error):
+            raise
+        max_id = 0
+    try:
+        pending = conn.execute(
             "SELECT COALESCE(MAX(subject_id), 0) FROM collection_file_writes "
             "WHERE kind='runtime-metadata' AND receipt_subkind='choices'"
         ).fetchone()[0]
-        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='collection_file_writes'").fetchone()
-        else 0
-    )
-    latest = max(latest, max_id, pending)
-    worker_settings.save(conn, SERIAL, str(latest + 1))
-    return latest + 1
+    except sqlite3.OperationalError as error:
+        if 'no such' not in str(error):
+            raise
+        pending = 0
+    return max(max_id, pending) + 1
 
 
 def save(conn, entry_id, field_code, identity, provider, revision, kind, text, number, genre):
@@ -54,9 +54,6 @@ def save(conn, entry_id, field_code, identity, provider, revision, kind, text, n
         (entry_id, field_code, choice_id, provider, revision, kind, text, number, genre),
     )
     source_metadata.refresh_entries(conn, (entry_id,))
-    latest = int(worker_settings.read(conn, SERIAL, '0'))
-    if choice_id > latest:
-        worker_settings.save(conn, SERIAL, str(choice_id))
 
 
 def relation(conn):

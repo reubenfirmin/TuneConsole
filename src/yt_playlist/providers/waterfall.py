@@ -11,9 +11,11 @@ Web-agnostic: it takes a track list, an ``on_progress`` callback (same event sha
 already understands), and an optional ``should_stop``. Application execution and urgent handoffs
 belong to the WorkerCoordinator.
 """
-import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import time
-from collections.abc import Mapping
+from typing import Any
+import uuid
 
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.metadata_observations import SubjectChanged
@@ -144,6 +146,99 @@ def _finish(sink, results, successful, complete, *, matcher=None, now=None):
     return len(conflicts), sink.effective_enrichment()
 
 
+@dataclass(frozen=True)
+class WaterfallOptions:
+    should_stop: Callable[[], bool] | None = None
+    run_id: str | None = None
+    registry: Mapping[str, base.Provider] | None = None
+    sink_for: Callable[[dict[str, Any]], Any] | None = None
+    now_fn: Callable[[], float] = time.time
+    reuse_completed: bool = False
+    include_artwork: bool = True
+
+
+def _select_providers(store, config, registry, on_progress):
+    chosen: list[base.Provider] = []
+    for entry in config:
+        if not entry.get("enabled"):
+            continue
+        mod = registry.get(entry["name"])
+        if mod is None:
+            continue
+        if not mod.available(store):
+            on_progress({"type": "info",
+                         "warning": True,
+                         "text": f"{entry.get('label', entry['name'])} is enabled but has no API key, skipping."})
+            continue
+        chosen.append(mod)
+    return chosen
+
+
+def _resolve_track_art(sink, t, results, on_progress, i, total, opts: WaterfallOptions):
+    if opts.include_artwork and needs_art(t):
+        on_progress({"type": "activity", "title": t["title"],
+                     "artist": t.get("artist", ""), "i": i, "n": total,
+                     "text": f"Checking cover art for {t['title']}."})
+    art_result = _resolve_art(sink, t, results, opts.now_fn) if opts.include_artwork else None
+    if art_result and art_result.status == "retry":
+        on_progress({"type": "info", "warning": True,
+                     "text": f"Artwork for {t['title']} will retry separately: {art_result.error}"})
+
+
+def _enrich_one_track(store, run, chosen, matcher, t, i, total, sink_for, opts: WaterfallOptions):
+    on_progress = run.on_progress
+    cooldowns = store.enrichment_state.enrichment_cooldowns()
+    subject = store.tracks.catalog_subject(t['id']) or {}
+    if t.get('recording_id') is not None and t['recording_id'] != subject.get('recording_id'):
+        _changed_subject(store, t, on_progress, i, total)
+        return 0, False
+    t = {**t, **subject}
+    sink = sink_for(t)
+    if isinstance(sink, TrackSink):
+        sink.providers = run.providers
+    try:
+        attempts = TrackAttempts(run, t, sink, i, cooldowns)
+        for provider in chosen:
+            checkpoint()
+            attempts.attempt(provider)
+    except SubjectChanged:
+        _changed_subject(store, t, on_progress, i, total)
+        return 0, False
+    checkpoint()
+    try:
+        _resolve_track_art(sink, t, attempts.results, on_progress, i, total, opts)
+    except SubjectChanged:
+        _changed_subject(store, t, on_progress, i, total)
+        return 0, False
+    except Exception as exc:
+        on_progress({"type": "info", "warning": True,
+                     "text": f"Cover art lookup failed for {t['title']}: {exc}"})
+    all_attempted = attempts.attempted == len(chosen)
+    degraded_complete = (
+        not all_attempted
+        and bool(attempts.degraded_skipped)
+        and attempts.attempted > 0
+        and attempts.attempted + len(attempts.degraded_skipped) == len(chosen)
+        and (attempts.fresh_completed > 0 or t.get('last_enriched_at') is None)
+    )
+    try:
+        count, (eff_genre, eff_year) = publish_for_subject(store, t, lambda:
+            _finish(sink, attempts.results, attempts.successful,
+                    all_attempted, matcher=matcher, now=opts.now_fn()))
+        if degraded_complete:
+            store.enrichment_state.queue_provider_jobs(
+                t['id'], t['recording_id'], sorted(attempts.degraded_skipped))
+    except SubjectChanged:
+        _changed_subject(store, t, on_progress, i, total)
+        return 0, False
+    completed_recording = all_attempted or degraded_complete
+    on_progress({"type": "track", "i": i, "n": total, "video_id": t["video_id"],
+                 "track_id": t.get("id"), "job_id": t.get("job_id", t["id"]), "identity_key": t.get("identity_key"),
+                 "fully_attempted": completed_recording,
+                 "genre": eff_genre, "year": eff_year, "text": f"{i}/{total} {t['title']}"})
+    return count, completed_recording
+
+
 def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=None,
                   registry: Mapping[str, base.Provider] | None = None,
                   sink_for=None, now_fn=time.time, reuse_completed=False, include_artwork=True):
@@ -155,22 +250,17 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
     Returns explicit recording job IDs (entry IDs for direct callers without a job) for which every selected/available
     provider answered without request failures. A circuit breaker can skip later tracks in the batch;
     callers must not mark those tracks processed, because they still need a prompt retry."""
-    registry = registry or REGISTRY
-    run_id = run_id or uuid.uuid4().hex
+    opts = WaterfallOptions(
+        should_stop=should_stop,
+        run_id=run_id or uuid.uuid4().hex,
+        registry=registry or REGISTRY,
+        sink_for=sink_for,
+        now_fn=now_fn,
+        reuse_completed=reuse_completed,
+        include_artwork=include_artwork,
+    )
     labels = {p["name"]: p.get("label", p["name"]) for p in config}
-    chosen: list[base.Provider] = []
-    for p in config:
-        if not p.get("enabled"):
-            continue
-        mod = registry.get(p["name"])
-        if mod is None:
-            continue
-        if not mod.available(store):
-            on_progress({"type": "info",
-                         "warning": True,
-                         "text": f"{p.get('label', p['name'])} is enabled but has no API key, skipping."})
-            continue
-        chosen.append(mod)
+    chosen = _select_providers(store, config, opts.registry, on_progress)
 
     total = len(tracks)
     if not total:
@@ -184,80 +274,22 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
     matcher = genres.snapshot(store)
     names = ", ".join(m.name for m in chosen)
     on_progress({"type": "info", "text": f"Enriching {total} track(s) via {names}…", "total": total})
-    run = ProviderRun(store, run_id, [m.name for m in chosen], labels, matcher,
-                      on_progress, now_fn, total, reuse_completed)
-    sink_for = sink_for or (lambda t: TrackSink(store, t, run.providers))
+    run = ProviderRun(store, opts.run_id, [m.name for m in chosen], labels, matcher,
+                      on_progress, opts.now_fn, total, opts.reuse_completed)
+    track_sink_for = opts.sink_for or (lambda t: TrackSink(store, t, run.providers))
     conflicts_found = 0
     fully_attempted = []
     with work_span('provider waterfall'):
         for i, t in enumerate(tracks, 1):
             checkpoint()
-            if should_stop and should_stop():
+            if opts.should_stop and opts.should_stop():
                 on_progress({"type": "info", "text": "Stopped."})
                 return fully_attempted
-            cooldowns = store.enrichment_state.enrichment_cooldowns()
-            subject = store.tracks.catalog_subject(t['id']) or {}
-            if t.get('recording_id') is not None and t['recording_id'] != subject.get('recording_id'):
-                _changed_subject(store, t, on_progress, i, total)
-                continue
-            t = {**t, **subject}
-            sink = sink_for(t)
-            if isinstance(sink, TrackSink):
-                sink.providers = run.providers
-            try:
-                attempts = TrackAttempts(run, t, sink, i, cooldowns)
-                for provider in chosen:
-                    checkpoint()
-                    attempts.attempt(provider)
-            except SubjectChanged:
-                _changed_subject(store, t, on_progress, i, total)
-                continue
-            checkpoint()
-            if include_artwork and needs_art(t):
-                on_progress({"type": "activity", "title": t["title"],
-                             "artist": t.get("artist", ""), "i": i, "n": total,
-                             "text": f"Checking cover art for {t['title']}."})
-            try:
-                art_result = _resolve_art(sink, t, attempts.results, now_fn) if include_artwork else None
-                if art_result and art_result.status == "retry":
-                    on_progress({"type":"info", "warning":True,
-                        "text": f"Artwork for {t['title']} will retry separately: {art_result.error}"})
-            except SubjectChanged:
-                _changed_subject(store, t, on_progress, i, total)
-                continue
-            except Exception as exc:
-                on_progress({"type": "info", "warning": True,
-                             "text": f"Cover art lookup failed for {t['title']}: {exc}"})
-            all_attempted = attempts.attempted == len(chosen)
-            degraded_complete = (
-                not all_attempted
-                and bool(attempts.degraded_skipped)
-                and attempts.attempted > 0
-                and attempts.attempted + len(attempts.degraded_skipped) == len(chosen)
-                and (attempts.fresh_completed > 0 or t.get('last_enriched_at') is None)
-            )
-            try:
-                count, (eff_genre, eff_year) = publish_for_subject(store, t, lambda:
-                    _finish(sink, attempts.results, attempts.successful,
-                        all_attempted, matcher=matcher, now=now_fn()))
-                conflicts_found += count
-            except SubjectChanged:
-                _changed_subject(store, t, on_progress, i, total)
-                continue
-            if degraded_complete:
-                try:
-                    store.enrichment_state.queue_provider_jobs(
-                        t['id'], t['recording_id'], sorted(attempts.degraded_skipped))
-                except SubjectChanged:
-                    _changed_subject(store, t, on_progress, i, total)
-                    continue
-            completed_recording = all_attempted or degraded_complete
+            count, completed_recording = _enrich_one_track(
+                store, run, chosen, matcher, t, i, total, track_sink_for, opts)
+            conflicts_found += count
             if completed_recording:
                 fully_attempted.append(t.get("job_id", t["id"]))
-            on_progress({"type": "track", "i": i, "n": total, "video_id": t["video_id"],
-                         "track_id": t.get("id"), "job_id": t.get("job_id", t["id"]), "identity_key": t.get("identity_key"),
-                         "fully_attempted": completed_recording,
-                         "genre": eff_genre, "year": eff_year, "text": f"{i}/{total} {t['title']}"})
         note = f" · {conflicts_found} disagreement(s) to review" if conflicts_found else ""
         remaining = total - len(fully_attempted)
         retry_note = f" {remaining} track(s) remain queued for retry." if remaining else ""

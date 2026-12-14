@@ -2,7 +2,7 @@
 import json
 import math
 
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import TASTE
 
 
 KEY = 'ppr_experiment_decisions'
@@ -12,16 +12,19 @@ LIMIT = 200
 
 
 def get(conn, key, default=None):
-    return worker_settings.read(conn, HISTORY, default)
+    value = TASTE.read(conn, HISTORY)
+    return json.dumps(value, separators=(',', ':'), allow_nan=False) if value is not None else default
 
 
 def records(conn):
-    return json.loads(get(conn, KEY, '[]'))
+    return list(TASTE.read(conn, HISTORY) or ())
 
 
 def save(conn, values):
     if values:
-        worker_settings.save(conn, HISTORY, json.dumps(values, separators=(',', ':'), allow_nan=False))
+        TASTE.write(conn, HISTORY, values)
+    else:
+        TASTE.clear(conn, HISTORY)
 
 
 def put(conn, values):

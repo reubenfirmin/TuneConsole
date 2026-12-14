@@ -8,6 +8,7 @@ from yt_playlist.core import artist_reconciliation
 from yt_playlist.core import discovery_origin_policy
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.db_diagnostics import database_operation
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.util.music_catalog import source_fields
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ class Discovery:
             found = min((row['first_found_at'] for row in sources if row['first_found_at'] is not None), default=now)
         return inputs, retain_member, found
 
+    @finalizer
     def finish_track_reassociation(self, prepared, *, association=None):
         inputs, retain_member, found = prepared
         self.repository.finish_track_reassociation(inputs, retain_member=retain_member,
@@ -56,7 +58,7 @@ class Discovery:
         origins = self.repository.origin_merge_inputs('artist_id', previous, target)
         origins = artist_reconciliation.origins_after_artist_move(origins, previous, target)
         candidate = artist_reconciliation.candidate(inputs['discovered_artists'], target)
-        self.repository.apply_artist_reconciliation(previous, target, inputs, origins, candidate)
+        finalize(self.repository.apply_artist_reconciliation, previous, target, inputs, origins, candidate)
 
     def select_starter_artist(self, name, browse_id, thumbnail, selected, now):
         identity = self.artists.ensure_artist(name, provider='youtube', provider_id=browse_id)
@@ -103,11 +105,12 @@ class Discovery:
         return due if with_ids else [artist['artist'] for artist in due]
 
     def mark_scanned(self, artist, now):
-        self.repository.mark_scanned(self.artists.state_id(artist), now)
+        finalize(self.repository.mark_scanned, self.artists.state_id(artist), now)
 
     def artist_images_due(self, artist_ids, now):
         return self.repository.artist_images_due(list(dict.fromkeys(artist_ids))[:policy.ARTWORK_COHORT], now)
 
+    @finalizer
     def record_artist_image(self, artist_id, thumbnail, now, *, retry_after=policy.ARTWORK_RETRY_SECONDS):
         self.repository.record_artist_image(artist_id, thumbnail, retry_at=now + retry_after)
 
@@ -155,8 +158,8 @@ class Discovery:
         recommendation. Later exposure never restarts the expiry clock.
         """
         presentation_id = 'offer:' + offer_id if offer_id is not None else view_id
-        added = self.repository.record_discovery_impressions(kind, ids, presentation_id, now,
-                                                             recording_ids=recording_ids)
+        added = finalize(self.repository.record_discovery_impressions, kind, ids, presentation_id, now,
+                         recording_ids=recording_ids)
         if added or not str(view_id).startswith('play:'):
             logger.info('Discovery presentation: kind=%s view=%s offer=%s surface=%s ids=%s recordings=%s added=%s',
                         kind, view_id, offer_id, surface or ('playback' if str(view_id).startswith('play:') else None),
@@ -172,30 +175,32 @@ class Discovery:
         memberships = self.repository.album_merge_inputs(previous, target)
         origins = self.repository.origin_merge_inputs('album_id', previous, target)
         member = min((row['found_at'] for row in memberships), default=None)
-        self.repository.apply_album_merge(previous, target, origins, member)
+        finalize(self.repository.apply_album_merge, previous, target, origins, member)
 
     def fetched_albums(self, browse_ids):
         return self.repository.fetched_albums(browse_ids)
 
+    @finalizer
     def remember_album_fetch(self, browse):
         return self.repository.remember_album_fetch(browse)
 
     def discovered_albums_for_artist(self, artist):
         return self.repository.discovered_albums_for_artist(self.artists.resolve(artist))
 
+    @finalizer
     def delete_discovered_albums(self, browse_ids):
         return self.repository.delete_discovered_albums(browse_ids)
 
     def prune_orphan_discovered_tracks(self, held_keys=()):
         gone = self.repository.orphan_track_keys() - set(held_keys)
-        self.repository.delete_pool_entries((), (), gone)
+        finalize(self.repository.delete_pool_entries, (), (), gone)
         return len(gone)
 
     def upsert_discovered_album(self, browse_id, artist, title, year, thumbnail, now, genre=None, *, artist_id=None):
         subject = self.artists.state_id(artist_id if artist_id is not None else artist)
         identity = self.albums.observe(browse_id, title=title, artist=artist, year=year, thumbnail=thumbnail,
             genre=genre, artist_id=subject, rank=1)
-        self.repository.add_album_membership(identity, now)
+        finalize(self.repository.add_album_membership, identity, now)
 
     def upsert_discovered_artist(self, artist, score, because, fits, thumbnail, now, genre=None, *, artist_id=None,
                                  source='discovery', sources=None, takeout_import_id=None):
@@ -209,25 +214,25 @@ class Discovery:
             origin = (self._takeout_origin(takeout_import_id) if takeout_import_id is not None
                       else self._origin(source))
             integrity = self.files.describe('discovery-candidate', identity, explanation)
-            file_id = self.repository.reserve_explanation_file(identity, integrity)
+            file_id = finalize(self.repository.reserve_explanation_file, identity, integrity)
             reference = self.files.publish_reserved(file_id, 'discovery-candidate', identity, explanation,
                                                     expected=integrity)
-            self.repository.store_discovered_artist(identity, score, thumbnail, now, genre, reference=reference,
-                                                    file_id=file_id, origin=origin, genre_key=genre_key)
+            finalize(self.repository.store_discovered_artist, identity, score, thumbnail, now, genre,
+                     reference=reference, file_id=file_id, origin=origin, genre_key=genre_key)
 
     def retain_discovered_artist(self, artist, score):
         identity = self.artists.resolve_exact(artist)
         if identity is not None:
             origin = self._origin('discovery')
-            self.repository.retain_discovered_artist(identity, score, origin=origin,
-                excluded_kinds=('spotify_export', 'spotify_model'))
+            finalize(self.repository.retain_discovered_artist, identity, score, origin=origin,
+                     excluded_kinds=('spotify_export', 'spotify_model'))
 
     def seed_spotify_artists(self, account_id, counts, now, *, min_plays=policy.SPOTIFY_MIN_PLAYS, import_key=None):
         rows = [(self.artists.state_id(name), float(plays)) for name, plays in counts.items() if plays >= min_plays]
         source = f'spotify_export:{account_id}'
         origin = self._origin(source, account_id=account_id, import_key=import_key)
-        return self.repository.seed_spotify_artists(rows, now, origin=origin,
-            excluded_kinds=('spotify_export',))
+        return finalize(self.repository.seed_spotify_artists, rows, now, origin=origin,
+                        excluded_kinds=('spotify_export',))
 
     @staticmethod
     def _takeout_origin(import_id):
@@ -238,7 +243,7 @@ class Discovery:
         origin = self._takeout_origin(import_id)
         # Also retain an origin for imports that contribute no artists: a known
         # zero differs from an older import whose artists were never attributed.
-        self.repository.retain_artist_import_origin(origin)
+        finalize(self.repository.retain_artist_import_origin, origin)
         existing = {a.get('artist', '') for a in (self.get_discovered_artists() or [])}
         seeded = 0
         for artist, plays in counts.items():
@@ -247,8 +252,8 @@ class Discovery:
             if artist in existing:
                 identity = self.artists.resolve_exact(artist)
                 if identity is not None:
-                    self.repository.retain_discovered_artist(identity, plays, origin=origin,
-                        excluded_kinds=('spotify_export', 'spotify_model'))
+                    finalize(self.repository.retain_discovered_artist, identity, plays, origin=origin,
+                             excluded_kinds=('spotify_export', 'spotify_model'))
             else:
                 self.upsert_discovered_artist(artist, plays, None, None, None, now,
                                              takeout_import_id=import_id)
@@ -272,10 +277,10 @@ class Discovery:
             library=False, preferred_key=identity_key, **fields)
         subject = self.tracks.catalog_subject(entry)['recording_id']
         self.keys.add_alias(identity_key, subject, 'discovery')
-        self.repository.add_track_membership(subject, entry, now)
+        finalize(self.repository.add_track_membership, subject, entry, now)
         if source_browse_id:
             origin = self._origin(source_browse_id)
-            self.repository.retain_track_source(subject, video_id or None, now, origin)
+            finalize(self.repository.retain_track_source, subject, video_id or None, now, origin)
             if self.repository.pooled_album(source_browse_id):
                 self.albums.link(entry, source_browse_id, source='discovery')
         # Discovery album and artist genres describe other subjects. This track's
@@ -310,7 +315,7 @@ class Discovery:
 
     def prune_discovered_tracks(self, library_keys, held_keys=()):
         gone = self.repository.discovered_track_keys() & set(library_keys) - set(held_keys or ())
-        self.repository.delete_pool_entries((), (), gone)
+        finalize(self.repository.delete_pool_entries, (), (), gone)
 
     def gc_discovery_pool(self, now, gc_days, held_track_keys):
         with (database_operation('Discovery.gc_discovery_pool'),
@@ -346,4 +351,4 @@ class Discovery:
             public = self.artists.public_keys(candidates)
             artists = [identity for identity in candidates
                        if f'@artist:{identity}' in owned_artists or public[identity] in owned_artists]
-        self.repository.delete_pool_entries(albums, artists, ())
+        finalize(self.repository.delete_pool_entries, albums, artists, ())

@@ -3,10 +3,16 @@
 This is evidence state, not a scheduling signal. Never add a worker wakeup,
 request-time refresh or callback here; RecWorker reads it on its fixed cadence.
 """
-from yt_playlist.repos.content_preparation_state import ACKNOWLEDGED, FIT_VERSION, REFRESH_REVISION
+from yt_playlist.repos.content_preparation_state import FIT_VERSION
 from yt_playlist.repos.recommendation_invalidation import queue_refresh
-from yt_playlist.repos.worker_settings import numbers, read, save
+from yt_playlist.repos.worker_settings import read, save
 from yt_playlist.repos.base import Repo, synchronized
+
+
+def _counters(conn):
+    return conn.execute(
+        'SELECT refresh_revision, refresh_acknowledged FROM rec_vibe_pending WHERE position=0'
+    ).fetchone()
 
 
 class RecRefreshRepo(Repo):
@@ -27,18 +33,18 @@ class RecRefreshRepo(Repo):
 
     @synchronized
     def revision(self):
-        revision, acknowledged = numbers(self.conn, REFRESH_REVISION, ACKNOWLEDGED)
+        revision, acknowledged = _counters(self.conn)
         return revision if revision != acknowledged else None
 
     @synchronized
     def pending_count(self):
-        revision, acknowledged = numbers(self.conn, REFRESH_REVISION, ACKNOWLEDGED)
+        revision, acknowledged = _counters(self.conn)
         return max(0, revision - acknowledged)
 
     @synchronized
     def enqueue(self):
-        queue_refresh(self.conn)
-        self.conn.commit()
+        with self.conn.atomic(join=True):
+            queue_refresh(self.conn)
 
     @synchronized
     def publish_notification(self):
@@ -57,6 +63,9 @@ class RecRefreshRepo(Repo):
             return
         # Retire the captured batch even if more requests arrived during the
         # fit. Counting that batch again would immediately admit another fit.
-        current, acknowledged = numbers(self.conn, REFRESH_REVISION, ACKNOWLEDGED)
+        current, acknowledged = _counters(self.conn)
         if acknowledged < revision <= current:
-            save(self.conn, ACKNOWLEDGED, revision)
+            self.conn.execute(
+                'UPDATE rec_vibe_pending SET refresh_acknowledged=? WHERE position=0',
+                (revision,),
+            )

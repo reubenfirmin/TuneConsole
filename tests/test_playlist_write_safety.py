@@ -8,7 +8,7 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from yt_playlist.core import fao
-from yt_playlist.library import executor, undo_capture
+from yt_playlist.library import executor, playlist_commands, undo_capture
 from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 
 
@@ -16,7 +16,7 @@ from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 def transfer(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     # Keep failing-read scenarios focused on the deletion decision, without retry delays.
-    monkeypatch.setattr(executor, "with_retry", lambda fn: fn())
+    monkeypatch.setattr(playlist_commands, "with_retry", lambda fn: fn())
     capture_delays = []
     capture = partial(undo_capture.capture_post, sleep=capture_delays.append)
     capture_snapshot = partial(undo_capture.capture_post_snapshot, sleep=capture_delays.append)
@@ -43,7 +43,7 @@ def _run(t, operation):
     if operation == "merge":
         return executor.apply_result(t.store, t.clients, [t.keeper, t.source], ["v1", "v2"], t.keeper, 10)
     if operation == "move":
-        return executor.copy_or_move_playlist(t.store, t.source, t.target_identity,
+        return playlist_commands.copy_or_move_playlist(t.store, t.source, t.target_identity,
                                               t.source_client, t.target_client, 10, delete_source=True)
     aid = executor.store_plan(t.store, executor.MergePlan(t.source, t.keeper, [], []),
                               "delete", "SOURCE", 1)

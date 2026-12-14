@@ -1,5 +1,12 @@
 """Resolve onboarding evidence criteria before reading catalog facts."""
-from yt_playlist.rec import readiness_criteria as criteria
+from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, POOLED_SOURCES
+
+FAMILIAR_SONGS = 2
+FAMILIAR_PLAYS = 2
+MEASURED_VIBE_SOURCES = ('audio_measurement',)
+PROXY_VIBE_SOURCES = (*POOLED_SOURCES, ACOUSTICBRAINZ_ESTIMATE)
+VIBE_MINIMUM_SUPPORT = 0
+COMPLETED_LASTFM_STATUSES = ('found', 'no_match')
 
 
 class Readiness:
@@ -8,7 +15,7 @@ class Readiness:
 
     def familiar_albums(self):
         return self.repository.familiar_albums(
-            minimum_songs=criteria.FAMILIAR_SONGS, minimum_plays=criteria.FAMILIAR_PLAYS)
+            minimum_songs=FAMILIAR_SONGS, minimum_plays=FAMILIAR_PLAYS)
 
     def library_sample(self, per_genre):
         return self.repository.library_sample(per_genre, maximum_duration=self.eligibility.maximum_duration())
@@ -22,16 +29,16 @@ class Readiness:
 
     def has_vibe_evidence(self):
         return self.repository.has_vibe_evidence(
-            sources=criteria.MEASURED_VIBE_SOURCES + criteria.PROXY_VIBE_SOURCES,
-            minimum_support=criteria.VIBE_MINIMUM_SUPPORT)
+            sources=MEASURED_VIBE_SOURCES + PROXY_VIBE_SOURCES,
+            minimum_support=VIBE_MINIMUM_SUPPORT)
 
     def vibe_evidence(self):
         return self.repository.vibe_evidence(
-            measured_sources=criteria.MEASURED_VIBE_SOURCES,
-            proxy_sources=criteria.PROXY_VIBE_SOURCES, minimum_support=criteria.VIBE_MINIMUM_SUPPORT)
+            measured_sources=MEASURED_VIBE_SOURCES,
+            proxy_sources=PROXY_VIBE_SOURCES, minimum_support=VIBE_MINIMUM_SUPPORT)
 
     def journey_history(self):
-        return self.repository.journey_history(provider='lastfm', completed_statuses=criteria.COMPLETED_LASTFM_STATUSES)
+        return self.repository.journey_history(provider='lastfm', completed_statuses=COMPLETED_LASTFM_STATUSES)
 
     def first_live_at(self):
         return self.repository.first_live_at()

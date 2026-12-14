@@ -1,7 +1,7 @@
 """Repository catalog writes refresh consumers without row triggers."""
 import pytest
 
-from yt_playlist.repos import discovery_candidates, recording_library, track_sources, worker_settings
+from yt_playlist.repos import discovery_candidates, recording_library, track_sources
 from yt_playlist.repos import recommendation_invalidation
 
 
@@ -9,7 +9,7 @@ def test_source_metadata_noop_changed_and_failed_notification(store, monkeypatch
     entry = store.tracks.upsert_track('catalog-refresh', 'Catalog refresh', 'Catalog artist')
     rid = store.tracks.recording_for_source('catalog-refresh')
     def revisions():
-        return (int(worker_settings.read(store.conn, 'recommendation_refresh_revision')),
+        return (store.conn.execute('SELECT refresh_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0],
                 store.conn.execute('SELECT revision FROM content_refreshes JOIN recordings USING(identity_key) '
                                    'WHERE id=?', (rid,)).fetchone()[0])
     before = revisions()
@@ -45,10 +45,10 @@ def test_discovery_projection_follows_candidate_saved_and_collection_membership(
     with store.conn.atomic():
         track_sources.remove_from_library(store.conn, 'catalog-discovery')
     assert flags() == (1, 0, 0)
-    before = worker_settings.read(store.conn, 'recommendation_refresh_revision')
+    before = store.conn.execute('SELECT refresh_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0]
     with store.conn.atomic():
         discovery_candidates.admit_track(store.conn, rid, entry, 12., merge=True)
-    assert worker_settings.read(store.conn, 'recommendation_refresh_revision') == before
+    assert store.conn.execute('SELECT refresh_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0] == before
     with store.conn.atomic():
         discovery_candidates.clear_track(store.conn, rid)
         recording_library.refresh(store.conn, (rid,))

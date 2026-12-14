@@ -98,6 +98,7 @@ def test_partial_restart_and_completed_reload_keep_earned_progress(tmp_path):
 
 
 def test_upgrade_preserves_completed_owner_and_removes_old_settings(tmp_path, monkeypatch):
+    from tests.core.predecessor_catalog import seed_entry
     from tests.genre_catalog_support import bound_catalog
     from yt_playlist.core.migrations import regular, schema_bootstrap
     from yt_playlist.core.migrations.onboarding_progress import OLD_KEYS
@@ -110,7 +111,7 @@ def test_upgrade_preserves_completed_owner_and_removes_old_settings(tmp_path, mo
     with monkeypatch.context() as predecessor:
         predecessor.setattr(regular, 'CHANGES', regular.CHANGES[:280])
         prior.init_schema()
-    seed_catalog_track(prior, 'old|artist', 'Old song', 'Artist', video_id='old')
+    seed_entry(prior.conn, 'old', 'Old song', 'Artist')
     prior.settings.set_setting('onboard_setup_complete', '1')
     prior.settings.set_setting('home_main_unlocks_complete_at', '123')
     prior.conn.close()

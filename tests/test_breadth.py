@@ -33,9 +33,9 @@ def test_breadth_zero_when_untagged(breadth_store):
 
 
 def test_liked_landscape_keeps_missing_evidence_visible_and_separates_the_lenses():
-    rows = [('jazz', 1, '{"name":"Blue room"}', 3),
-            ('jazz', 2, '{"name":"Quiet jazz"}', 1),
-            ('techno', 3, '{"name":"Late pulse"}', 2),
+    rows = [('jazz', 1, 'Blue room', 3),
+            ('jazz', 2, 'Quiet jazz', 1),
+            ('techno', 3, 'Late pulse', 2),
             (None, None, None, 4)]
     result = taste_analysis.liked_landscape(rows, family_labels={'jazz': 'Jazz', 'techno': 'Techno'})
     assert (result['total'], result['genre_known'], result['group_mapped'], result['group_count']) == (10, 6, 6, 3)
@@ -53,7 +53,7 @@ def test_liked_landscape_does_not_turn_unknown_songs_into_a_narrow_score():
 
 
 def test_liked_landscape_keeps_every_small_group_in_the_matrix():
-    rows = [(None, index, f'{{"name":"Region {index}"}}', index + 1) for index in range(12)]
+    rows = [(None, index, f'Region {index}', index + 1) for index in range(12)]
     result = taste_analysis.liked_landscape(rows, family_labels={})
     assert len(result['groups']) == 12
     assert [(row['name'], row['count']) for row in result['groups'][-2:]] == [
@@ -62,7 +62,7 @@ def test_liked_landscape_keeps_every_small_group_in_the_matrix():
 
 
 def test_heatmap_keeps_full_precision_of_relationship_scores():
-    definitions = [(1, '{"name":"Blue room"}'), (2, '{"name":"Late pulse"}')]
+    definitions = [(1, 'Blue room'), (2, 'Late pulse')]
     crossings = [(1, 2, .69999, .123456)]
     result = taste_analysis.liked_landscape([(None, group, name, 1) for group, name in definitions],
                                           family_labels={})

@@ -11,12 +11,11 @@ from yt_playlist.composition.store import Store
 from yt_playlist.core.artist_credits import Credit, Member
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.core.migrations import remove_artist_credit_triggers as upgrade
-from yt_playlist.repos import artist_catalog, artist_credit_storage, worker_settings
-from yt_playlist.repos.content_preparation_state import REFRESH_REVISION
+from yt_playlist.repos import artist_catalog, artist_credit_storage
 
 
 def requests(store):
-    return (worker_settings.number(store.conn, REFRESH_REVISION),
+    return (store.conn.execute('SELECT refresh_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0],
             store.conn.execute("SELECT seq FROM sqlite_sequence WHERE name='content_refresh_queue'").fetchone()[0])
 
 

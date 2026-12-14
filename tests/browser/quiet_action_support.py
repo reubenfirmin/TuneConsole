@@ -65,7 +65,8 @@ def action_evidence(page, request, tmp_path):
              'app.js', 'app-navigation.js', 'read-recovery.js', 'home.js', 'playback-status.js',
              'app-styles.css', 'music-search.js', 'playback-controls.js', 'custom-commands.js',
              'cluster.js', 'cluster-state.js', 'cluster-storage.js', 'cluster-renderer.js',
-             'album-listening.js', 'album-player.js', 'playback-controller.js',
+             'album-listening.js', 'album-player.js',
+             'playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js',
              'radio.js', 'radio-artwork.js')
     assets = {name: (web / 'static' / name).read_bytes() for name in names}
     files = [web / 'static' / name for name in names] + [web / 'templates' / name for name in (

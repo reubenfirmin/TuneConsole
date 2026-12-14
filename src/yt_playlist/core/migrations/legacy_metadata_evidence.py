@@ -97,7 +97,11 @@ def _legacy_append_history(conn, entry, recording, field, source, operation, val
     from yt_playlist.repos import worker_settings
     serial_key = 'metadata_history_high_water'
     identity = int(worker_settings.read(conn, serial_key, '0')) + 1
-    worker_settings.save(conn, serial_key, str(identity))
+    conn.execute(
+        'INSERT INTO settings(key,value) VALUES (?,?) '
+        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+        (serial_key, str(identity)),
+    )
     encoded_val = int(value) if isinstance(value, bool) else (
         {'hex': value.hex().upper()} if isinstance(value, bytes) else value
     )

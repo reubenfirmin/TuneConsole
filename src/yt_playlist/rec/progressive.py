@@ -12,6 +12,7 @@ import logging
 import math
 import sys
 import time
+from types import SimpleNamespace
 import uuid
 
 from yt_playlist.core.activity import check_stopping, WorkBudgetExceeded, WorkClosing
@@ -23,6 +24,21 @@ from yt_playlist.rec import content_character, content_model, musical_preparatio
 from yt_playlist.rec import vibe_preparation
 from yt_playlist.core.rec_model_policy import VectorChanges
 from yt_playlist.util import genre_catalog
+
+
+def _source_commands(preparation):
+    store, budget = preparation.store, preparation.budget
+    return SimpleNamespace(
+        capturing=lambda: preparation._capturing is not None,
+        advance=preparation._advance_capture,
+        repair=preparation._repair_for_capture,
+        vibe=lambda: vibe_preparation.step(store, preparation.batch),
+        pending=lambda: store.prepared_content.pending(preparation.batch),
+        start=preparation._start_capture,
+        musical=lambda now: musical_preparation.source_step(
+            store, now, batch=preparation.batch, seconds=budget.capture_seconds),
+        musical_pending=lambda: store.musical_profiles.pending(),
+    )
 
 log = logging.getLogger(__name__)
 
@@ -356,8 +372,7 @@ class Preparation:
                 or (now >= self.retry_fit_at and self._basis_reason(now) is not None))
 
     def capture(self, now):
-        from yt_playlist.composition.preparation_composition import source_commands
-        return self.turns.capture(source_commands(self), now)
+        return self.turns.capture(_source_commands(self), now)
 
     def _start_capture(self, pending, now):
         self._capturing_pending = pending

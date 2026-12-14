@@ -157,9 +157,9 @@ def test_delete_empty_refuses_if_not_empty(store, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("failure", [TimeoutError("timed out"), KeyError("musicPlaylistShelfRenderer")])
 def test_delete_empty_failed_read_keeps_row_and_cleanup_summary(store, monkeypatch, tmp_path, failure, caplog):
-    from yt_playlist.library import executor
+    from yt_playlist.library import playlist_commands
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    monkeypatch.setattr(executor, "with_retry", lambda fn: fn())
+    monkeypatch.setattr(playlist_commands, "with_retry", lambda fn: fn())
     iid = store.accounts.upsert_account("main", None, True)
     empty = store.playlists.upsert_playlist(iid, "PLempty", "Empty at last sync", 0, "h", 1.0)
     client = FakeClient(tracks={"PLempty": [_track("new", "Added elsewhere", "X")]})

@@ -34,6 +34,7 @@ from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.radio_preparation import RadioPreparation
 from yt_playlist.web.radio_projection import saved_view, status_view
 from yt_playlist.web.radio_state import LaunchAdmission, Phase
+from yt_playlist.web import radio_launch, radio_monitor, radio_transitions
 from yt_playlist.core.worker_coordinator import Again, INTERACTIVE, finalizer
 from yt_playlist.controllers.youtube.first_song_playlist import create_first_song_playlist
 from yt_playlist.core.read_role import background_reads, is_background_read
@@ -76,6 +77,35 @@ class PlaylistRadio:
         self.launch_receipts = OrderedDict(self.persistence.launch_receipts())
         self.cancelled_launches = OrderedDict()
         self._background_steps = {}
+        if hasattr(ctx.bridge, 'add_listener'):
+            ctx.bridge.add_listener(self._on_bridge_event)
+
+    @staticmethod
+    def _is_audible_snapshot(snap):
+        return (
+            isinstance(snap, dict)
+            and bool(snap.get('video_id'))
+            and bool(snap.get('output_ready'))
+            and not snap.get('paused')
+            and not snap.get('ended')
+            and not snap.get('muted')
+            and not snap.get('tab_muted')
+        )
+
+    def _on_bridge_event(self, kind, previous=None, current=None):
+        if kind not in ('observe', 'resume'):
+            return
+        prev_snap = previous[0] if isinstance(previous, tuple) else previous
+        curr_snap = current[0] if isinstance(current, tuple) else current
+        if not self._is_audible_snapshot(curr_snap):
+            return
+        if self._is_audible_snapshot(prev_snap) and curr_snap.get('video_id') == prev_snap.get('video_id'):
+            return
+        with self.lock:
+            s = self.session
+            wake = bool(self._is_current(s) and s.monitoring)
+        if wake:
+            self._wake(s)
 
     def _schedule_steps(self, name, steps, *, parallel=False):
         self._background_steps[name] = steps
@@ -341,55 +371,7 @@ class PlaylistRadio:
         Reconciling confirmed forward progress here keeps On Air replenishing
         even when no TuneConsole tab is open, focused, or polling.
         """
-        bridge = getattr(self.ctx, 'bridge', None)
-        if bridge is None or not bridge.connected:
-            return False
-        if hasattr(bridge, 'player_snapshot'):
-            playing, seen, *_ = bridge.player_snapshot()
-        else:
-            playing = dict(bridge.now_playing) if bridge.now_playing is not None else None
-            seen = getattr(bridge, 'now_playing_seen_at', None)
-        if (not playing or seen is None or time.monotonic() - seen > 8
-                or not playing.get('output_ready') or playing.get('paused')
-                or playing.get('ended') or playing.get('muted') or playing.get('tab_muted')
-                or playing.get('brand_known') is not True):
-            return False
-        with self.lock:
-            if s is not self.session or not self._is_current(s):
-                return False
-            episode_id = s.episode_id
-            local_id = s.local_id
-            current_position = s.position
-            intent = s.playback_intent
-            last_rotation_at = getattr(s, 'last_rotation_at', 0.0)
-        if (intent is not None and hasattr(bridge, 'playback_intent_current')
-                and not bridge.playback_intent_current(intent)):
-            return False
-        if last_rotation_at > 0 and seen <= last_rotation_at:
-            return False
-        account = resolve_identity(self.ctx.store, playing.get('brand_id') or '')
-        if account is None:
-            return False
-        entry = self.recordings.observed_entry(s, playing, account)
-        if entry is None:
-            return False
-        occurrence_id = entry.get('occurrenceId')
-        if occurrence_id is None:
-            return False
-        playlist = self.ctx.store.playlists.device_playlist(local_id)
-        rows = playlist['entries'] if playlist else ()
-        index = next((i for i, row in enumerate(rows) if row['id'] == occurrence_id), None)
-        if index is None or index <= current_position:
-            return False
-        # Never let a YouTube-only progression silently skip over a local-audio
-        # occurrence or hijack playback while the active slot is local audio.
-        start = max(0, current_position)
-        if index > start:
-            intervening = self.recordings.entries(s, position=start, count=index - start, playlist=playlist)
-            if any(item.get('source') == 'local' for item in intervening):
-                return False
-        result = self.rotate_recording(episode_id, occurrence_id, forward_only=True, observed_at=seen)
-        return bool(result.get('changed'))
+        return radio_monitor.observe_recording_progress(self, s, resolve_identity_fn=resolve_identity)
 
     def _monitor_recordings(self, s):
         """Maintain the application's job and reconcile live YouTube progress.
@@ -399,37 +381,7 @@ class PlaylistRadio:
         on the session's mirror playlist can advance forward rotation even
         without an open TuneConsole tab.
         """
-        def cancelled():
-            return s.stop.is_set() or s is not self.session or not self.work.accepting
-
-        try:
-            while not cancelled():
-                yield 2
-                s.wake.clear()
-                if cancelled():
-                    break
-                try:
-                    with self.lock:
-                        needs_seed_plan = (not s.directions_initial_requested and s.directions is not None
-                                           and not any(s.directions.slots))
-                    if needs_seed_plan:
-                        # Recover the requested preparation after restart even
-                        # if this app never received a now-playing event.
-                        self.queue.prepare(s)
-                    with self.work.worker_run('radio_session'), cancellable_work(cancelled):
-                        self._observe_recording_progress(s)
-                        self.playback.sync(self._delivery(s))
-                        self._maintain_recordings(s)
-                        self._refresh_now(s)
-                        self.persistence.save_if_dirty(s)
-                except WorkClosing:
-                    if cancelled():
-                        break
-                except Exception:
-                    logger.warning('Radio recording maintenance deferred', exc_info=True)
-        finally:
-            with self.lock:
-                s.monitoring = False
+        return radio_monitor.monitor_recordings(self, s)
 
     def _maintain_recordings(self, s):
         """Refresh useful session evidence on the recurring application reader.
@@ -438,50 +390,7 @@ class PlaylistRadio:
         independent of player callbacks. Capture rows briefly, calculate without
         domain locks, and merge by recording identity so saved audio stays fixed.
         """
-        if not self.work.coordinator.current:
-            return self.work.start_worker(lambda: self._maintain_recordings(s),
-                                          worker='radio_session').result()
-        now = time.monotonic()
-        with self.lock:
-            if s is not self.session or s.stop.is_set() or s.directions is None:
-                return
-            source = s.candidates
-            metadata_due = bool(s.seen_menus and now - s.metadata_checked_at >= 6)
-            upgrade_due = (getattr(source, 'model_ready', True) and not source.modes
-                           and now - s.candidates_checked_at >= 6)
-            feedback_due = now - s.feedback_checked_at >= 6
-            if not metadata_due and not upgrade_due and not feedback_due:
-                return
-            if metadata_due:
-                s.metadata_checked_at = now
-            if upgrade_due:
-                s.candidates_checked_at = now
-            if feedback_due:
-                s.feedback_checked_at = now
-            view = replace(s.candidate_view(), directions=s.directions.snapshot(),
-                           selected=deepcopy(tuple(s.tracks)))
-            history = deepcopy(s.history_view())
-            active = view.directions.active
-            branch = view.directions.slots[active]
-            selected = (active, branch['id'] if branch else None)
-            feedback_context = s.feedback_context()
-        if feedback_due:
-            self._publish_recording_feedback(s, source, self.preparation.feedback(view, feedback_context))
-        if metadata_due:
-            result = self.preparation.metadata(view, history, active)
-            if result is not None:
-                self._publish_recording_metadata(s, source, result)
-        if upgrade_due:
-            upgrade = self.preparation.upgrade(view, history, RadioCandidates)
-            if upgrade is not None:
-                swapped = [False]
-                try:
-                    self._publish_recording_upgrade(s, source, selected, upgrade, swapped=swapped)
-                finally:
-                    if swapped[0]:
-                        source.close()
-                    else:
-                        upgrade.candidates.close()
+        return radio_monitor.maintain_recordings(self, s, radio_candidates_cls=RadioCandidates)
 
     @finalizer
     def _publish_recording_feedback(self, s, source, result):
@@ -490,94 +399,17 @@ class PlaylistRadio:
         Feedback requests the next independent pass. It never rewinds a saved
         queue, changes its current song, or waits for extension execution.
         """
-        persist = False
-        with self.operation, self.lock:
-            if s is not self.session or s.stop.is_set() or s.candidates is not source:
-                return
-            # Restored menus can serve saved songs before model construction.
-            # Do not accidentally load the full catalog on the writer. A later
-            # model construction reads current exclusions itself.
-            model = source._model if isinstance(source, RestoredCandidates) else source
-            if model is not None:
-                model.eligibility_at = max(model.eligibility_at, result.eligibility_at)
-                model.blocked, model.muted = set(result.blocked), set(result.muted)
-            s.accept_feedback(result.update)
-            if result.update.changed:
-                self.queue.directions.request(s)
-                persist = True
-        if persist:
-            self._persist(s)
-            self._notify_ui()
+        return radio_monitor.publish_recording_feedback(self, s, source, result)
 
     @finalizer
     def _publish_recording_metadata(self, s, source, result):
-        persist = False
-        with self.operation, self.lock:
-            if s is not self.session or s.stop.is_set() or s.candidates is not source:
-                return
-            metadata = {track['key']: track for track in result.tracks}
-            # A catalog representative may use different audio after enrichment.
-            # The saved occurrence and deliberate source choice remain authoritative.
-            cached = [source.by_key[key] for key in metadata if key in source.by_key]
-            rows = [*s.tracks, *s.heard, *cached,
-                    *(track for branch in s.directions.slots if branch
-                      for track in (branch['anchor'], *branch['tracks']))]
-            changed = False
-            for row in rows:
-                values = metadata.get(row['key'])
-                if values is None:
-                    continue
-                values = {key: value for key, value in values.items() if key not in SOURCE_IDENTITY}
-                changed |= any(row.get(key) != value for key, value in values.items())
-                row.update(deepcopy(values))
-            if hasattr(source, 'axes'):
-                source.axes.update(result.axes)
-            if changed:
-                if hasattr(source, 'affinities'):
-                    source.affinities.clear()
-                s.metadata_revision += 1
-            rejected = set(result.rejected) - s.metadata_rejected
-            s.metadata_rejected.update(result.rejected)
-            if rejected:
-                s.directions.blocked.update(rejected)
-                s.feedback_dirty = True
-                self.queue.directions.request(s)
-            persist = changed or bool(rejected)
-        if persist:
-            self._persist(s)
-            self._notify_ui()
+        return radio_monitor.publish_recording_metadata(self, s, source, result)
 
     @finalizer
     def _publish_recording_upgrade(self, s, source, selected, upgrade, *, swapped=None):
-        with self.operation, self.lock:
-            if s is not self.session or s.stop.is_set() or s.candidates is not source:
-                return False
-            active = s.directions.active
-            branch = s.directions.slots[active]
-            # A concrete explicit stream choice owns its branch. Do not adopt a
-            # candidate handoff prepared for a different active choice.
-            if selected != (active, branch['id'] if branch else None):
-                return False
-            self.queue.directions.cancel(s)
-            directions = s.directions.snapshot()
-            directions.candidates = upgrade.candidates
-            prepared = upgrade.directions.slots[active]
-            if branch is not None and prepared is not None:
-                directions.slots[active]['cluster_id'] = prepared['cluster_id']
-                directions.slots[active]['label'] = prepared['label']
-            # Calculation already hydrated these rows. Retaining newer committed
-            # metadata here is a dictionary merge, never catalog/provider work.
-            for track in (*s.tracks, *s.heard):
-                upgrade.candidates.by_key[track['key']] = track
-                if video := track.get('video_id'):
-                    upgrade.candidates.by_video[video] = track
-            s.candidates, s.directions = upgrade.candidates, directions
-            if swapped is not None:
-                swapped[0] = True
-            self.queue.directions.request(s, force=True, slots=[slot for slot in range(4) if slot != active])
-        self._persist(s)
-        self._notify_ui()
-        return True
+        return radio_monitor.publish_recording_upgrade(
+            self, s, source, selected, upgrade, swapped=swapped,
+        )
 
     def _eligible_seeds(self, tracks, *, store=None):
         """Recheck cached suggestions without rebuilding models or changing the offer."""
@@ -682,115 +514,10 @@ class PlaylistRadio:
                  else stored.get(t['key'], {}).get('duration', t.get('duration'))} for t in history]
 
     def _finish_episode(self, s, episode_id, ending, at):
-        if s is not None:
-            with self.lock:
-                current = s is self.session
-            if current:
-                self._persist(s)
-                return
-        self.persistence.stop_saved(episode_id=episode_id, reason='playback_handoff',
-                                    ending=ending, at=at)
+        return radio_launch.finish_episode(self, s, episode_id, ending, at)
 
     def stop(self, *, launch_id=None, episode_id=None, ending=None):
-        if episode_id is not None:
-            at = self.ctx.now_fn() if ending else None
-            submit_replaced = False
-            submit_stopped = False
-            notify = False
-            with self.lock:
-                # Replacing this episode's audio must not cancel a newer Start.
-                s = self.session
-                has_launches = bool(self.launch_requests)
-                if s is not None:
-                    if s.episode_id != episode_id:
-                        submit_replaced = bool(ending)
-                    elif s.phase == Phase.STOPPED:
-                        submit_stopped = bool(ending and radio_journal.finish(s.journal, at=at, **ending))
-                    else:
-                        if ending:
-                            radio_journal.finish(s.journal, at=at, **ending)
-                        s.request_stop(reason='playback_handoff')
-                        self.queue.cancel(s)
-                        if not s.monitoring:
-                            s.move(Phase.STOPPED)
-                        submit_stopped = True
-                        notify = True
-            if s is not None:
-                if submit_replaced:
-                    self.work.submit(self.persistence.stop_saved, episode_id=episode_id,
-                                     reason='playback_handoff', ending=ending, at=at)
-                elif submit_stopped:
-                    self.work.submit(self._finish_episode, s, episode_id, ending, at)
-                if notify:
-                    self._notify_ui(playback=True)
-                return {"ok": True, **self.status()}
-            with self.ctx.store.read_view() as reader:
-                saved = self.persistence.view(reader)
-            if saved and not saved.get('stopped') and saved.get('episode_id') == episode_id:
-                self.persistence.unjoined_playlist_id = None
-                def stop_saved():
-                    self.persistence.stop_saved(episode_id=episode_id, reason='playback_handoff',
-                                                ending=ending, at=at)
-                    self._notify_ui(playback=True)
-                self.work.submit(stop_saved)
-                if has_launches:
-                    return {"ok": True, **self.status()}
-                return {"ok": True, **saved_view({**saved, 'phase': Phase.STOPPED, 'stopped': True}, active=False)}
-            if ending:
-                self.work.submit(self.persistence.stop_saved, episode_id=episode_id,
-                                 reason='playback_handoff', ending=ending, at=at)
-            return {"ok": True, **self.status()}
-        cancelled_any = False
-        with self.lock:
-            if launch_id is not None:
-                # A Cancel can overtake its Start on the network. Keep a bounded
-                # receipt beyond the browser's 45-second launch deadline so that
-                # delayed admission cannot create a session after cancellation.
-                self._expire_cancelled_launches()
-                self.cancelled_launches[launch_id] = time.monotonic()
-                self.cancelled_launches.move_to_end(launch_id)
-                while len(self.cancelled_launches) > 256:
-                    self.cancelled_launches.popitem(last=False)
-            for request, launch in self.launch_requests.items():
-                if launch_id is None or launch.launch_id == launch_id:
-                    if not request.is_set():
-                        cancelled_any = True
-                    request.set()
-            if launch_id is None:
-                self.tuning_serial = self.reserve_action()
-        with self.lock:
-            s = self.session
-            if s and (launch_id is None or s.launch_id == launch_id):
-                if s.phase == Phase.STOPPED:
-                    if cancelled_any:
-                        self._notify_ui(playback=True)
-                    return {"ok": True, **self.status()}
-                s.request_stop(reason='cancel_launch' if launch_id else 'stop_request')
-                self.queue.cancel(s)
-                if not s.monitoring:
-                    s.move(Phase.STOPPED)
-            else:
-                s = None
-        if s:
-            # Stop is live cancellation; only its checkpoint needs the writer.
-            # Never restore a session or borrow the writer in this request.
-            self.work.submit(self._persist, s)
-            self._notify_ui(playback=True)
-        else:
-            if cancelled_any:
-                self._notify_ui(playback=True)
-            with self.ctx.store.read_view() as reader:
-                saved = self.persistence.view(reader)
-            if saved and (launch_id is None or saved.get('launch_id') == launch_id):
-                # Identify the saved episode now. A newer Start can publish
-                # before this command runs and must not inherit the old Stop.
-                saved_episode_id = saved['episode_id']
-                self.persistence.unjoined_playlist_id = None
-                def stop_saved():
-                    self.persistence.stop_saved(launch_id, episode_id=saved_episode_id)
-                    self._notify_ui(playback=True)
-                self.work.submit(stop_saved)
-        return {"ok": True, **self.status()}
+        return radio_launch.stop_radio(self, launch_id=launch_id, episode_id=episode_id, ending=ending)
 
     def seen(self, menu_id):
         if self.session is None:
@@ -1010,7 +737,10 @@ class PlaylistRadio:
                 # Candidate loading is detached from both the operation
                 # lock and the frontend FIFO. Stop/Play/select stay usable.
                 check_stopping()
+                self._observe_recording_progress(s)
                 prepared = self.recordings.prepare_tuning(s, values)
+            if current():
+                self._observe_recording_progress(s)
             applied, _ = self._publish_recording_tuning(s, prepared, serial,
                                                         adopted=adopted, retired=retired)
             return {'ok': applied, **({} if applied else {'tune_reason': 'superseded'}), **self.status()}
@@ -1059,50 +789,13 @@ class PlaylistRadio:
         return True, retired_candidates
 
     def _expire_cancelled_launches(self):
-        cutoff = time.monotonic() - 120
-        while self.cancelled_launches and next(iter(self.cancelled_launches.values())) < cutoff:
-            self.cancelled_launches.popitem(last=False)
+        return radio_launch.expire_cancelled_launches(self)
 
     @contextmanager
     def launch_request(self, launch_id=None):
         """Reserve cancellation before HTTP preflight or worker admission."""
-        with self.lock:
-            launch = LaunchAdmission(launch_id, requested_at=self.ctx.now_fn())
-            self._expire_cancelled_launches()
-            if launch_id in self.cancelled_launches:
-                launch.cancelled.set()
-            else:
-                pending = (next((request for request in self.launch_requests.values()
-                                 if request.launch_id == launch_id), None) if launch_id is not None else None)
-                if pending is not None:
-                    launch = replace(pending, replay=True)
-                elif launch_id in self.launch_receipts:
-                    launch.replay = True
-                    launch.finished.set()
-                else:
-                    # A distinct Start supersedes Apply before its worker runs.
-                    self.tuning_serial = self.reserve_action()
-            owns_request = not launch.replay
-            if owns_request:
-                self.launch_requests[launch.cancelled] = launch
-        if owns_request:
-            self._notify_ui(playback=True)
-        try:
+        with radio_launch.launch_request_context(self, launch_id=launch_id) as launch:
             yield launch
-        finally:
-            if owns_request:
-                with self.lock:
-                    self.launch_requests.pop(launch.cancelled, None)
-                    launch.finished.set()
-                    if launch.launch_id is not None:
-                        self.launch_results[launch.launch_id] = launch
-                        # Recent failed/cancelled jobs need read-only HTTP
-                        # recovery too; successful launches also have a saved
-                        # receipt. This is application job state, not an
-                        # extension receipt or playback confirmation.
-                        while len(self.launch_results) > 64:
-                            self.launch_results.popitem(last=False)
-                self._notify_ui(playback=True)
 
     def launch_result(self, launch_id):
         """Read one application's launch outcome without doing launch work.
@@ -1111,55 +804,7 @@ class PlaylistRadio:
         original launch ID to adopt the result of the already admitted job.
         This lookup neither consults YouTube nor schedules any worker.
         """
-        with self.lock:
-            result = {'launch_id': launch_id, 'pending': False}
-            if launch_id in self.cancelled_launches:
-                return {**result, 'ok': False, 'cancelled': True}
-            launch = next((item for item in self.launch_requests.values()
-                           if item.launch_id == launch_id), self.launch_results.get(launch_id))
-            if launch is not None:
-                if launch.cancelled.is_set():
-                    return {**result, 'ok': False, 'cancelled': True}
-                if not launch.finished.is_set():
-                    return {**result, 'pending': True}
-                if launch.error is not None:
-                    return {**result, 'ok': False}
-                if launch.result is not None:
-                    return {**launch.result, **result}
-            episode = self.launch_receipts.get(launch_id)
-            s = self.session
-            if s is not None and s.launch_id == launch_id and episode == s.episode_id:
-                if s.stop.is_set() or s.stopped_by_user:
-                    return {**result, 'ok': False, 'cancelled': True}
-                state = self.status()
-                target = SimpleNamespace(local_id=s.local_id, episode_id=s.episode_id)
-            elif s is not None or episode is None:
-                return {**result, 'ok': False, 'unknown': True}
-            else:
-                state = target = None
-        if target is None:
-            # A committed receipt survives process restart. Project its saved
-            # checkpoint directly: join() would adopt a session and start work
-            # merely because the browser is reconciling a lost HTTP response.
-            with self.ctx.store.read_view() as reader:
-                saved = self.persistence.view(reader)
-            if (not saved or not saved.get('app_owned') or saved.get('launch_id') != launch_id
-                    or saved.get('episode_id') != episode):
-                return {**result, 'ok': False, 'unknown': True}
-            if saved.get('stopped') or saved.get('halted'):
-                return {**result, 'ok': False, 'cancelled': True}
-            state = saved_view(saved, active=True)
-            target = SimpleNamespace(local_id=saved['local_id'], episode_id=episode)
-        # Resolve the entire already saved queue outside the live-state lock.
-        # A receipt does not retain the original seed input; truncating this to
-        # one row would drop a playlist seed's remaining occurrences on recovery.
-        entries = self.recordings.entries(target, position=0)
-        with self.lock:
-            if launch_id in self.cancelled_launches or s is not None and s.stop.is_set():
-                return {**result, 'ok': False, 'cancelled': True}
-            if self.session is not s:
-                return {**result, 'ok': False, 'unknown': True}
-        return {**state, **result, 'ok': True, 'entries': entries}
+        return radio_launch.read_launch_result(self, launch_id)
 
     def seed_playlist(self, seed_key=None, *, video_id=None, menu_id=None):
         """Save the clicked song as its one-song playlist and create it in YouTube.
@@ -1168,150 +813,36 @@ class PlaylistRadio:
         (see first_song_playlist). After it, every command to the extension is
         one-way. Returns the saved playlist and occurrence identity.
         """
-        saved = self.work.start_worker(
-            lambda: self.recordings.save_seed_playlist(seed_key, video_id=video_id, menu_id=menu_id),
-            worker='radio_launch', priority=INTERACTIVE).result()
-        create_first_song_playlist(self.work, self.ctx.store.youtube,
-                                   lambda: self.ctx.client_provider() or {}, saved['playlist_id'])
-        return saved
+        return radio_launch.create_seed_playlist(
+            self, seed_key=seed_key, video_id=video_id, menu_id=menu_id,
+            create_first_song_fn=create_first_song_playlist,
+        )
 
     def start(self, seed_video_id=None, local_date=None, menu_id=None, *, recording_key=None, playlist_id=None,
               intent=None, launch=None, seed_playback_id=None, seed_playlist_id=None):
-        if not self.work.coordinator.current:
-            # Keep CLI/local service callers on the same preparation boundary.
-            # In particular, publication must acquire the writer before any
-            # operation lock, just as it does for an admitted browser launch.
-            return self.work.start_worker(lambda: self.start(seed_video_id, local_date, menu_id,
-                recording_key=recording_key, playlist_id=playlist_id, intent=intent, launch=launch,
-                seed_playback_id=seed_playback_id, seed_playlist_id=seed_playlist_id),
-                worker='radio_launch', priority=INTERACTIVE).result()
-        with (nullcontext(launch) if launch is not None else self.launch_request()) as launch:
-            if launch.replay:
-                return self.replay_start(launch)
-            jobs = getattr(self.ctx, 'background_jobs', None)
-            if intent is None and not launch.cancelled.is_set():
-                requested = (jobs.requested_playback(seed_playback_id,
-                    self.ctx.bridge.current_playback_intent()) if jobs is not None else None)
-                intent = requested.intent if requested is not None else self.ctx.bridge.begin_playback_intent()
-            started, replaced = None, [None]
-            try:
-                with cancellable_work(launch.cancelled.is_set):
-                    if self.seed_menu_is_stale(menu_id):
-                        return {'ok': False, 'refresh_seeds': True}
-                    # Version/source selection and playlist composition belong
-                    # to the reader job. Their own bounded save finalizers must
-                    # be able to acquire the writer without an operation lock.
-                    s = self.recordings.start(recording_key, video_id=seed_video_id, playlist_id=playlist_id,
-                                              menu_id=menu_id, local_date=local_date,
-                                              seed_started=bool(seed_playback_id),
-                                              adopt_playlist_id=seed_playlist_id)
-                    s.seed_playback_id, s.playback_intent = seed_playback_id, intent
-                    if launch.requested_at is not None:
-                        s.started_at = s.journal[0]['at'] = launch.requested_at
-                    requested = jobs.requested_playback(seed_playback_id, intent) if jobs is not None else None
-                    if requested is not None:
-                        s.seed_video_id = requested.video_id
-                    started, s.stop = s, launch.cancelled
-                    accepted, _ = self._publish_recording_start(s, launch, intent, replaced=replaced)
-                    if not accepted:
-                        return {'ok': False, **self.status()}
-                    # The saved checkpoint identifies this ordinary playlist
-                    # as On Air for the shared source policy. Resolve its
-                    # entries afterward, still on the reader and outside the
-                    # publication lock; do not resolve an unowned playlist.
-                    entries = self.recordings.entries(s, count=None if playlist_id is not None else 1)
-                    result = {'ok': True, **self.status(), 'entries': entries}
-                # The explicit launch owns preparation. Do not put an output
-                # wait or /radio/playing report here: the extension executes
-                # independently, including when no playback reports arrive.
-                self.queue.prepare(s)
-                if not s.monitoring:
-                    self._start_monitor(s)
-                return result
-            except WorkClosing:
-                launch.cancelled.set()
-                return {'ok': False, 'reason': 'Stopped during start.', **self.status()}
-            finally:
-                if replaced[0] is not None:
-                    replaced[0].candidates.close()
-                if started is not None and self.session is not started:
-                    started.candidates.close()
+        return radio_launch.start_radio(
+            self, seed_video_id=seed_video_id, local_date=local_date, menu_id=menu_id,
+            recording_key=recording_key, playlist_id=playlist_id, intent=intent, launch=launch,
+            seed_playback_id=seed_playback_id, seed_playlist_id=seed_playlist_id,
+        )
 
     @finalizer
     def _publish_recording_start(self, s, launch, intent, *, replaced=None):
         """Adopt one prepared launch without occupying the writer during creation."""
-        with self._launch_operation(launch.cancelled), cancellable_work(launch.cancelled.is_set):
-            # A later explicit Play owns the player even if this earlier save
-            # completed successfully. Duplicate launch requests share admission
-            # and replay the same receipt instead of publishing another session.
-            if not self.ctx.bridge.playback_intent_current(intent):
-                jobs = getattr(self.ctx, 'background_jobs', None)
-                requested = (jobs.requested_playback(s.seed_playback_id,
-                    self.ctx.bridge.current_playback_intent()) if jobs is not None else None)
-                if requested is None:
-                    return False, None
-                # The seed request and preparation are independent HTTP jobs.
-                # If Play arrived later, its exact app token identifies this
-                # same action; unrelated newer Play remains authoritative.
-                s.playback_intent = intent = requested.intent
-                s.seed_video_id = requested.video_id
-            if not self._reserve_launch(launch, s):
-                return False, None
-            with self.lock:
-                check_stopping()
-                previous, self.session = self.session, s
-                s.launch_id = launch.launch_id
-                if previous:
-                    # A final local observation may still be waiting for its
-                    # checkpoint when the new session takes ownership.
-                    self.persistence.replaced = (previous.episode_id, previous.journal)
-                    if replaced is not None:
-                        replaced[0] = previous
-                    previous.request_stop(reason='replacement_session')
-                    self.queue.cancel(previous)
-            self._persist(s)
-            # A playlist seed retains unavailable leading occurrences, while
-            # its initial choice belongs to the first playable seed. Reconcile
-            # can therefore make selected[0] a different saved recording.
-            # At publication this newly created job has exactly its seed choice;
-            # direction choices are added only by later explicit selections.
-            choice = next(iter(s.choices.values()))
-            if choice['menu_id'] != 'direct':
-                self.used_seed_menu = choice['menu_id']
-                self.ctx.store.settings.set_setting(USED_SEED_MENU, choice['menu_id'])
-                self.listening.record_seed_choice(choice['menu_id'], choice['option_id'],
-                                               s.episode_id, self.ctx.now_fn())
-            self._notify_ui(playback=True)
-            return True, previous
+        return radio_launch.publish_recording_start(
+            self, s, launch, intent, replaced=replaced, used_seed_menu_setting=USED_SEED_MENU,
+        )
 
     @contextmanager
     def _launch_operation(self, cancelled):
-        while not self.operation.acquire(timeout=.05):
-            if cancelled.is_set():
-                raise WorkClosing('Radio launch stopped')
-        try:
-            if cancelled.is_set():
-                raise WorkClosing('Radio launch stopped')
+        with radio_launch.launch_operation_guard(self, cancelled):
             yield
-        finally:
-            self.operation.release()
 
     def _delivery(self, s):
-        with self.lock:
-            seed = (s.seed_video_id, s.seed_playback_id) if s.seed_playback_id else None
-            intent = s.playback_intent
-            if s.delivery is None or s.delivery.intent != intent or s.delivery.seed != seed:
-                s.delivery = QueueDelivery(s.local_id, intent, seed,
-                    lambda: self.session is s and self._is_current(s) and s.playback_intent == intent)
-            return s.delivery
+        return radio_transitions.delivery_for_session(self, s)
 
     def handle_playback_ended(self, **event):
-        with self.lock:
-            s = self.session
-            if not self._is_current(s):
-                return False
-            delivery, position = self._delivery(s), s.position
-        return self.playback.ended(delivery, position, **event)
+        return radio_transitions.handle_playback_ended(self, **event)
 
     def bind_playback(self, playlist_id, occurrence_id, video_id, playback_id, intent):
         """Bind an explicit saved-occurrence Play to its existing app job.
@@ -1321,26 +852,7 @@ class PlaylistRadio:
         heartbeat nor an app rotation may reclaim it. Validate the saved member
         on the caller's reader, then update only this current job under its lock.
         """
-        with self.lock:
-            s = self.session
-            if s is None or s.local_id != playlist_id or s.stop.is_set() or s.stopped_by_user:
-                return False
-        occurrence = self.ctx.store.playlists.device_playlist_entry(playlist_id, occurrence_id)
-        if (occurrence is None or self.ctx.store.tracks.recording_for_source(video_id)
-                != occurrence['recording_id']):
-            return False
-        with self.lock:
-            if (s is not self.session or s.stop.is_set() or s.stopped_by_user
-                    or not self.ctx.bridge.playback_intent_current(intent)):
-                return False
-            s.playback_intent = intent
-            s.seed_video_id, s.seed_playback_id = video_id, playback_id
-            s.last_rotation_at = time.monotonic()
-        # These independent jobs only persist app intent and publish the saved
-        # desired queue. The normal app slot event still owns rotation/refill.
-        self.work.submit(self._persist, s)
-        self.playback.schedule(self._delivery(s))
-        return True
+        return radio_transitions.bind_playback(self, playlist_id, occurrence_id, video_id, playback_id, intent)
 
     def rotate_recording(self, episode_id, occurrence_id, *, forward_only=False, observed_at=None, ending=None):
         """React to an app queue slot change, never to a provider contract.
@@ -1356,40 +868,10 @@ class PlaylistRadio:
         Repeated presentation of the same slot is harmless. Provider metadata
         and completion state deliberately are not inputs to this operation.
         """
-        with self.lock:
-            s = self.session
-            if s is None or s.episode_id != episode_id or not self._is_current(s):
-                return {'ok': False}
-        # Read membership without the state lock. A checkpoint finalizer owns
-        # the database before acquiring that lock; reversing the order here
-        # would deadlock direct callers against a completed stream publication.
-        playlist = self.ctx.store.playlists.device_playlist(s.local_id)
-        rows = playlist['entries'] if playlist else ()
-        index = next((i for i, row in enumerate(rows) if row['id'] == occurrence_id), None)
-        group = self.ctx.store.radio_catalog.recording_group(rows[index]['recording_id']) if index is not None else None
-        with self.lock:
-            if (s is not self.session or not self._is_current(s) or index is None
-                    or index >= len(s.tracks)
-                    or s.tracks[index].get('recording_id') != rows[index]['recording_id']):
-                return {'ok': False}
-            if observed_at is not None and getattr(s, 'last_rotation_at', 0.0) > 0 and observed_at <= s.last_rotation_at:
-                return {'ok': True, 'changed': False}
-            if index == s.position or (forward_only and index <= s.position):
-                return {'ok': True, 'changed': False}
-            if ending:
-                radio_journal.finish(s.journal, at=self.ctx.now_fn(), **ending)
-            self.recordings.rotate(s, occurrence_id, index=index)
-            track = s.tracks[index]
-            radio_journal.slot(s.journal, track, occurrence_id, s.starts[track['key']], group=group)
-            s.last_rotation_at = time.monotonic()
-        # Scheduling is fast. Saved-playlist appends and stream calculations
-        # run on coordinator readers with short writer finalizers. The active
-        # stream retains its identity; existing policy handles staggered expiry.
-        self.queue.prepare(s)
-        self.work.submit(self._save_recording_progress, s).add_done_callback(
-            self._recording_progress_finished)
-        self._notify_ui(playback=True)
-        return {'ok': True, 'changed': True}
+        return radio_transitions.rotate_recording(
+            self, episode_id, occurrence_id,
+            forward_only=forward_only, observed_at=observed_at, ending=ending,
+        )
 
     @staticmethod
     def _recording_progress_finished(pending):
@@ -1399,64 +881,16 @@ class PlaylistRadio:
             logger.warning('Radio playback progress deferred', exc_info=True)
 
     def _save_recording_progress(self, s):
-        with self.lock:
-            if s is not self.session or not self._is_current(s):
-                return
-        self._persist(s)
-        self._wake(s)
+        return radio_transitions.save_recording_progress(self, s)
 
     def _end_occurrence(self, s, index, occurrence_id, unplayed, ending):
-        track = s.tracks[index]
-        now = self.ctx.now_fn()
-        if unplayed and not track.get('unplayed') and not any(t['key'] == track['key'] for t in s.heard):
-            track['unplayed'] = True
-            s.journal.append(dict(kind='failure', at=now, recording=track['recording_id'],
-                                  occurrence=occurrence_id, exit='failed'))
-            return True
-        if ending:
-            radio_journal.finish(s.journal, occurrence_id, now, **ending)
-        return False
+        return radio_transitions.end_occurrence(self, s, index, occurrence_id, unplayed, ending)
 
     def _prepared_recording_transition(self, episode_id, occurrence_id, *, unplayed, unplayed_reason, ending):
-        with self.lock:
-            s = self.session
-            if s is None:
-                return None  # Rejoining the saved session belongs to the worker.
-            if s.episode_id != episode_id or not self._is_current(s):
-                return {'ok': False, 'entries': []}
-            if unplayed and unplayed_reason not in {
-                    'media_decode', 'media_unsupported', 'youtube_unplayable',
-                    'Radio occurrence has no playable source'}:
-                logger.info('Radio continuation rejected: unsupported unplayed reason '
-                            'episode=%s occurrence=%s reason=%r', episode_id, occurrence_id, unplayed_reason)
-                return {'ok': False, 'entries': []}
-            local_id = s.local_id
-        # Read membership without the state lock. A checkpoint finalizer owns
-        # the database before acquiring that lock; reversing the order here
-        # deadlocks direct callers against a completed stream publication.
-        playlist = self.ctx.store.playlists.device_playlist(local_id)
-        rows = playlist['entries'] if playlist else []
-        index = next((i for i, row in enumerate(rows) if row['id'] == occurrence_id), None)
-        if index is None or index + 1 >= len(rows):
-            return None
-        entries = self.recordings.entries(s, position=index + 1, count=1)
-        schedule_unplayed = False
-        with self.lock:
-            if s is not self.session or not self._is_current(s):
-                return {'ok': False, 'entries': []}
-            if [track['key'] for track in s.tracks] != [row['identity_key'] for row in rows]:
-                return None
-            if unplayed:
-                if (index >= len(s.tracks)
-                        or s.tracks[index].get('recording_id') != rows[index]['recording_id']):
-                    return None
-            schedule_unplayed = self._end_occurrence(s, index, occurrence_id, unplayed, ending)
-        if schedule_unplayed:
-            self.queue.prepare(s)
-            self.work.submit(self._save_recording_progress, s).add_done_callback(
-                self._recording_progress_finished)
-            self._notify_ui()
-        return {'ok': True, 'entries': entries}
+        return radio_transitions.prepared_recording_transition(
+            self, episode_id, occurrence_id,
+            unplayed=unplayed, unplayed_reason=unplayed_reason, ending=ending,
+        )
 
     def recording_transition(self, episode_id, occurrence_id, *, advance, unplayed=False,
                              unplayed_reason=None, ending=None):
@@ -1466,130 +900,17 @@ class PlaylistRadio:
         media failures may mark an unavailable occurrence; elapsed startup time
         and missing provider reports are not source failures.
         """
-        if not advance:
-            raise ValueError('Queue rotation belongs to rotate_recording')
-        # Serve an already-committed successor without waiting behind the
-        # planner's operation lock or a coordinator turn.
-        prepared = self._prepared_recording_transition(
-            episode_id, occurrence_id, unplayed=unplayed, unplayed_reason=unplayed_reason, ending=ending)
-        if prepared is not None:
-            return prepared
-        if self.session is None:
-            self.join()
-        if unplayed and unplayed_reason not in {
-                'media_decode', 'media_unsupported', 'youtube_unplayable',
-                'Radio occurrence has no playable source'}:
-            logger.info('Radio continuation rejected: unsupported unplayed reason '
-                        'episode=%s occurrence=%s reason=%r', episode_id, occurrence_id, unplayed_reason)
-            return {'ok': False, 'entries': []}
-        # Read playlist membership and catalog details outside self.operation so
-        # direct callers never invert lock order against @finalizer methods that
-        # hold the database writer lock before acquiring self.operation.
-        for _ in range(3):
-            with self.lock:
-                s = self.session
-                if not s or s.episode_id != episode_id or not self._is_current(s):
-                    return {'ok': False, 'entries': []}
-                local_id = s.local_id
-                current_keys = [track['key'] for track in s.tracks]
-            playlist = self.ctx.store.playlists.device_playlist(local_id)
-            if playlist is None:
-                return {'ok': False, 'entries': []}
-            rows = playlist['entries']
-            index = next((i for i, row in enumerate(rows) if row['id'] == occurrence_id), None)
-            if index is None:
-                logger.debug('Radio occurrence no longer available: occurrence=%s', occurrence_id)
-                return {'ok': False, 'entries': []}
-            row_keys = [row['identity_key'] for row in rows]
-            details = (self.ctx.store.radio_catalog.recording_details(row_keys)
-                       if row_keys != current_keys else None)
-            entries = (self.recordings.entries(s, position=index + 1, count=1, playlist=playlist)
-                       if index + 1 < len(rows) else None)
-            retry = False
-            pending = False
-            marked_unplayed = False
-            retained = None
-            with self.operation, self.lock:
-                if s is not self.session or s.episode_id != episode_id or not self._is_current(s):
-                    return {'ok': False, 'entries': []}
-                if [track['key'] for track in s.tracks] != row_keys:
-                    if details is None:
-                        retry = True
-                    else:
-                        self.recordings.apply_reconciled(s, playlist, details, retain=False)
-                        retained = (s.candidates, list(s.tracks))
-                if not retry:
-                    if index >= len(s.tracks):
-                        logger.debug('Radio occurrence no longer available: occurrence=%s', occurrence_id)
-                        return {'ok': False, 'entries': []}
-                    marked_unplayed = self._end_occurrence(s, index, occurrence_id, unplayed, ending)
-                    if index + 1 < len(s.tracks):
-                        if entries is None:
-                            retry = True
-                    else:
-                        pending = True
-            if retained is not None:
-                # Candidate hydration can read musical profiles from SQLite; run
-                # it outside self.operation and self.lock to preserve lock order.
-                retained[0].retain(retained[1])
-            if retry:
-                continue
-            if pending:
-                self.queue.prepare(s)
-                return {'ok': False, 'entries': []}
-            if marked_unplayed:
-                self.queue.prepare(s)
-                self.work.submit(self._save_recording_progress, s).add_done_callback(
-                    self._recording_progress_finished)
-                self._notify_ui()
-            return {'ok': True, 'entries': entries}
-        return {'ok': False, 'entries': []}
+        return radio_transitions.recording_transition(
+            self, episode_id, occurrence_id,
+            advance=advance, unplayed=unplayed, unplayed_reason=unplayed_reason, ending=ending,
+        )
 
     def recording_resume(self, playlist_id, episode_id, position):
-        if self.session is None:
-            self.join()
-        with self.lock:
-            s = self.session
-            if (not s or not self._is_current(s) or s.episode_id != episode_id
-                    or s.local_id != playlist_id or not 0 <= position <= s.furthest):
-                return {'ok': False}
-        # Resolve playlist entries outside self.operation to preserve lock order
-        # against @finalizer methods (store._lock -> self.operation).
-        try:
-            entries = self.recordings.entries(s, position=position)
-        except ValueError:
-            logger.debug('Radio playlist no longer available during resume', exc_info=True)
-            return {'ok': False}
-        status = self.status()
-        with self.lock:
-            if (s is not self.session or not self._is_current(s)
-                    or s.episode_id != episode_id or s.local_id != playlist_id
-                    or not 0 <= position <= s.furthest):
-                return {'ok': False}
-            s.last_rotation_at = time.monotonic()
-            s.journal.append(dict(kind='replay', at=self.ctx.now_fn(),
-                                  recording=s.tracks[position]['recording_id']))
-        return {'ok': True, **status, 'entries': entries}
+        return radio_transitions.recording_resume(self, playlist_id, episode_id, position)
 
     def replay_start(self, launch):
         """Read the original result without reserving playback command order."""
-        try:
-            with cancellable_work(launch.cancelled.is_set):
-                while not launch.finished.wait(.05):
-                    check_stopping()
-        except WorkClosing:
-            return {'ok': False, 'reason': 'Stopped during start.', **self.status()}
-        result = self.launch_result(launch.launch_id)
-        result.pop('pending', None)
-        return {**result, 'joined': bool(result.get('ok'))}
+        return radio_transitions.replay_start(self, launch)
 
     def _reserve_launch(self, launch, session):
-        with cancellable_work(launch.cancelled.is_set):
-            reserved = self.persistence.reserve_launch(launch.launch_id, session.episode_id)
-            if reserved and launch.launch_id is not None:
-                with self.lock:
-                    self.launch_receipts[launch.launch_id] = session.episode_id
-                    self.launch_receipts.move_to_end(launch.launch_id)
-                    while len(self.launch_receipts) > 128:
-                        self.launch_receipts.popitem(last=False)
-        return reserved
+        return radio_transitions.reserve_launch(self, launch, session)

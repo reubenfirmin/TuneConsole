@@ -100,6 +100,9 @@ class EvidenceLedger:
     def generation(self):
         return self.files.generation()
 
+    def storage_state(self):
+        return self.files.storage_state()
+
     def records(self, kind):
         with self.files.retained():
             values = self._view().records(kind)
@@ -205,7 +208,7 @@ class EvidenceLedger:
         for offset in range(0, len(retired_files), BATCH):
             batch = retired_files[offset:offset + BATCH]
             if deleted := missing.intersection(batch):
-                self.repository.retire_files(deleted)
+                finalize(self.repository.retire_files, deleted)
             # A failed SQL batch leaves its intent intact. Reload under the
             # file lock before acknowledging only this completed prefix.
             with self.files._budget():

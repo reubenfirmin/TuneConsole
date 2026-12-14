@@ -10,14 +10,14 @@ class Charts:
         self.repository = repository
         self.presentation = presentation
 
-    def album_labels(self):
-        return {key: title or 'Album' for key, title in self.repository.album_labels().items()}
+    def album_labels(self, ids=None):
+        return {key: title or 'Album' for key, title in self.repository.album_labels(ids=ids).items()}
 
-    def artist_labels(self):
-        return self.repository.artist_labels()
+    def artist_labels(self, ids=None):
+        return self.repository.artist_labels(ids=ids)
 
-    def playlist_labels(self):
-        return {key: title or 'Playlist' for key, title in self.repository.playlist_labels().items()}
+    def playlist_labels(self, ids=None):
+        return {key: title or 'Playlist' for key, title in self.repository.playlist_labels(ids=ids).items()}
 
     def get_playlist_playback_stats(self):
         return self.repository.get_playlist_playback_stats(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS)
@@ -43,17 +43,20 @@ class Charts:
                     break
         return songs
 
-    def ticker_thumbnails(self, dimension):
-        return self.repository.ticker_thumbnails(dimension)
+    def ticker_thumbnails(self, dimension, ids=None):
+        return self.repository.ticker_thumbnails(dimension, ids=ids)
 
-    def album_browse_ids(self):
-        return self.repository.album_browse_ids()
+    def album_browse_ids(self, ids=None):
+        return self.repository.album_browse_ids(ids=ids)
 
     def history_bounds(self):
         return self.repository.history_bounds()
 
     def corpus_distribution(self, dimension):
         return self.repository.corpus_distribution(dimension)
+
+    def ticker_distributions(self, dimension, periods):
+        return self.repository.ticker_distributions(dimension, periods)
 
     def listen_distribution(self, dimension, since=None, until=None):
         if dimension == 'playlist':

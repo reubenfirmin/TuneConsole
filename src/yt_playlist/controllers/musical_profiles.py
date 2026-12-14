@@ -6,7 +6,7 @@ import time
 
 from yt_playlist.core import file_collection
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 
 
 class MusicalProfiles:
@@ -21,7 +21,7 @@ class MusicalProfiles:
         if not values:
             return []
         records = self.files.describe(kind, values)
-        identities = self.file_repository.reserve_files(records)
+        identities = finalize(self.file_repository.reserve_files, records)
         return self.files.write_reserved([record | {'file_id': identity}
             for record, identity in zip(records, identities, strict=True)])
 
@@ -37,7 +37,7 @@ class MusicalProfiles:
                             removed += 1
                             removed_ids.append(reference)
             if removed_ids:
-                self.repository.delete_unreferenced_receipts(removed_ids)
+                finalize(self.repository.delete_unreferenced_receipts, removed_ids)
             return removed
         deadline = time.monotonic() + max_seconds
         self.pending_collection = False
@@ -54,11 +54,11 @@ class MusicalProfiles:
                                 removed_ids.append(reference)
             except WorkBudgetExceeded:
                 if removed_ids:
-                    self.repository.delete_unreferenced_receipts(removed_ids)
+                    finalize(self.repository.delete_unreferenced_receipts, removed_ids)
                 self.pending_collection = True
                 return removed
             if removed_ids:
-                self.repository.delete_unreferenced_receipts(removed_ids)
+                finalize(self.repository.delete_unreferenced_receipts, removed_ids)
             if state['blocked']:
                 self.pending_collection = True
                 return removed
@@ -102,7 +102,7 @@ class MusicalProfiles:
         with self.files.retained():
             owners = self.repository.publication_owners('source', [key])
             reference, = self._write('source', [(key, owners[key], payload, version, digest)])
-            return self.repository.publish_source(key, pending, ids, now, limit, reference=reference)
+            return finalize(self.repository.publish_source, key, pending, ids, now, limit, reference=reference)
 
     def recording_inputs(self, keys, max_bytes=8 * 1024 * 1024, *, source_scopes=None):
         keys = list(keys)
@@ -196,7 +196,7 @@ class MusicalProfiles:
                     missing_writes.append((key, rid, payload, version, digest))
             if missing_writes:
                 references.extend(self._write('recording', missing_writes))
-            changed = self.repository.publish_recordings(prepared, now, references=references)
+            changed = finalize(self.repository.publish_recordings, prepared, now, references=references)
         if changed:
             self.refresh.publish_notification()
 

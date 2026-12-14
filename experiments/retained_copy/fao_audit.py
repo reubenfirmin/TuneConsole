@@ -45,7 +45,7 @@ BOUNDARIES = {
   'util/genre_family_data.py': ('load',),
  },
  'lock or fixed coordination counter': {
-  'core/evidence_ledger.py': ('EvidenceLedger._budget','EvidenceLedger.generation',
+  'core/evidence_ledger.py': ('EvidenceLedger._budget','EvidenceLedger.storage_state',
       'EvidenceLedger._advance_generation','EvidenceLedger.maintain'),
   'core/playback_inbox_file.py': ('fence',),
   'core/album_feedback_outbox.py': ('fence',),
@@ -65,7 +65,7 @@ BOUNDARIES = {
   # These open a member of an imported ZIP, bounded downloaded audio, or a
   # registered user file. None is an application-owned persisted body.
   'composition/updatecheck.py': ('_is_editable_install',),
-  'controllers/spotify_library.py': ('load_spotify_library',),
+  'controllers/spotify_library_parse.py': ('load_spotify_library',),
   'core/work_diagnostics.py': ('CpuDiagnostics._native_cpu',),
   'egress.py': ('EgressGuard.recent',),
   'library/local_music.py': ('open_registered_audio',),

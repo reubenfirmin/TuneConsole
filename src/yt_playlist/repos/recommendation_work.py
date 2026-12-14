@@ -10,14 +10,6 @@ SURFACES = ('daily_model_schedule', 'tv_preparation')
 TV_POOL_LIMIT = 60
 TV_QUEUE_LIMIT = 12
 TV_DRAW_KEY = 'tv_draw'
-TV_DRAW_COLUMNS = (
-    'pool_state_present INTEGER NOT NULL DEFAULT 1 CHECK(pool_state_present IN (0,1))',
-    "draw_number INTEGER NOT NULL DEFAULT 0 CHECK(typeof(draw_number)='integer' AND draw_number>=0)",
-    "recent_videos TEXT NOT NULL DEFAULT '[]' CHECK(json_type(recent_videos) IS 'array' "
-    f'AND json_array_length(recent_videos)<={TV_POOL_LIMIT})',
-    "last_videos TEXT NOT NULL DEFAULT '[]' CHECK(json_type(last_videos) IS 'array' "
-    f'AND json_array_length(last_videos)<={TV_QUEUE_LIMIT})',
-)
 _VIDEO = re.compile(r'^[A-Za-z0-9_-]{11}$')
 
 

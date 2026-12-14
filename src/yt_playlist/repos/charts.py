@@ -2,38 +2,122 @@
 (most-played songs and artists, per-playlist listen stats, and per-track detail views).
 """
 from contextlib import contextmanager
+import datetime as dt
+import math
 
 from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN, rating_cte
-from yt_playlist.repos.base import Repo, synchronized, snapshot_read
+from yt_playlist.repos.base import Repo, snapshot_read
 from yt_playlist.repos import listening_views
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.repos.catalog_query import is_playable_sql, playable_tracks_sql, playable_source_sql
-from yt_playlist.repos.recording_library import TRACKS_SQL as LIBRARY_TRACKS_SQL, library_tracks_sql
-from yt_playlist.core.sql import in_placeholders
+from yt_playlist.repos.recording_library import IN_LIBRARY_SQL, TRACKS_SQL as LIBRARY_TRACKS_SQL, library_tracks_sql
+from yt_playlist.core.sql import chunked, in_placeholders
+
+_UNIX_EPOCH = dt.date(1970, 1, 1)
+_MIN_DAY_ORD = (dt.date.min - _UNIX_EPOCH).days
+_MAX_DAY_ORD = (dt.date.max - _UNIX_EPOCH).days
+
+
+def _day_bound(ts):
+    """Return the smallest ISO calendar day whose UTC noon timestamp is >= ts."""
+    ts = float(ts)
+    offset = math.ceil((ts - 43200.0) / 86400.0)
+    while offset * 86400.0 + 43200.0 < ts:
+        offset += 1
+    while (offset - 1) * 86400.0 + 43200.0 >= ts:
+        offset -= 1
+    if offset < _MIN_DAY_ORD:
+        return '0000-01-01'
+    if offset > _MAX_DAY_ORD:
+        return '9999-12-32'
+    return (_UNIX_EPOCH + dt.timedelta(days=offset)).isoformat()
+
+
+def _day_window_sql(since=None, until=None):
+    clauses, params = [], {}
+    if since is not None:
+        clauses.append('day>=:min_day')
+        params['min_day'] = _day_bound(since)
+    if until is not None:
+        clauses.append('day<:max_day')
+        params['max_day'] = _day_bound(until)
+    return (' WHERE ' + ' AND '.join(clauses) if clauses else ''), params
+
+
+def _windowed_listening_days_cte(since=None, until=None):
+    where, params = _day_window_sql(since, until)
+    if not where:
+        return (
+            'window_days AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key, COUNT(*) c '
+            'FROM listening_days GROUP BY identity_key)',
+            params,
+        )
+    return (
+        f'scoped_days AS (SELECT DISTINCT account_id, CAST(identity_key AS TEXT) identity_key, day '
+        f'FROM eligible_listening_evidence{where}), '
+        'window_days AS MATERIALIZED (SELECT identity_key, COUNT(*) c FROM scoped_days GROUP BY identity_key)',
+        params,
+    )
 
 _PLAYABLE_LIBRARY_SQL = playable_tracks_sql(LIBRARY_TRACKS_SQL)
 
-# Per-identity category expression for the non-playlist ticker dimensions. Each picks one
-# representative value per identity_key (duplicate YouTube sources of a song collapse to one), and
-# yields NULL for untagged songs so they drop out of the distribution rather than bucketing
-# as ''. `year` floors the 4-digit mb_year to its decade ("1995" -> "1990").
-_CAT_EXPR = {
-    "genre": "MIN(NULLIF(genre,''))",
-    # year: take the first 4 chars of mb_year (substr ...,1,4); GLOB '[0-9]x4' gates it to a real
-    # 4-digit year (else CASE yields NULL -> dropped); CAST to INTEGER, //10*10 floors to the decade,
-    # CAST back to TEXT so it shares the string category column with the other dimensions.
-    "year": ("CASE WHEN substr(MIN(NULLIF(mb_year,'')),1,4) GLOB '[0-9][0-9][0-9][0-9]' "
-             "THEN CAST(CAST(substr(MIN(NULLIF(mb_year,'')),1,4) AS INTEGER)/10*10 AS TEXT) "
-             "END"),
-}
 # Distinct (song, playlist) membership: dedups dup track rows so a play counts once per playlist.
 _PL_MEMBERSHIP = ("SELECT DISTINCT t.identity_key ik, pt.playlist_id pid "
                   "FROM catalog_tracks t JOIN playlist_tracks pt ON pt.track_id=t.id")
-_ALBUM_MEMBERSHIP = ("SELECT DISTINCT t.identity_key ik,at.album_id aid "
-                     f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN {{tracks}} at ON at.entry_id=t.id "
-                     "WHERE EXISTS (SELECT 1 FROM album_provider_ids p WHERE p.album_id=at.album_id "
-                     "AND p.is_primary=1 AND p.provider IN ('youtube','local'))")
+
+
+def _normalize_ids(ids):
+    if ids is None:
+        return None
+    return list(dict.fromkeys(int(item) for item in ids))
+
+
+def _album_entries_for_album_sql(album_id_expr, tracklist_id_expr):
+    return (
+        "SELECT s.entry_id FROM album_track_occurrences o "
+        "JOIN album_occurrence_sources s ON s.occurrence_id=o.id "
+        "  AND NOT EXISTS ("
+        "      SELECT 1 FROM album_occurrence_sources s2 "
+        "      WHERE s2.occurrence_id=o.id "
+        "        AND (s2.entry_id<s.entry_id OR (s2.entry_id=s.entry_id AND s2.provider<s.provider))) "
+        f"WHERE o.tracklist_id={tracklist_id_expr} "
+        "UNION ALL "
+        "SELECT i.entry_id FROM album_item_observations i "
+        f"WHERE i.album_id={album_id_expr} AND i.entry_id IS NOT NULL "
+        "  AND NOT EXISTS ("
+        "      SELECT 1 FROM album_track_occurrences o "
+        "      JOIN album_occurrence_sources s ON s.occurrence_id=o.id "
+        f"      WHERE o.tracklist_id={tracklist_id_expr} AND s.entry_id=i.entry_id)"
+    )
+
+
+def _album_entries_all_sql():
+    return (
+        "eligible_albums AS MATERIALIZED ("
+        "    SELECT a.id album_id, a.current_tracklist_id FROM albums a "
+        "    WHERE EXISTS ("
+        "        SELECT 1 FROM album_provider_ids p "
+        "        WHERE p.album_id=a.id AND p.is_primary=1 AND p.provider IN ('youtube','local')"
+        "    )"
+        "), album_entries AS ("
+        "    SELECT ea.album_id, s.entry_id FROM eligible_albums ea "
+        "    JOIN album_track_occurrences o ON o.tracklist_id=ea.current_tracklist_id "
+        "    JOIN album_occurrence_sources s ON s.occurrence_id=o.id "
+        "      AND NOT EXISTS ("
+        "          SELECT 1 FROM album_occurrence_sources s2 "
+        "          WHERE s2.occurrence_id=o.id "
+        "            AND (s2.entry_id<s.entry_id OR (s2.entry_id=s.entry_id AND s2.provider<s.provider))) "
+        "    UNION ALL "
+        "    SELECT ea.album_id, i.entry_id FROM eligible_albums ea "
+        "    JOIN album_item_observations i ON i.album_id=ea.album_id "
+        "    WHERE i.entry_id IS NOT NULL "
+        "      AND NOT EXISTS ("
+        "          SELECT 1 FROM album_track_occurrences o "
+        "          JOIN album_occurrence_sources s ON s.occurrence_id=o.id "
+        "          WHERE o.tracklist_id=ea.current_tracklist_id AND s.entry_id=i.entry_id)"
+        ")"
+    )
 # The listening-day projection combines evidence sources. Evaluate it once,
 # giving its computed identity key the affinity needed for indexed lookups.
 _PLAY_COUNTS_CTE = ("play_counts AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key,"
@@ -76,8 +160,8 @@ def _playlist_playback_ctes(*, observations_filter='', playlist_filter=''):
     return f"""
         WITH observations AS (
             SELECT account_id,played_at at,playlist_ytm_id context,membership_ref_id FROM play_events
-            UNION
-            SELECT account_id,at,playlist_ytm_id,NULL FROM player_events
+            UNION ALL
+            SELECT account_id,at,playlist_ytm_id,NULL FROM player_events INDEXED BY ix_player_event_audible_playback
             WHERE video_id IS NOT NULL
             AND COALESCE(muted,0)=0 AND COALESCE(tab_muted,0)=0
                 AND COALESCE(paused,0)=0 AND COALESCE(volume,1)>0
@@ -140,66 +224,300 @@ def _playlist_session_ctes():
 
 
 class ChartsRepo(Repo):
+    def _dimension_membership_ctes(self, dimension):
+        """Return (ctes_sql, cat_expr, group_col) over distinct Library (identity_key, group)."""
+        if dimension == 'artist':
+            ctes = (
+                "membership AS ("
+                "    SELECT DISTINCT r.identity_key ik, ta.artist_id grp "
+                "    FROM recordings r INDEXED BY ix_recordings_library_scope "
+                "    CROSS JOIN track_sources e ON e.recording_id=r.id "
+                f"    CROSS JOIN {self.entry_artists_table} ta ON ta.entry_id=e.id "
+                f"    WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL}"
+                ")"
+            )
+            return ctes, "'@artist:'||m.grp", 'm.grp'
+        if dimension == 'album':
+            if self.album_tracks_table == 'album_tracks':
+                ctes = (
+                    f"{_album_entries_all_sql()}, "
+                    "membership AS ("
+                    "    SELECT DISTINCT r.identity_key ik, ae.album_id grp "
+                    "    FROM recordings r INDEXED BY ix_recordings_library_scope "
+                    "    CROSS JOIN track_sources e ON e.recording_id=r.id "
+                    "    JOIN album_entries ae ON ae.entry_id=e.id "
+                    f"    WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL}"
+                    ")"
+                )
+            else:
+                ctes = (
+                    "membership AS ("
+                    "    SELECT DISTINCT r.identity_key ik, at.album_id grp "
+                    "    FROM recordings r INDEXED BY ix_recordings_library_scope "
+                    "    CROSS JOIN track_sources e ON e.recording_id=r.id "
+                    f"    JOIN {self.album_tracks_table} at ON at.entry_id=e.id "
+                    f"    WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL} "
+                    "      AND EXISTS (SELECT 1 FROM album_provider_ids p WHERE p.album_id=at.album_id "
+                    "                  AND p.is_primary=1 AND p.provider IN ('youtube','local'))"
+                    ")"
+                )
+            return ctes, "'@album:'||m.grp", 'm.grp'
+        if dimension == 'year':
+            ctes = (
+                "ident AS ("
+                "    SELECT r.identity_key ik, "
+                "           CASE WHEN substr(MIN(e.effective_mb_year),1,4) GLOB '[0-9][0-9][0-9][0-9]' "
+                "                THEN CAST(CAST(substr(MIN(e.effective_mb_year),1,4) AS INTEGER)/10*10 AS TEXT) "
+                "           END grp "
+                "    FROM recordings r INDEXED BY ix_recordings_library_scope "
+                "    JOIN track_sources e ON e.recording_id=r.id "
+                f"    WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL} "
+                "      AND e.effective_mb_year IS NOT NULL AND e.effective_mb_year<>'' "
+                "    GROUP BY r.id"
+                "), membership AS (SELECT ik, grp FROM ident WHERE grp IS NOT NULL)"
+            )
+            return ctes, 'm.grp', 'm.grp'
+        if dimension == 'genre':
+            ctes = (
+                "ident AS ("
+                "    SELECT r.identity_key ik, "
+                "           NULLIF(COALESCE(g.name, r.effective_unresolved_genre),'') grp "
+                "    FROM recordings r INDEXED BY ix_recordings_library_scope "
+                "    LEFT JOIN genre_catalog d ON d.key=r.effective_genre_key "
+                "    LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key, r.effective_genre_key) "
+                f"    WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL} "
+                "      AND (r.effective_genre_key IS NOT NULL OR NULLIF(r.effective_unresolved_genre,'') IS NOT NULL) "
+                "      AND EXISTS (SELECT 1 FROM track_sources e WHERE e.recording_id=r.id)"
+                "), membership AS (SELECT ik, grp FROM ident WHERE grp IS NOT NULL)"
+            )
+            return ctes, 'm.grp', 'm.grp'
+        raise ValueError(f"Unsupported chart dimension: {dimension}")
+
     @snapshot_read
-    def ticker_thumbnails(self, dimension) -> dict:
-        """Local artwork for chart categories, in one query per dimension."""
+    def ticker_thumbnails(self, dimension, ids=None) -> dict:
+        """Local artwork for chart categories, optionally scoped to selected category IDs."""
+        requested = _normalize_ids(ids)
+        if requested is not None and not requested:
+            return {}
+        out = {}
         if dimension == "artist":
-            rows = self.conn.execute(
-                f"SELECT '@artist:'||ta.artist_id cat,MIN(NULLIF(t.thumbnail,'')) thumbnail "
-                f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id "
-                "GROUP BY ta.artist_id").fetchall()
-        elif dimension == "album":
-            rows = self.conn.execute(
-                "SELECT '@album:'||a.id cat,COALESCE(NULLIF(a.thumbnail,''),MIN(NULLIF(t.thumbnail,''))) thumbnail "
-                f"FROM albums a JOIN {self.album_tracks_table} at ON at.album_id=a.id JOIN ({LIBRARY_TRACKS_SQL}) t ON t.id=at.entry_id "
-                "GROUP BY a.id").fetchall()
-        elif dimension == "playlist":
-            rows = self.conn.execute(
-                "SELECT '@playlist:'||p.id cat, COALESCE(MIN(NULLIF(p.thumbnail,'')), "
-                "MIN(NULLIF(t.thumbnail,''))) thumbnail FROM active_playlists p "
-                "LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id "
-                "LEFT JOIN catalog_tracks t ON t.id=pt.track_id GROUP BY p.id").fetchall()
-        else:
-            raise ValueError(f"No ticker artwork for dimension: {dimension}")
-        return {r["cat"]: r["thumbnail"] for r in rows if r["thumbnail"]}
+            if requested is None:
+                rows = self.conn.execute(
+                    f"SELECT '@artist:'||ta.artist_id cat,MIN(NULLIF(e.effective_thumbnail,'')) thumbnail "
+                    f"FROM {self.entry_artists_table} ta "
+                    "JOIN track_sources e ON e.id=ta.entry_id "
+                    "JOIN recordings r ON r.id=e.recording_id "
+                    f"WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL} "
+                    "GROUP BY ta.artist_id"
+                ).fetchall()
+                out.update({r["cat"]: r["thumbnail"] for r in rows if r["thumbnail"]})
+            else:
+                for page in chunked(requested):
+                    marks = in_placeholders(page)
+                    rows = self.conn.execute(
+                        f"SELECT '@artist:'||ta.artist_id cat,MIN(NULLIF(e.effective_thumbnail,'')) thumbnail "
+                        f"FROM {self.entry_artists_table} ta "
+                        "JOIN track_sources e ON e.id=ta.entry_id "
+                        "JOIN recordings r ON r.id=e.recording_id "
+                        f"WHERE ta.artist_id IN ({marks}) AND r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL} "
+                        "GROUP BY ta.artist_id", page
+                    ).fetchall()
+                    out.update({r["cat"]: r["thumbnail"] for r in rows if r["thumbnail"]})
+            return out
+        if dimension == "album":
+            if requested is not None and self.album_tracks_table == 'album_tracks':
+                entries_sql = _album_entries_for_album_sql('a.id', 'a.current_tracklist_id')
+                for page in chunked(requested):
+                    marks = in_placeholders(page)
+                    rows = self.conn.execute(
+                        "SELECT '@album:'||a.id cat, "
+                        "COALESCE(NULLIF(a.thumbnail,''), ("
+                        "    SELECT MIN(NULLIF(e.effective_thumbnail,'')) "
+                        f"    FROM ({entries_sql}) m "
+                        "    JOIN track_sources e ON e.id=m.entry_id "
+                        "    JOIN recordings r ON r.id=e.recording_id "
+                        f"    WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL}"
+                        ")) thumbnail "
+                        "FROM albums a "
+                        f"WHERE a.id IN ({marks}) "
+                        "  AND (NULLIF(a.thumbnail,'') IS NULL OR EXISTS ("
+                        f"      SELECT 1 FROM ({entries_sql}) m "
+                        "      JOIN track_sources e ON e.id=m.entry_id "
+                        "      JOIN recordings r ON r.id=e.recording_id "
+                        f"      WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL}"
+                        "  ))", page
+                    ).fetchall()
+                    out.update({r["cat"]: r["thumbnail"] for r in rows if r["thumbnail"]})
+                return out
+            if self.album_tracks_table == 'album_tracks':
+                ctes = (
+                    "WITH album_entries AS ("
+                    "    SELECT t.album_id, s.entry_id "
+                    "    FROM albums a "
+                    "    JOIN album_tracklists t ON t.id=a.current_tracklist_id "
+                    "    JOIN album_track_occurrences o ON o.tracklist_id=t.id "
+                    "    JOIN album_occurrence_sources s ON s.occurrence_id=o.id "
+                    "      AND NOT EXISTS ("
+                    "          SELECT 1 FROM album_occurrence_sources s2 "
+                    "          WHERE s2.occurrence_id=o.id "
+                    "            AND (s2.entry_id<s.entry_id OR (s2.entry_id=s.entry_id AND s2.provider<s.provider))) "
+                    "    UNION ALL "
+                    "    SELECT i.album_id, i.entry_id "
+                    "    FROM album_item_observations i "
+                    "    WHERE i.entry_id IS NOT NULL "
+                    "      AND NOT EXISTS ("
+                    "          SELECT 1 FROM albums a "
+                    "          JOIN album_track_occurrences o ON o.tracklist_id=a.current_tracklist_id "
+                    "          JOIN album_occurrence_sources s ON s.occurrence_id=o.id "
+                    "          WHERE a.id=i.album_id AND s.entry_id=i.entry_id)"
+                    ") "
+                )
+            else:
+                ctes = ''
+            join_table = 'album_entries' if self.album_tracks_table == 'album_tracks' else self.album_tracks_table
+            pages = [()] if requested is None else chunked(requested)
+            for page in pages:
+                filter_sql = f"AND a.id IN ({in_placeholders(page)}) " if requested is not None else ''
+                rows = self.conn.execute(
+                    ctes +
+                    "SELECT '@album:'||a.id cat,COALESCE(NULLIF(a.thumbnail,''),MIN(NULLIF(e.effective_thumbnail,''))) thumbnail "
+                    f"FROM albums a JOIN {join_table} at ON at.album_id=a.id "
+                    "JOIN track_sources e ON e.id=at.entry_id "
+                    "JOIN recordings r ON r.id=e.recording_id "
+                    f"WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL} {filter_sql}"
+                    "GROUP BY a.id", page
+                ).fetchall()
+                out.update({r["cat"]: r["thumbnail"] for r in rows if r["thumbnail"]})
+            return out
+        if dimension == "playlist":
+            pages = [()] if requested is None else chunked(requested)
+            for page in pages:
+                filter_sql = f" AND p.id IN ({in_placeholders(page)})" if requested is not None else ''
+                rows = self.conn.execute(
+                    "SELECT '@playlist:'||p.id cat, "
+                    "COALESCE(NULLIF(p.thumbnail,''), ("
+                    "    SELECT MIN(NULLIF(e.effective_thumbnail,'')) "
+                    "    FROM playlist_items pt "
+                    "    JOIN track_sources e ON e.id=pt.track_source_id "
+                    "    WHERE pt.playlist_id=p.id"
+                    ")) thumbnail "
+                    f"FROM playlists p WHERE p.is_current=1{filter_sql}", page
+                ).fetchall()
+                out.update({r["cat"]: r["thumbnail"] for r in rows if r["thumbnail"]})
+            return out
+        raise ValueError(f"No ticker artwork for dimension: {dimension}")
 
-    @synchronized
-    def album_browse_ids(self) -> dict:
+    @snapshot_read
+    def album_browse_ids(self, ids=None) -> dict:
         """Chart release keys to a browsable source, preferring YouTube when present."""
-        rows = self.conn.execute(
-            "SELECT '@album:'||a.id k,COALESCE(y.provider_id,l.provider_id) b FROM albums a "
-            "LEFT JOIN album_provider_ids y ON y.album_id=a.id AND y.provider='youtube' AND y.is_primary=1 "
-            "LEFT JOIN album_provider_ids l ON l.album_id=a.id AND l.provider='local' AND l.is_primary=1 "
-            "WHERE COALESCE(y.provider_id,l.provider_id) IS NOT NULL AND EXISTS "
-            f"(SELECT 1 FROM {self.album_tracks_table} at JOIN ({LIBRARY_TRACKS_SQL}) t ON t.id=at.entry_id WHERE at.album_id=a.id)").fetchall()
-        return {r['k']:r['b'] for r in rows}
+        requested = _normalize_ids(ids)
+        if requested is not None and not requested:
+            return {}
+        if self.album_tracks_table == 'album_tracks':
+            entries_sql = _album_entries_for_album_sql('a.id', 'a.current_tracklist_id')
+            exists_sql = (
+                f"EXISTS (SELECT 1 FROM ({entries_sql}) m "
+                "JOIN track_sources e ON e.id=m.entry_id "
+                "JOIN recordings r ON r.id=e.recording_id "
+                f"WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL})"
+            )
+        else:
+            exists_sql = (
+                f"EXISTS (SELECT 1 FROM {self.album_tracks_table} at "
+                "JOIN track_sources e ON e.id=at.entry_id "
+                "JOIN recordings r ON r.id=e.recording_id "
+                f"WHERE at.album_id=a.id AND r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL})"
+            )
+        out = {}
+        pages = [()] if requested is None else chunked(requested)
+        for page in pages:
+            id_filter = f"a.id IN ({in_placeholders(page)}) AND " if requested is not None else ''
+            rows = self.conn.execute(
+                "SELECT '@album:'||a.id k,COALESCE(y.provider_id,l.provider_id) b FROM albums a "
+                "LEFT JOIN album_provider_ids y ON y.album_id=a.id AND y.provider='youtube' AND y.is_primary=1 "
+                "LEFT JOIN album_provider_ids l ON l.album_id=a.id AND l.provider='local' AND l.is_primary=1 "
+                f"WHERE {id_filter}COALESCE(y.provider_id,l.provider_id) IS NOT NULL AND {exists_sql}", page
+            ).fetchall()
+            out.update({r['k']: r['b'] for r in rows})
+        return out
 
-    @synchronized
-    def album_labels(self):
-        return {f'@album:{r[0]}':r[1] for r in self.conn.execute(
-            "SELECT a.id,a.title FROM albums a WHERE EXISTS ("
-            "SELECT 1 FROM album_provider_ids p WHERE p.album_id=a.id "
-            "AND p.is_primary=1 AND p.provider IN ('youtube','local'))")}
+    @snapshot_read
+    def album_labels(self, ids=None):
+        requested = _normalize_ids(ids)
+        if requested is not None and not requested:
+            return {}
+        out = {}
+        pages = [()] if requested is None else chunked(requested)
+        for page in pages:
+            id_filter = f"a.id IN ({in_placeholders(page)}) AND " if requested is not None else ''
+            for r in self.conn.execute(
+                f"SELECT a.id,a.title FROM albums a WHERE {id_filter}EXISTS ("
+                "SELECT 1 FROM album_provider_ids p WHERE p.album_id=a.id "
+                "AND p.is_primary=1 AND p.provider IN ('youtube','local'))", page
+            ):
+                out[f'@album:{r[0]}'] = r[1]
+        return out
 
-    @synchronized
-    def artist_labels(self):
-        return {f'@artist:{row[0]}': row[1] for row in self.conn.execute('SELECT id,name FROM artists')}
+    @snapshot_read
+    def artist_labels(self, ids=None):
+        requested = _normalize_ids(ids)
+        if requested is not None and not requested:
+            return {}
+        out = {}
+        pages = [()] if requested is None else chunked(requested)
+        for page in pages:
+            id_filter = f" WHERE id IN ({in_placeholders(page)})" if requested is not None else ''
+            for row in self.conn.execute(f'SELECT id,name FROM artists{id_filter}', page):
+                out[f'@artist:{row[0]}'] = row[1]
+        return out
 
-    @synchronized
-    def playlist_labels(self):
+    @snapshot_read
+    def playlist_labels(self, ids=None):
         """Playlist titles are presentation labels; local IDs retain account scope."""
-        return {f'@playlist:{r[0]}': r[1] for r in self.conn.execute(
-            "SELECT id,title FROM active_playlists")}
+        requested = _normalize_ids(ids)
+        if requested is not None and not requested:
+            return {}
+        out = {}
+        pages = [()] if requested is None else chunked(requested)
+        for page in pages:
+            id_filter = f" AND id IN ({in_placeholders(page)})" if requested is not None else ''
+            for r in self.conn.execute(f"SELECT id,title FROM playlists WHERE is_current=1{id_filter}", page):
+                out[f'@playlist:{r[0]}'] = r[1]
+        return out
 
     @snapshot_read
     def history_bounds(self) -> tuple:
         """(earliest, latest) snapshot taken_at across all sync history, or (None, None) if empty.
         Lets the ticker size its candle periods to how much history actually exists."""
-        r = self.conn.execute(
-            "SELECT MIN(day_ts) lo,MAX(day_ts) hi FROM listening_days").fetchone()
-        if r is None or r["lo"] is None:
+        from yt_playlist.core.migrations.optimize_eligible_listening_evidence import OBS_ELIGIBLE_SQL
+
+        pe_base = (
+            'SELECT p.day FROM play_events p INDEXED BY ix_play_event_day '
+            'WHERE p.day IS NOT NULL AND coalesce(p.is_generated,0)=0 '
+            'AND EXISTS (SELECT 1 FROM play_event_sources ps WHERE ps.event_id=p.id) '
+        )
+        obs_base = (
+            'SELECT o.day FROM listening_observation_subjects o '
+            f'WHERE o.day IS NOT NULL AND ({OBS_ELIGIBLE_SQL}) '
+        )
+        days = [
+            row[0]
+            for sql in (
+                pe_base + 'ORDER BY p.day ASC LIMIT 1',
+                pe_base + 'ORDER BY p.day DESC LIMIT 1',
+                obs_base + 'ORDER BY o.day ASC LIMIT 1',
+                obs_base + 'ORDER BY o.day DESC LIMIT 1',
+            )
+            if (row := self.conn.execute(sql).fetchone()) is not None
+        ]
+        if not days:
             return (None, None)
-        return (r["lo"], r["hi"])
+        r = self.conn.execute(
+            "SELECT CAST(strftime('%s', ?||' 12:00:00') AS REAL) lo,"
+            "CAST(strftime('%s', ?||' 12:00:00') AS REAL) hi",
+            (min(days), max(days)),
+        ).fetchone()
+        return (r['lo'], r['hi'])
 
     @snapshot_read
     def corpus_distribution(self, dimension) -> dict:
@@ -211,23 +529,17 @@ class ChartsRepo(Repo):
         """
         if dimension == "playlist":
             rows = self.conn.execute(
-                f"WITH pl AS ({_PL_MEMBERSHIP}) "
-                "SELECT '@playlist:'||p.id cat, COUNT(DISTINCT pl.ik) c "
-                "FROM pl JOIN active_playlists p ON p.id=pl.pid GROUP BY p.id").fetchall()
-        elif dimension == 'album':
-            rows = self.conn.execute(
-                f"WITH membership AS ({_ALBUM_MEMBERSHIP.format(tracks=self.album_tracks_table)}) "
-                "SELECT '@album:'||aid cat,COUNT(*) c FROM membership GROUP BY aid").fetchall()
-        elif dimension == 'artist':
-            rows = self.conn.execute(
-                f"SELECT '@artist:'||ta.artist_id cat,COUNT(DISTINCT t.identity_key) c "
-                f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id "
-                "GROUP BY ta.artist_id").fetchall()
+                "SELECT '@playlist:'||p.id cat, COUNT(DISTINCT e.recording_id) c "
+                "FROM playlists p "
+                "JOIN playlist_items pi ON pi.playlist_id=p.id "
+                "JOIN track_sources e ON e.id=pi.track_source_id "
+                "WHERE p.is_current=1 "
+                "GROUP BY pi.playlist_id").fetchall()
         else:
+            ctes, cat_expr, group_col = self._dimension_membership_ctes(dimension)
             rows = self.conn.execute(
-                f"WITH ident AS (SELECT identity_key, {_CAT_EXPR[dimension]} cat "
-                f"FROM ({LIBRARY_TRACKS_SQL}) GROUP BY identity_key) "
-                "SELECT cat, COUNT(*) c FROM ident WHERE cat IS NOT NULL GROUP BY cat").fetchall()
+                f"WITH {ctes} "
+                f"SELECT {cat_expr} cat, COUNT(*) c FROM membership m GROUP BY {group_col}").fetchall()
         return {r["cat"]: r["c"] for r in rows}
 
     @snapshot_read
@@ -236,31 +548,75 @@ class ChartsRepo(Repo):
         appearance whose snapshot taken_at is in [since, until) (None bound = open that side).
         Playlist sessions use playlist_session_starts instead of song membership.
         """
-        bounds = "(:since IS NULL OR hi.day_ts>=:since) AND (:until IS NULL OR hi.day_ts<:until)"
-        args = {"since": since, "until": until}
-        if dimension == 'album':
-            rows = self.conn.execute(
-                f"WITH membership AS ({_ALBUM_MEMBERSHIP.format(tracks=self.album_tracks_table)}) "
-                "SELECT '@album:'||m.aid cat,COUNT(*) c FROM listening_days hi "
-                "JOIN membership m ON m.ik=hi.identity_key "
-                f"WHERE {bounds} GROUP BY m.aid",args).fetchall()
-        elif dimension == 'artist':
-            rows = self.conn.execute(
-                f"WITH membership AS (SELECT DISTINCT t.identity_key,ta.artist_id FROM ({LIBRARY_TRACKS_SQL}) t "
-                f"JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id) "
-                "SELECT '@artist:'||m.artist_id cat,COUNT(*) c FROM listening_days hi "
-                "JOIN membership m ON m.identity_key=hi.identity_key "
-                f"WHERE {bounds} GROUP BY m.artist_id", args).fetchall()
-        else:
-            rows = self.conn.execute(
-                f"WITH ident AS (SELECT identity_key, {_CAT_EXPR[dimension]} cat "
-                f"FROM ({LIBRARY_TRACKS_SQL}) GROUP BY identity_key) "
-                "SELECT i.cat, COUNT(*) c "
-                "FROM listening_days hi "
-                "JOIN ident i ON i.identity_key=hi.identity_key "
-                f"WHERE i.cat IS NOT NULL AND {bounds} "
-                "GROUP BY i.cat", args).fetchall()
+        days_cte, args = _windowed_listening_days_cte(since, until)
+        ctes, cat_expr, group_col = self._dimension_membership_ctes(dimension)
+        rows = self.conn.execute(
+            f"WITH {days_cte}, {ctes} "
+            f"SELECT {cat_expr} cat, SUM(hi.c) c FROM window_days hi "
+            "JOIN membership m ON m.ik=hi.identity_key "
+            f"GROUP BY {group_col}", args).fetchall()
         return {r["cat"]: r["c"] for r in rows}
+
+    @snapshot_read
+    def ticker_distributions(self, dimension, periods) -> tuple[dict, dict]:
+        """Compute corpus and all requested listen-window distributions in one scan."""
+        if not periods:
+            return self.corpus_distribution(dimension), {}
+        ctes, cat_expr, group_col = self._dimension_membership_ctes(dimension)
+        params = {}
+        lo_days, hi_days, all_bounded_lo, all_bounded_hi = [], [], True, True
+        filter_exprs = []
+        for idx, (_label, (lo, hi)) in enumerate(periods):
+            conds = []
+            if lo is not None:
+                lo_day = _day_bound(lo)
+                lo_days.append(lo_day)
+                params[f'lo_{idx}'] = lo_day
+                conds.append(f'day>=:lo_{idx}')
+            else:
+                all_bounded_lo = False
+            if hi is not None:
+                hi_day = _day_bound(hi)
+                hi_days.append(hi_day)
+                params[f'hi_{idx}'] = hi_day
+                conds.append(f'day<:hi_{idx}')
+            else:
+                all_bounded_hi = False
+            filter_exprs.append(
+                f"COUNT(*) FILTER (WHERE {' AND '.join(conds)}) c{idx}" if conds else f"COUNT(*) c{idx}"
+            )
+        overall_clauses = []
+        if all_bounded_lo and lo_days:
+            params['all_lo'] = min(lo_days)
+            overall_clauses.append('day>=:all_lo')
+        if all_bounded_hi and hi_days:
+            params['all_hi'] = max(hi_days)
+            overall_clauses.append('day<:all_hi')
+        overall_where = (' WHERE ' + ' AND '.join(overall_clauses)) if overall_clauses else ''
+        sum_cols = ', '.join(f'COALESCE(SUM(hi.c{idx}),0) w{idx}' for idx in range(len(periods)))
+        rows = self.conn.execute(
+            f"WITH {ctes}, "
+            "scoped_days AS ("
+            "    SELECT DISTINCT account_id, CAST(identity_key AS TEXT) identity_key, day "
+            f"    FROM eligible_listening_evidence{overall_where}"
+            "), window_days AS MATERIALIZED ("
+            f"    SELECT identity_key, {', '.join(filter_exprs)} FROM scoped_days GROUP BY identity_key"
+            ") "
+            f"SELECT {cat_expr} cat, COUNT(*) corpus, {sum_cols} "
+            "FROM membership m LEFT JOIN window_days hi ON hi.identity_key=m.ik "
+            f"GROUP BY {group_col}",
+            params,
+        ).fetchall()
+        corpus = {}
+        windows = {label: {} for label, _ in periods}
+        for row in rows:
+            cat = row['cat']
+            corpus[cat] = row['corpus']
+            for idx, (label, _) in enumerate(periods):
+                count = row[f'w{idx}']
+                if count > 0:
+                    windows[label][cat] = count
+        return corpus, windows
 
     @snapshot_read
     def get_playlist_listen_stats(self) -> dict:
@@ -348,32 +704,34 @@ class ChartsRepo(Repo):
 
         `since` (unix ts) limits the calendar-day projection for a time-windowed chart.
         """
+        days_cte, args = _windowed_listening_days_cte(since)
+        args['limit'] = limit
         rows = self.conn.execute(
-            "WITH plays AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key,COUNT(*) c FROM listening_days "
-            "  WHERE (:since IS NULL OR day_ts>=:since) GROUP BY identity_key), "
+            f"WITH {days_cte}, "
             f"     names AS (SELECT identity_key,recording_id,title,artist,video_id vid,thumbnail thumb FROM ({_PLAYABLE_LIBRARY_SQL})) "
-            "SELECT n.recording_id,n.title, n.artist, n.vid, n.thumb, p.c FROM plays p JOIN names n ON n.identity_key=p.identity_key "
+            "SELECT n.recording_id,n.title, n.artist, n.vid, n.thumb, p.c FROM window_days p JOIN names n ON n.identity_key=p.identity_key "
             "WHERE n.title <> '' ORDER BY p.c DESC, n.title LIMIT :limit",
-            {"since": since, "limit": limit}).fetchall()
+            args).fetchall()
         return [{"recording_id": r["recording_id"], "title": r["title"], "artist": r["artist"], "video_id": r["vid"],
                  "thumbnail": r["thumb"], "plays": r["c"]} for r in rows]
 
     @snapshot_read
     def top_artists(self, limit=100, since=None) -> list[dict]:
         """Most-played artists from sync history: play count summed over the artist's songs."""
+        days_cte, args = _windowed_listening_days_cte(since)
+        args['limit'] = limit
         rows = self.conn.execute(
-            "WITH plays AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key,COUNT(*) c FROM listening_days "
-            "  WHERE (:since IS NULL OR day_ts>=:since) GROUP BY identity_key), "
+            f"WITH {days_cte}, "
             f"     names AS (SELECT t.identity_key,ta.artist_id,MIN(t.thumbnail) thumb FROM ({LIBRARY_TRACKS_SQL}) t "
             f"               JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id GROUP BY t.identity_key,ta.artist_id), "
             "     ranked AS (SELECT n.artist_id,SUM(p.c) total,MIN(n.thumb) thumb FROM names n "
-            "                LEFT JOIN plays p ON p.identity_key=n.identity_key GROUP BY n.artist_id "
+            "                LEFT JOIN window_days p ON p.identity_key=n.identity_key GROUP BY n.artist_id "
             "                HAVING SUM(p.c)>0) "
             "SELECT a.name artist,a.id artist_id,ap.provider_id browse,n.total,n.thumb "
             "FROM ranked n JOIN artists a ON a.id=n.artist_id LEFT JOIN artist_provider_ids ap "
             "ON ap.artist_id=a.id AND ap.provider='youtube' "
             "WHERE a.name<>'' GROUP BY a.id ORDER BY n.total DESC,a.name LIMIT :limit",
-            {"since": since, "limit": limit}).fetchall()
+            args).fetchall()
         return [{"artist": r["artist"],"artist_id":r['artist_id'],'browse':r['browse'], "plays": r["total"], "thumbnail": r["thumb"]} for r in rows]
 
     @snapshot_read
@@ -393,26 +751,30 @@ class ChartsRepo(Repo):
             {"limit": limit}).fetchall()
         return [(r["artist"], r["total"] / r["all_plays"]) for r in rows if r["all_plays"]]
 
-    @synchronized
+    @snapshot_read
     def story_activity(self, since) -> dict:
         """Recently heard story subjects, including imported plays and collaboration credits.
 
         Start with the bounded listening window. Repeated YouTube sources and library
         memberships must not multiply the evidence for a subject.
         """
+        min_day = _day_bound(since)
         tracks = library_tracks_sql(
             where='r.identity_key IN (SELECT identity_key FROM recent)',
             include_playable=False,
         )
         rows = self.conn.execute(
-            "WITH recent AS MATERIALIZED (SELECT identity_key,COUNT(*) plays,MAX(day_ts) last_played "
-            "  FROM listening_days WHERE day_ts>=? GROUP BY identity_key), "
-            f"heard AS MATERIALIZED (SELECT r.*,t.id,t.artist,t.title,t.genre FROM ({tracks}) t JOIN recent r USING(identity_key)), "
+            "WITH scoped_days AS ("
+            "  SELECT account_id,identity_key,day FROM eligible_listening_evidence WHERE day>=:min_day GROUP BY account_id,identity_key,day"
+            "), recent AS MATERIALIZED ("
+            "  SELECT identity_key,COUNT(*) plays,MAX(CAST(strftime('%s',day||' 12:00:00') AS REAL)) last_played "
+            "  FROM scoped_days GROUP BY identity_key"
+            f"), heard AS MATERIALIZED (SELECT r.*,t.id,t.artist,t.title,t.genre FROM ({tracks}) t JOIN recent r USING(identity_key)), "
             "credits AS ("
             "  SELECT h.identity_key,h.plays,h.last_played,h.artist name,h.title,h.genre,NULL artist_id FROM heard h "
             "  UNION SELECT h.identity_key,h.plays,h.last_played,a.name,h.title,h.genre,COALESCE(a.redirect_artist_id,a.id) "
             f"  FROM heard h JOIN {self.entry_artists_table} ta ON ta.entry_id=h.id JOIN artists a ON a.id=ta.artist_id) "
-            "SELECT * FROM credits ORDER BY last_played DESC,identity_key,name", (since,)).fetchall()
+            "SELECT * FROM credits ORDER BY last_played DESC,identity_key,name", {'min_day': min_day}).fetchall()
         result = {'artist': {}, 'genre': {}, 'recordings': {}, 'artist_ids': {}}
         counted = set()
         for row in rows:
@@ -432,7 +794,7 @@ class ChartsRepo(Repo):
                 evidence['last_played'] = max(evidence['last_played'], row['last_played'])
         return result
 
-    @synchronized
+    @snapshot_read
     def artist_thumbnail(self, artist) -> str | None:
         """A representative thumbnail for an artist, from any of their library tracks (or None)."""
         if not artist:
@@ -451,12 +813,17 @@ class ChartsRepo(Repo):
         if not genres:
             return None
         qs = in_placeholders(genres)
+        listening, names = listening_views.materialized(
+            key_query='SELECT DISTINCT identity_key FROM candidates',
+            needed=('eligible_listening_evidence', 'listening_days'),
+        )
         row = self.conn.execute(
-            "WITH plays AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key, "
-            "COUNT(*) c FROM listening_days GROUP BY identity_key) "
+            f"WITH candidates AS MATERIALIZED (SELECT identity_key, artist, thumbnail FROM ({LIBRARY_TRACKS_SQL}) "
+            f"WHERE genre IN ({qs}) AND artist<>'' AND thumbnail IS NOT NULL AND thumbnail<>''), "
+            f"{listening}, "
+            f"plays AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key, COUNT(*) c FROM {names['listening_days']} GROUP BY identity_key) "
             "SELECT t.artist artist, MIN(t.thumbnail) thumb, COALESCE(SUM(p.c),0) pl "
-            f"FROM ({LIBRARY_TRACKS_SQL}) t LEFT JOIN plays p ON p.identity_key=t.identity_key "
-            f"WHERE t.genre IN ({qs}) AND t.artist<>'' AND t.thumbnail IS NOT NULL AND t.thumbnail<>'' "
+            "FROM candidates t LEFT JOIN plays p ON p.identity_key=t.identity_key "
             "GROUP BY t.artist ORDER BY pl DESC, t.artist LIMIT 1", genres).fetchone()
         return {"artist": row["artist"], "thumbnail": row["thumb"]} if row else None
 
@@ -477,7 +844,6 @@ class ChartsRepo(Repo):
                 if rows is not None:
                     rows.close()
 
-    @synchronized
     def _story_track_rows(self, *, since, artist, genres):
         if artist:
             aid = artists.lookup(self.conn, artist)
@@ -495,17 +861,23 @@ class ChartsRepo(Repo):
             params = list(genres)
         else:
             return None
+        min_day = _day_bound(since)
+        listening, names = listening_views.materialized(
+            key_query='SELECT DISTINCT identity_key FROM candidates',
+            needed=('eligible_listening_evidence', 'listening_days'),
+        )
         return self.conn.execute(
             f'WITH candidates AS MATERIALIZED ({candidates}), '
+            f'{listening}, '
             'plays AS MATERIALIZED (SELECT CAST(d.identity_key AS TEXT) identity_key, '
-            'COUNT(*) FILTER (WHERE day_ts>=?) recent_plays,MAX(day_ts) last_played '
-            'FROM listening_days d JOIN candidates c USING(identity_key) GROUP BY d.identity_key) '
+            'COUNT(*) FILTER (WHERE d.day>=?) recent_plays,MAX(d.day_ts) last_played '
+            f"FROM {names['listening_days']} d GROUP BY d.identity_key) "
             'SELECT t.identity_key key,t.title,t.artist,t.video_id,t.thumbnail,t.genre, '
             'COALESCE(hi.recent_plays,0) recent_plays,hi.last_played '
             'FROM candidates t LEFT JOIN plays hi ON hi.identity_key=t.identity_key '
             "WHERE t.title<>'' "
             'ORDER BY recent_plays DESC,last_played DESC,LOWER(t.title),t.identity_key',
-            [*params, since])
+            [*params, min_day])
 
     @snapshot_read
     def playlist_tracks_detail(self, playlist_id) -> list[dict]:

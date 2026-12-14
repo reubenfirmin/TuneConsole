@@ -3,7 +3,7 @@
 from yt_playlist.core import mix_choice_policy
 from yt_playlist.repos import served_facts
 from yt_playlist.core.evidence_ledger import library_byte_budget
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.rec.scorecard_attribution import Attribution
 from yt_playlist.repos import recommendation_impressions
 
@@ -60,7 +60,7 @@ class RecommendationLedger:
 
     def publish_mix_menu(self, record, context):
         plan = mix_choice_policy.menu_plan(record, context)
-        self.repository.publish_mix_menu(plan)
+        finalize(self.repository.publish_mix_menu, plan)
         return self._mix_projection(record)
 
     def expand_mix_options(self, options):
@@ -116,7 +116,7 @@ class RecommendationLedger:
         if kind not in {'open', 'start', 'save', 'promotion'}:
             raise ValueError('unsupported recommendation response')
         rows = [(event_id, kind, key, now, int(generated)) for key in set(keys) if key]
-        self.repository.insert_recommendation_outcomes(rows)
+        finalize(self.repository.insert_recommendation_outcomes, rows)
         if prune:
             self.maintain_responses(now)
 
@@ -137,9 +137,11 @@ class RecommendationLedger:
             self._prune_impression_batch(prune_before)
             self._prune_response_batch(prune_before)
 
+    @finalizer
     def _prune_impression_batch(self, before):
         return self.repository._prune_impression_batch(before)
 
+    @finalizer
     def _prune_response_batch(self, before):
         return self.repository._prune_response_batch(before)
 
@@ -152,10 +154,12 @@ class RecommendationLedger:
     def story_views(self):
         return self.repository.story_views()
 
+    @finalizer
     def record_story_views(self, subjects, now):
         return self.repository.record_story_views(set(subjects), now, surface='into_recently',
                                                   cooldown_s=recommendation_impressions.STORY_VIEW_COOLDOWN_S)
 
+    @finalizer
     def bump_card_view(self, card, now):
         return self.repository.bump_card_view(card, now)
 

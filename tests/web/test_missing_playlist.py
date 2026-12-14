@@ -7,7 +7,7 @@ from ytmusicapi.exceptions import YTMusicServerError
 
 from tests.conftest import FakeClient
 from yt_playlist.core import fao
-from yt_playlist.library import executor
+from yt_playlist.library import playlist_commands
 from yt_playlist.rec import actions
 from yt_playlist.rec.actions import CLEANUP_SURFACE
 from yt_playlist.util.action_kinds import REMOVE_LOCAL_PLAYLIST, is_undoable
@@ -17,7 +17,7 @@ from yt_playlist.web.app import create_app
 @pytest.fixture
 def missing(store, monkeypatch, tmp_path):
     monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
-    monkeypatch.setattr(executor, 'with_retry', lambda fn: fn())
+    monkeypatch.setattr(playlist_commands, 'with_retry', lambda fn: fn())
     iid = store.accounts.upsert_account('Main', None, True)
     pid = store.playlists.upsert_playlist(iid, 'MISSING', 'Gone from YouTube', 0, '', 1)
     client = FakeClient()

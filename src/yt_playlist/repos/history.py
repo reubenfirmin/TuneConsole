@@ -7,7 +7,6 @@ from yt_playlist.repos import catalog_keys, listening_repair, worker_settings
 from yt_playlist.repos import listening_views, recommendation_invalidation
 from yt_playlist.repos import recording_library
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.sql import in_placeholders
 
 
@@ -41,14 +40,12 @@ class HistoryRepo(Repo):
         from yt_playlist.repos import spotify_records
         return [value for _, value in spotify_records.matching(self.conn, spotify_records.HISTORY)]
 
-    @finalizer
     @synchronized
     def reserve_spotify_source(self, account, integrity):
         from yt_playlist.repos import collection_file_writes
         with self.conn.atomic():
             return collection_file_writes.reserve(self.conn, 'spotify-import', account, integrity)
 
-    @finalizer
     @synchronized
     def save_spotify_source(self, account, identity, reference):
         from yt_playlist.repos import collection_file_writes, spotify_records
@@ -666,7 +663,8 @@ class HistoryRepo(Repo):
 
     @synchronized
     def verified_imports_repaired(self):
-        return worker_settings.read(self.conn, 'verified_imports_repaired')
+        from yt_playlist.repos.sync_state import history_progress
+        return history_progress(self.conn, 'verified_imports_repaired')
 
     @synchronized
     def save_verified_imports_repaired(self, fingerprint):

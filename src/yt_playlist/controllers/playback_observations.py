@@ -5,8 +5,14 @@ import json
 import math
 
 from yt_playlist.core.player_frames import PLAYBACK_KINDS, CURATION_KINDS, _curation_fields, _PAYLOAD_EXTRAS, _RATE_STATUS, _BODY_CAP
-from yt_playlist.util.curation import confirmed_rate
 from yt_playlist.util.matching import identity_key
+
+
+def confirmed_rate(msg):
+    """Confirmation contract for rating observations from the player bridge."""
+    status = msg.get("httpStatus")
+    return (msg.get("phase") == "settled" and msg.get("success") is True
+            and type(status) is int and 200 <= status < 300)
 
 
 def browser_listen_id(body):

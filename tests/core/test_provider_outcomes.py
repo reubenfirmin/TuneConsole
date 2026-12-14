@@ -1,6 +1,5 @@
 """Installed provider states remain readable while summaries are prepared."""
 from contextlib import closing
-import json
 
 from tests.genre_catalog_support import bound_catalog
 from tests.core.predecessor_catalog import seed_entry
@@ -29,7 +28,12 @@ def test_installed_upgrade_preserves_provider_state_and_applied_history(tmp_path
         store.init_schema()
         row = conn.execute('SELECT * FROM enrichment_provider_state').fetchone()
         assert tuple(row[key] for key in preserved.split(',')) == before
-        assert json.loads(row['outcomes']) == [[20., True, None]]
+        outcomes = [tuple(item) for item in conn.execute(
+            'SELECT completed_at, found, offered_genre FROM enrichment_provider_outcomes '
+            'WHERE recording_id=? AND provider=? ORDER BY position',
+            (recording, 'deezer'),
+        )]
+        assert outcomes == [(20., 1, None)]
         assert [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')][:271] == history
         # The saved generic match is a completed check, not evidence of a genre.
         report = store.enrichment_reports.provider_outcomes()

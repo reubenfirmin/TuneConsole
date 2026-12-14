@@ -9,12 +9,11 @@ from tests.core.predecessor_catalog import seed_entry
 from yt_playlist.composition.store import Store
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.core.migrations import remove_recommendation_input_triggers as upgrade
-from yt_playlist.repos import album_tracklists, content_work, worker_settings
-from yt_playlist.repos.content_preparation_state import REFRESH_REVISION
+from yt_playlist.repos import album_tracklists, content_work
 
 
 def revision(store):
-    return worker_settings.number(store.conn, REFRESH_REVISION)
+    return store.conn.execute('SELECT refresh_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0]
 
 
 def subjects(store):

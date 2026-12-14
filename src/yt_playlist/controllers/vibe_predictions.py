@@ -6,6 +6,7 @@ from yt_playlist.core import file_collection, vibe_manifest, vibe_publication
 from yt_playlist.repos import audio_vibe_metadata, sample_files
 from yt_playlist.core.vibe_confidence import confidence, fit_confidence
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work, check_stopping
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, INTENSITY_CHANNELS
 from yt_playlist.controllers.vibe_prediction import configured
 from yt_playlist.rec import audio_vibe_values, vibe_fit, vibe_presets
@@ -82,7 +83,7 @@ class VibePredictions:
                 # at publication so completed calculations remain useful.
         records, plan.roots = self.provenance.describe(plan.provenance)
         if records:
-            identities = self.file_repository.reserve_provenance(records)
+            identities = finalize(self.file_repository.reserve_provenance, records)
             if len(identities) != len(records):
                 raise ValueError('Incomplete prediction provenance reservation')
             plan.file_records = [{**record, 'file_id': identity} for record, identity in zip(records, identities)]
@@ -90,7 +91,7 @@ class VibePredictions:
         return plan
 
     def maintain(self, now):
-        expired = self.repository.expire_provenance(now)
+        expired = finalize(self.repository.expire_provenance, now)
         retired = self.maintain_history(now)
         self.collect_provenance(now)
         self.models.collect(now)
@@ -106,7 +107,7 @@ class VibePredictions:
             with self.provenance.history() as after:
                 if after is None:
                     return 0
-                retired, following = self.repository.retire_history(now, after, limit)
+                retired, following = finalize(self.repository.retire_history, now, after, limit)
                 self.provenance.save_history(following)
                 return retired
         self._history_pending = False
@@ -118,7 +119,7 @@ class VibePredictions:
                 if after is None or after == seen_after:
                     return total
                 seen_after = after
-                retired, following = self.repository.retire_history(now, after, slice_limit)
+                retired, following = finalize(self.repository.retire_history, now, after, slice_limit)
                 self.provenance.save_history(following)
                 total += retired
             if following == 0:
@@ -146,7 +147,7 @@ class VibePredictions:
                         removed_ids.append(identity)
                     examined += 1
             if removed_ids:
-                self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+                finalize(self.repository.delete_unreferenced_provenance_receipts, removed_ids)
             return examined
         deadline = time.monotonic() + max_seconds
         self.pending_collection = False
@@ -163,11 +164,11 @@ class VibePredictions:
                         examined += 1
             except WorkBudgetExceeded:
                 if removed_ids:
-                    self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+                    finalize(self.repository.delete_unreferenced_provenance_receipts, removed_ids)
                 self.pending_collection = True
                 return examined
             if removed_ids:
-                self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+                finalize(self.repository.delete_unreferenced_provenance_receipts, removed_ids)
             if state['blocked']:
                 self.pending_collection = True
                 return examined
@@ -182,7 +183,7 @@ class VibePredictions:
         self.repository.assert_idle()
         for publication in plan.staged:
             publication.publish()
-        self.repository.publish_prepared(plan, cohorts=sorted(plan.cohorts))
+        finalize(self.repository.publish_prepared, plan, cohorts=sorted(plan.cohorts))
         if plan.deleted or plan.publications or plan.estimates or plan.deleted_estimates:
             self.refresh.publish_notification()
 
@@ -192,9 +193,11 @@ class VibePredictions:
     def pending(self):
         return self.repository.pending()
 
+    @finalizer
     def fanout(self, limit=32):
         return self.repository.fanout(limit)
 
+    @finalizer
     def queue(self, keys):
         return self.repository.queue(keys)
 
@@ -207,6 +210,7 @@ class VibePredictions:
     def acousticbrainz_model(self):
         return self.repository.acousticbrainz_model()
 
+    @finalizer
     def install_acousticbrainz_model(self, previous, state, *, refresh):
         return self.repository.install_acousticbrainz_model(previous, state, refresh=refresh)
 
@@ -216,6 +220,7 @@ class VibePredictions:
     def acousticbrainz_estimate_page(self, cursor, limit):
         return self.repository.acousticbrainz_estimate_page(cursor, limit)
 
+    @finalizer
     def publish_acousticbrainz_page(self, updates, cursor, **guards):
         return self.repository.publish_acousticbrainz_page(updates, cursor, **guards)
 

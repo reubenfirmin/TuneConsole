@@ -459,6 +459,8 @@ def install(conn, _context):
     _migrate_artwork_releases(conn)
     _migrate_provider_outcomes(conn)
     _migrate_musical_sources_and_links(conn)
+    if conn.execute('PRAGMA foreign_key_check').fetchone():
+        raise MigrationError('Foreign-key violation after enrichment and musical source cutover')
 
 
 def validate(conn):
@@ -479,5 +481,3 @@ def validate(conn):
         raise MigrationError('Missing integer ID on rec_musical_sources')
     if 'source_id' not in {row[1] for row in conn.execute('PRAGMA table_info(rec_musical_links)')}:
         raise MigrationError('Missing integer source_id on rec_musical_links')
-    if conn.execute('PRAGMA foreign_key_check').fetchone():
-        raise MigrationError('Foreign-key violation after enrichment and musical source cutover')

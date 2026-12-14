@@ -115,7 +115,9 @@ const fetch = async path => {
 };
 const context = vm.createContext({window, document, fetch, URL, URLSearchParams, CustomEvent,
   AbortSignal, AbortController, performance, setTimeout, clearTimeout, console, crypto});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const source = {async start(entry) {starts.push(entry.source);}, async stop() {},
   async pauseIfPlaying() {}};
 const controller = new window.playbackController.constructor({local: source, youtube: source,

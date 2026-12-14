@@ -773,7 +773,7 @@ def test_conflicting_youtube_edit_preserves_unmatched_local_song(store, tmp_path
 
 
 def test_cross_account_copy_grooms_rejected_exact_track_into_same_mirror(store):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
     from tests.conftest import FakeClient
 
     source_account = store.accounts.upsert_account('source', None, True)

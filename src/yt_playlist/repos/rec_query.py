@@ -365,7 +365,7 @@ class RecQueryRepo(Repo):
             "ORDER BY c DESC LIMIT ?", (limit,)).fetchall()
         return [r["k"] for r in rows]
 
-    @synchronized
+    @snapshot_read
     def play_counts(self) -> dict:
         """{identity_key: account listening-day count}. A key absent from the map has
         never been played (count 0), the primary signal for the Catalog card (your under-played
@@ -373,18 +373,18 @@ class RecQueryRepo(Repo):
         return {r["identity_key"]: r["c"] for r in self.conn.execute(
             "SELECT identity_key, plays c FROM listening_day_counts").fetchall()}
 
-    @synchronized
+    @snapshot_read
     def tagged_facets(self):
         return [dict(row) for row in self.conn.execute(
             f"SELECT DISTINCT identity_key,genre,mb_year FROM ({LIBRARY_TRACKS_SQL}) WHERE genre<>'' OR mb_year<>''")]
 
-    @synchronized
+    @snapshot_read
     def facet_values(self):
         library = recording_library.TRACKS_SQL
         return [dict(row) for row in self.conn.execute(
             f"SELECT DISTINCT genre,mb_year FROM ({library}) WHERE genre<>'' OR mb_year<>''")]
 
-    @synchronized
+    @snapshot_read
     def library_songs(self, *, maximum_duration) -> list[dict]:
         """Every playable song you own, once per identity_key: {key, video_id, title, artist, album,
         thumbnail, duration, genre, year, liked}.

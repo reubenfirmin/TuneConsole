@@ -99,7 +99,9 @@ const context = vm.createContext({
   },
 });
 
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/queue-slot-delivery.js', 'utf8'), context);
 const controller = windowObj.playbackController;
 

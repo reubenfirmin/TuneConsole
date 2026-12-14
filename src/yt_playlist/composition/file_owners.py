@@ -1,19 +1,23 @@
 """File roots for SQL readers, maintenance and private database cleanup."""
 from contextlib import contextmanager, ExitStack
 import tempfile
+from types import SimpleNamespace
 
 from yt_playlist.composition import vibe_models, vibe_provenance
 from yt_playlist.core import (album_description_files, collection_recovery, evidence_ledger,
-                              file_paths, group_documents, onboarding_progress)
+                              file_paths, onboarding_progress)
 from yt_playlist.core.file_collection import retained_reader
 from yt_playlist.repos import (embedding_files, metadata_runtime_files, profile_files,
                                recommendation_outputs, sample_files, served_facts)
 from yt_playlist.repos.state_document_files import OWNERS as DOCUMENT_OWNERS
 
 
+_GROUP_DOCUMENTS = SimpleNamespace(
+    root_for_database=lambda path, memory_key: file_paths.root_for_database(path, memory_key, 'groups'),
+)
 _MODEL_FILES = {'vibe-provenance': vibe_provenance, 'vibe-models': vibe_models,
                 'profiles': profile_files, 'embeddings': embedding_files}
-_RETAINED = (evidence_ledger, served_facts, collection_recovery, group_documents,
+_RETAINED = (evidence_ledger, served_facts, collection_recovery, _GROUP_DOCUMENTS,
              recommendation_outputs, metadata_runtime_files)
 
 

@@ -57,10 +57,26 @@ def matching_rows(entries, playing, tracks):
     # Existing normalization removes performance/mastering qualifiers; it does
     # not merge the actual recording with the saved one.
     title, artist = normalize(actual['title']), artist_key(actual['artist'])
-    if not actual['metadata_verified'] or not title or not artist:
+    if actual['metadata_verified'] and title and artist:
+        matches = [item for item in entries if normalize(item.get('title')) == title
+                   and artist_key(item.get('artist')) == artist]
+        if matches:
+            return matches
+    if recording is None:
         return []
-    return [item for item in entries if normalize(item.get('title')) == title
-            and artist_key(item.get('artist')) == artist]
+    detail_fn = getattr(tracks, 'recording_detail', None)
+    detail = detail_fn(recording) if callable(detail_fn) else None
+    if not isinstance(detail, dict):
+        return []
+    cat_title, cat_artist = normalize(detail.get('title')), artist_key(detail.get('artist'))
+    if not cat_title or not cat_artist:
+        return []
+    # When verified player metadata explicitly names a different song title,
+    # never override it with a catalog fallback.
+    if actual['metadata_verified'] and title and title != cat_title:
+        return []
+    return [item for item in entries if normalize(item.get('title')) == cat_title
+            and artist_key(item.get('artist')) == cat_artist]
 
 
 def _is_local_only_entry(entry):

@@ -10,7 +10,7 @@ import pytest
 from tests.conftest import FakeClient, _track
 from yt_playlist.core import fao
 from yt_playlist.core.worker_coordinator import WorkerCoordinator
-from yt_playlist.library import executor, playlist_undo, playlist_backups
+from yt_playlist.library import executor, playlist_backups, playlist_commands, playlist_undo
 from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.repos.base import GENERATED_GROUP
 
@@ -18,7 +18,7 @@ from yt_playlist.repos.base import GENERATED_GROUP
 @pytest.fixture
 def source(store, tmp_path, monkeypatch):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    monkeypatch.setattr(executor, "with_retry", lambda read: read())
+    monkeypatch.setattr(playlist_commands, "with_retry", lambda read: read())
     monkeypatch.setattr(playlist_backups, "with_retry", lambda read: read())
     iid = store.accounts.upsert_account("Main", None, True)
     pid = store.playlists.upsert_playlist(iid, "SOURCE", "Cached title", 1, "", 1)
@@ -35,7 +35,7 @@ def source(store, tmp_path, monkeypatch):
 def test_every_deletion_path_backs_up_current_order_and_occurrences(store, source, tmp_path, operation):
     iid, pid, client, tracks = source
     if operation == "manual":
-        executor.delete_playlist(store, pid, client, 1000000)
+        playlist_commands.delete_playlist(store, pid, client, 1000000)
     elif operation == "gc":
         store.playlists.set_playlist_group("SOURCE", GENERATED_GROUP)
         store.playlists.mark_generated_playlist('SOURCE')
@@ -47,7 +47,7 @@ def test_every_deletion_path_backs_up_current_order_and_occurrences(store, sourc
         store.playlists.set_playlist_tracks(pid, [one, new])
         target = store.accounts.upsert_account("Other", None, False)
         destination = FakeClient(catalog=client._catalog)
-        result = executor.copy_or_move_playlist(store, pid, target, client, destination,
+        result = playlist_commands.copy_or_move_playlist(store, pid, target, client, destination,
                                                 1000000, delete_source=True)
         assert result["deleted"]
     else:
@@ -101,7 +101,7 @@ def test_local_first_merge_backs_up_saved_order_without_remote_read(store, sourc
 
 def test_undo_uses_the_remote_snapshot_including_unseen_additions(store, source):
     iid, pid, client, _ = source
-    executor.delete_playlist(store, pid, client, 2)
+    playlist_commands.delete_playlist(store, pid, client, 2)
     action, = store.actions.get_actions()
     playlist_undo.undo_action(store, action.id, {iid: client}, 3)
     assert client.added[-1] == ("PL_NEW_0", ["new", "one", "new"])
@@ -119,7 +119,7 @@ def test_incomplete_remote_read_preserves_playlist_and_publishes_nothing(
     _, pid, client, _ = source
     monkeypatch.setattr(client, "get_playlist", lambda *a, **kw: detail)
     with pytest.raises(ValueError):
-        executor.delete_playlist(store, pid, client, 2)
+        playlist_commands.delete_playlist(store, pid, client, 2)
     assert not client.deleted
     assert store.playlists.get_playlist(pid) is not None
     assert store.actions.get_actions() == []
@@ -167,7 +167,7 @@ def test_failed_backup_does_not_delete_or_overwrite_prior_recovery(
 
         monkeypatch.setattr(fao.os, "fsync", fail_at_boundary)
     with pytest.raises(OSError, match="Backup unavailable"):
-        executor.delete_playlist(store, pid, client, 2)
+        playlist_commands.delete_playlist(store, pid, client, 2)
     if failure in {"file_fsync", "directory_fsync"}:
         assert boundary_reached == [failure]
     assert prior.read_bytes() == saved
@@ -187,7 +187,7 @@ def test_failed_backup_does_not_delete_or_overwrite_prior_recovery(
     assert statuses.count('pending') == (0 if failure in {'fetch', 'write'} else 1)
     if failure in {"file_fsync", "directory_fsync"}:
         monkeypatch.setattr(fao.os, "fsync", fsync)
-        executor.delete_playlist(store, pid, client, 3)
+        playlist_commands.delete_playlist(store, pid, client, 3)
         assert client.deleted == ["SOURCE"]
         assert store.actions.get_actions()[0].status == "executed"
         assert prior.read_bytes() == saved

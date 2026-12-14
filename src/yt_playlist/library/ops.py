@@ -16,10 +16,10 @@ from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.library import ratings
 from yt_playlist.library.executor import (
-    MergePlan, add_tracks_to_playlist, apply_result, copy_or_move_playlist,
-    delete_empty_playlist, delete_playlist,
-    execute_planned, forget_empty_playlist, remove_track, rename_playlist,
-    reorder_track, store_plan)
+    MergePlan, apply_result, execute_planned, store_plan)
+from yt_playlist.library.playlist_commands import (
+    add_tracks_to_playlist, copy_or_move_playlist, delete_empty_playlist,
+    delete_playlist, forget_empty_playlist, remove_track, rename_playlist, reorder_track)
 from yt_playlist.library.playlist_creation import (
     copy_into_playlist, copy_playlist, create_playlist_from_album, create_playlist_from_song)
 from yt_playlist.library.playlist_catalog import fetch_song_duration, search_versions

@@ -3,18 +3,23 @@ from yt_playlist.repos import mood, taste_axes
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.repos.base import Repo, synchronized
 
+MOOD_EVENT_CAP = 200
+
+
 class RecSignalsRepo(Repo):
     @synchronized
-    def record_mood(self, keys, direction, now, *, cap, prune_before=None) -> None:
+    def record_mood(self, keys, direction, now, *, cap=None, prune_before=None) -> None:
         """Persist a signal and prune to the caller's explicit bounds atomically."""
+        cap = MOOD_EVENT_CAP if cap is None else cap
         with self.conn.atomic(join=True):
             mood.record(self.conn, keys, direction, now, cap=cap, prune_before=prune_before)
         self.conn.commit()
 
     @synchronized
-    def recent_mood_events(self, limit) -> list:
+    def recent_mood_events(self, limit=None) -> list:
         """Recent mood events, newest-first: [(created_at, direction, [keys])]. Persistent, recency is
         the caller's concern (interaction-rank weighting), not a time window."""
+        limit = MOOD_EVENT_CAP if limit is None else limit
         with keyed_reads(self._store, 'player_events', (mood.PLAYER_EVENT,)):
             return mood.recent(self.conn, limit)
 

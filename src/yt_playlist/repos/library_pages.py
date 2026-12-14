@@ -1,8 +1,7 @@
 """Complete Library list reads, with recording counts kept apart from memberships."""
-from yt_playlist.repos import listening_views
 from yt_playlist.repos.album_queries import PRIMARY_IDS
 from yt_playlist.repos.catalog_query import playable_source_sql
-from yt_playlist.repos.recording_library import RECORDINGS_SQL, TRACKS_SQL
+from yt_playlist.repos.recording_library import IN_LIBRARY_SQL, RECORDINGS_SQL
 
 
 def source_memberships(kind, *, album_tracks='album_tracks'):
@@ -19,7 +18,6 @@ def source_memberships(kind, *, album_tracks='album_tracks'):
 
 def album_rows(conn, *, album_tracks, playable_only=False):
     """Albums qualify through the Library; songs and plays cover the whole album."""
-    listening, names = listening_views.materialized(key_query='SELECT identity_key FROM page_recordings')
     playable = f'AND {playable_source_sql("s")}' if playable_only else ''
     song_playable = ('AND EXISTS(SELECT 1 FROM track_sources s WHERE s.id=m.entry_id '
                      f'{playable})') if playable_only else ''
@@ -58,21 +56,24 @@ def album_rows(conn, *, album_tracks, playable_only=False):
                    ELSE COALESCE('recording:'||m.recording_id,'observation:'||m.id) END song,m.recording_id
             FROM contents m LEFT JOIN published p ON p.owner_id=m.owner_id
             WHERE m.is_full OR p.owner_id IS NULL
-        ), page_recordings AS MATERIALIZED (
-            SELECT DISTINCT r.id recording_id,r.identity_key FROM album_songs m
-            JOIN recordings r ON r.id=m.recording_id
-        ),
-        {listening}, covers AS MATERIALIZED (
-            SELECT m.owner_id,r.identity_key,MIN(t.thumbnail) thumbnail FROM anchors m
-            JOIN catalog_tracks t ON t.id=m.entry_id JOIN recordings r ON r.id=m.recording_id
+        ), covers AS MATERIALIZED (
+            SELECT m.owner_id,r.identity_key,MIN(t.effective_thumbnail) thumbnail FROM anchors m
+            JOIN track_sources t ON t.id=m.entry_id JOIN recordings r ON r.id=m.recording_id
             GROUP BY m.owner_id,m.recording_id
+        ), album_thumbs AS (
+            SELECT owner_id,thumbnail FROM (
+                SELECT owner_id,thumbnail,ROW_NUMBER() OVER (PARTITION BY owner_id ORDER BY identity_key) rn
+                FROM covers WHERE NULLIF(thumbnail,'') IS NOT NULL
+            ) WHERE rn=1
         ), song_totals AS (
             SELECT owner_id,COUNT(DISTINCT song) songs FROM album_songs GROUP BY owner_id
+        ), day_counts AS MATERIALIZED (
+            SELECT CAST(identity_key AS TEXT) identity_key,plays FROM listening_day_counts
         ), play_totals AS (
             SELECT s.owner_id,SUM(p.plays) plays
             FROM (SELECT DISTINCT owner_id,recording_id FROM album_songs) s
-            JOIN page_recordings r ON r.recording_id=s.recording_id
-            JOIN {names['listening_day_counts']} p ON p.identity_key=r.identity_key GROUP BY s.owner_id
+            JOIN recordings r ON r.id=s.recording_id
+            JOIN day_counts p ON p.identity_key=r.identity_key GROUP BY s.owner_id
         ), playlists AS (
             SELECT m.owner_id,COUNT(DISTINCT p.playlist_id) n_pls FROM listed
             JOIN members m ON m.owner_id=listed.owner_id
@@ -81,13 +82,13 @@ def album_rows(conn, *, album_tracks, playable_only=False):
         SELECT a.id album_id,a.title album,a.artist,COALESCE(p.provider_id,
             (SELECT MIN(provider_id) FROM album_provider_ids WHERE album_id=a.id AND provider='local')) browse,
             song_totals.songs,COALESCE(play_totals.plays,0) plays,COALESCE(playlists.n_pls,0) n_pls,
-            (SELECT thumbnail FROM covers WHERE owner_id=a.id AND NULLIF(thumbnail,'') IS NOT NULL
-             ORDER BY identity_key LIMIT 1) thumb,
+            album_thumbs.thumbnail thumb,
             aa.position credit_position,aa.artist_id,aa.credit,artist.name credit_name
         FROM song_totals JOIN albums a ON a.id=song_totals.owner_id
         LEFT JOIN {PRIMARY_IDS} p ON p.album_id=a.id AND p.provider='youtube'
         LEFT JOIN play_totals ON play_totals.owner_id=a.id
         LEFT JOIN playlists ON playlists.owner_id=a.id
+        LEFT JOIN album_thumbs ON album_thumbs.owner_id=a.id
         LEFT JOIN album_artists aa ON aa.album_id=a.id LEFT JOIN artists artist ON artist.id=aa.artist_id
         ORDER BY a.id,aa.position
     ''')
@@ -102,15 +103,15 @@ def album_rows(conn, *, album_tracks, playable_only=False):
 
 
 def artist_rows(conn, *, album_tracks, entry_artists, playable_only=False):
-    listening, names = listening_views.materialized(key_query='SELECT DISTINCT identity_key FROM artist_tracks')
-    playable = f'WHERE {playable_source_sql("source")}' if playable_only else ''
+    playable = f'AND {playable_source_sql("s")}' if playable_only else ''
     saved_filter = 'WHERE 0' if playable_only else ''
     rows = conn.execute(f'''
         WITH album_members AS MATERIALIZED ({source_memberships('album', album_tracks=album_tracks)}),
         playlist_members AS MATERIALIZED ({source_memberships('playlist')}),
         library AS MATERIALIZED (
-            SELECT t.id,t.recording_id,t.identity_key,t.artist,t.thumbnail FROM ({TRACKS_SQL}) t
-            JOIN track_sources source ON source.id=t.id {playable}
+            SELECT s.id,s.recording_id,r.identity_key,r.effective_artist artist,s.effective_thumbnail thumbnail
+            FROM recordings r JOIN track_sources s ON s.recording_id=r.id
+            WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL} {playable}
         ), representatives AS (SELECT recording_id,MIN(id) id FROM library GROUP BY recording_id),
         credits AS (SELECT entry_id,COUNT(*) n FROM {entry_artists} GROUP BY entry_id),
         artist_tracks AS MATERIALIZED (
@@ -119,7 +120,7 @@ def artist_rows(conn, *, album_tracks, entry_artists, playable_only=False):
             FROM representatives rep JOIN library t ON t.id=rep.id
             JOIN {entry_artists} ta ON ta.entry_id=t.id JOIN credits ON credits.entry_id=t.id
             WHERE t.artist<>'' AND (EXISTS(SELECT 1 FROM track_sources s WHERE s.recording_id=t.recording_id
-                AND (s.source_type='local' OR EXISTS(SELECT 1 FROM playlist_members p WHERE p.entry_id=s.id)))
+                AND (s.source_type='local' OR EXISTS(SELECT 1 FROM playlist_tracks p WHERE p.track_id=s.id)))
                 OR EXISTS(SELECT 1 FROM album_members m JOIN saved_album_memberships saved ON saved.album_id=m.owner_id
                           WHERE m.recording_id=t.recording_id))
             GROUP BY ta.artist_id,t.recording_id
@@ -132,29 +133,53 @@ def artist_rows(conn, *, album_tracks, entry_artists, playable_only=False):
             JOIN album_members m ON m.recording_id=t.recording_id JOIN track_sources s ON s.id=m.entry_id
             WHERE EXISTS(SELECT 1 FROM album_provider_ids p WHERE p.album_id=m.owner_id
                          AND (p.provider='youtube' AND p.is_primary=1 OR p.provider='local'))
-              AND (s.source_type='local' OR EXISTS(SELECT 1 FROM playlist_members p WHERE p.entry_id=s.id)
+              AND (s.source_type='local' OR EXISTS(SELECT 1 FROM playlist_tracks p WHERE p.track_id=s.id)
                    OR EXISTS(SELECT 1 FROM saved_album_memberships saved WHERE saved.album_id=m.owner_id))
             UNION SELECT artist_id,album_id FROM saved_artists
         ), album_counts AS (SELECT artist_id,COUNT(*) n_albums FROM album_memberships GROUP BY artist_id),
         playlist_counts AS (
             SELECT t.artist_id,COUNT(DISTINCT m.owner_id) n_pls FROM artist_tracks t
             JOIN playlist_members m ON m.recording_id=t.recording_id GROUP BY t.artist_id
-        ), {listening}, song_counts AS (
+        ), day_counts AS MATERIALIZED (
+            SELECT CAST(identity_key AS TEXT) identity_key,plays FROM listening_day_counts
+        ), song_counts AS (
             SELECT t.artist_id,COUNT(*) songs,SUM(COALESCE(p.plays,0)) plays FROM artist_tracks t
-            LEFT JOIN {names['listening_day_counts']} p ON p.identity_key=t.identity_key GROUP BY t.artist_id
-        ), selected_artists AS (SELECT artist_id FROM artist_tracks UNION SELECT artist_id FROM saved_artists)
-        SELECT a.artist_id,COALESCE(
-            (SELECT artist FROM artist_tracks WHERE artist_id=a.artist_id ORDER BY identity_key LIMIT 1),
-            (SELECT artist FROM saved_artists WHERE artist_id=a.artist_id ORDER BY album_id LIMIT 1)) artist,
+            LEFT JOIN day_counts p ON p.identity_key=t.identity_key GROUP BY t.artist_id
+        ), selected_artists AS (SELECT artist_id FROM artist_tracks UNION SELECT artist_id FROM saved_artists),
+        track_artist_names AS (
+            SELECT artist_id,artist FROM (
+                SELECT artist_id,artist,ROW_NUMBER() OVER (PARTITION BY artist_id ORDER BY identity_key) rn
+                FROM artist_tracks
+            ) WHERE rn=1
+        ),
+        saved_artist_names AS (
+            SELECT artist_id,artist FROM (
+                SELECT artist_id,artist,ROW_NUMBER() OVER (PARTITION BY artist_id ORDER BY album_id,artist) rn
+                FROM saved_artists
+            ) WHERE rn=1
+        ),
+        track_artist_thumbs AS (
+            SELECT artist_id,thumbnail FROM (
+                SELECT artist_id,thumbnail,ROW_NUMBER() OVER (PARTITION BY artist_id ORDER BY identity_key) rn
+                FROM artist_tracks WHERE NULLIF(thumbnail,'') IS NOT NULL
+            ) WHERE rn=1
+        ),
+        saved_artist_thumbs AS (
+            SELECT artist_id,thumbnail FROM (
+                SELECT artist_id,thumbnail,ROW_NUMBER() OVER (PARTITION BY artist_id ORDER BY album_id,thumbnail) rn
+                FROM saved_artists WHERE NULLIF(thumbnail,'') IS NOT NULL
+            ) WHERE rn=1
+        )
+        SELECT a.artist_id,COALESCE(tan.artist,san.artist) artist,
             (SELECT provider_id FROM artist_provider_ids WHERE artist_id=a.artist_id AND provider='youtube') browse,
             COALESCE(s.songs,0) songs,COALESCE(s.plays,0) plays,COALESCE(al.n_albums,0) n_albums,
-            COALESCE(pl.n_pls,0) n_pls,COALESCE(
-                (SELECT thumbnail FROM artist_tracks WHERE artist_id=a.artist_id AND NULLIF(thumbnail,'') IS NOT NULL
-                 ORDER BY identity_key LIMIT 1),
-                (SELECT thumbnail FROM saved_artists WHERE artist_id=a.artist_id AND NULLIF(thumbnail,'') IS NOT NULL
-                 ORDER BY album_id LIMIT 1)) thumbnail
+            COALESCE(pl.n_pls,0) n_pls,COALESCE(tat.thumbnail,sat.thumbnail) thumbnail
         FROM selected_artists a LEFT JOIN song_counts s ON s.artist_id=a.artist_id
         LEFT JOIN album_counts al ON al.artist_id=a.artist_id LEFT JOIN playlist_counts pl ON pl.artist_id=a.artist_id
+        LEFT JOIN track_artist_names tan ON tan.artist_id=a.artist_id
+        LEFT JOIN saved_artist_names san ON san.artist_id=a.artist_id
+        LEFT JOIN track_artist_thumbs tat ON tat.artist_id=a.artist_id
+        LEFT JOIN saved_artist_thumbs sat ON sat.artist_id=a.artist_id
     ''')
     return sorted((dict(row) for row in rows), key=lambda row: (-row['plays'], row['artist'].casefold()))
 

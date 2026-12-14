@@ -5,7 +5,7 @@ import pytest
 
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot, PlaylistBrowseShell
-from yt_playlist.library import executor
+from yt_playlist.library import playlist_commands
 from yt_playlist.controllers.youtube import playlist_deletion, playlist_mutation
 from yt_playlist.controllers.youtube.playlist_deletion import reconcile_deletion
 
@@ -50,7 +50,7 @@ class MutationClient(RecoveryClient):
 def playlist(store, tmp_path, monkeypatch):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     # Controlled readback failures need no transport backoff in this regression test.
-    monkeypatch.setattr(executor, "with_retry", lambda read: read())
+    monkeypatch.setattr(playlist_commands, "with_retry", lambda read: read())
     monkeypatch.setattr(playlist_mutation, "with_retry", lambda read: read())
     identity = store.accounts.upsert_account("Main", None, True)
     pid = store.playlists.upsert_playlist(identity, "SOURCE", "Source", 3, "", 1)
@@ -62,12 +62,12 @@ def playlist(store, tmp_path, monkeypatch):
 def _run(operation, store, playlist, client):
     _, pid, _ = playlist
     if operation == "rename":
-        return executor.rename_playlist(store, pid, "New title", client, 2)
+        return playlist_commands.rename_playlist(store, pid, "New title", client, 2)
     if operation == "remove":
-        return executor.remove_track(store, pid, "a", client, 2)
+        return playlist_commands.remove_track(store, pid, "a", client, 2)
     if operation == "reorder":
-        return executor.reorder_track(store, pid, "c", "a", client, 2)
-    return executor.delete_playlist(store, pid, client, 2)
+        return playlist_commands.reorder_track(store, pid, "c", "a", client, 2)
+    return playlist_commands.delete_playlist(store, pid, client, 2)
 
 
 def _assert_success(operation, store, playlist):
@@ -184,5 +184,5 @@ def test_retry_reconciles_a_saved_failed_delete_only_after_library_confirms_abse
 def test_missing_reorder_destination_cannot_turn_into_move_to_end(store, playlist):
     client = MutationClient("STATUS_SUCCEEDED")
     with pytest.raises(ValueError, match="destination track"):
-        executor.reorder_track(store, playlist[1], "a", "missing", client, 2)
+        playlist_commands.reorder_track(store, playlist[1], "a", "missing", client, 2)
     assert client.writes == 0 and store.playlists.get_playlist_track_ids(playlist[1]) == playlist[2]

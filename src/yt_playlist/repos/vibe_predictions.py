@@ -7,13 +7,12 @@ from yt_playlist.repos import recording_library
 from yt_playlist.repos import audio_vibe_inputs
 from yt_playlist.repos import acousticbrainz_projection, vibe_model_queries
 from yt_playlist.repos import content_work
-from yt_playlist.repos.acousticbrainz_vibe_schema import CLASSIFIER_COLUMNS, LINKED_CLASSIFIERS
 from yt_playlist.core.activity import check_stopping
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.db_revisions import column_group_reads, keyed_reads
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.repos.recommendation_invalidation import queue_refresh
 from yt_playlist.repos import acousticbrainz_vibes, provenance_file_writes
+from yt_playlist.repos.acousticbrainz_vibes import CLASSIFIER_COLUMNS, LINKED_CLASSIFIERS
 from yt_playlist.core.sql import chunked, in_placeholders
 
 log = logging.getLogger(__name__)
@@ -83,7 +82,7 @@ class VibePredictionsRepo(Repo):
                 'artists': present_artists, 'provenance': provenance, 'classifier_inputs': classifier_inputs,
                 'estimates': estimates, 'provenance_files': self.provenance_files(prediction_ids)}
 
-    @synchronized
+    @lookup_read
     def provenance_files(self, predictions):
         result = []
         for batch in chunked(predictions):
@@ -95,7 +94,7 @@ class VibePredictionsRepo(Repo):
                 'ORDER BY p.provenance_file_id,p.id', batch))
         return result
 
-    @synchronized
+    @lookup_read
     def measurement_subjects(self, identities):
         result = {}
         for batch in chunked(identities):
@@ -110,13 +109,11 @@ class VibePredictionsRepo(Repo):
         if self.conn.in_transaction:
             raise RuntimeError('Vibe files must be published outside a transaction')
 
-    @finalizer
     @synchronized
     def reserve_provenance(self, records):
         with self.conn.atomic():
             return provenance_file_writes.reserve(self.conn, records)
 
-    @finalizer
     @synchronized
     def expire_provenance(self, now):
         with self.conn.atomic():
@@ -129,7 +126,6 @@ class VibePredictionsRepo(Repo):
         return self.conn.execute("SELECT 1 FROM predictions WHERE provenance_file_id=? AND "
                                  "provenance_state='ready' LIMIT 1", (identity,)).fetchone() is not None
 
-    @finalizer
     @synchronized
     def delete_unreferenced_provenance_receipts(self, identities):
         ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
@@ -146,7 +142,6 @@ class VibePredictionsRepo(Repo):
                     batch).rowcount
         return removed
 
-    @finalizer
     @synchronized
     def retire_history(self, now, after, limit=128):
         from yt_playlist.core.vibe_history import RETAIN_SECONDS
@@ -169,7 +164,6 @@ class VibePredictionsRepo(Repo):
                 vibe_model_queries.accuracy_changed(self.conn)
         return removed, rows[-1][0] if len(rows) == limit else 0
 
-    @finalizer
     @synchronized
     def publish_prepared(self, plan, *, cohorts=()):
         if not (plan.measurements or plan.samples or plan.predictions or plan.publications
@@ -220,28 +214,25 @@ class VibePredictionsRepo(Repo):
                     or any(row[7] is not None for row in plan.predictions)):
                 vibe_model_queries.accuracy_changed(self.conn)
 
-    @synchronized
+    @lookup_read
     def acousticbrainz_matches(self, keys):
         with keyed_reads(self._store, 'recordings', keys):
             return acousticbrainz_vibes.matches(self.conn, keys)
 
-    @synchronized
+    @snapshot_read
     def acousticbrainz_training_rows(self):
         return acousticbrainz_vibes.training_rows(self.conn)
 
     @lookup_read
     def acousticbrainz_model(self):
-        from yt_playlist.repos.state_document_files import FIT
-        value = FIT.read(self.conn, 'current')
-        return json.dumps(value) if value is not None else None
+        return _acousticbrainz_model(self.conn)
 
-    @finalizer
     @synchronized
     def install_acousticbrainz_model(self, previous, state, *, refresh):
         with self.conn.atomic():
             from yt_playlist.repos.state_document_files import FIT
             self.conn.execute('UPDATE rec_vibe_pending SET revision=revision WHERE position=0')
-            current = self.acousticbrainz_model()
+            current = _acousticbrainz_model(self.conn)
             if (json.loads(current) if current else None) != (json.loads(previous) if previous else None):
                 return False
             if state is None:
@@ -252,16 +243,15 @@ class VibePredictionsRepo(Repo):
                 self._queue((ACOUSTICBRAINZ,))
             return True
 
-    @synchronized
+    @lookup_read
     def acousticbrainz_pending(self):
         return self.conn.execute('SELECT revision,cursor FROM rec_vibe_pending WHERE group_key=?',
                                  (ACOUSTICBRAINZ,)).fetchone()
 
-    @synchronized
+    @snapshot_read
     def acousticbrainz_estimate_page(self, cursor, limit):
         return acousticbrainz_vibes.estimate_page(self.conn, cursor, limit)
 
-    @finalizer
     @synchronized
     def publish_acousticbrainz_page(self, updates, cursor, *, expected_model=_UNSET,
                                     expected_revision=None, expected_cursor=_UNSET,
@@ -319,17 +309,10 @@ class VibePredictionsRepo(Repo):
                 self.conn.execute('UPDATE rec_vibe_pending SET cursor=? ' + where, [str(cursor), *params])
             return True
 
-    @synchronized
+    @lookup_read
     def pending(self, *, include_acousticbrainz=True):
-        select = 'SELECT group_key,revision,cursor FROM rec_vibe_pending '
-        return (self.conn.execute(select + 'WHERE group_key=?', (ORIGINALS,)).fetchone()
-                or self.conn.execute(select + 'NOT INDEXED WHERE group_key GLOB ? ORDER BY position LIMIT 1',
-                                     (JOINT_ARTIST + '*',)).fetchone()
-                or self.conn.execute(select + 'WHERE group_key=?', (REFRESH,)).fetchone()
-                or self.conn.execute(select + 'WHERE position>0 AND group_key<>? ORDER BY position LIMIT 1',
-                                     ('' if include_acousticbrainz else ACOUSTICBRAINZ,)).fetchone())
+        return _pending(self.conn, include_acousticbrainz=include_acousticbrainz)
 
-    @finalizer
     @synchronized
     def fanout(self, limit=32):
         worked, remaining = False, limit
@@ -349,7 +332,7 @@ class VibePredictionsRepo(Repo):
                             select + 'NOT INDEXED WHERE group_key GLOB ? ORDER BY position LIMIT ?',
                             (JOINT_ARTIST + '*', limit)).fetchall()
                         checked_joint = True
-                    pending = joint_queue.pop(0) if joint_queue else self.pending(include_acousticbrainz=False)
+                    pending = joint_queue.pop(0) if joint_queue else _pending(self.conn, include_acousticbrainz=False)
                 if not pending:
                     break
                 worked = True
@@ -476,7 +459,6 @@ class VibePredictionsRepo(Repo):
             FROM page JOIN recordings r ON r.id=page.recording_id ORDER BY page.entry_id''',
             (int(artist), int(cursor) if cursor else -1, limit, *vibes, len(vibes), int(artist))).fetchall()
 
-    @finalizer
     @synchronized
     def queue(self, keys):
         keys = tuple(keys)
@@ -500,7 +482,7 @@ class VibePredictionsRepo(Repo):
             source._vibe_next_refresh_captured = set()
         log.debug('Vibe refresh requested reason=%s phase=%s queued=%s', reason, phase, queued)
 
-    @synchronized
+    @lookup_read
     def current_facts(self, rid):
         rows = [dict(row) for row in self.conn.execute(
             'SELECT v.*,m.input_digest FROM recording_vibes v LEFT JOIN measurements m ON m.id=v.measurement_id '
@@ -510,7 +492,7 @@ class VibePredictionsRepo(Repo):
             'WHERE v.recording_id=? ORDER BY v.vibe,s.sample_id', (rid,))]
         return rows, ids, vibe_model_queries.recording_artists(self.conn, (rid,))[rid]
 
-    @synchronized
+    @snapshot_read
     def input_facts(self, keys, *, run_offset=0):
         result = {}
         with ExitStack() as guards:
@@ -586,15 +568,15 @@ class VibePredictionsRepo(Repo):
                                'next_run_offset': next_run_offset}
         return result
 
-    @synchronized
+    @snapshot_read
     def joint_training_rows(self, vibes, limit, artists):
         return vibe_model_queries.training_rows(self.conn, vibes, limit, artists)
 
-    @synchronized
+    @snapshot_read
     def album_facts(self, recordings):
         return vibe_model_queries.album_facts(self.conn, recordings)
 
-    @synchronized
+    @snapshot_read
     def joint_album_facts(self, keys):
         ids = {}
         with keyed_reads(self._store, 'recordings', keys):
@@ -619,7 +601,7 @@ class VibePredictionsRepo(Repo):
             row = self.conn.execute('SELECT accuracy_revision FROM rec_vibe_pending WHERE position=0').fetchone()
             return (revisions, row[0]) if row is not None else None
 
-    @synchronized
+    @snapshot_read
     def accuracy_observations(self, vibe):
         # The shared Library-plus-Discovery scope prevents orphaned scored rows
         # from changing what the listener sees. Undated audio cannot prove the
@@ -656,7 +638,7 @@ class VibePredictionsRepo(Repo):
             GROUP BY s.recording_id
         ''', (vibe, vibe, vibe))]
 
-    @synchronized
+    @snapshot_read
     def overlay_rows(self, keys):
         ids = {}
         with column_group_reads(self._store, 'recordings', 'identity'):
@@ -864,10 +846,26 @@ class VibePredictionsRepo(Repo):
             stats[row['vibe']][f"{row['kind']}_distribution"][row['band']] = row['songs']
         return stats
 
-    @synchronized
+    @snapshot_read
     def ranked(self, vibe, limit):
         return [dict(row) for row in self.conn.execute(
             'SELECT fit.recording_id,fit.score,fit.support,fit.source '
             'FROM served_vibe_fits fit '
             f'JOIN ({recording_library.ENRICHMENT_SQL}) e ON e.recording_id=fit.recording_id '
             'WHERE fit.vibe=? ORDER BY fit.score DESC,fit.recording_id LIMIT ?', (vibe, limit))]
+
+
+def _acousticbrainz_model(conn):
+    from yt_playlist.repos.state_document_files import FIT
+    value = FIT.read(conn, 'current')
+    return json.dumps(value) if value is not None else None
+
+
+def _pending(conn, *, include_acousticbrainz=True):
+    select = 'SELECT group_key,revision,cursor FROM rec_vibe_pending '
+    return (conn.execute(select + 'WHERE group_key=?', (ORIGINALS,)).fetchone()
+            or conn.execute(select + 'NOT INDEXED WHERE group_key GLOB ? ORDER BY position LIMIT 1',
+                            (JOINT_ARTIST + '*',)).fetchone()
+            or conn.execute(select + 'WHERE group_key=?', (REFRESH,)).fetchone()
+            or conn.execute(select + 'WHERE position>0 AND group_key<>? ORDER BY position LIMIT 1',
+                            ('' if include_acousticbrainz else ACOUSTICBRAINZ,)).fetchone())

@@ -7,12 +7,14 @@ import threading
 import time
 from functools import partial
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from markupsafe import Markup, escape
 from jinja2 import DictLoader
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipMiddleware, GZipResponder
 from starlette.requests import ClientDisconnect
 from yt_playlist.web.fao_static import APP_SHELL_SCRIPTS, HOME_SHELL_SCRIPTS, STATIC_BUNDLES, ManagedStaticFiles
 from yt_playlist.web.app_lifecycle import application_lifespan
@@ -32,7 +34,6 @@ from yt_playlist.rec.taste_display import group_label
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.context import Ctx, is_htmx
 from yt_playlist.web.jobs import SyncJobs
-from yt_playlist.web.provider_links import provider_search_url
 from yt_playlist.util.navigation import LINK_CONFIG, album_url, artist_url, playlist_url, track_url
 from yt_playlist.util.genre_catalog import family_label
 from yt_playlist.web.database_reads import DatabaseReadMiddleware
@@ -46,6 +47,23 @@ from yt_playlist.composition import vibes_access_composition
 
 
 home_vibe.configure_access(vibes_access_composition.allowed)
+
+
+def provider_search_url(provider, title, artist, mb_recording_id=None):
+    """Link older findings by artist/title; AcousticBrainz only supports recording IDs."""
+    query = " ".join(part for part in (artist, title) if part)
+    if provider == "musicbrainz":
+        return "https://musicbrainz.org/search?" + urlencode(
+            {"query": query, "type": "recording", "method": "indexed"})
+    if provider == "lastfm":
+        return "https://www.last.fm/search/tracks?" + urlencode({"q": query})
+    if provider == "discogs":
+        return "https://www.discogs.com/search/?" + urlencode({"q": query, "type": "release"})
+    if provider == "deezer":
+        return "https://www.deezer.com/search/" + quote(query, safe="") + "/track"
+    if provider == "acousticbrainz":
+        return "https://acousticbrainz.org/" + quote(mb_recording_id or "", safe="")
+    return None
 
 
 _UI_STARTUP_GRACE_S = 120.0
@@ -150,6 +168,50 @@ def _linkify(text):
         last = m.end()
     out.append(escape(s[last:]))
     return Markup("").join(out)
+
+
+_COMPRESSIBLE_CONTENT_TYPES = (
+    'text/html',
+    'application/json',
+    'text/css',
+    'application/javascript',
+    'text/javascript',
+    'image/svg+xml',
+)
+
+
+class _SafeGZipResponder(GZipResponder):
+    """Compress only complete text/asset payloads; never touch SSE or byte-range audio streams."""
+
+    async def send_with_compression(self, message) -> None:
+        if message['type'] == 'http.response.debug':
+            await self.send(message)
+            return
+        if message['type'] == 'http.response.start':
+            await super().send_with_compression(message)
+            headers = Headers(raw=message['headers'])
+            content_type = headers.get('content-type', '').lower()
+            if 'content-range' in headers or not any(
+                content_type.startswith(prefix) for prefix in _COMPRESSIBLE_CONTENT_TYPES
+            ):
+                self.content_type_is_excluded = True
+            return
+        await super().send_with_compression(message)
+
+
+class _SafeGZipMiddleware(GZipMiddleware):
+    """Apply HTTP gzip compression safely alongside SSE and range audio routes."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope['type'] != 'http':
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if 'gzip' in headers.get('Accept-Encoding', '').lower():
+            responder = _SafeGZipResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
+            await responder(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def create_app(store, client_provider, *, now_fn=time.time,
@@ -534,4 +596,5 @@ def create_app(store, client_provider, *, now_fn=time.time,
     # inherit reader ownership. Keep SQL mutations inside coordinator commands;
     # never exempt a route to borrow the writer or add an alternate connection.
     app.add_middleware(DatabaseReadMiddleware, store=store)
+    app.add_middleware(_SafeGZipMiddleware, minimum_size=1000, compresslevel=5)
     return app

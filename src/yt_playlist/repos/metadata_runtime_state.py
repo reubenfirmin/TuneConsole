@@ -8,6 +8,8 @@ ACTIVE_SQL = f"(SELECT CAST(value AS INTEGER) FROM settings WHERE key='{ACTIVE}'
 
 
 def runtime_active(conn):
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='metadata_deliveries'").fetchone() is None:
+        return True
     return read(conn, ACTIVE) == '1'
 
 

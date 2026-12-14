@@ -10,10 +10,9 @@ from yt_playlist.repos import musical_source_queue
 from yt_playlist.repos import prepared_inputs
 from yt_playlist.core.db_revisions import column_group_reads, keyed_reads
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.metadata_file_contract import owner_key
 from yt_playlist.core.native_metadata_policy import source_key as native_source_key
-from yt_playlist.repos.base import Repo, synchronized, snapshot_read
+from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
 from yt_playlist.repos import profile_file_references, profile_file_writes
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
 from yt_playlist.core.sql import chunked, in_placeholders
@@ -25,23 +24,27 @@ _PREPARED_LIBRARY = f'''WITH library AS ({RECORDINGS_SQL}), subjects AS MATERIAL
 '''
 
 
+def _stale_targets(conn, version, limit):
+    result = []
+    # Two index ranges avoid scanning a current corpus on every idle tick.
+    for table, key in (('rec_musical_sources', 'id'), ('recordings', 'identity_key')):
+        values = []
+        for operator in ('<', '>'):
+            values.extend(r[0] for r in conn.execute(
+                f'SELECT {key} FROM {table} WHERE musical_profile_version{operator}? LIMIT ?',
+                (version, limit - len(values))))
+        result.append(values)
+    return tuple(result)
+
+
 class MusicalProfilesRepo(Repo):
-    @synchronized
+    @lookup_read
     def stale(self, version, limit=32):
-        result = []
-        # Two index ranges avoid scanning a current corpus on every idle tick.
-        for table, key in (('rec_musical_sources', 'id'), ('recordings', 'identity_key')):
-            values = []
-            for operator in ('<', '>'):
-                values.extend(r[0] for r in self.conn.execute(
-                    f'SELECT {key} FROM {table} WHERE musical_profile_version{operator}? LIMIT ?',
-                    (version, limit - len(values))))
-            result.append(values)
-        return tuple(result)
+        return _stale_targets(self.conn, version, limit)
 
     @synchronized
     def queue_stale(self, version, limit=32):
-        sources, keys = self.stale(version, limit)
+        sources, keys = _stale_targets(self.conn, version, limit)
         if not sources and not keys:
             return
         with self.conn.atomic():
@@ -49,13 +52,13 @@ class MusicalProfilesRepo(Repo):
                 musical_source_queue.enqueue(self.conn, source_id)
             content_work.enqueue(self.conn, keys, bump=False)
 
-    @synchronized
+    @lookup_read
     def pending(self):
         row = self.conn.execute('SELECT id FROM rec_musical_sources WHERE pending_position IS NOT NULL '
                                 'ORDER BY pending_position LIMIT 1').fetchone()
         return row[0] if row else None
 
-    @synchronized
+    @snapshot_read
     def source_dependencies(self, source_id):
         """Bound a source publication to its current immutable metadata references."""
         dependencies = {
@@ -67,7 +70,7 @@ class MusicalProfilesRepo(Repo):
             dependencies.add(('collection_file_writes', 'key:' + owner_key('native', (reference['key'],))))
         return dependencies, ('runtime', reference['revision'], reference.get('file'))
 
-    @synchronized
+    @snapshot_read
     def source_facts(self, source_id, limit=32, max_bytes=256 * 1024, *, observation_ids=None):
         with ExitStack() as guards:
             guards.enter_context(keyed_reads(self._store, 'rec_musical_sources', [source_id]))
@@ -91,7 +94,6 @@ class MusicalProfilesRepo(Repo):
             return ({'provider': source['provider'], 'scope': source['scope'], 'entity_id': source['entity_id'],
                      'reference': reference}, tuple(source[3:]), ids)
 
-    @finalizer
     @synchronized
     def publish_source(self, source_id, pending, ids, now, limit, *, reference):
         with self.conn.atomic():
@@ -127,7 +129,7 @@ class MusicalProfilesRepo(Repo):
             self.conn.execute(f'UPDATE rec_musical_sources SET pending_position={position},last_queue_position={position} '
                               'WHERE id=? AND pending_position IS NOT NULL', (source_id,))
 
-    @synchronized
+    @snapshot_read
     def recording_facts(self, keys, *, source_scopes=None, max_sources=64, max_link_scan=MAX_MASKED_SOURCE_LINKS):
         """Bound sources; an evaluation mask precedes slots and file-byte charges.
 
@@ -211,7 +213,7 @@ class MusicalProfilesRepo(Repo):
                 result[key] = (references, choices, len(links) > max_sources)
         return result
 
-    @synchronized
+    @snapshot_read
     def library_recording_facts(self, *, max_sources=64):
         """Read the grooming corpus's sources and corrections in bulk.
 
@@ -252,7 +254,6 @@ class MusicalProfilesRepo(Repo):
             result[key][1].setdefault(field, set()).add(json.dumps(value))
         return result
 
-    @finalizer
     @synchronized
     def publish_recordings(self, rows, now, *, references=()):
         with self.conn.atomic():
@@ -326,11 +327,11 @@ class MusicalProfilesRepo(Repo):
         if self.conn.in_transaction:
             raise RuntimeError('Musical-profile files must be prepared outside a transaction')
 
-    @synchronized
+    @lookup_read
     def publication_owners(self, kind, keys):
         return {key: profile_file_references.identity(self.conn, kind, key) for key in keys}
 
-    @synchronized
+    @snapshot_read
     def recording_publication_state(self, keys):
         unique = list(dict.fromkeys(keys))
         if not unique:
@@ -347,7 +348,6 @@ class MusicalProfilesRepo(Repo):
             raise ValueError('Unknown recording profile owner')
         return {key: state[key] for key in keys}
 
-    @finalizer
     @synchronized
     def reserve_files(self, records):
         if not records:
@@ -355,7 +355,7 @@ class MusicalProfilesRepo(Repo):
         with self.conn.atomic():
             return profile_file_writes.reserve(self.conn, records)
 
-    @synchronized
+    @lookup_read
     def file_required(self, kind, reference):
         if kind not in profile_file_references.KINDS:
             raise ValueError('Invalid profile kind')
@@ -363,7 +363,6 @@ class MusicalProfilesRepo(Repo):
         return self.conn.execute(f'SELECT 1 FROM {table} WHERE musical_profile_file_id=? LIMIT 1',
                                  (reference,)).fetchone() is not None
 
-    @finalizer
     @synchronized
     def delete_unreferenced_receipts(self, identities):
         ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]

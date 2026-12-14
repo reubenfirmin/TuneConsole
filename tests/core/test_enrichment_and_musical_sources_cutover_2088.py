@@ -132,7 +132,7 @@ def test_populated_pre_cutover_upgrades_all_four_domains_and_preserves_detached_
                 "INSERT INTO collection_file_writes(id,kind,owner_id,content_digest,byte_size,file_status,selected) "
                 "VALUES (101,'runtime-metadata',?,?,?,'ready',1)",
                 (
-                    json.dumps(['native', metadata_file_contract.owner_key('native', (ab_key,)), '2', None]),
+                    json.dumps(['native', json.dumps([ab_key], separators=(',', ':')), '2']),
                     native_digest,
                     len(encoded_native),
                 ),

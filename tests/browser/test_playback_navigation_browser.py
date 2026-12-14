@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect
 from tests.browser.playback_socket import mock_playback
+from tests.playback_script_support import load_playback_controller
 
 
 pytestmark = pytest.mark.browser
-CONTROLLER = Path('src/yt_playlist/web/static/playback-controller.js')
 PLAYER_CARD = Path('src/yt_playlist/web/static/player-card.js')
 ORIGIN = 'http://localhost:18773'
 
@@ -104,7 +104,7 @@ def navigating_queue(page):
 
     page.context.route(ORIGIN + '/**', respond)
     page.goto(ORIGIN)
-    page.add_script_tag(content=CONTROLLER.read_text())
+    load_playback_controller(page)
     page.evaluate('entries => window.playbackController.play(entries)', entries[:1])
     page.evaluate('''playing => window.playbackController.observeYouTube({connected: true,
         now_playing: {snapshot_age: 0, ...playing}}, performance.now())''', remote['playing'])
@@ -114,7 +114,7 @@ def navigating_queue(page):
 
 def navigate(page):
     page.goto(ORIGIN + '/tools')
-    page.add_script_tag(content=CONTROLLER.read_text())
+    load_playback_controller(page)
     restored = page.evaluate('window.playbackController.state()')
     assert restored['index'] == 0 and restored['entry']['videoId'] == 'song-0'
     assert restored['restored']
@@ -132,7 +132,7 @@ def test_restored_tab_cannot_start_a_second_local_successor(navigating_queue, pa
             saved.entries[0].localAfter = true;
             localStorage.setItem(key, JSON.stringify(saved));
         }''')
-        other.add_script_tag(content=CONTROLLER.read_text())
+        load_playback_controller(other)
         assert other.evaluate('window.playbackController.state().restored')
         other.evaluate('''async playing => {
             const end = {video_id: playing.video_id, playback_id: playing.playback_id};
@@ -152,7 +152,7 @@ def test_explicit_play_moves_ownership_from_another_tab(navigating_queue, page):
     second = page.context.new_page()
     try:
         second.goto(ORIGIN + '/tools')
-        second.add_script_tag(content=CONTROLLER.read_text())
+        load_playback_controller(second)
         assert second.evaluate('window.playbackController.state().restored')
         selected = {'source': 'youtube', 'videoId': 'song-2', 'playlistId': 1,
                     'occurrenceId': 3, 'recordingId': 3, 'radio': {'episode_id': 'current-radio'}}

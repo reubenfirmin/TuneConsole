@@ -48,16 +48,16 @@ def _group_columns(description):
     return name, display
 
 
-def stage_descriptions(store, current_definitions, refreshed_by_id, new_fissions):
-    """Pre-stage the immutable group-descriptions file outside snapshot.publish."""
-    if not PREPARATION.available(store.conn):
+def prepare_descriptions(conn, current_definitions, refreshed_by_id, new_fissions):
+    """Read and encode updated group-descriptions document without opening a write transaction."""
+    if not PREPARATION.available(conn):
         return None
-    extras = _read_extras(store.conn)
+    extras = _read_extras(conn)
     id_to_ext = {group['id']: group['group_id'] for group in current_definitions}
     for group_id, description in refreshed_by_id.items():
         ext_key = id_to_ext.get(group_id)
         if ext_key is None:
-            row = store.conn.execute('SELECT external_key FROM taste_groups WHERE id=?', (group_id,)).fetchone()
+            row = conn.execute('SELECT external_key FROM taste_groups WHERE id=?', (group_id,)).fetchone()
             if row is not None:
                 ext_key = row[0]
         if ext_key is not None:
@@ -71,18 +71,21 @@ def stage_descriptions(store, current_definitions, refreshed_by_id, new_fissions
         if detail:
             extras[ext_key] = detail
     encoded, digest, size = PREPARATION.encode(GROUP_DESCRIPTIONS, extras)
-    previous = PREPARATION.reference(store.conn, GROUP_DESCRIPTIONS)
+    previous = PREPARATION.reference(conn, GROUP_DESCRIPTIONS)
     if previous is not None and previous[1] == digest and previous[2] == size:
         return ('unchanged', None, digest, size)
-    with store._lock, store.conn.atomic():
-        identity, path = PREPARATION.reserve(store.conn, GROUP_DESCRIPTIONS, digest, size)
-    try:
-        PREPARATION.write_reserved(path, encoded, digest)
-    except BaseException:
-        with store._lock, store.conn.atomic():
-            PREPARATION.discard_reserved(store.conn, identity)
-        raise
-    return ('reserved', identity, digest, size)
+    return ('encoded', encoded, digest, size)
+
+
+def reserve_descriptions(conn, digest, size):
+    """Reserve the next group-descriptions receipt on the writer connection."""
+    with conn.atomic():
+        return PREPARATION.reserve(conn, GROUP_DESCRIPTIONS, digest, size)
+
+
+def write_reserved_descriptions(path, encoded, digest):
+    """Write the immutable group-descriptions file off the SQLite writer thread."""
+    PREPARATION.write_reserved(path, encoded, digest)
 
 
 def commit_staged_descriptions(conn, staged):
@@ -92,11 +95,10 @@ def commit_staged_descriptions(conn, staged):
     PREPARATION.commit_reserved(conn, GROUP_DESCRIPTIONS, identity, digest, size)
 
 
-def discard_staged_descriptions(store, staged):
-    if staged is None or staged[0] != 'reserved':
-        return
-    with store._lock, store.conn.atomic():
-        PREPARATION.discard_reserved(store.conn, staged[1])
+def discard_reserved_descriptions(conn, identity):
+    """Remove an un-committed group-descriptions reservation on the writer connection."""
+    with conn.atomic():
+        PREPARATION.discard_reserved(conn, identity)
 
 
 def available(conn):

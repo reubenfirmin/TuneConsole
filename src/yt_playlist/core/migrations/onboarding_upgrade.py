@@ -77,6 +77,18 @@ def capture(store, now, inputs):
                            current_definition->>'name' AS name,
                            current_definition->>'display' AS display
                     FROM main.taste_groups""")
+            if (
+                reader.conn.execute(
+                    "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='recommendation_candidates'"
+                ).fetchone()
+                and not reader.conn.execute(
+                    "SELECT 1 FROM pragma_table_info('recommendation_candidates') WHERE name='order_key'"
+                ).fetchone()
+            ):
+                reader.conn.execute("""CREATE TEMP VIEW recommendation_candidates AS
+                    SELECT pool_id,recording_id,raw_key,CAST(rank AS REAL) AS order_key,
+                           score,intensity_band,genre_key,NULL AS reason,NULL AS lane,NULL AS evaluated_at
+                    FROM main.recommendation_candidates""")
         finally:
             reader.conn.execute('PRAGMA query_only=ON')
         if reader.conn.execute(

@@ -2,34 +2,30 @@
 
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import shlex
 import stat
-import subprocess
 from threading import Event
 import time
 from uuid import uuid4
 
-from yt_playlist.core.activity import WorkClosing, cancellable_work, check_stopping
+from yt_playlist.core.activity import WorkClosing
 from yt_playlist.core.domain_lock import DomainLock
 from yt_playlist.core.worker_coordinator import checkpoint as worker_checkpoint, finalizer
 from yt_playlist.core.local_source_policy import (
-    SCAN_CHECKPOINT, artwork_url, confirmed_source, display_metadata,
-    original_metadata, source_available, verified_identification,
+    SCAN_CHECKPOINT, confirmed_source, source_available, verified_identification,
 )
-from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.library.local_audio_files import (
     AUDIO_FORMATS, LOOKUP_RETRY_SECONDS, file_revision, open_registered_audio)
-from yt_playlist.library import local_catalog, local_scan
-from yt_playlist.library import local_filename_formats, local_identification, local_identification_fallback
+from yt_playlist.library import (
+    local_catalog, local_filename_formats, local_music_identification, local_music_review, local_scan,
+)
 from yt_playlist.providers import acoustid
 
 
 SCAN_CHECKPOINT_INTERVAL = 128
 SCAN_CHECKPOINT_SECONDS = 15
-IDENTIFICATION_CHECKPOINT_SECONDS = 15
 ACOUSTID_REMINDER_DELAY = 86400
 ACOUSTID_REMINDER_DISMISSED = 'acoustid_nudge_dismissed_at'
 FOLDER_CHECK_SECONDS = 60
@@ -37,9 +33,7 @@ logger = logging.getLogger(__name__)
 FOLDER_UNAVAILABLE = "This music folder is unavailable. Restore TuneConsole's folder access or reconnect its drive, then rescan."
 
 
-def _registered_files(snapshot):
-    folders = snapshot.get('folders', {})
-    return {identity: row for identity, row in snapshot.get('files', {}).items() if row['root'] in folders}
+_registered_files = local_music_review.registered_files
 
 
 def _folder_available(root, folder):
@@ -222,192 +216,28 @@ class LocalMusic:
         self.schedule_identification()
 
     def local_tracks(self):
-        catalog, snapshot = self.catalog, self.snapshot
-        folders = snapshot.get('folders', {})
-        configured = acoustid.configured(self.store.settings)
-        for identity, row in _registered_files(snapshot).items():
-            match = catalog['tracks'].get(identity)
-            metadata = {**display_metadata(row), **catalog['shared'].get(identity, {})}
-            root, file = Path(row['root']), Path(row['file'])
-            folder = root.name or root.anchor
-            if file.parent != Path('.'):
-                folder = str(Path(folder) / file.parent)
-            reason = self._identity_reason(row, snapshot, configured)
-            yield {'id': identity, **metadata, 'folder': folder, 'path': str(root / file), 'file': file.name,
-                   'duration': row.get('duration') or 0, 'identified': reason == 'identified',
-                   'reason': reason,
-                   'available': source_available(row, folders[row['root']]),
-                   'entry': match['entry'] if match else {
-                       'source': 'local', 'localId': identity,
-                       'mediaUrl': f'/local-audio/{identity}', 'href': '/library/local',
-                       **metadata, 'thumbnail': artwork_url(identity, row),
-                   }}
+        return local_music_review.local_track_rows(
+            self.catalog, self.snapshot, acoustid.configured(self.store.settings),
+            verified=verified_identification, confirmed=confirmed_source, is_available=source_available)
 
     @staticmethod
     def _identity_reason(row, snapshot, configured):
-        if verified_identification(row) or confirmed_source(row):
-            return 'identified'
-        if row.get('probe_pending'):
-            return 'file_changed'
-        if not row.get('duration'):
-            return 'fingerprint_unavailable'
-        if not configured:
-            return 'key_needed'
-        evidence = row.get('identity_evidence')
-        if evidence and evidence['reason'] != 'metadata_pending':
-            return evidence['reason']
-        provider = 'musicbrainz' if evidence else 'acoustid'
-        if snapshot.get('identity_retry', {}).get(provider):
-            return f'{provider}_deferred'
-        return 'metadata_pending' if evidence else 'fingerprint_pending'
+        return local_music_review.identity_reason(
+            row, snapshot, configured, verified=verified_identification, confirmed=confirmed_source)
 
     def identity_review(self, identity):
-        snapshot = self.snapshot
-        row = snapshot.get('files', {}).get(identity)
-        if row is None or row['root'] not in snapshot.get('folders', {}):
-            return None
-        evidence = row.get('identity_evidence', {})
-        patterns = local_filename_formats.enabled(local_filename_formats.load(self.store.settings))
-        file = {**display_metadata(row), 'duration': row.get('duration'),
-                'tagged': local_filename_formats.tagged(row), 'original_tags': row.get('original_tags', {}),
-                'title_source': 'File tags' if local_filename_formats.tagged(row) else 'File name'}
-        if evidence.get('candidates'):
-            known = self.store.tracks.recording_review_metadata(
-                [candidate['recording_id'] for candidate in evidence['candidates']])
-            filename = not local_filename_formats.tagged(row)
-            evidence = {**evidence, 'candidates': [
-                {**candidate, 'known': known.get(candidate['recording_id'], {}),
-                 'differences': local_identification.candidate_comparison(
-                     candidate, file, filename=filename, patterns=patterns),
-                 'artist_conflict': local_identification.filename_artist_conflict(
-                     candidate, file, filename=filename, patterns=patterns),
-                 'details_pending': local_identification.candidate_metadata_pending(candidate),
-                 'duration_conflict': local_identification.candidate_duration_conflict(candidate, row.get('duration')),
-                 'reviewable': local_identification.reviewable(candidate, evidence, duration=row.get('duration'))}
-                for candidate in evidence['candidates']]}
-        match = verified_identification(row)
-        source_match = confirmed_source(row)
-        # Catalog versions help the listener compare recordings. The
-        # metadata query never changes its identity or authorizes source reuse.
-        if match:
-            inputs, catalog_candidates = self._catalog_reviews.get(identity, (None, []))
-            if inputs != self._catalog_review_input(row):
-                catalog_candidates = []
-        else:
-            catalog_candidates = [] if source_match else self.store.tracks.local_catalog_review_candidates(
-                [(file['title'], file['artist']),
-                 *((candidate.get('title'), candidate.get('artist'))
-                   for candidate in evidence.get('candidates', ()))], row.get('duration'))
-        reason = self._identity_reason(row, snapshot, acoustid.configured(self.store.settings))
-        provider = 'musicbrainz' if evidence else 'acoustid'
-        retry = snapshot.get('identity_retry', {}).get(provider, {})
-        review_candidates = [candidate for candidate in evidence.get('candidates', ())
-                             if candidate['reviewable']
-                             and candidate['recording_id'] not in row.get('rejected_recordings', ())
-                             and candidate.get('metadata_status') != 'missing_metadata']
-        review_candidates.sort(key=lambda candidate: local_identification.filename_candidate_rank(
-            candidate, row, patterns=patterns) or (3, 3, float('inf')))
-        return {**display_metadata(row), 'id': identity, 'reason': reason, 'evidence': evidence, 'file': file,
-                'review_candidates': review_candidates,
-                'file_playback': self.catalog['tracks'].get(identity, {}).get('entry'),
-                'catalog_candidates': catalog_candidates,
-                'match': match, 'source_match': source_match, 'rejected': row.get('rejected_recordings', ()),
-                'can_undo': 'identity_review' in row, 'can_retry': bool(retry),
-                'token': row.get('review_token', str(row['revision'][-1]))}
+        return local_music_review.build_identity_review(
+            self, identity, configured=acoustid.configured(self.store.settings),
+            verified=verified_identification, confirmed=confirmed_source)
 
     def review_identity(self, identity, token, action, reference):
-        review = self.identity_review(identity)
-        if review is None or review['token'] != token:
-            return False
-        patterns = local_filename_formats.enabled(local_filename_formats.load(self.store.settings))
-        with self.lock:
-            if self.progress:
-                return False
-            snapshot = self._published[0]
-            files = snapshot['files']
-            row = files.get(identity)
-            if row is None or row.get('review_token', str(row['revision'][-1])) != token:
-                return False
-            updated = {**row, 'review_token': uuid4().hex}
-            keys = ('identification', 'source_association', 'identity_evidence', 'rejected_recordings')
-            evidence = row.get('identity_evidence', {})
-            match = review['match']
-            if action == 'undo' and review['can_undo']:
-                for key in keys:
-                    updated.pop(key, None)
-                updated.update(updated.pop('identity_review'))
-            elif action == 'retry' and review['can_retry']:
-                retries = snapshot['identity_retry'].copy()
-                retries.pop('musicbrainz' if evidence else 'acoustid')
-                snapshot = {**snapshot, 'identity_retry': retries}
-            elif action == 'unlink_source':
-                if not review['source_match'] or review['source_match']['video_id'] != reference:
-                    return False
-                updated['identity_review'] = {key: row[key] for key in keys if key in row}
-                updated.pop('source_association', None)
-            elif action in ('confirm', 'confirm_conflict', 'reject', 'unlink'):
-                candidate = next((item for item in evidence.get('candidates', ())
-                                  if item['recording_id'] == reference), None)
-                artist_conflict = candidate is not None and local_identification.filename_artist_conflict(
-                    candidate, review['file'], filename=not local_filename_formats.tagged(row), patterns=patterns)
-                if action == 'unlink':
-                    if not match or match['recording_id'] != reference:
-                        return False
-                elif (match or review['source_match'] or candidate is None or reference in review['rejected']
-                      or (action in ('confirm', 'confirm_conflict') and (
-                          not local_identification.reviewable(candidate, evidence, duration=row.get('duration'))
-                          or (action == 'confirm_conflict') != artist_conflict))):
-                    return False
-                updated['identity_review'] = {key: row[key] for key in keys if key in row}
-                updated.pop('identification', None)
-                if action in ('confirm', 'confirm_conflict'):
-                    raw_conflict = local_identification.filename_artist_conflict(
-                        candidate, row, filename=not local_filename_formats.tagged(row), patterns=patterns)
-                    updated['identity_evidence'] = {
-                        **evidence, 'reason': 'metadata_pending', 'selected': reference,
-                        'artist_conflict_confirmed': reference if raw_conflict else None}
-                else:
-                    updated['rejected_recordings'] = [*review['rejected'], reference]
-                    updated['identity_evidence'] = {**evidence, 'reason': 'rejected', 'selected': None}
-            else:
-                return False
-            next_snapshot = {**snapshot, 'files': {**files, identity: updated}}
-        self._publish(next_snapshot)
-        self._schedule_retry()
-        return True
+        return local_music_review.apply_identity_review(self, identity, token, action, reference)
 
     def metadata(self, identity):
-        snapshot = self.snapshot
-        row = snapshot.get('files', {}).get(identity)
-        if row is not None and row['root'] in snapshot.get('folders', {}):
-            original = original_metadata(row)
-            return {**original, **row.get('metadata', {}),
-                    **{f'orig_{field}': value for field, value in original.items()}}
-        return None
+        return local_music_review.build_file_metadata(self.snapshot, identity)
 
     def edit_metadata(self, identity, metadata):
-        if self.metadata(identity) is None:
-            return False
-        with self.lock:
-            snapshot = self._published[0]
-            files = snapshot['files']
-            row = files.get(identity)
-            if row is None or row['root'] not in snapshot.get('folders', {}):
-                return False
-            original = original_metadata(row)
-            values = {field: value for field, value in {**row.get('metadata', {}), **metadata}.items()
-                      if value != original[field]}
-            updated = {**row, 'metadata': values}
-            if updated == row:
-                return True
-            next_snapshot = {**snapshot, 'files': {**files, identity: updated}}
-        self._publish(next_snapshot)
-        # After association, recording selections also serve the YouTube
-        # copy. A local edit must use the same metadata owner as Track Info.
-        recording = self.store.tracks.recording_for_source(identity)
-        self.store.tracks.update_recording_metadata(recording, metadata)
-        self._schedule_retry()
-        return True
+        return local_music_review.apply_file_metadata(self, identity, metadata)
 
     def has_folders(self):
         # Folder registration is published with every folder mutation. Navigation
@@ -595,105 +425,12 @@ class LocalMusic:
                                delay=max(.01, min(deadlines) - self.now()))
 
     def _resume_identification(self):
-        with self.lock:
-            if (self.progress or self._identification_active or self.stopping() or not self.work.accepting):
-                return
-        pending_all = list(self._pending_identification())
-        reschedule = False
-        with self.lock:
-            if (self.progress or self._identification_active or self.stopping() or not self.work.accepting):
-                return
-            now = self.now()
-            pending = [(identity, row) for identity, row, deadline in pending_all
-                       if deadline is not None and deadline <= now]
-            if pending:
-                # Prioritize genuinely unidentified files ahead of post-identification
-                # follow-up work (release-detail backfill, catalog review candidates,
-                # or background audio verification of recording_metadata associations).
-                pending.sort(key=lambda item: not self._is_unidentified(item[1]))
-                unidentified_count = sum(1 for _, row in pending if self._is_unidentified(row))
-                if unidentified_count:
-                    batch = self._identification_batch
-                    if batch is None or batch['epoch'] != self._identity_epoch:
-                        batch = {'epoch': self._identity_epoch, 'checked': 0, 'total': unidentified_count}
-                    else:
-                        batch = {**batch, 'total': max(batch['total'], batch['checked'] + unidentified_count)}
-                    self._identification_batch = batch
-                    self.identification_progress = {'checked': batch['checked'], 'total': batch['total']}
-                else:
-                    self._identification_batch = None
-                    self.identification_progress = None
-                self._identification_active = True
-                try:
-                    self.work.start_worker(self._identify, args=(pending[:1], self._identity_epoch),
-                                           name='local music identification', worker='local_identification')
-                except WorkClosing:
-                    self._identification_active = False
-                    self._identification_batch = None
-                    self.identification_progress = None
-                except RuntimeError:
-                    self._identification_active = False
-                    self._identification_batch = None
-                    self.identification_progress = None
-                    if self.work.accepting:
-                        raise
-            else:
-                self._identification_batch = None
-                self.identification_progress = None
-                reschedule = True
-        if reschedule:
-            with self.lock:
-                self._pending_for_retry = pending_all
-            self._schedule_retry()
+        local_music_identification.resume_identification(self)
 
     def _pending_identification(self):
-        with self.lock:
-            snapshot = self._published[0]
-            catalog_reviews = dict(self._catalog_reviews)
-        folders = snapshot.get('folders', {})
-        retries = snapshot.get('identity_retry', {})
-        patterns = local_filename_formats.enabled(local_filename_formats.load(self.store.settings))
-        acoustid_ready = acoustid.configured(self.store.settings)
-        for identity, row in _registered_files(snapshot).items():
-            if not row.get('duration') or not source_available(row, folders[row['root']]):
-                continue
-            if verified_identification(row):
-                if 'release_details' not in row['identification']:
-                    yield identity, row, retries.get('musicbrainz', {}).get('at', 0)
-                    continue
-                inputs = self._catalog_review_input(row)
-                if catalog_reviews.get(identity, (None,))[0] != inputs:
-                    yield identity, row, retries.get('catalog', {}).get('at', 0)
-                continue
-            association = confirmed_source(row)
-            # A names-and-duration catalog link does not identify the file's
-            # audio. Let its independent AcoustID/MusicBrainz work continue.
-            if association and association.get('basis') != 'recording_metadata':
-                continue
-            if not acoustid_ready:
-                continue
-            saved_evidence = row.get('identity_evidence')
-            evidence = local_identification.reconsider_evidence(saved_evidence, row) if saved_evidence else None
-            policy_pending = evidence != saved_evidence
-            fallback = evidence.get('fallback', {}) if evidence else {}
-            if evidence and (evidence['reason'] in ('no_match', 'metadata_duration')
-                             or (fallback and not fallback.get('complete'))):
-                if local_identification_fallback.pending(evidence, settings=self.store.settings):
-                    deadline = fallback.get('retry_at', 0)
-                    if fallback.get('waiting_for_youtube') and self.youtube() is None:
-                        deadline = None
-                    yield identity, row, deadline
-                continue
-            filename_pending = bool(evidence and evidence['reason'] in ('ambiguous', 'weak_match') and (
-                evidence.get('filename_matcher') != local_identification.FILENAME_MATCHER_VERSION
-                or evidence.get('filename_formats') != patterns))
-            if (evidence is None or policy_pending or evidence['reason'] == 'metadata_pending' or filename_pending
-                    or local_identification.review_metadata_pending(evidence)):
-                provider = 'musicbrainz' if evidence else 'acoustid'
-                deadline = retries.get(provider, {}).get('at', 0)
-                if evidence and evidence['reason'] != 'metadata_pending' and not filename_pending and deadline is not None:
-                    deadline = max(deadline, local_identification.review_metadata_retry_at(evidence))
-                yield identity, row, deadline
+        return local_music_identification.pending_identification(
+            self, is_available=source_available, get_verified=verified_identification,
+            get_confirmed=confirmed_source, is_acoustid_configured=acoustid.configured)
 
     def _save_identity_retry(self, retry):
         snapshot = self.snapshot.copy()
@@ -905,186 +642,25 @@ class LocalMusic:
             return False
 
     def _identify(self, pending, epoch):
-        results = {}
-        started = time.monotonic()
-        retries = self.snapshot.get('identity_retry', {}).copy()
-        blocked = set()
-        checked_unidentified = 0
-
-        def attempt(provider, lookup):
-            try:
-                result = lookup()
-            except IntegrationUnavailable as error:
-                logger.info('Local recording lookup deferred: %s', error)
-                at = self.now() + LOOKUP_RETRY_SECONDS
-                if math.isfinite(error.retry_at):
-                    at = max(at, error.retry_at)
-                retries[provider] = {'at': at}
-                blocked.add(provider)
-                return None
-            retries.pop(provider, None)
-            return result
-
-        try:
-            with cancellable_work(self.stopping):
-                for index, (identity, row) in enumerate(pending, start=1):
-                    worker_checkpoint()
-                    check_stopping()
-                    if self.progress or epoch != self._identity_epoch:
-                        break
-                    root = Path(row['root'])
-                    if not self._file_current(root, row):
-                        self.observe_unavailable_folder(row['root'])
-                        if self.snapshot['folders'].get(row['root'], {}).get('available', True):
-                            results[identity] = row, {'identity_evidence': {'reason': 'file_changed'}}
-                        continue
-                    if verified_identification(row):
-                        if 'release_details' not in row['identification']:
-                            metadata_at = retries.get('musicbrainz', {}).get('at', 0)
-                            if 'musicbrainz' in blocked or metadata_at > self.now():
-                                continue
-                            refreshed = attempt('musicbrainz', lambda: local_identification.complete_verified_metadata(
-                                row['identification'], store=self.store))
-                            if not self._file_current(root, row):
-                                results[identity] = row, {'identity_evidence': {'reason': 'file_changed'}}
-                            elif refreshed is not None:
-                                results[identity] = row, {'identification': refreshed}
-                        else:
-                            self._find_catalog_candidates(identity, row, epoch)
-                        if time.monotonic() - started >= IDENTIFICATION_CHECKPOINT_SECONDS:
-                            self._apply_identification(results, epoch)
-                            results.clear()
-                            started = time.monotonic()
-                        continue
-                    evidence = row.get('identity_evidence')
-                    if evidence is None and 'acoustid' not in blocked:
-                        evidence = attempt('acoustid', lambda: self._identify_audio(root, row))
-                    if evidence is None:
-                        continue
-                    evidence = local_identification.reconsider_evidence(evidence, row)
-                    result = {'identity_evidence': evidence}
-                    fallback = evidence.get('fallback', {})
-                    metadata_at = retries.get('musicbrainz', {}).get('at', self.now())
-                    if evidence['reason'] in ('no_match', 'metadata_duration') or (fallback and not fallback.get('complete')):
-                        result = local_identification_fallback.resolve(self, row, evidence)
-                    elif ('musicbrainz' not in blocked and metadata_at is not None and metadata_at <= self.now()):
-                        if evidence['reason'] == 'metadata_pending':
-                            result = attempt('musicbrainz', lambda: local_identification.resolve_evidence(
-                                evidence, row, store=self.store, now=self.now())) or result
-                        elif (evidence['reason'] in ('ambiguous', 'weak_match')
-                              or local_identification.review_metadata_pending(evidence)):
-                            result = attempt('musicbrainz', lambda: local_identification.resolve_ambiguous_evidence(
-                                evidence, row, store=self.store, now=self.now())) or result
-                    if result['identity_evidence']['reason'] == 'metadata_duration':
-                        result = local_identification_fallback.resolve(self, row, result['identity_evidence'])
-                    if not self._file_current(root, row):
-                        result = {'identity_evidence': {'reason': 'file_changed'}}
-                    if result.get('identification') or result['identity_evidence'] != row.get('identity_evidence'):
-                        results[identity] = row, result
-                    if self._is_unidentified(row):
-                        checked_unidentified += 1
-                        with self.lock:
-                            batch = self._identification_batch
-                            if batch is not None and batch['epoch'] == epoch:
-                                checked = min(batch['total'], batch['checked'] + checked_unidentified)
-                                self.identification_progress = {'checked': checked, 'total': batch['total']}
-                    if time.monotonic() - started >= IDENTIFICATION_CHECKPOINT_SECONDS:
-                        self._apply_identification(results, epoch)
-                        results.clear()
-                        started = time.monotonic()
-        except WorkClosing:
-            pass
-        except Exception:
-            logger.exception('Local music identification could not finish')
-            for provider in ('acoustid', 'musicbrainz', 'catalog'):
-                retries[provider] = {'at': max(self.now() + LOOKUP_RETRY_SECONDS,
-                                             retries.get(provider, {}).get('at', 0))}
-        finally:
-            self._finish_identification(results, epoch, retries, checked_unidentified=checked_unidentified)
+        local_music_identification.run_identification_batch(
+            self, pending, epoch, retry_seconds=LOOKUP_RETRY_SECONDS,
+            get_verified=verified_identification)
 
     def _finish_identification(self, results, epoch, retries, *, checked_unidentified=0):
-        pending_items = None
-        try:
-            self._apply_identification(results, epoch)
-            with self.lock:
-                still_active = epoch == self._identity_epoch and not self.progress and not self.stopping()
-            if still_active:
-                pending_items = list(self._pending_identification())
-                pending_providers = {'musicbrainz' if verified_identification(row)
-                                     and 'release_details' not in row['identification'] else
-                                     'catalog' if verified_identification(row) else
-                                     'musicbrainz' if row.get('identity_evidence') else 'acoustid'
-                                     for _, row, _ in pending_items}
-                if self._save_identity_retry({provider: retry for provider, retry in retries.items()
-                                              if provider in pending_providers}):
-                    pending_items = list(self._pending_identification())
-        except Exception:
-            logger.exception('Could not save local music identification')
-        finally:
-            if pending_items is None:
-                pending_items = list(self._pending_identification())
-            now = self.now()
-            with self.lock:
-                self._identification_active = False
-                more_unidentified = (
-                    epoch == self._identity_epoch and not self.progress and not self.stopping()
-                    and self.work.accepting
-                    and any(deadline is not None and deadline <= now and self._is_unidentified(row)
-                            for _, row, deadline in pending_items)
-                )
-                batch = self._identification_batch
-                if more_unidentified and batch is not None and batch['epoch'] == epoch:
-                    batch['checked'] = min(batch['total'], batch['checked'] + checked_unidentified)
-                    self.identification_progress = {'checked': batch['checked'], 'total': batch['total']}
-                else:
-                    self._identification_batch = None
-                    self.identification_progress = None
-                self._pending_for_retry = pending_items
-            self._schedule_retry()
+        local_music_identification.finish_identification(
+            self, results, epoch, retries, checked_unidentified=checked_unidentified,
+            get_verified=verified_identification)
 
     @staticmethod
     def _catalog_review_input(row):
-        metadata = display_metadata(row)
-        return (verified_identification(row)['recording_id'], tuple(row['revision']),
-                metadata['title'], metadata['artist'], row.get('duration'))
+        return local_music_review.catalog_review_input(row, verified=verified_identification)
 
     def _find_catalog_candidates(self, identity, row, epoch):
-        # Identification has already published a usable local recording. Metadata
-        # This broader search lists versions for review. Exact metadata copies
-        # have already been associated by the catalog publication path.
-        inputs = self._catalog_review_input(row)
-        candidates = self.store.tracks.local_catalog_review_candidates(
-            [(inputs[2], inputs[3])], inputs[4], identified=True)
-        with self.lock:
-            snapshot = self._published[0]
-            current = snapshot.get('files', {}).get(identity)
-            if (not self.progress and epoch == self._identity_epoch and current
-                    and current['root'] in snapshot['folders'] and verified_identification(current)
-                    and self._catalog_review_input(current) == inputs):
-                self._catalog_reviews[identity] = inputs, candidates
-                self.library_revision = uuid4().hex
+        local_music_review.find_catalog_candidates(
+            self, identity, row, epoch, verified=verified_identification)
 
     def _apply_identification(self, results, epoch):
-        with self.lock:
-            if not results or self.progress or epoch != self._identity_epoch:
-                return
-        snapshot = self.snapshot
-        files = snapshot['files'].copy()
-        for identity, (previous, result) in results.items():
-            row = files.get(identity)
-            if (row and row['root'] in snapshot['folders'] and row['revision'] == previous['revision']
-                    and row.get('review_token') == previous.get('review_token')):
-                files[identity] = {**row, **result, 'review_token': uuid4().hex}
-        if files != snapshot['files']:
-            self._publish({**snapshot, 'files': files}, previous_files=snapshot)
+        local_music_identification.apply_identification(self, results, epoch)
 
     def _identify_audio(self, root, row):
-        try:
-            with open_registered_audio(root, row) as audio:
-                demuxer = AUDIO_FORMATS[Path(row['file']).suffix.lower()][1]
-                encoded = local_identification.fingerprint(audio, demuxer)
-        except (OSError, subprocess.SubprocessError):
-            logger.info('Could not fingerprint local audio %s', row['file'], exc_info=True)
-            encoded = None
-        return (local_identification.acoustic_evidence(encoded, row, store=self.store) if encoded
-                else {'reason': 'fingerprint_unavailable'})
+        return local_music_identification.identify_audio(self, root, row)

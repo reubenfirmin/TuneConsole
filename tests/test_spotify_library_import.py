@@ -581,7 +581,7 @@ def test_failed_second_batch_keeps_complete_local_order_and_resumes_same_mirror(
 
 @pytest.mark.parametrize('published_prefix', [False, True])
 def test_prior_provider_first_import_keeps_remote_and_local_identity(store, published_prefix):
-    from yt_playlist.controllers.spotify_library import _fingerprint, _song_key
+    from yt_playlist.controllers.spotify_library_parse import _fingerprint, _song_key
     from yt_playlist.util.matching import normalize
 
     identity = store.accounts.upsert_account('Main', None, True)

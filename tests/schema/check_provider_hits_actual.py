@@ -22,7 +22,7 @@ from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.controllers.enrichment_reports import EnrichmentReports
 from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.provider_queries import recording_mbid
-from yt_playlist.repos import catalog_query
+from yt_playlist.repos import catalog_query, worker_settings
 from yt_playlist.repos.enrichment_reports import EnrichmentReportsRepo
 
 
@@ -235,7 +235,7 @@ def test_capture_musicbrainz_identification():
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
         conn.execute('BEGIN')
-        active = conn.execute("SELECT value FROM settings WHERE key='enrich_active_run_id'").fetchone()[0]
+        active = worker_settings.read(conn, 'enrich_active_run_id')
         run_rows = {}
         for rec_id, run_id, completed_at, is_refresh in conn.execute(
                 'SELECT recording_id,run_id,completed_at,is_refresh '

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from yt_playlist.controllers import spotify_library
+from yt_playlist.controllers import spotify_library_parse as spotify_library
 from yt_playlist.library import spotify_data, takeout
 from yt_playlist.repos import recording_metadata, track_sources, worker_settings
 from yt_playlist.web.app import create_app

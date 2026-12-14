@@ -10,11 +10,11 @@ import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests.browser.test_extension_lifecycle_browser import installed_bridge, _music, _sample  # noqa: F401
+from tests.playback_script_support import load_playback_controller
 from yt_playlist.library.local_music import file_revision
 
 
 pytestmark = pytest.mark.browser
-CONTROLLER = Path('src/yt_playlist/web/static/playback-controller.js')
 
 
 def _wait_for_song(page, video_id, *, timeout=20000):
@@ -330,7 +330,7 @@ def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page,
 
     page.route('http://localhost:18773/**', respond)
     page.goto('http://localhost:18773/')
-    page.add_script_tag(content=CONTROLLER.read_text())
+    load_playback_controller(page)
     page.evaluate('''() => {
         window.__continueFinished = 0;
         const nativeFetch = window.fetch;
@@ -366,7 +366,7 @@ def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page,
         page.evaluate("() => { void window.playbackController.command('play'); }")
     elif recovery == 'after-navigation':
         page.reload()
-        page.add_script_tag(content=CONTROLLER.read_text())
+        load_playback_controller(page)
         assert page.evaluate('window.playbackController.state()?.entry.occurrenceId') == 1
         # A restored local queue intentionally pauses until the listener resumes
         # it; clicking Play immediately advances the saved pending continuation.
@@ -430,7 +430,7 @@ def test_on_air_keeps_playing_across_consecutive_source_handoffs(page, transitio
 
     page.route('http://localhost:18773/**', respond)
     page.goto('http://localhost:18773/')
-    page.add_script_tag(content=CONTROLLER.read_text())
+    load_playback_controller(page)
     # The controller already knows the first local successor.
     page.evaluate('entries => window.playbackController.play(entries)', entries[:2])
     page.evaluate('''playing => window.playbackController.observeYouTube({connected: true,

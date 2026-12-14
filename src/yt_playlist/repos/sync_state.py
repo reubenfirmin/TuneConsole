@@ -3,7 +3,7 @@ import json
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.repos import collection_documents
-from yt_playlist.repos import playlist_scopes, worker_settings
+from yt_playlist.repos import playlist_scopes
 from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos.state_document_files import SPOTIFY, SYNC
 from yt_playlist.core.collection_owners import SYNC_ATTEMPT as ATTEMPT
@@ -12,10 +12,18 @@ STATUSES = frozenset({'complete','partial','failed','skipped'})
 RESOURCES = frozenset({'playlist_listing','playlists','ratings','history','saved_songs','saved_albums','saved_album_mirror','album_tracks'})
 IMPORT_STAMPS = ('takeout_imported_at', 'spotify_imported_at', 'spotify_import_report', 'spotify_library_imported_at')
 HISTORY_FIELDS = ('last_plays_sync_at', 'verified_imports_repaired', *IMPORT_STAMPS)
+HISTORY_DOCUMENT = 'history_progress'
 STAMPS = {'last_sync_at':'last_success_at','last_sync_attempt_at':'started_at','last_sync_outcome':'outcome',
           'last_plays_sync_at':'last_plays_sync_at', **dict(zip(IMPORT_STAMPS, IMPORT_STAMPS))}
 GLOBAL = 'library_sync_resources'
 REFERENCE = ('recovery_filename', 'recovery_digest', 'recovery_bytes')
+
+
+def history_progress(conn, column, default=None):
+    if column not in HISTORY_FIELDS:
+        raise ValueError('Unknown listening history progress column')
+    value = (SYNC.read(conn, HISTORY_DOCUMENT) or {}).get(column)
+    return default if value is None else str(value)
 
 
 def stamp(conn,key,default=None):
@@ -24,7 +32,7 @@ def stamp(conn,key,default=None):
         value = SPOTIFY.read(conn, key)
         return json.dumps(value) if value is not None else default
     if column in HISTORY_FIELDS:
-        return worker_settings.read(conn, column, default)
+        return history_progress(conn, column, default)
     value = (head(conn) or {}).get(column)
     return default if value is None else str(value)
 
@@ -51,8 +59,15 @@ def save_history_progress(conn, column, value):
         else:
             SPOTIFY.write(conn, column, json.loads(value))
         return
-    ensure(conn)
-    worker_settings.save(conn, column, str(value) if value is not None else None)
+    document = dict(SYNC.read(conn, HISTORY_DOCUMENT) or {})
+    if value is None:
+        document.pop(column, None)
+    else:
+        document[column] = str(value)
+    if document:
+        SYNC.write(conn, HISTORY_DOCUMENT, document)
+    else:
+        SYNC.clear(conn, HISTORY_DOCUMENT)
 
 
 @collection_recovery.pinned_read

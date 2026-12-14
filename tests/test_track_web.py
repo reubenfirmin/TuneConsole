@@ -384,7 +384,7 @@ def test_vibe_estimates_explain_audio_inheritance_and_unknowns_without_inference
         entry = store.tracks.upsert_track(f'contributor-{i}', f'Contributor {i}', 'Artist & Friends', '', 180)
         contributors.append(store.tracks.identity_key_for_video(f'contributor-{i}'))
     credits = store.tracks.artists.track_credits(entry)
-    artist = json.dumps([credit['artist_id'] for credit in credits])
+    artist = [credit['artist_id'] for credit in credits]
     # Controlled scores travel through the real normalized serving repository,
     # including three distinct original contributors for the inherited estimate.
     def measured(vibe, score, source):

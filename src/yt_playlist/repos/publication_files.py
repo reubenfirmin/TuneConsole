@@ -3,7 +3,6 @@ import json
 
 from yt_playlist.core.recommendation_content import FILE_IDENTITY, FILE_KIND, record_id
 from yt_playlist.core.sql import in_placeholders
-from yt_playlist.repos import worker_settings
 from yt_playlist.repos.state_document_files import PREPARATION
 
 OWNERS = {
@@ -286,45 +285,22 @@ def protected_parts(conn, prefix, names):
 
 
 def relocate(conn, table, replacements):
-    if not installed_table(conn, table):
-        prefix = PREFIXES[table]
-        field, position = ('parts', 1) if prefix == REPORT else ('files', 3)
-        if _has_manifest_view(conn) or not PREPARATION.available(conn):
-            current = _has_manifest_view(conn)
-            relation = MANIFESTS if current else 'settings'
-            for key, raw in conn.execute(
-                f'SELECT key,value FROM {relation} WHERE key GLOB ?', (prefix + '*',)
-            ).fetchall():
-                manifest = json.loads(raw)
-                if _replace_filenames(manifest[field], replacements, position):
-                    encoded = json.dumps(manifest, separators=(',', ':'))
-                    if current:
-                        conn.execute(
-                            f'UPDATE {RECEIPTS} SET display_manifest=? WHERE display_key=?',
-                            (encoded, key),
-                        )
-                    else:
-                        worker_settings.save(conn, key, encoded)
-            return
-        for name, manifest in PREPARATION.entries(conn, prefix):
-            if isinstance(manifest, dict) and _replace_filenames(
-                manifest.get(field) or [], replacements, position
-            ):
-                PREPARATION.write(conn, name, manifest)
-        return
-    if table == REPORT_TABLE:
+    if table == REPORT_TABLE and installed_table(conn, table):
         for identity, filename in replacements.items():
             conn.execute(
                 'UPDATE recommendation_report_parts SET filename=? WHERE id=?',
                 (filename, identity),
             )
         return
-    for identity, encoded in conn.execute(f'SELECT id,files FROM {table}').fetchall():
-        rows = json.loads(encoded)
-        if _replace_filenames(rows, replacements, 3):
-            conn.execute(
-                f'UPDATE {table} SET files=? WHERE id=?', (json.dumps(rows), identity)
-            )
+    if not PREPARATION.available(conn):
+        return
+    prefix = PREFIXES[table]
+    field, position = ('parts', 1) if prefix == REPORT else ('files', 3)
+    for name, manifest in PREPARATION.entries(conn, prefix):
+        if isinstance(manifest, dict) and _replace_filenames(
+            manifest.get(field) or [], replacements, position
+        ):
+            PREPARATION.write(conn, name, manifest)
 
 
 def _replace_filenames(rows, replacements, position):

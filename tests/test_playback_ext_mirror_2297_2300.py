@@ -114,6 +114,9 @@ const context = vm.createContext({
     return {ok: true, json: async () => ({ok: true})};
   },
 });
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 vm.runInContext(source, context);
 
 (async () => {

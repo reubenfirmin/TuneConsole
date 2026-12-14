@@ -124,7 +124,9 @@ const fetch = async (path, options) => {
 };
 const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController, AbortSignal,
   crypto: require('node:crypto').webcrypto, CustomEvent, performance, console, setTimeout, clearTimeout});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const adapter = {
   async start() {
     starts++;

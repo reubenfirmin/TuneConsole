@@ -1,12 +1,4 @@
 """Recording facts needed before a mix chooses its playable YouTube sources."""
-import sqlite3
-
-from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.repos.worker_settings import read, save
-
-
-READY = 'recording_mix_selection_ready'
 MIX_RECORDING_INDEX = 'ix_recording_mix_inputs'
 MARKED_MIX_SOURCE_INDEX = 'ix_track_sources_mix_context'
 COLUMNS = {
@@ -66,26 +58,3 @@ def refresh(conn, recordings):
             WHERE recordings.id=f.id AND
             (recordings.effective_album,recordings.effective_duration_s,
              recordings.effective_mb_year,recordings.has_playable_source) IS NOT ({desired})''', page)
-
-
-def ready(conn):
-    return read(conn, READY) == '1'
-
-
-@finalizer
-def prepare(store):
-    """Fill existing rows once. Interruption rolls back the fill and receipt together."""
-    with store._lock:
-        if ready(store.conn):
-            return True
-    try:
-        with atomic_write(store, wait_seconds=0):
-            conn = store.conn
-            if not ready(conn):
-                conn.execute(_refresh('SELECT id FROM recordings'))
-                save(conn, READY, 1)
-    except sqlite3.OperationalError as error:
-        if getattr(error, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise
-        return False
-    return True

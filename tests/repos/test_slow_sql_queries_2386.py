@@ -3,6 +3,7 @@ import json
 import wave
 
 from yt_playlist.core.db_revisions import column_group_reads
+from yt_playlist.core.worker_coordinator import WorkerCoordinator
 from yt_playlist.library.local_music import file_revision
 from yt_playlist.library.spotify_data import import_spotify_data
 from yt_playlist.repos import album_tracklists, genre_identity, local_sources
@@ -317,6 +318,77 @@ def test_reconcile_spotify_retries_after_transient_lookup_failed(store):
     assert calls == 2
     assert store.history.reconcile_spotify(factory) == 0
     assert calls == 2
+
+
+def test_reconcile_spotify_runs_inside_worker_coordinator_background_turn(store):
+    store.accounts.upsert_account('main', None, True)
+    payload = json.dumps([{
+        'ts': '2024-01-03T20:40:00Z',
+        'ms_played': 180000,
+        'master_metadata_track_name': 'Coordinator Song',
+        'master_metadata_album_artist_name': 'Coordinator Artist',
+        'master_metadata_album_album_name': 'Coordinator Album',
+        'spotify_track_uri': 'spotify:track:coord2386',
+    }])
+    assert import_spotify_data(store, payload)['unmatched'] == 1
+
+    calls = 0
+    real_factory = store.tracks.recording_matcher
+
+    def counted_factory():
+        nonlocal calls
+        calls += 1
+        return real_factory()
+
+    coordinator = WorkerCoordinator(store)
+    try:
+        def run_turn():
+            return store.history.reconcile_spotify(counted_factory)
+
+        assert coordinator.submit(run_turn, name='rec: history reconciliation').result(5) == 0
+        assert calls == 1
+        assert coordinator.submit(run_turn, name='rec: history reconciliation').result(5) == 0
+        assert calls == 1
+
+        store.tracks.observe_track('vid_coord_2386', 'Coordinator Song', 'Coordinator Artist',
+                                   album='Coordinator Album', duration_s=180)
+        assert coordinator.submit(run_turn, name='rec: history reconciliation').result(5) == 1
+        assert calls == 2
+        assert coordinator.submit(run_turn, name='rec: history reconciliation').result(5) == 0
+        assert calls == 2
+
+        second_payload = json.dumps([{
+            'ts': '2024-01-04T20:40:00Z',
+            'ms_played': 180000,
+            'master_metadata_track_name': 'Transient Coordinator Song',
+            'master_metadata_album_artist_name': 'Transient Coordinator Artist',
+            'spotify_track_uri': 'spotify:track:coord_transient_2386',
+        }])
+        assert import_spotify_data(store, second_payload)['unmatched'] == 1
+
+        transient_calls = 0
+
+        class TransientMatcher:
+            def catalog(self, _source):
+                return {'match': None, 'status': 'lookup_failed' if transient_calls == 1 else 'unmatched'}
+
+        def transient_factory():
+            nonlocal transient_calls
+            transient_calls += 1
+            return TransientMatcher()
+
+        def run_transient_turn():
+            return store.history.reconcile_spotify(transient_factory)
+
+        assert coordinator.submit(run_transient_turn, name='rec: history reconciliation').result(5) == 0
+        assert transient_calls == 1
+        assert coordinator.submit(run_transient_turn, name='rec: history reconciliation').result(5) == 0
+        assert transient_calls == 2
+        assert coordinator.submit(run_transient_turn, name='rec: history reconciliation').result(5) == 0
+        assert transient_calls == 2
+    finally:
+        coordinator.shutdown()
+        assert coordinator.join(5)
 
 
 def test_recent_liked_with_ts_sql_limit_and_revisit_candidates_scope(store):

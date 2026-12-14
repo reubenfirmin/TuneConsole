@@ -124,16 +124,20 @@ def test_rankings_capture_bounded_windows_then_present_without_queries():
     chart.history_bounds.return_value = (NOW - 40 * 86400, NOW)
     chart.corpus_distribution.side_effect = lambda dim: {
         'album': {'@album:1': 2}, 'playlist': {'@playlist:1': 2}}.get(dim, {'A': 2})
-    chart.listen_distribution.side_effect = lambda dim, **_: {
-        'album': {'@album:1': 1}}.get(dim, {'A': 1})
+    chart.ticker_distributions.side_effect = lambda dim, periods: (
+        {'album': {'@album:1': 2}}.get(dim, {'A': 2}),
+        {label: {'album': {'@album:1': 1}}.get(dim, {'A': 1}) for label, _ in periods},
+    )
     chart.ticker_thumbnails.return_value = {}
     chart.album_browse_ids.return_value = {}
     chart.album_labels.return_value = {}
-    chart.playlist_labels.return_value = {}
+    chart.playlist_labels.return_value = {'@playlist:1': 'Mix'}
     chart.artist_labels.return_value = {}
     chart.top_tracks.return_value = []
-    chart.playlist_session_starts.return_value = []
-    owner = queries(reader=lambda: nullcontext(NS(charts=chart, playlists=NS(get_playlists=lambda: []))))
+    chart.playlist_session_starts.return_value = [(1, NOW - 10)]
+    playlists = Mock()
+    playlists.get_playlists.side_effect = AssertionError('Charts ticker should not call get_playlists()')
+    owner = queries(reader=lambda: nullcontext(NS(charts=chart, playlists=playlists)))
     assert owner.rankings('song', 7) == {'songs': []}
     chart.top_tracks.assert_called_once_with(100, since=NOW - 7 * 86400)
     assert len(chart.mock_calls) == 1
@@ -142,15 +146,31 @@ def test_rankings_capture_bounded_windows_then_present_without_queries():
     chart.history_bounds.assert_not_called()
     chart.playlist_session_starts.assert_not_called()
     chart.top_tracks.assert_not_called()
-    chart.corpus_distribution.assert_called_once_with('genre')
-    assert [call.args for call in chart.listen_distribution.call_args_list] == [('genre',)] * 4
+    chart.corpus_distribution.assert_not_called()
+    chart.listen_distribution.assert_not_called()
+    assert chart.ticker_distributions.call_count == 1
+    dim_arg, periods_arg = chart.ticker_distributions.call_args.args
+    assert dim_arg == 'genre' and len(periods_arg) == 4
     chart.reset_mock()
     result = analytics_views.rankings(facts)
     assert result['chart']['close_days'] == 7
     assert result['chart']['span_days'] == 28
     assert not chart.mock_calls
-    owner.rankings('playlist', 30)
+
+    album_facts = owner.rankings('album', 7)
+    assert album_facts['ticker']['labels'] == {}
+    chart.album_labels.assert_called_once_with(ids=[1])
+    chart.album_browse_ids.assert_called_once_with(ids=[1])
+    chart.ticker_thumbnails.assert_called_once_with('album', ids=[1])
+    chart.reset_mock()
+
+    playlist_facts = owner.rankings('playlist', 30)
     chart.playlist_session_starts.assert_called_once_with()
+    chart.corpus_distribution.assert_called_once_with('playlist')
+    chart.playlist_labels.assert_called_once_with(ids=[1])
+    chart.ticker_thumbnails.assert_called_once_with('playlist', ids=[1])
+    assert playlist_facts['ticker']['playlists'] == {'@playlist:1': 1}
+    playlists.get_playlists.assert_not_called()
     chart.listen_distribution.assert_not_called()
     chart.history_bounds.assert_not_called()
     chart.top_tracks.assert_not_called()

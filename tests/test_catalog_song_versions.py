@@ -5,7 +5,7 @@ from threading import Event, Thread
 import pytest
 
 from tests.store_fixture_support import file_consumer_store as store  # noqa: F401
-from yt_playlist.repos import catalog_artist_evidence, catalog_grooming, recording_relationships, worker_settings
+from yt_playlist.repos import catalog_artist_evidence, catalog_grooming, recording_relationships, recording_versions, worker_settings
 from yt_playlist.composition.store import Store
 from yt_playlist.util.version_policy import VersionSelection
 
@@ -98,11 +98,11 @@ def test_unchanged_grooming_preserves_history_but_real_source_change_refreshes_i
         ''')]
 
     initial = history()
-    revision = worker_settings.read(store.conn, recording_relationships.REVISION)
+    revision = recording_versions.revision(store.conn)
     now = 100 + catalog_grooming.REVISIT_SECONDS
     assert not store.tracks.groom_catalog_batch(now)
     assert history() == initial
-    assert worker_settings.read(store.conn, recording_relationships.REVISION) == revision
+    assert recording_versions.revision(store.conn) == revision
 
     # Duration is evidence, but does not define the underlying song. Refresh
     # both members' provenance while keeping their recording and group IDs.
@@ -117,7 +117,7 @@ def test_unchanged_grooming_preserves_history_but_real_source_change_refreshes_i
     for row in refreshed:
         evidence = recording_relationships.relationship_evidence(store.conn, row['recording_id'], row['id'])
         assert next(source for source in evidence['sources'] if source['video_id'] == 'version')['duration_s'] == 201
-    assert worker_settings.read(store.conn, recording_relationships.REVISION) != revision
+    assert recording_versions.revision(store.conn) != revision
     assert not store.tracks.groom_catalog_batch(now + 2 * catalog_grooming.REVISIT_SECONDS)
     assert history() == refreshed
 

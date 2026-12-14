@@ -21,7 +21,6 @@ DECAY_TICK_S = 3600
 
 _SETTING_KEYS = frozenset({
     *(rec_params.SETTING_PREFIX + spec.name for spec in rec_params.PARAMS),
-    rec_model_policy.SESSION_WEIGHTS,
     rec_model_policy.PERMANENT_SURFACE,
     'listening_timezone',
     'rec_embed_method',
@@ -68,6 +67,7 @@ DEPENDENCIES = frozenset({
     ('mix_choice_descriptor_genres', ''),
     ('mix_choice_descriptors', ''),
     ('recording_embedding_files', ''),
+    ('collection_file_writes', 'key:owner:' + rec_model_policy.SESSION_WEIGHTS),
     *mix_tuning.PUBLICATION_INPUTS,
     *(('settings', 'key:' + key) for key in _SETTING_KEYS),
 })

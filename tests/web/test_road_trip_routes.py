@@ -155,12 +155,13 @@ def test_road_trip_page_renders(store):
 
 
 def test_draft_serving_and_generated_save_are_measured_without_counting_progress_polls(store, monkeypatch):
+    from yt_playlist.composition.playback_feedback import drain
     c, _ = _app(store, monkeypatch=monkeypatch)
     _stub_pools(monkeypatch, store)
     rid = _recipe(store)
     assert c.post(f"/road_trip/recipes/{rid}/build").status_code == 200
-    from tests.test_music_search import wait_for_projection
-    wait_for_projection(store.playback_feedback.pending, 0)
+    store._road_trip_test_contexts[-1].work.command(drain, store)
+    assert store.playback_feedback.pending() == 0
     draft = store.road_trip.get_road_trip_draft(rid)
     impressions, _ = store.rec_ledger.scorecard_inputs(999, 1001)
     rows = sorted((row for row in impressions if row['surface'] == 'road_trip'), key=lambda row: row['rank'])
@@ -178,7 +179,8 @@ def test_draft_serving_and_generated_save_are_measured_without_counting_progress
     assert scorecard.recommendation_scorecard(store, 999, 1001)["impressions"] == before
     response = c.post(f"/road_trip/draft/{rid}/save")
     assert response.status_code == 200 and "Couldn't save" not in response.text
-    wait_for_projection(store.playback_feedback.pending, 0)
+    store._road_trip_test_contexts[-1].work.command(drain, store)
+    assert store.playback_feedback.pending() == 0
     pid = int(store.road_trip.get_road_trip_recipe(rid)['last_playlist_id'].split(':')[1])
     assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [t['video_id'] for t in tracks]
     score = scorecard.recommendation_scorecard(store, 999, 1001)

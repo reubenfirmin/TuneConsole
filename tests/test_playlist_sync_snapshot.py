@@ -5,7 +5,7 @@ import json
 
 from tests.conftest import FakeClient, _track
 from tests.playlist_support import replace_videos
-from yt_playlist.library import executor, ratings
+from yt_playlist.library import playlist_commands, ratings
 from yt_playlist.controllers.youtube import playlist_positions
 from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
@@ -223,14 +223,14 @@ def test_complete_read_cannot_replace_a_newer_confirmed_edit(store, cached, monk
         response = deepcopy(read(*args, **kwargs))
         monkeypatch.setattr(client, 'get_playlist', read)
         if edit == 'append':
-            executor.add_tracks_to_playlist(store, before.id, [
+            playlist_commands.add_tracks_to_playlist(store, before.id, [
                 {'videoId': 'd', 'title': 'D', 'artist': 'Artist', 'duration': 200}], client, 210)
         elif edit == 'remove':
-            executor.remove_track(store, before.id, 'a', client, 210)
+            playlist_commands.remove_track(store, before.id, 'a', client, 210)
         elif edit == 'reorder':
-            executor.reorder_track(store, before.id, 'c', 'b', client, 210)
+            playlist_commands.reorder_track(store, before.id, 'c', 'b', client, 210)
         elif edit == 'rename':
-            executor.rename_playlist(store, before.id, 'Renamed', client, 210)
+            playlist_commands.rename_playlist(store, before.id, 'Renamed', client, 210)
         elif edit == 'radio':
             replace_videos(store, before.id, [
                 {'video_id': v, 'title': v.upper(), 'artist': 'Artist'} for v in ('b', 'a', 'c', 'd')])
