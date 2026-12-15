@@ -1,6 +1,6 @@
 """Fresh grouping retains flat, current identities and leaves unknown songs open."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 from yt_playlist.rec import live_group_seed

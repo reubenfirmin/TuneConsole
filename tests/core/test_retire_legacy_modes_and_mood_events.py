@@ -1,7 +1,7 @@
 """Verify Change 299 migrates mood_events onto player_events and retires legacy taste modes."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

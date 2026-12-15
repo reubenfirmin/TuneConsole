@@ -1,6 +1,6 @@
 """Artist identities and ordered source credits. Names are evidence, never provider identities."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 
 from yt_playlist.core.activity import check_cancellable_work

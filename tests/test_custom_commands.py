@@ -95,7 +95,7 @@ def test_file_definitions_and_restart(commands, store):
 
 
 def test_interrupted_command_edit_or_delete_keeps_saved_and_running_configuration(commands, store):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
     key = commands.save(definition('like'))
     before = commands.list()

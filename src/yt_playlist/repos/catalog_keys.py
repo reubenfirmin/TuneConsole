@@ -18,7 +18,7 @@ def delete_recording(conn, recording):
     row = conn.execute('SELECT musical_profile_version,identity_key FROM recordings WHERE id=?', (recording,)).fetchone()
     if row is None:
         return False
-    from sqlite3 import IntegrityError
+    from yt_playlist.core.sqlite import IntegrityError
     from yt_playlist.core.taste_settings import BASELINE, STATE_KEYS
     from yt_playlist.repos.state_document_files import TASTE
     if any(item['recording_id'] == recording for item in

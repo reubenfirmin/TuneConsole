@@ -355,19 +355,60 @@ class EnrichmentQueueRepo(Repo):
         params = {"limit": limit, "offset": offset, "priorities": priorities,
                   "providers": json.dumps(providers) if providers is not None else None,
                   "now": now}
-        rows = self.conn.execute("WITH " + TRACKS_CTE + """, chosen AS MATERIALIZED (
-            SELECT t.queue_order,CAST(priority.key AS INTEGER) AS priority,
-              COALESCE((SELECT MAX(s.at) FROM enrichment_provider_state s
-                WHERE s.recording_id=t.recording_id AND s.status<>'queued'
-                  AND s.cycle=COALESCE(t.last_enriched_at,-1)),0) AS attempted
-            FROM json_each(:priorities) priority CROSS JOIN enrichment_tracks t
-              ON t.queue_order=priority.value AND t.recording_id=t.queue_order
-            WHERE """ + _PRIMARY_ELIGIBILITY + """
-            ORDER BY attempted,CAST(priority.key AS INTEGER) LIMIT :limit OFFSET :offset
-          ) SELECT """ + ",".join("t." + field for field in _QUEUE_FIELDS) + """
-            FROM chosen CROSS JOIN enrichment_tracks t
-              ON t.queue_order=chosen.queue_order AND t.recording_id=t.queue_order
-            ORDER BY chosen.attempted,chosen.priority""", params).fetchall()
+        scope_rec = (
+            "scope_rec AS ("
+            "  SELECT r.id AS recording_id, r.id AS queue_order, r.first_enriched_at, r.last_enriched_at,"
+            "         r.effective_title AS title, r.effective_artist AS artist,"
+            "         r.effective_mb_recording_id AS mb_recording_id"
+            "  FROM recordings r"
+            "  WHERE r.redirect_recording_id IS NULL"
+            "    AND ((r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)"
+            "         OR r.discovery_entry_id IS NOT NULL)"
+            "    AND (r.first_enriched_at IS NULL OR EXISTS ("
+            "         SELECT 1 FROM enrichment_provider_state j WHERE j.recording_id=r.id AND j.queued=1))"
+            "    AND (CASE WHEN (r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)"
+            "              THEN EXISTS (SELECT 1 FROM track_sources e WHERE e.recording_id=r.id)"
+            "              ELSE EXISTS (SELECT 1 FROM track_sources e WHERE e.id=r.discovery_entry_id) END)"
+            ")"
+        )
+        queue_cols = ",".join("t." + field for field in _QUEUE_FIELDS)
+        # Fast path: unattempted rows preserve priority order without sorting the whole queue.
+        if limit > 0:
+            fast_rows = self.conn.execute(
+                f"WITH {TRACKS_CTE}, {scope_rec}, chosen AS MATERIALIZED ("
+                "  SELECT t.queue_order, CAST(priority.key AS INTEGER) AS priority"
+                "  FROM json_each(:priorities) priority"
+                "  CROSS JOIN scope_rec t ON t.queue_order=priority.value"
+                "  WHERE COALESCE((SELECT MAX(s.at) FROM enrichment_provider_state s"
+                "    WHERE s.recording_id=t.recording_id AND s.status<>'queued'"
+                "      AND s.cycle=COALESCE(t.last_enriched_at,-1)),0)<=0"
+                f"    AND ({_PRIMARY_ELIGIBILITY})"
+                "  LIMIT :limit OFFSET :offset"
+                f") SELECT {queue_cols} FROM chosen"
+                " CROSS JOIN enrichment_tracks t ON t.queue_order=chosen.queue_order"
+                " AND t.recording_id=t.queue_order"
+                " ORDER BY chosen.priority",
+                params,
+            ).fetchall()
+            if len(fast_rows) == limit:
+                return [dict(row) for row in fast_rows]
+
+        rows = self.conn.execute(
+            f"WITH {TRACKS_CTE}, {scope_rec}, chosen AS MATERIALIZED ("
+            "  SELECT t.queue_order, CAST(priority.key AS INTEGER) AS priority,"
+            "    COALESCE((SELECT MAX(s.at) FROM enrichment_provider_state s"
+            "      WHERE s.recording_id=t.recording_id AND s.status<>'queued'"
+            "        AND s.cycle=COALESCE(t.last_enriched_at,-1)),0) AS attempted"
+            "  FROM json_each(:priorities) priority"
+            "  CROSS JOIN scope_rec t ON t.queue_order=priority.value"
+            f"  WHERE {_PRIMARY_ELIGIBILITY}"
+            "  ORDER BY attempted, CAST(priority.key AS INTEGER) LIMIT :limit OFFSET :offset"
+            f") SELECT {queue_cols} FROM chosen"
+            " CROSS JOIN enrichment_tracks t ON t.queue_order=chosen.queue_order"
+            " AND t.recording_id=t.queue_order"
+            " ORDER BY chosen.attempted, chosen.priority",
+            params,
+        ).fetchall()
         return [dict(row) for row in rows]
 
     @synchronized

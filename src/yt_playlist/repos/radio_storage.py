@@ -6,7 +6,7 @@ SELECTED_REVISION = 'SELECT id,revision FROM radio_sessions WHERE selected=1'
 
 
 def require_session_scope(conn, account, scope):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     if scope is None:
         return
     if not conn.execute(

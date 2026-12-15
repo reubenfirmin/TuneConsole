@@ -1,5 +1,5 @@
 """Invalidate stored recommendation projections in the caller's transaction."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 SERVING_SURFACES = ('album_prepared', 'home_discovery',
                     'home_revisit', 'into_recently', 'trend_rollups', 'cleanup')

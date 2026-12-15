@@ -1,5 +1,5 @@
 """Read and update named worker settings inside the caller's transaction."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos import worker_documents

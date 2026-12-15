@@ -6,7 +6,7 @@ they retain real repositories, revision guards, repair and WAL configuration.
 """
 from copy import deepcopy
 from contextlib import closing, contextmanager, nullcontext
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest

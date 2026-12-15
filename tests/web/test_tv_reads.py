@@ -1,5 +1,5 @@
 """TV reporting stays playable across committed replacements without a transaction."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

@@ -1,7 +1,7 @@
 """Honor SQLite's WAL page threshold outside the serving connection lock."""
 from contextlib import closing, contextmanager, nullcontext
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.sqlite_lifecycle import (

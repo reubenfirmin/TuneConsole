@@ -1,7 +1,7 @@
 """Bounded SQL facts and immutable identities for shared vibe models."""
 from itertools import batched
 import math
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import WorkBudgetExceeded, check_stopping
 from yt_playlist.core.schema_contract import tokens

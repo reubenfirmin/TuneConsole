@@ -18,7 +18,7 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import sys
 import threading
 import time

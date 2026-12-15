@@ -466,7 +466,7 @@ def test_removed_library_membership_retracts_its_content_vector(store):
 
 
 def test_external_metadata_writer_does_not_discard_completed_capture(tmp_path, monkeypatch):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     store = Store(tmp_path / 'external.db')
     store.init_schema()
     store.conn.execute('PRAGMA journal_mode=WAL')

@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from contextvars import ContextVar
 from functools import lru_cache
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from .. import destination_schema
 from ..schema_contract import MigrationError, table_clauses, tokens as _tokens

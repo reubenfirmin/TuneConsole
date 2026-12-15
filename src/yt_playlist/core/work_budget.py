@@ -1,5 +1,5 @@
 """Cooperative work cancellation and wall-clock budgets, independent of the coordinator."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar

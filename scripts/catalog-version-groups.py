@@ -4,7 +4,7 @@ import argparse
 from contextlib import closing
 import json
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 
 from yt_playlist.composition.store import Store

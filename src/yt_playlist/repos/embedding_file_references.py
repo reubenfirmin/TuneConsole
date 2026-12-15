@@ -1,5 +1,5 @@
 """Installed vector order, publication and file heads; SQL only."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.embedding_policy import SPACES, descriptor, relation

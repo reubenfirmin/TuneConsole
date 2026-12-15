@@ -1,7 +1,7 @@
 """Policy retirement keeps served facts without historical policy links."""
 from contextlib import closing
 from dataclasses import replace
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

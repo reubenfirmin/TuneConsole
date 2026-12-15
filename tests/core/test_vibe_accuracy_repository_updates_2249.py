@@ -1,7 +1,7 @@
 """Complete Vibe input transactions own one accuracy notification."""
 from contextlib import closing
 from dataclasses import replace
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

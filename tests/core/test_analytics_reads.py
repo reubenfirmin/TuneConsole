@@ -1,6 +1,6 @@
 """Reader lifetime, committed visibility and bounded analytics admission."""
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest

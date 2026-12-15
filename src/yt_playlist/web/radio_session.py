@@ -180,6 +180,88 @@ class PlaylistRadio:
                           and event['at'] is not None and event['at'] <= at), None)
             if visit and visit['recording'] == recording:
                 s.journal.append(dict(kind='rating', at=at, recording=recording, status=status))
+            s.feedback_dirty = True
+            s.wake.set()
+
+    def _ensure_monitor(self, s, *, mark_active=True, feedback=False, metadata=False):
+        with self.lock:
+            if s is not self.session or not self._is_current(s):
+                return
+            if mark_active:
+                s.last_active_at = time.monotonic()
+            if feedback:
+                s.feedback_dirty = True
+            if metadata:
+                s.metadata_dirty = True
+            if s.monitoring:
+                s.wake.set()
+            elif self.work.accepting:
+                self._start_monitor(s)
+
+    def notify_feedback(self):
+        with self.lock:
+            s = self.session
+            if not self._is_current(s):
+                return
+            s.feedback_dirty = True
+            s.wake.set()
+
+    def notify_metadata(self, keys=None):
+        with self.lock:
+            s = self.session
+            if not self._is_current(s):
+                return
+            if keys is not None:
+                wanted = set(keys)
+                if not wanted:
+                    return
+                session_keys = {
+                    *(t.get('key') for t in s.tracks),
+                    *(t.get('key') for t in s.heard),
+                    *(t.get('key') for branch in (getattr(getattr(s, 'directions', None), 'slots', ()) or ())
+                      if branch for t in branch.get('tracks', ())),
+                }
+                if not wanted.intersection(session_keys):
+                    return
+            s.metadata_dirty = True
+            s.wake.set()
+
+    def note_live_playback(self, body):
+        if not isinstance(body, dict) or body.get('paused') is not False or body.get('ended'):
+            return
+        vid = body.get('videoId') or body.get('video_id')
+        if not vid:
+            return
+        with self.lock:
+            s = self.session
+            if not self._is_current(s) or vid not in radio_monitor._session_videos(s):
+                return
+            s.last_active_at = time.monotonic()
+            s.feedback_dirty = True
+            s.metadata_dirty = True
+            if s.monitoring:
+                s.wake.set()
+            elif self.work.accepting:
+                self._start_monitor(s)
+
+    def note_local_playback(self, local_id, kind):
+        if not local_id or kind in ('pause', 'paused', 'stop', 'stopped'):
+            return
+        with self.lock:
+            s = self.session
+            if not self._is_current(s):
+                return
+            local_ids = {
+                *(t.get('local_id') for t in s.tracks),
+                *(t.get('local_id') for t in s.heard),
+            }
+            if local_id not in local_ids:
+                return
+            s.last_active_at = time.monotonic()
+            if s.monitoring:
+                s.wake.set()
+            elif self.work.accepting:
+                self._start_monitor(s)
 
     def prepare(self):
         """Schedule preparation without waiting on session work or browser replies."""
@@ -190,11 +272,9 @@ class PlaylistRadio:
         if not self.lock.acquire(blocking=False):
             return
         try:
-            if self.session and (self.session.monitoring or self.session.stopped_by_user):
+            if self.session is not None:
                 return
-            settled = (self.session and (self.session.monitoring or self.session.stopped_by_user
-                        or not self._is_current(self.session))) or (
-                        self.session is None and self.checked_checkpoint)
+            settled = self.checked_checkpoint
             if (self.preparing or not self.work.accepting or (self.offer is not None and settled)
                     or self.launch_requests):
                 return
@@ -359,19 +439,25 @@ class PlaylistRadio:
                 else:
                     self.work.submit(self._persist, s)
         with self.lock:
+            current = self.session
+        live_now = radio_monitor.is_playback_live(self, current) if current is not None else False
+        with self.lock:
             s = self.session
             restored_active = bool(
-                s and not s.stopped_by_user and not s.monitoring
-                and self._is_current(s) and self.work.accepting
+                s and not s.stopped_by_user and self._is_current(s) and self.work.accepting
             )
+            started_monitor = False
             if restored_active:
                 s.stop = threading.Event()
                 if s.playback_intent is None:
                     s.playback_intent = self.ctx.bridge.current_playback_intent()
-                self._start_monitor(s)
-                if s.position >= 0:
+                if live_now and not s.monitoring:
+                    s.last_active_at = time.monotonic()
+                    self._start_monitor(s)
+                    started_monitor = True
+                if s.position >= 0 and (live_now or s.directions.filling or not any(s.directions.slots)):
                     self.queue.prepare(s)
-        if restored_active:
+        if started_monitor:
             self._notify_ui(playback=True)
         return self.status()
 
@@ -703,6 +789,7 @@ class PlaylistRadio:
                     else:
                         status = None
                 if status is not None:
+                    self._ensure_monitor(s, feedback=True, metadata=True)
                     self.work.submit(self._save_recording_progress, s).add_done_callback(
                         self._recording_progress_finished)
                     return self._finish_select(s, {'ok': True, 'entries': entries},
@@ -735,7 +822,7 @@ class PlaylistRadio:
                     status = self.status()
                 if persist:
                     self._persist(current)
-                    self._wake(current)
+                    self._ensure_monitor(current, feedback=True, metadata=True)
                     self.playback.schedule(self._delivery(current), publish=False)
                 return result, menu_capture, choice_payload, entry_position, status
 
@@ -824,7 +911,7 @@ class PlaylistRadio:
         # checkpoint write. The live model may already hold those values;
         # preparation returning None does not establish durable storage.
         self._persist(s)
-        self._wake(s)
+        self._ensure_monitor(s, feedback=True, metadata=True)
         self._notify_ui()
         return True, retired_candidates
 

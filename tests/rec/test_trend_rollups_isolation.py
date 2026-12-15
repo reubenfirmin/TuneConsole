@@ -2,7 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from types import SimpleNamespace
 

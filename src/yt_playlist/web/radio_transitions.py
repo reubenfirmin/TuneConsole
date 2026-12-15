@@ -90,6 +90,7 @@ def rotate_recording(radio, episode_id, occurrence_id, *, forward_only=False, ob
     # run on coordinator readers with short writer finalizers. The active
     # stream retains its identity; existing policy handles staggered expiry.
     radio.queue.prepare(s)
+    radio._ensure_monitor(s, feedback=True, metadata=True)
     radio.work.submit(radio._save_recording_progress, s).add_done_callback(
         radio._recording_progress_finished)
     radio._notify_ui(playback=True)
@@ -156,6 +157,7 @@ def prepared_recording_transition(radio, episode_id, occurrence_id, *, unplayed,
         radio.work.submit(radio._save_recording_progress, s).add_done_callback(
             radio._recording_progress_finished)
         radio._notify_ui(playback=True)
+    radio._ensure_monitor(s, feedback=True, metadata=True)
     return {'ok': True, 'entries': entries}
 
 
@@ -238,6 +240,7 @@ def recording_transition(radio, episode_id, occurrence_id, *, advance, unplayed=
             radio.work.submit(radio._save_recording_progress, s).add_done_callback(
                 radio._recording_progress_finished)
             radio._notify_ui(playback=True)
+        radio._ensure_monitor(s, feedback=True, metadata=True)
         return {'ok': True, 'entries': entries}
     return {'ok': False, 'entries': []}
 
@@ -266,6 +269,7 @@ def recording_resume(radio, playlist_id, episode_id, position):
         s.last_rotation_at = time.monotonic()
         s.journal.append(dict(kind='replay', at=radio.ctx.now_fn(),
                               recording=s.tracks[position]['recording_id']))
+    radio._ensure_monitor(s, feedback=True, metadata=True)
     return {'ok': True, **status, 'entries': entries}
 
 

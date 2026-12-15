@@ -1,6 +1,6 @@
 """Full-size live experiment evidence, private copies and independent replay."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

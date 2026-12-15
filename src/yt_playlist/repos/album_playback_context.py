@@ -1,5 +1,5 @@
 """The pending deliberate album queue and its exact YouTube source occurrences."""
-from sqlite3 import IntegrityError
+from yt_playlist.core.sqlite import IntegrityError
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.repos import album_catalog as albums, playlist_scopes

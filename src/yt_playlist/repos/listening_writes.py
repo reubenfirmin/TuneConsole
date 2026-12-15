@@ -95,7 +95,7 @@ def membership_reference(conn,account_id,playlist_ytm_id):
 
 
 def require_event_membership(conn, account_id, playlist_ytm_id, membership_ref_id, *, local_capture_id=None):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     if membership_ref_id is None or local_capture_id is not None:
         return
     if not conn.execute(
@@ -203,7 +203,7 @@ def delete_source(conn,source,account_id=None, *, notify=True):
 
 
 def _cleanup_orphan_unresolved_spotify(conn, subjects):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     from yt_playlist.repos import track_sources
     for rid, _ in subjects:
         if rid is None:

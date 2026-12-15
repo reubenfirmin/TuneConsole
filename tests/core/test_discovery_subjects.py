@@ -1,5 +1,5 @@
 """Discovery identity, lifetime evidence and file ownership at the typed cutover."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

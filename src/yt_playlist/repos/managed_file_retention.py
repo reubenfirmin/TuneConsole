@@ -10,6 +10,7 @@ from . import vibe_model_queries
 from yt_playlist.core.sqlite_lifecycle import (
     compact_sparse_database,
     incremental_vacuum,
+    schema_version,
     truncate_wal_checkpoint,
 )
 from yt_playlist.core.sql import chunked, in_placeholders
@@ -55,7 +56,20 @@ class ManagedFileRetentionRepo(Repo):
 
     @snapshot_read
     def filter_unrequired(self, batch):
-        return [entry for entry in batch if not _is_required(self.conn, entry[1], entry[2], entry[4])]
+        metadata_owners = [entry[4] for entry in batch if entry[1] == 'metadata-runtime' and entry[4] is not None]
+        retained = metadata_file_writes.retained_identities(self.conn, metadata_owners) if metadata_owners else set()
+        return [
+            entry for entry in batch
+            if not (
+                (entry[4] is None or entry[4] in retained)
+                if entry[1] == 'metadata-runtime'
+                else _is_required(self.conn, entry[1], entry[2], entry[4])
+            )
+        ]
+
+    @synchronized
+    def retained_metadata(self, identities):
+        return metadata_file_writes.retained_identities(self.conn, identities)
 
     @synchronized
     def delete_metadata_receipts(self, identities):
@@ -395,6 +409,11 @@ class ManagedFileRetentionRepo(Repo):
             now_mono = _time.monotonic()
             if now_mono >= getattr(self, '_next_sparse_vacuum_at', 0.0):
                 compacted = compact_sparse_database(self.conn)
+                if compacted.get('vacuumed'):
+                    revisions = getattr(self._store, '_snapshot_revisions', None)
+                    if revisions is not None:
+                        # VACUUM increments SQLite's internal schema_version without altering schema.
+                        revisions.schema_version = schema_version(self.conn)
                 self._next_sparse_vacuum_at = now_mono + 300.0
         return {**vacuum, 'wal': wal, 'compacted': compacted,
                 'pending': bool(vacuum['pending'] or wal['pending'])}

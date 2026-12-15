@@ -1,7 +1,7 @@
 """Runtime metadata keeps bounded facts and reads optional detail from JSON."""
 import json
 import time
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing, contextmanager
 
 import pytest

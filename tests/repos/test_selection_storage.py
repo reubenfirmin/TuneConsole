@@ -2,7 +2,7 @@
 from contextlib import closing, nullcontext
 from functools import partial
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from tempfile import TemporaryDirectory
 
 import pytest

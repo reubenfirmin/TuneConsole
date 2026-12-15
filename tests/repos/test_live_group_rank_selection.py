@@ -1,5 +1,5 @@
 """Current group selection reads live membership against an older ranked pool."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from threading import RLock
 from types import SimpleNamespace
 

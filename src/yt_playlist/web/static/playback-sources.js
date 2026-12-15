@@ -72,6 +72,7 @@
         progress({position, duration: audio.duration, range, ended: audio.ended});
       }
     }
+    audio.addEventListener('playing', reportProgress);
     audio.addEventListener('timeupdate', reportProgress);
     audio.addEventListener('ended', reportProgress);
     for (const event of ['pause', 'seeking', 'volumechange', 'waiting', 'ratechange']) {
@@ -103,6 +104,7 @@
         audio.addEventListener('error', failed, {once: true});
         audio.src = entry.mediaUrl;
         if (position > 0) audio.currentTime = position;
+        lastAudible = {now: performance.now(), position: position > 0 ? position : 0};
         await play(signal);
       },
       async setPaused(paused) {
@@ -117,6 +119,7 @@
         }
       },
       async stop() {
+        lastAudible = null;
         if (ended) audio.removeEventListener('ended', ended);
         if (failed) audio.removeEventListener('error', failed);
         ended = null;

@@ -1,5 +1,5 @@
 """Reporting detaches its inputs; prepared output commits across named owners."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

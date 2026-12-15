@@ -180,7 +180,7 @@ def test_cancelled_embedding_keeps_saved_vectors(store, monkeypatch):
 def test_quit_exits_process_with_sql_holding_database_and_urgent_command_waiting(
         tmp_path, request, _pristine_current_schema):
     from contextlib import closing
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
     database = tmp_path / "shutdown.db"
     with closing(sqlite3.connect(database)) as connection:
@@ -194,7 +194,7 @@ def test_quit_exits_process_with_sql_holding_database_and_urgent_command_waiting
 import asyncio
 import faulthandler
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import sys
 import threading
 import time

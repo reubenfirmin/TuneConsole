@@ -38,8 +38,17 @@ async def application_lifespan(ctx, stop, *, preload_home, background_work, idle
     ctx.work.open()
     stop.clear()
     ctx.live_events.open()
+    radio_listener = None
     if hasattr(ctx.bridge, 'add_listener'):
         ctx.bridge.add_listener(ctx.live_events.bridge_changed)
+
+        def radio_listener(kind, _previous=None, current=None):
+            if kind in ('observe', 'resume') and current and getattr(ctx, 'radio', None) is not None:
+                playing = current[0] if isinstance(current, tuple) else current
+                if isinstance(playing, dict) and getattr(ctx.bridge, 'connected', False):
+                    ctx.radio.note_live_playback(playing)
+
+        ctx.bridge.add_listener(radio_listener)
     ctx.work.coordinator.start()
     try:
         await asyncio.to_thread(preload_home)
@@ -54,6 +63,8 @@ async def application_lifespan(ctx, stop, *, preload_home, background_work, idle
             threads.append(monitor)
         yield
     finally:
+        if radio_listener is not None and hasattr(ctx.bridge, 'remove_listener'):
+            ctx.bridge.remove_listener(radio_listener)
         try:
             await drain_application(ctx, stop, worker_lifecycle, diagnostics, threads, timeout=30)
         finally:

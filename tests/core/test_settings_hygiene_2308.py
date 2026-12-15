@@ -1,7 +1,7 @@
 """Schema hygiene: no JSON or internal runtime state stored in SQLite settings (#2308)."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

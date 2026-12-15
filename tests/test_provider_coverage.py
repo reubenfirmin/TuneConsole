@@ -280,7 +280,7 @@ def test_provider_refresh_retains_durable_evidence_and_newer_state(store, newer_
 
 
 def test_provider_refresh_rolls_back_operational_fields_state_jobs_and_frontier_together(store):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
     tid = store.tracks.upsert_track('rollback', 'Rollback', 'Artist', None, 200)
     subject = store.tracks.catalog_subject(tid)

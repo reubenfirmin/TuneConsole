@@ -467,6 +467,7 @@ def test_radio_select_queue_fill_and_transitions_notify_playback():
         _recording_progress_finished=lambda *_a: None,
         _is_current=lambda curr: curr is s,
         _end_occurrence=lambda *_a: True,
+        _ensure_monitor=lambda *_a, **_k: None,
         _notify_ui=lambda *, playback=False: trans_notified.append(playback),
     )
     assert prepared_recording_transition(

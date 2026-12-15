@@ -1,5 +1,5 @@
 """Coordinate one bounded file batch and its SQL ownership scan."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import work_budget, WorkBudgetExceeded
 from yt_playlist.core.collection_candidates import CollectionCandidates

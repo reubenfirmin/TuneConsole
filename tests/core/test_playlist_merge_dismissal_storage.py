@@ -1,6 +1,6 @@
 """Merge-dismissal cutover, restart persistence, and summary dependencies."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

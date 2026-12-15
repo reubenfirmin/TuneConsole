@@ -280,14 +280,14 @@ class VibePredictionsRepo(Repo):
                     'SELECT 1 FROM measurements m WHERE m.id=? AND m.source=? AND m.score=? AND m.support=?',
                     (measurement_id, source, score, support),
                 ).fetchone():
-                    import sqlite3
+                    from yt_playlist.core import sqlite as sqlite3
                     raise sqlite3.IntegrityError('Current vibe does not match its original score')
                 if prediction_id is not None and not self.conn.execute(
                     'SELECT 1 FROM predictions p WHERE p.id=? AND p.score=? AND p.support=? AND p.kind=? '
                     "AND (p.lineage_complete=0 OR p.provenance_state='ready')",
                     (prediction_id, score, support, source),
                 ).fetchone():
-                    import sqlite3
+                    from yt_playlist.core import sqlite as sqlite3
                     raise sqlite3.IntegrityError('Current vibe does not match its original score')
             self.conn.executemany('INSERT INTO recording_vibes '
                 '(recording_id,vibe,score,support,source,measurement_id,prediction_id,'

@@ -85,7 +85,7 @@ def upsert_values(conn, key, fields, digest, now, revision, *, empty, notify=Tru
             'SELECT 1 FROM recordings WHERE id=? AND redirect_recording_id IS NOT NULL',
             (rid,),
         ).fetchone():
-            import sqlite3
+            from yt_playlist.core import sqlite as sqlite3
             raise sqlite3.IntegrityError('Prepared input owner is retired')
         conn.execute(f'INSERT INTO prepared_recording_inputs(recording_id,{columns}) VALUES (?,{placeholders}) '
                      f'ON CONFLICT(recording_id) DO UPDATE SET {updates}', (rid, *values))

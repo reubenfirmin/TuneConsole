@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 import asyncio
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace

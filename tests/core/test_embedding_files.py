@@ -2,7 +2,7 @@
 from tests.file_custody_support import export_owner, restore_owner
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, file_consumer_store
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import struct
 
 import pytest

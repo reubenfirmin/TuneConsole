@@ -57,6 +57,7 @@
         nextSelection: () => ++this.#selection,
         isPauseRequested: () => this.#pauseRequested,
         isStarting: () => Boolean(this.#starting),
+        flushProgress: () => this.#flushLocalProgress(),
         play: (entries, index, onBusy) => this.play(entries, index, onBusy),
         followYouTubeBoundary: current => this.#followYouTubeBoundary(current),
         publish: () => this.#publish(),
@@ -65,6 +66,7 @@
       if (rememberQueue) {
         this.#restore();
         window.addEventListener('pagehide', () => {
+          this.#flushLocalProgress();
           this.#listens.clearTimers();
           if (this.#current && !this.#current.restored) this.#checkpoint();
           this.#commandEvent(this.#current, 'playback_ended');
@@ -280,7 +282,7 @@
           }
           this.#sources.local ??= localSource(progress => {
             const current = this.#current;
-            if (current?.entry.source !== 'local' || !current.started) return;
+            if (current?.entry.source !== 'local' || (!current.started && current.acquiredAt === undefined)) return;
             const previousInterval = Math.floor(current.position / 5);
             current.position = progress.position;
             this.#listens.observeRange(current, progress);
@@ -363,10 +365,18 @@
       }
     }
 
+    #flushLocalProgress() {
+      if (this.#current?.entry.source === 'local' &&
+          (this.#current.started || this.#current.acquiredAt !== undefined)) {
+        this.#sources.local?.reportProgress?.();
+      }
+    }
+
     async #releaseSource(current, {handoff = false} = {}) {
       // Source handoffs deliberately pause the outgoing audio. Its heartbeat
       // must not turn that internal pause into a request to pause the queue.
       // Explicit Pause commands still update #pauseRequested immediately.
+      if (current.entry.source === 'local') this.#sources.local?.reportProgress?.();
       current.releasing = true;
       try {
         await this.#sources[current.entry.source].stop({handoff});
@@ -449,6 +459,7 @@
       // Radio owns its future. Ask after every occurrence so a stream or
       // tuning change can replace unplayed songs without restarting audio.
       if (guestRadio || radio || (index === entries.length && occurrenceId)) {
+        this.#flushLocalProgress();
         const request = this.#refill = new AbortController();
         try {
           const outcome = await this.#radio.fetchContinuation(current, {

@@ -6,7 +6,7 @@ document or manufacture an older request's missing input identity.
 """
 from collections.abc import Mapping
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import uuid
 
 from yt_playlist.core import metadata_values as values

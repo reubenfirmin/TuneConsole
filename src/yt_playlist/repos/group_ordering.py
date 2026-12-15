@@ -1,6 +1,6 @@
 """Disposable disk-backed ordering for a bounded group selection session."""
 from contextlib import contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.sqlite_workspaces import open_workspace

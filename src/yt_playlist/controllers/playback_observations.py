@@ -182,7 +182,12 @@ class PlaybackObservations:
         if body.get('metadataVerified') is False:
             return self.tracks.identity_key_for_video(video) if body.get('videoVerified') is True and video else None
         if title:
-            return self.tracks.observe_track(video, title, artist, now=now) if video else identity_key(title, artist)
+            if video:
+                existing = self.tracks.identity_key_for_video(video)
+                if existing is not None:
+                    return existing
+                return self.tracks.observe_track(video, title, artist, now=now)
+            return identity_key(title, artist)
 
     def live_context(self, observation):
         """Read choice files on the worker before acquiring the SQL writer."""

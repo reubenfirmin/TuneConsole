@@ -1,5 +1,5 @@
 """Current source and recording metadata projection SQL."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core import metadata_values
 from yt_playlist.core.metadata_values import RUNTIME_CODES as CODES, SOURCE_COLUMNS

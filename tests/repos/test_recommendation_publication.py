@@ -1,6 +1,6 @@
 """Ordered model publication preserves progress and acknowledges completed fits."""
 from dataclasses import replace
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import struct
 from unittest.mock import Mock
 

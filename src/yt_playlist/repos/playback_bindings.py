@@ -1,6 +1,6 @@
 """Verified playback on response receipts and the bounded publication handoff."""
 import math
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.sql import in_placeholders
 from yt_playlist.repos import playlist_scopes

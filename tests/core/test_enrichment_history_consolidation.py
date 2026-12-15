@@ -1,7 +1,7 @@
 """The history conversion preserves dates and eliminates duplicate storage."""
 from importlib import import_module
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

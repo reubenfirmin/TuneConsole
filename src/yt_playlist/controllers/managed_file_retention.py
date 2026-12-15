@@ -419,8 +419,14 @@ class ManagedFileRetention:
                 if not admitted:
                     self.contention_deferred = True
                     continue
+                retained = None
+                if (domain == 'metadata-runtime'
+                        and callable(getattr(type(self.repository), 'retained_metadata', None))):
+                    owners = [owner for _path, _info, owner in entries if owner is not None]
+                    retained = self.repository.retained_metadata(owners) if owners else set()
                 for path, info, owner in entries:
-                    if not self.repository.required(domain, path, owner):
+                    required = (owner is None or owner in retained) if retained is not None else self.repository.required(domain, path, owner)
+                    if not required:
                         if work.remove(path, info):
                             deleted += 1
                             if domain == 'metadata-runtime' and owner is not None:

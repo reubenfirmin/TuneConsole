@@ -77,6 +77,17 @@ class PlaylistMirrorRepo(Repo):
         return row[0] if row else None
 
     @snapshot_read
+    def mirror_header(self, playlist_id):
+        row = self.conn.execute('''
+            SELECT p.id,p.account_id,s.provider_playlist_id
+            FROM playlists p JOIN playlist_scopes s ON s.id=p.playlist_scope_id
+            WHERE p.id=? AND p.is_current=1 AND
+              (s.kind='app' OR (s.kind='shared' AND p.account_id IS NOT NULL
+               AND s.provider_playlist_id NOT IN ('LM','SE')))
+        ''', (playlist_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    @snapshot_read
     def mirror_state(self, playlist_id):
         row = self.conn.execute('''
             SELECT p.id,p.account_id,p.title,p.device_generated,p.local_revision,

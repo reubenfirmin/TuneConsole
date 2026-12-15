@@ -124,6 +124,8 @@ def build(ctx):
             commands.emit(kind, recording_id=recording, local_id=request.local_id,
                 playback_source={'source': 'local', 'local_id': request.local_id}, capture=str(request.capture),
                 playback={'position': request.position, 'duration': request.duration})
+        if (radio := getattr(ctx, 'radio', None)) is not None and hasattr(radio, 'note_local_playback'):
+            radio.note_local_playback(request.local_id, kind)
         return {'accepted': True}
 
     return router

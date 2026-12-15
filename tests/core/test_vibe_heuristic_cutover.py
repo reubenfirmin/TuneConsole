@@ -1,6 +1,6 @@
 """The heuristic cutover preserves saved predictions and their active scores."""
 
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 

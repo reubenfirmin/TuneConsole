@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 from yt_playlist.core import fao, file_pack, file_paths

@@ -77,7 +77,7 @@ def test_missing_video_entries_are_repeatable_album_scoped_and_unplayable(store)
 
 def test_catalog_constraints_and_current_schema_are_checked(store):
     from yt_playlist.core.schema_contract import MigrationError
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     with pytest.raises(sqlite3.IntegrityError):
         store.conn.execute("INSERT INTO track_sources(video_id,recording_id) VALUES ('',1)")
     store.conn.rollback()

@@ -173,7 +173,7 @@ class RadioCheckpointRepo(Repo):
             return True
 
     def _publish_queue(self, owner, queue, *, new_session):
-        import sqlite3
+        from yt_playlist.core import sqlite as sqlite3
         if not new_session:
             current = [tuple(row) for row in self.conn.execute(
                 'SELECT position,recording_id,entry_id,video_id,state FROM radio_queue_items '

@@ -2,7 +2,7 @@
 
 Application construction and retained files are supplied by a lifecycle collaborator.
 """
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path

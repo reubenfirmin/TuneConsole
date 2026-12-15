@@ -35,6 +35,8 @@
       listening.seconds = 0;
       listening.active = false;
       listening.finished = false;
+      listening.sentId = null;
+      listening.sentSeconds = null;
     }
     // Count advancing audio, bounded by elapsed real time, never a seek jump or
     // the song's length. Media events close intervals at pause/mute/buffer/seek.
@@ -54,9 +56,14 @@
   }
 
   function reportListening() {
-    if (listening.id && (listening.seconds > 0 || listening.active)) post('listening', {
-      listeningId: listening.id, audibleSeconds: listening.seconds
-    });
+    if (!listening.id) return;
+    if (!listening.active && listening.sentId === listening.id &&
+        !(listening.seconds > (listening.sentSeconds || 0))) return;
+    if (listening.seconds > 0 || listening.active) {
+      post('listening', { listeningId: listening.id, audibleSeconds: listening.seconds });
+      listening.sentId = listening.id;
+      listening.sentSeconds = listening.seconds;
+    }
   }
 
   function adPlaying() {

@@ -1047,7 +1047,8 @@ def test_restored_recording_radio_finishes_stream_fill_without_native_observer(s
         try:
             state = resumed.join()
             assert state['active'] is not stopped
-            assert resumed.session.monitoring is not stopped
+            # Cold restore without active playback does not launch the background monitor (#2684).
+            assert not resumed.session.monitoring
             resumed.join()  # Repeated rejoin must retain the same maintenance owner.
             if not stopped:
                 assert filled.wait(10), {

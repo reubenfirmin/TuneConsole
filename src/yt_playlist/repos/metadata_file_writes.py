@@ -1,6 +1,6 @@
 """SQL file reservations and exact revision references for runtime metadata."""
 from contextlib import contextmanager, nullcontext
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.core.metadata_file_contract import owner_key, revision_key, unpack_owner
@@ -143,18 +143,54 @@ def references(conn, kind, items):
 
 def retains(conn, identity):
     try:
+        # Two indexed probes avoid an OR across file_address and pack_file_id.
+        if conn.execute(
+            "SELECT 1 FROM collection_file_writes WHERE kind='runtime-metadata' "
+            'AND file_address=? AND selected=1 AND pack_file_id IS NULL LIMIT 1',
+            (identity,),
+        ).fetchone() is not None:
+            return True
         return conn.execute(
-            "SELECT 1 FROM collection_file_writes WHERE kind='runtime-metadata' AND selected=1 "
-            'AND ((file_address=? AND pack_file_id IS NULL) OR pack_file_id=?) LIMIT 1',
-            (identity, identity),
+            "SELECT 1 FROM collection_file_writes WHERE kind='runtime-metadata' "
+            'AND pack_file_id=? AND selected=1 LIMIT 1',
+            (identity,),
         ).fetchone() is not None
     except sqlite3.OperationalError as exc:
         if 'pack_file_id' not in str(exc):
             raise
         return conn.execute(
             "SELECT 1 FROM collection_file_writes WHERE kind='runtime-metadata' "
-            'AND file_address=? AND selected=1', (identity,),
+            'AND file_address=? AND selected=1 LIMIT 1', (identity,),
         ).fetchone() is not None
+
+
+def retained_identities(conn, identities):
+    targets = tuple(dict.fromkeys(identities))
+    retained = set()
+    if not targets:
+        return retained
+    for page in chunked(targets):
+        marks = in_placeholders(page)
+        try:
+            retained.update(row[0] for row in conn.execute(
+                "SELECT file_address FROM collection_file_writes WHERE kind='runtime-metadata' "
+                f'AND file_address IN ({marks}) AND selected=1 AND pack_file_id IS NULL',
+                page,
+            ))
+            retained.update(row[0] for row in conn.execute(
+                "SELECT pack_file_id FROM collection_file_writes WHERE kind='runtime-metadata' "
+                f'AND pack_file_id IN ({marks}) AND selected=1',
+                page,
+            ))
+        except sqlite3.OperationalError as exc:
+            if 'pack_file_id' not in str(exc):
+                raise
+            retained.update(row[0] for row in conn.execute(
+                "SELECT file_address FROM collection_file_writes WHERE kind='runtime-metadata' "
+                f'AND file_address IN ({marks}) AND selected=1',
+                page,
+            ))
+    return retained
 
 
 def next_conflict_id(conn):

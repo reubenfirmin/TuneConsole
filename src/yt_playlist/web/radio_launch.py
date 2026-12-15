@@ -288,8 +288,11 @@ def start_radio(radio, seed_video_id=None, local_date=None, menu_id=None, *, rec
             # wait or /radio/playing report here: the extension executes
             # independently, including when no playback reports arrive.
             radio.queue.prepare(s)
-            if not s.monitoring:
-                radio._start_monitor(s)
+            with radio.lock:
+                if s is radio.session and radio._is_current(s):
+                    s.last_active_at = time.monotonic()
+                    if not s.monitoring:
+                        radio._start_monitor(s)
             return result
         except WorkClosing:
             launch.cancelled.set()

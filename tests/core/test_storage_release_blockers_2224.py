@@ -1,6 +1,6 @@
 """Regression tests for release-blocking storage, churn, retention, and WAL fixes (#2224, #2231, #2372, #2373, #2374)."""
 import os
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest

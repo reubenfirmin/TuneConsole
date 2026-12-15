@@ -3,7 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient

@@ -1,6 +1,6 @@
 """Content publication preserves complete generations under failures and competing encoders."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import numpy as np

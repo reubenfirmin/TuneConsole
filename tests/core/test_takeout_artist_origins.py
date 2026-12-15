@@ -1,6 +1,6 @@
 """An attribution-only upgrade preserves the existing Discovery source ledger."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

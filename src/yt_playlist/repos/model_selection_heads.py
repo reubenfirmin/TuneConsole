@@ -1,5 +1,5 @@
 """Read and write the current and requested model-selection runs."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 KEYS = {'rec_selection_active_run': 'is_active_selection',
         'rec_selection_display_run': 'is_displayed_selection',

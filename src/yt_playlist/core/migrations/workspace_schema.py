@@ -21,8 +21,4 @@ SCHEMAS = {
         'target TEXT,target_offset INTEGER,PRIMARY KEY(digest,filename)) WITHOUT ROWID',
         'CREATE INDEX contents_source ON contents(filename,offset,digest)',
     ),
-    'snapshot_revisions': (
-        'CREATE TABLE snapshot_revisions(table_name TEXT NOT NULL, record_key TEXT NOT NULL, revision INTEGER NOT NULL,'
-        'PRIMARY KEY(table_name,record_key)) WITHOUT ROWID',
-    ),
 }

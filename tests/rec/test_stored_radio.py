@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from contextlib import ExitStack, closing, nullcontext
 

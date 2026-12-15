@@ -149,6 +149,8 @@ class EnrichWorker:
     def _refresh(self, keys):
         if keys:
             finalize(self.ctx.store.rec_refresh.enqueue)
+            if (radio := getattr(self.ctx, 'radio', None)) is not None and hasattr(radio, 'notify_metadata'):
+                radio.notify_metadata(keys)
 
     def _run_batch(self, batch, scope, should_stop, activity):
         def lookup(*args, **kwargs):

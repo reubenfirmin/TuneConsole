@@ -1,5 +1,5 @@
 """Foreground requests use committed readers independently of the worker writer."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 from fastapi import APIRouter, FastAPI, Form

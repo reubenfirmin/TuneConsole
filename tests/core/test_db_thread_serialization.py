@@ -164,7 +164,7 @@ def test_callback_and_concurrent_bind_finish(factory, operation, tmp_path):
 
 def test_callback_can_reenter_connection_and_interrupt_does_not_wait():
     import threading
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     from yt_playlist.core.db_handles import Connection
 
     conn = Connection(':memory:', check_same_thread=False)

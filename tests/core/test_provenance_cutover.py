@@ -1,7 +1,7 @@
 """Conversion of historical inline diagnostics and unowned radio IDs."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

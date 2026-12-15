@@ -357,3 +357,22 @@ def test_album_attribution_reads_committed_context_during_another_write(file_bac
         assert album_playback_context.load(store.conn)['playlist'] == 'OLAK-next'
     finally:
         release.set()
+
+
+def test_live_play_for_existing_catalog_song_preserves_title_and_artist_without_field_sources(store):
+    s = _configure_accounts(store)
+    video = 'seedVid0003'
+    entry = s.tracks.upsert_track(video, 'Song 3', 'Artist 3', 'Album 3', 210)
+    recording_id = s.tracks.catalog_subject(entry)['recording_id']
+    with s.conn:
+        s.conn.execute('DELETE FROM field_metadata_selections WHERE recording_id=?', (recording_id,))
+
+    msg = {'type': 'play', 'title': 'Actual song', 'videoId': video,
+           'playlist': 'ACTUAL_PROVIDER_QUEUE', 'paused': False}
+    assert live_plays.handle_play_event(_ctx(s), msg, 1000.0) is True
+    playback_feedback.drain(s)
+
+    detail = s.tracks.track_detail(video)
+    assert detail['title'] == 'Song 3'
+    assert detail['artist'] == 'Artist 3'
+    assert [e['identity_key'] for e in s.history.play_events_since(0)] == [detail['identity_key']]

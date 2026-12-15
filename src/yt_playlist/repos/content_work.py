@@ -1,5 +1,5 @@
 """Ordered content refreshes keyed by the captured recording identity."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 PAGE = 'SELECT identity_key,revision FROM content_refreshes ORDER BY position,identity_key LIMIT ?'
 REMOVE = 'DELETE FROM content_refresh_queue WHERE identity_key=? AND coalesce(revision,position)=?'

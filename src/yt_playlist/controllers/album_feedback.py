@@ -1,6 +1,6 @@
 """Replace release judgments and coordinate the evidence-retirement fence."""
 from contextlib import contextmanager, nullcontext, ExitStack
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.worker_coordinator import finalizer

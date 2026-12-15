@@ -146,6 +146,9 @@ class Ctx:
         def rating_confirmed():
             if getattr(self, 'live_events', None) is not None:
                 self.live_events.notify('playback')
+            radio = getattr(self, 'radio', None)
+            if radio is not None and hasattr(radio, 'notify_feedback'):
+                radio.notify_feedback()
 
         ok, result = _run_journal_turn(
             self,
@@ -157,6 +160,9 @@ class Ctx:
         if not ok:
             return result
         if result:
+            radio = getattr(self, 'radio', None)
+            if radio is not None and hasattr(radio, 'notify_feedback'):
+                radio.notify_feedback()
             return Again(0)
 
     def _deliver_ratings(self):
@@ -578,6 +584,9 @@ class Ctx:
             if isinstance(result, dict) and result.get('ok'):
                 if live is not None:
                     live.notify('playback')
+                radio = getattr(self, 'radio', None)
+                if radio is not None and hasattr(radio, 'notify_feedback'):
+                    radio.notify_feedback()
                 if (work := getattr(self, 'work', None)) is not None:
                     work.coordinator.wake('rating delivery')
             return result
@@ -636,6 +645,8 @@ class Ctx:
             if kind != 'duration':
                 if kind == 'live':
                     result = live_plays.handle_play_event(self, body, at)
+                    if (radio := getattr(self, 'radio', None)) is not None and hasattr(radio, 'note_live_playback'):
+                        radio.note_live_playback(body)
                     if (result and (body.get('likeStatus') or '').strip() in {'LIKE', 'DISLIKE'}
                             and getattr(self, 'background_jobs', None) is not None):
                         self.background_jobs.wake('observation journal')

@@ -1,6 +1,6 @@
 """Polling policy needs no catalog; actual startup recovery has two HTTP owners."""
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 

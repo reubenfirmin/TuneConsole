@@ -1,6 +1,6 @@
 """Scheduled reclamation keeps progressing without holding recovery open."""
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from itertools import count

@@ -232,7 +232,7 @@ def test_measurement_and_restore_survive_later_checks_that_keep_the_selected_set
 
 
 def test_vector_publication_failure_preserves_configuration_and_restore_point(store):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     incumbent = _owned_vector(store, 'old')
     challenger = _owned_vector(store, 'new', 64, 2)
     store.rec_model.replace_rec_vectors([incumbent])

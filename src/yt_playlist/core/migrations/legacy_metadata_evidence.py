@@ -5,7 +5,7 @@ native provider documents into arbitrary attributes or change provider policy.
 """
 from collections.abc import Mapping
 from contextlib import contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core import metadata_values as values
 from yt_playlist.repos import genre_identity, metadata_selections

@@ -1,5 +1,5 @@
 """Catalog display follows canonical identities without rewriting source labels."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

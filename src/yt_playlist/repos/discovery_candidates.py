@@ -1,5 +1,5 @@
 """Discovery candidate state on the catalog's recording and artist owners."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.repos import collection_recovery_epoch, recording_library, recommendation_invalidation
 ARTIST_FIELDS = ('score', 'thumbnail', 'found_at', 'last_shown', 'first_shown', 'offered_count',

@@ -1,7 +1,7 @@
 """Repository admission and retention after the last five guard cutovers."""
 from contextlib import closing
 from dataclasses import replace
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 from tests.core.predecessor_catalog import seed_entry

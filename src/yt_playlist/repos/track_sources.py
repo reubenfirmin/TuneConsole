@@ -56,7 +56,7 @@ def create(conn, recording, video, ref, title, artist, *, retain_original=True, 
 
 
 def reassign_sample_recording(conn, recording_id, *, sample_id=None, video_id=None):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     if sample_id is not None:
         if conn.execute(
             'SELECT 1 FROM sample_attributes s WHERE s.id=? AND s.recording_id<>? '
@@ -83,7 +83,7 @@ def reassign_sample_recording(conn, recording_id, *, sample_id=None, video_id=No
 
 
 def reassign(conn, video, recording):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     previous = conn.execute('SELECT id,recording_id FROM track_sources WHERE video_id=?', (video,)).fetchone()
     if previous is None or previous[1] == recording:
         return False
@@ -165,7 +165,7 @@ def promote_unresolved(conn, entry_id, video_id, title, artist, *, checked_at):
 
 def delete(conn, entry):
     """Retire an exact source and publish changes for its surviving recording."""
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     from yt_playlist.repos import metadata_runtime_state, recommendation_output_records
     from yt_playlist.repos.state_document_files import LOCAL
     row = conn.execute('SELECT recording_id,local_id FROM track_sources WHERE id=?', (entry,)).fetchone()

@@ -173,10 +173,19 @@ class RecWorker:
         from yt_playlist.rec import catalog_work_grooming
         if not self._accepting():
             return
-        try:
-            worked = self.work.run_worker('catalog_work_evidence', catalog_work_grooming.run_one,
-                self.ctx.store, self.ctx.now_fn(), clients=self.ctx.client_provider, skip_empty=True)
-        except IntegrationUnavailable as error:
+        deferred = [None]
+
+        def run():
+            try:
+                return catalog_work_grooming.run_one(
+                    self.ctx.store, self.ctx.now_fn(), clients=self.ctx.client_provider,
+                )
+            except IntegrationUnavailable as error:
+                deferred[0] = error
+                return {'deferred': True}
+
+        worked = self.work.run_worker('catalog_work_evidence', run, skip_empty=True)
+        if (error := deferred[0]) is not None:
             retry_at = getattr(error, 'retry_at', None)
             delay = max(60.0, min(300.0, retry_at - self.ctx.now_fn())) if isinstance(retry_at, (int, float)) else 60.0
             return Again(delay)
@@ -236,10 +245,14 @@ class RecWorker:
                 self._rank_sweep_rev != cur_rank_rev
                 or (self._rank_day is not None and cur_day != self._rank_day)
             )
-            busy = self.work.run_worker(Job.BUNDLES, recording_ranking.run_batch,
-                                        store, now, skip_empty=True,
-                                        catch_up=self._first_ranking_pass,
-                                        allow_new_sweep=allow_new_sweep)
+            sweep_active = bool(callable(sweep_fn) and sweep_fn())
+            if allow_new_sweep or self._first_ranking_pass or sweep_active:
+                busy = self.work.run_worker(Job.BUNDLES, recording_ranking.run_batch,
+                                            store, now, skip_empty=True,
+                                            catch_up=self._first_ranking_pass,
+                                            allow_new_sweep=allow_new_sweep)
+            else:
+                busy = False
             ran = bool(busy)
             groups_more = False
             post_groups = {}

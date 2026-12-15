@@ -4,7 +4,7 @@ An optional ninth event member retains the evidence for a source-field repair
 in managed files; the eight relational fields keep the history view invariant.
 """
 import math
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.metadata_values import CANONICAL_FIELDS, corrected_field_bit
 from yt_playlist.repos import catalog_metadata, recording_selection

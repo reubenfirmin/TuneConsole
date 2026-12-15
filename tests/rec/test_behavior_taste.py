@@ -1,5 +1,5 @@
 """Listening is the fallback for libraries without playlist, album or choice contexts."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from unittest.mock import Mock
 
 import numpy as np

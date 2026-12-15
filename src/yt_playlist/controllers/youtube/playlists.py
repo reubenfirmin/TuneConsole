@@ -39,6 +39,9 @@ class YouTubeController:
         with self._mirror_locks[playlist_id]:
             yield
 
+    def mirror_header(self, playlist_id):
+        return self.repository.mirror_header(playlist_id)
+
     def mirror_state(self, playlist_id):
         return self.repository.mirror_state(playlist_id)
 

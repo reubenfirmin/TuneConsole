@@ -48,6 +48,7 @@ class BackgroundJobs:
         self._last_clean_mirror_scan = 0.0
         self._mirror_priority = deque()
         self._mirror_retry_at: dict[int, float] = {}
+        self._mirror_non_progress_runs: dict[int, int] = {}
         self._mirror_changed_runs: dict[int, int] = {}
         self._mirror_lock = RLock()
         self._deletions = None
@@ -66,11 +67,13 @@ class BackgroundJobs:
             with self._mirror_lock:
                 if playlist_id is not None:
                     self._mirror_retry_at.pop(playlist_id, None)
+                    self._mirror_non_progress_runs.pop(playlist_id, None)
                     self._mirror_changed_runs.pop(playlist_id, None)
                     if playlist_id not in self._mirror_priority:
                         self._mirror_priority.append(playlist_id)
                 else:
                     self._mirror_retry_at.clear()
+                    self._mirror_non_progress_runs.clear()
                     self._mirror_changed_runs.clear()
                     self._dirty_mirror_cursor = 0
                     self._mirror_cursor = 0
@@ -176,8 +179,8 @@ class BackgroundJobs:
             try:
                 outcome[0] = ctx.store.youtube.reconcile_mirror(
                     playlist_id, ctx.clients() or {}, defer_uncertain=True)
-                if source == 'scan' and outcome[0] in {
-                        'confirmed', 'local_only', 'waiting_for_account', 'missing'}:
+                if outcome[0] in {
+                        'confirmed', 'local_only', 'waiting_for_account', 'missing', 'conflict'}:
                     worker_phases.skip_current_record()
             except (YouTubeMusicUnavailable, IntegrationUnavailable, BridgeError) as exc:
                 deferred[0] = exc
@@ -194,6 +197,7 @@ class BackgroundJobs:
         with self._mirror_lock:
             result_outcome = outcome[0]
             if result_outcome == 'changed':
+                self._mirror_non_progress_runs.pop(playlist_id, None)
                 runs = self._mirror_changed_runs.get(playlist_id, 0) + 1
                 if runs <= MAX_MIRROR_CHANGED_RETRIES:
                     self._mirror_changed_runs[playlist_id] = runs
@@ -205,8 +209,12 @@ class BackgroundJobs:
             else:
                 self._mirror_changed_runs.pop(playlist_id, None)
                 if result_outcome in _NON_PROGRESSING_MIRROR_OUTCOMES:
-                    self._mirror_retry_at[playlist_id] = time.monotonic() + MIRROR_RETRY_COOLDOWN_S
+                    non_prog = self._mirror_non_progress_runs.get(playlist_id, 0) + 1
+                    self._mirror_non_progress_runs[playlist_id] = non_prog
+                    cooldown = min(CLEAN_MIRROR_SCAN_INTERVAL_S, MIRROR_RETRY_COOLDOWN_S * (2 ** min(non_prog - 1, 8)))
+                    self._mirror_retry_at[playlist_id] = time.monotonic() + cooldown
                 else:
+                    self._mirror_non_progress_runs.pop(playlist_id, None)
                     self._mirror_retry_at.pop(playlist_id, None)
             if source == 'dirty':
                 self._dirty_mirror_cursor = playlist_id

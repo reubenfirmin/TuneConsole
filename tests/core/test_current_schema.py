@@ -1,6 +1,6 @@
 """The current schema is complete without replaying the historical baseline."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest

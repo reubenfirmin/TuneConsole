@@ -5,7 +5,7 @@ Neither fault fills the filesystem or touches an installed library.
 """
 from contextlib import closing, nullcontext
 import errno
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

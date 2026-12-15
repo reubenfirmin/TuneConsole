@@ -1,7 +1,7 @@
 """Opt-in upgrade and normal preference commands on a managed library snapshot."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

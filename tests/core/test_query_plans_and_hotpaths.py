@@ -1,6 +1,6 @@
 """Regression tests for #2233: SQL query plans, migration 290 indexes, #1363 scope, N+1 batching, and rec/ CPU hotspots."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

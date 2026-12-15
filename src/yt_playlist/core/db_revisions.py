@@ -5,15 +5,19 @@ live in a memory database attached to this connection. Other connections are
 detected separately through SQLite's data_version.
 """
 from contextlib import closing, contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
-from yt_playlist.core.sqlite_workspaces import image
 from yt_playlist.core.connection import ConnectionRepo
 from yt_playlist.core.sqlite_lifecycle import begin_read, schema_version
 from yt_playlist.core.sql import chunked
 
 
 _REVISION_DB = 'tuneconsole_revisions'
+_SNAPSHOT_REVISIONS_DDL = (
+    f'CREATE TABLE IF NOT EXISTS {_REVISION_DB}.snapshot_revisions('
+    'table_name TEXT NOT NULL, record_key TEXT NOT NULL, revision INTEGER NOT NULL,'
+    'PRIMARY KEY(table_name,record_key)) WITHOUT ROWID'
+)
 
 # These built-in table-valued functions derive rows from their SQL arguments.
 # Actual tables with these names still have ordinary revision guards.
@@ -98,6 +102,10 @@ def _literal(value):
 
 class Revisions(ConnectionRepo):
     @staticmethod
+    def _load_workspace(conn):
+        conn.execute(_SNAPSHOT_REVISIONS_DDL)
+
+    @staticmethod
     def attach_workspace(conn):
         with closing(conn.execute('PRAGMA database_list')) as cursor:
             attached = any(name == _REVISION_DB for _, name, _ in cursor.fetchall())
@@ -110,8 +118,8 @@ class Revisions(ConnectionRepo):
             )) as cursor:
                 if cursor.fetchall():
                     return
-        # A cancelled ATTACH or failed image load can leave an empty attachment.
-        conn.deserialize(image('snapshot_revisions'), name=_REVISION_DB)
+        # A cancelled ATTACH or failed schema load can leave an empty attachment.
+        Revisions._load_workspace(conn)
 
     @staticmethod
     def unbind(conn):

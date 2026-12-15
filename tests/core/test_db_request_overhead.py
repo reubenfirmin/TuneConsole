@@ -1,7 +1,7 @@
 """Core DB, reader-pool, cursor-iteration, local-metadata and shell-render overhead checks (#2232)."""
 import os
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from fastapi.testclient import TestClient
 

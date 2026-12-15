@@ -28,6 +28,8 @@ dependencies = [
     "httpx>=0.27,<1",
     # Persistent session-bus connection for Flatpak's update/restart portal.
     "dbus-next>=0.2.3,<0.3; sys_platform == 'linux'",
+    # Pin one statically-linked SQLite release across dev, CI, and packaged runtimes.
+    "sqlean.py==3.55.0",
 ]
 
 [project.scripts]

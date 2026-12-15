@@ -1,5 +1,5 @@
 """Tests for #88 session_tilt layer."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from unittest.mock import Mock
 
 import numpy as np

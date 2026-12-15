@@ -1,6 +1,6 @@
 """Disposable rankings can finish while the retained listening evidence advances."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 
 import numpy as np

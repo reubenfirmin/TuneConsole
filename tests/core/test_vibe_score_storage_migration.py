@@ -1,5 +1,5 @@
 """The retired refresh marker is removed without losing queued Vibe work."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 

@@ -1,5 +1,5 @@
 """Recording fact reuse preserves selected provenance without moving historical evidence."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

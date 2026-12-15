@@ -167,7 +167,7 @@ def test_source_reference_change_before_snapshot_pinning_defers_without_a_scope_
 
 def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelated_writes(store, monkeypatch):
     from contextlib import closing
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
     from yt_playlist.repos import audio_vibe_metadata
     from yt_playlist.repos import metadata_native

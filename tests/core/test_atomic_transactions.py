@@ -1,6 +1,6 @@
 """Repository completion cannot take ownership of a joined transaction."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

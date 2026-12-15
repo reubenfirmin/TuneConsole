@@ -1,6 +1,6 @@
 """EnrichWorker drain logic, exercised synchronously via drain_once with a fake waterfall."""
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from tests.enrichment_support import complete_entries, seed_enrichment
 from functools import partial
 from types import SimpleNamespace

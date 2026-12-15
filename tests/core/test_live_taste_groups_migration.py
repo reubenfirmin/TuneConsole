@@ -1,5 +1,5 @@
 """The flat cutover keeps current membership and unrelated historical picks."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest

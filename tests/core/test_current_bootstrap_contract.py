@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import subprocess
 import sys
 

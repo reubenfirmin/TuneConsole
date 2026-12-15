@@ -1,6 +1,6 @@
 """Current sparse recording adjacency; rejected candidate pairs are never retained."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.sql import chunked, in_placeholders
 

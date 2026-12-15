@@ -6,7 +6,7 @@ from yt_playlist.repos.state_document_files import CHOICES, PATTERNS
 from yt_playlist.core.choice_learning_state import (
     ATTRIBUTION, DESCRIPTOR_SURFACES, SURFACES, _number, decode, encode, unchanged_group_report, validate,
 )
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 PREFIX = 'choice_learned:'
 # The installed descriptor guards apply to these three owners.

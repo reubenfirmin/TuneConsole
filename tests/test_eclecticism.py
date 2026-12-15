@@ -121,9 +121,10 @@ def test_audible_confirmation_preserves_daily_listening_in_served_profile(
     before = reading()
     assert before['score'] == pytest.approx(expected_score)
     assert before['listening']['qualified_plays'] == 3
-    for _ in range(2):
-        assert store.history.record_browser_duration(account, 'soft', 'first', 40, audible=True)
-        assert reading() == before
+    assert store.history.record_browser_duration(account, 'soft', 'first', 40, audible=True) is True
+    assert reading() == before
+    assert store.history.record_browser_duration(account, 'soft', 'first', 40, audible=True) is False
+    assert reading() == before
     record_property('eclecticism_confirmation', json.dumps({
         'entry': '/taste/panels/profile', 'seconds_before_midnight': before_midnight,
         'score_before_and_after': before['score'], 'listening': before['listening']}))

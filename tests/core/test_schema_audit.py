@@ -1,6 +1,6 @@
 """Whole-library auditing is explicit and separate from startup."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

@@ -1,5 +1,5 @@
 """Typed genre/family feedback survives alias edits without touching history."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

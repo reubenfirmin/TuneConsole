@@ -1,6 +1,6 @@
 """Observable scheduling and writer handoff contracts."""
 from contextvars import ContextVar
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest

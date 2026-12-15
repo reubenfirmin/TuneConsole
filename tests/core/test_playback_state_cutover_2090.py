@@ -2,7 +2,7 @@
 from contextlib import closing
 from dataclasses import replace
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

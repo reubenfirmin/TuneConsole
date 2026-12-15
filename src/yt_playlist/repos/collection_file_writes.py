@@ -3,7 +3,7 @@
 Callers own a single repository transaction. This module performs no file access
 and does not open, join or coordinate transactions.
 """
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.file_paths import document_record_id as record_id
 from yt_playlist.core.sql import chunked, in_placeholders

@@ -1,6 +1,6 @@
 """Vector ownership, validation and file ordering without SQLite."""
 from contextlib import nullcontext
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import struct
 from unittest.mock import create_autospec
 

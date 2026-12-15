@@ -1,6 +1,6 @@
 """Canonical genre identities, sourced labels, and the user's enabled vocabulary."""
 from contextlib import contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.repos import genre_identity, recording_library
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized

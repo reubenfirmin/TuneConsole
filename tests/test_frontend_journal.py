@@ -34,12 +34,12 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
         original = store.tracks.associate_local_metadata
 
         def associate(*args, **kwargs):
-            if kwargs.get('video') == 'older-song':
+            if kwargs.get('video') == 'new-live-song':
                 hold()
             return original(*args, **kwargs)
 
         monkeypatch.setattr(store.tracks, 'associate_local_metadata', associate)
-        store.playback_feedback.capture('live', account, {'videoId': 'older-song',
+        store.playback_feedback.capture('live', account, {'videoId': 'new-live-song',
             'title': 'Earlier playback', 'artist': 'Artist', 'videoVerified': True,
             'metadataVerified': True, 'brandKnown': True}, 100.)
     elif job == 'attribution':
@@ -119,7 +119,7 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
         eventually(lambda: all(row['capture_id'] != captured['capture_id']
                                for row in store.choice_capture.file.rows()))
         if job == 'matching':
-            key = store.tracks.identity_key_for_video('older-song')
+            key = store.tracks.identity_key_for_video('new-live-song')
             assert store.history.last_plays_for([key])[key] == 100.
             start, = store.player_events.player_events_since(0, 'listen_start')
             assert json.loads(start['payload']).get('rating') is None

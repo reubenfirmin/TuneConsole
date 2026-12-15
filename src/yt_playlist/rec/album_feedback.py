@@ -1,6 +1,6 @@
 """Resolve explicit release judgments without rewriting their original source evidence."""
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
 from yt_playlist.composition.choice_composition import feedback

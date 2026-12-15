@@ -1,6 +1,6 @@
 """App-owned playlists retain their members and use the normal playlist metadata."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

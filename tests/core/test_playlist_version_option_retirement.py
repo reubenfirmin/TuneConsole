@@ -1,6 +1,6 @@
 """Retiring the playlist option preserves saved occurrences and undo."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core import collection_recovery, destination_schema
 from yt_playlist.repos import collection_documents

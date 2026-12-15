@@ -1,5 +1,5 @@
 """Verify Change 298 migration (simplify_recommendation_publication) on populated C297 databases."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from tests import publication_support as pools
 from yt_playlist.core.migrations import current, regular, schema_bootstrap, simplify_recommendation_publication

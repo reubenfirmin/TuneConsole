@@ -592,8 +592,9 @@ class Tracks:
         selected = {field: value for field, value in values.items()
                     if value is not None and inputs['sources'][field] in weak_sources}
         selected.update((field, value) for field, value in originals.items()
-                        if inputs['sources'][field] is None
-                        or (video_id and inputs['sources'][field] in ('source_entry', 'spotify_export')))
+                        if (current is None or value not in (None, ''))
+                        and (inputs['sources'][field] is None
+                             or (video_id and inputs['sources'][field] in ('source_entry', 'spotify_export'))))
         self.metadata_choices.select_fields(entry, selected, source, now=now)
         if source == 'spotify_export':
             self.artists.observe_spotify(entry, artist, credits, source=source, now=now)

@@ -1,7 +1,7 @@
 """Serialize SQLite calls on shared connections and close their cursors."""
 from contextlib import ExitStack
 from functools import wraps
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import weakref
 

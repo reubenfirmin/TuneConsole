@@ -3,7 +3,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import numpy as np
 import pytest

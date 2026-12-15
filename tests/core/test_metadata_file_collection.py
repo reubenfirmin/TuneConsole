@@ -3,7 +3,7 @@ from yt_playlist.core import file_collection
 from yt_playlist.repos.managed_file_candidates import Orphans
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace

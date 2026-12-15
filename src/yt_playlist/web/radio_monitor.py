@@ -9,18 +9,48 @@ from yt_playlist.rec.radio_policy import SOURCE_IDENTITY
 from yt_playlist.rec.radio_restored import RestoredCandidates
 
 logger = logging.getLogger(__name__)
+IDLE_MONITOR_GRACE_S = 30.0
 
 
-def _store_epoch(store):
-    if store is None:
-        return None
-    read_view = getattr(store, 'read_view', None)
-    if callable(read_view):
-        with read_view() as reader:
-            db_epoch = getattr(reader, 'db_epoch', None)
-            return db_epoch() if callable(db_epoch) else None
-    db_epoch = getattr(store, 'db_epoch', None)
-    return db_epoch() if callable(db_epoch) else None
+def _session_videos(s):
+    videos = {
+        *(track.get('video_id') for track in getattr(s, 'tracks', ())),
+        *(track.get('video_id') for track in getattr(s, 'heard', ())),
+        *(vid for slot in (getattr(s, 'observed_slot_videos', None) or {}).values() for vid in slot),
+        getattr(s, 'seed_video_id', None),
+        getattr(s, 'observed_video', None),
+    }
+    videos.discard(None)
+    videos.discard('')
+    return videos
+
+
+def is_playback_live(radio, s, *, now=None) -> bool:
+    """Return True while this Radio session is playing or within the pause grace window."""
+    now = time.monotonic() if now is None else now
+    bridge = getattr(radio.ctx, 'bridge', None)
+    playing = seen = None
+    if bridge is not None and getattr(bridge, 'connected', False):
+        if hasattr(bridge, 'player_snapshot'):
+            playing, seen, *_ = bridge.player_snapshot()
+        else:
+            playing = dict(bridge.now_playing) if bridge.now_playing is not None else None
+            seen = getattr(bridge, 'now_playing_seen_at', None)
+    yt_active = bool(
+        playing and seen is not None and now - seen <= 8.0
+        and playing.get('paused') is False and not playing.get('ended')
+    )
+    with radio.lock:
+        if s is not radio.session or s.stop.is_set() or s.stopped_by_user:
+            return False
+        known_videos = _session_videos(s)
+        if yt_active:
+            vid = playing.get('video_id')
+            if vid and vid in known_videos:
+                s.last_active_at = now
+                return True
+        last_active = getattr(s, 'last_active_at', 0.0)
+        return bool(last_active > 0 and now - last_active <= IDLE_MONITOR_GRACE_S)
 
 
 def observe_recording_progress(radio, s, *, resolve_identity_fn):
@@ -104,6 +134,8 @@ def monitor_recordings(radio, s):
             s.wake.clear()
             if cancelled():
                 break
+            if not is_playback_live(radio, s):
+                break
             try:
                 with radio.lock:
                     needs_seed_plan = (not s.directions_initial_requested and s.directions is not None
@@ -131,65 +163,81 @@ def monitor_recordings(radio, s):
 
 
 def maintain_recordings(radio, s, *, radio_candidates_cls):
-    """Refresh useful session evidence on the recurring application reader."""
+    """Refresh useful session evidence when event flags or deadlines require it."""
     if not radio.work.coordinator.current:
         return radio.work.start_worker(lambda: radio._maintain_recordings(s),
                                        worker='radio_session').result()
     now = time.monotonic()
-    epoch = _store_epoch(radio.ctx.store)
-    meta_key = None
-    fb_key = None
+    now_wall = radio.ctx.now_fn()
+    store = radio.ctx.store
     with radio.lock:
         if s is not radio.session or s.stop.is_set() or s.directions is None:
             return False
         source = s.candidates
-        metadata_due = bool(s.seen_menus and now - s.metadata_checked_at >= 6)
-        upgrade_due = (getattr(source, 'model_ready', True) and not source.modes
-                       and now - s.candidates_checked_at >= 6)
-        feedback_due = now - s.feedback_checked_at >= 6
-        if metadata_due and epoch is not None:
-            meta_key = (epoch, len(s.tracks), len(s.heard), len(s.seen_menus), s.directions.active,
-                        tuple(branch['id'] if branch else None for branch in s.directions.slots))
-            if meta_key == getattr(s, '_last_metadata_key', None):
-                s.metadata_checked_at = now
-                metadata_due = False
-        if feedback_due and epoch is not None:
-            fb_key = (epoch, int(radio.ctx.now_fn() // 60), s.feedback_context())
-            if fb_key == getattr(s, '_last_feedback_key', None):
-                s.feedback_checked_at = now
-                feedback_due = False
+        active = s.directions.active
+        branch = s.directions.slots[active]
+        menu_state = (len(s.tracks), len(s.heard), len(s.seen_menus), active, branch['id'] if branch else None)
+        feedback_context = s.feedback_context()
+        expiry_at = getattr(s, '_feedback_next_expiry_at', None)
+        fb_expired = expiry_at is not None and now_wall >= expiry_at
+        metadata_due = bool(
+            s.seen_menus and now - s.metadata_checked_at >= 6 and (
+                s.metadata_checked_at == 0
+                or getattr(s, 'metadata_dirty', False)
+                or menu_state != getattr(s, '_last_metadata_menu_state', None)
+            )
+        )
+        upgrade_due = bool(
+            getattr(source, 'model_ready', True) and not source.modes
+            and now - s.candidates_checked_at >= 6
+        )
+        feedback_due = bool(
+            now - s.feedback_checked_at >= 6 and (
+                s.feedback_checked_at == 0
+                or getattr(s, 'feedback_dirty', False)
+                or fb_expired
+                or feedback_context != getattr(s, '_last_feedback_context', None)
+            )
+        )
         if not metadata_due and not upgrade_due and not feedback_due:
             return False
         if metadata_due:
             s.metadata_checked_at = now
+            s.metadata_dirty = False
         if upgrade_due:
             s.candidates_checked_at = now
         if feedback_due:
             s.feedback_checked_at = now
+            s.feedback_dirty = False
         view = replace(s.candidate_view(), directions=s.directions.snapshot(),
                        selected=deepcopy(tuple(s.tracks)))
         history = deepcopy(s.history_view())
         active = view.directions.active
         branch = view.directions.slots[active]
         selected = (active, branch['id'] if branch else None)
-        feedback_context = s.feedback_context()
     did_work = False
     if feedback_due:
         fb = radio.preparation.feedback(view, feedback_context)
         if getattr(getattr(fb, 'update', None), 'changed', False):
             did_work = True
         radio._publish_recording_feedback(s, source, fb)
+        next_change = getattr(getattr(store, 'rec_model', None), 'next_suppression_change', None)
+        try:
+            next_expiry = next_change(now_wall) if callable(next_change) else None
+        except Exception:
+            next_expiry = None
         with radio.lock:
-            if epoch is not None and s is radio.session:
-                s._last_feedback_key = fb_key
+            if s is radio.session:
+                s._feedback_next_expiry_at = next_expiry
+                s._last_feedback_context = feedback_context
     if metadata_due:
         result = radio.preparation.metadata(view, history, active)
         if result is not None:
             did_work = True
             radio._publish_recording_metadata(s, source, result)
         with radio.lock:
-            if epoch is not None and s is radio.session:
-                s._last_metadata_key = meta_key
+            if s is radio.session:
+                s._last_metadata_menu_state = menu_state
     if upgrade_due:
         upgrade = radio.preparation.upgrade(view, history, radio_candidates_cls)
         if upgrade is not None:

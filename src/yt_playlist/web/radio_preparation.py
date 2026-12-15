@@ -86,7 +86,9 @@ class RadioPreparation:
         not a request for player state or permission to prepare a stream.
         """
         now = self.now_fn()
-        mirror = self.store.youtube.mirror_state(view.playlist_id)
+        mirror = (self.store.youtube.mirror_header(view.playlist_id)
+                  if callable(getattr(self.store.youtube, 'mirror_header', None))
+                  else self.store.youtube.mirror_state(view.playlist_id))
         context = replace(context,
             playlist=mirror['provider_playlist_id'] if mirror else None,
             identity=mirror['account_id'] if mirror else None)

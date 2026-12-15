@@ -51,7 +51,7 @@ def readiness_schema():
 @pytest.fixture
 def store(tmp_path, readiness_schema, monkeypatch, request):
     if 'measured_readiness_worker' in request.fixturenames:
-        import sqlite3
+        from yt_playlist.core import sqlite as sqlite3
 
         # This worker consumes fixed-schema SQL below controlled snapshot
         # coordination. Reuse compiled statements on its real private handles.
@@ -281,7 +281,7 @@ def vibe_menus(completed_vibe_menus):
 @pytest.fixture
 def measured_readiness_worker(store, monkeypatch):
     from functools import lru_cache
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
     from tests.genre_catalog_support import bound_catalog
     from yt_playlist.core.db_diagnostics import DiagnosticConnection

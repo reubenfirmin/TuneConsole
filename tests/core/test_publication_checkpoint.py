@@ -1,6 +1,6 @@
 """Maintenance checkpoints respect SQLite's threshold outside the serving lock."""
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest

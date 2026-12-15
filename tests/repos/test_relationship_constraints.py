@@ -1,6 +1,6 @@
 import json
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from pathlib import Path
 from unittest.mock import Mock
 

@@ -1,7 +1,7 @@
 """Account joins, provider consistency and non-destructive vocabulary upgrades."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

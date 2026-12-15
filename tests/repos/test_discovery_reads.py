@@ -1,5 +1,5 @@
 """Discovery membership and shared preparation reads preserve the selected corpus."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from tests.enrichment_support import seed_discovered_audio, seed_discovered_enrichment
 
 import pytest

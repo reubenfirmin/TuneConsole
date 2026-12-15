@@ -86,6 +86,8 @@ class Session:
     rejected: set = field(default_factory=set)
     monitoring: bool = False
     feedback_dirty: bool = False
+    metadata_dirty: bool = False
+    last_active_at: float = 0.0
     delivery: object | None = None
     playback_intent: int | None = None
     seed_playback_id: str | None = None

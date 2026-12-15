@@ -2,7 +2,7 @@
 from contextlib import closing
 import logging
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 logger = logging.getLogger(__name__)
 JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024

@@ -1,7 +1,7 @@
 """Real unlink and reconciliation cutoffs must finish on a fresh ledger."""
 from contextlib import closing, contextmanager
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

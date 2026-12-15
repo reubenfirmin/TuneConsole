@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from tests.enrichment_support import complete_entries
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

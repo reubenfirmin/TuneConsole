@@ -1,6 +1,6 @@
 """Retry schedules, provider coverage, and configuration refresh decisions."""
 import json
-from sqlite3 import IntegrityError
+from yt_playlist.core.sqlite import IntegrityError
 from .metadata_values import ITEM_FIELDS
 
 

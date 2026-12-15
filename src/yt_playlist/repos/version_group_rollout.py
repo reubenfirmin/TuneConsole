@@ -1,6 +1,6 @@
 """Audit and import reviewed song-version relationships."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from . import recording_relationships as relationships, recording_versions
 from .catalog_query import LIBRARY_RECORDINGS_SQL

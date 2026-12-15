@@ -1,6 +1,6 @@
 """Focused verification for schema trigger consolidation, view optimization, and dead-column drops."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -116,7 +116,10 @@ def test_optimized_views_and_query_plans_push_down_predicates(store):
         row[3] for row in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM served_vibe_fits WHERE recording_id IN (1,2) AND vibe='relax'")
     )
     assert 'SEARCH recording_vibes USING PRIMARY KEY (recording_id=? AND vibe=?)' in vibe_plan
-    assert 'SEARCH l USING INDEX ix_musical_links_acousticbrainz_classifiers (recording_id=?)' in vibe_plan
+    assert (
+        'SEARCH l USING INDEX ix_musical_links_acousticbrainz_classifiers (recording_id=?)' in vibe_plan
+        or 'SEARCH l USING COVERING INDEX ix_musical_links_acousticbrainz_classifiers (recording_id=?)' in vibe_plan
+    )
 
     # fit_scores and ranking_fits push down requested IDs and return accurate values
     store.tracks.upsert_track('v1', 'Track One', 'Artist One')

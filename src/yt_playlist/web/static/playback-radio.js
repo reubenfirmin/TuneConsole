@@ -16,6 +16,7 @@
     }
 
     function radioInterruption(episode) {
+      host.flushProgress?.();
       const current = host.getCurrent();
       if (current?.entry.radio?.episode_id === episode && current?.listen?.startedAt)
         return {occurrence_id: current.entry.occurrenceId, exit: radioExit(current, 'interrupted')};
@@ -224,6 +225,7 @@
               body: JSON.stringify({session: guestRadio.session, occurrence: guestRadio.occurrence}), signal,
             });
           } else if (radio) {
+            host.flushProgress?.();
             current.radioExit ??= radioExit(current, current.unplayed ? 'failed' :
               current.ratingAdvance ? 'rating_advance' : !automatic ? 'skip' :
               reconcileRemoteEnd ? 'unknown' : 'completed');

@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import stat
 import sys
 import tempfile

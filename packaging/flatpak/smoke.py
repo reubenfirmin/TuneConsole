@@ -29,16 +29,18 @@ import importlib.metadata as m, json, os
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 from yt_playlist.core import destination_schema
 from yt_playlist.composition import updatecheck
+from yt_playlist.core import sqlite as pinned_sqlite
 from yt_playlist.core.migrations import schema_definition
 from yt_playlist.core.migrations import regular
 from yt_playlist.core.migrations.registry import MIGRATIONS
 assert os.environ.get('FLATPAK_ID') == 'com.tuneconsole.TuneConsole'
 assert updatecheck.is_dev_install() or updatecheck.install_kind() == 'flatpak'
+assert pinned_sqlite.verify_sqlite_version() == pinned_sqlite.PINNED_SQLITE_VERSION
 definition = destination_schema.definition()
 assert definition['numbered_history'] == [[item.version,item.name] for item in MIGRATIONS]
 assert definition['regular_history'] == [[item.version,item.name] for item in regular.CHANGES]
 assert all(path.is_file() for path in schema_definition.DEFINITIONS)
-print(json.dumps({'version':m.version('yt-playlist'),'origin':EXTENSION_ORIGIN}))
+print(json.dumps({'version':m.version('yt-playlist'),'origin':EXTENSION_ORIGIN,'sqlite_version':pinned_sqlite.sqlite_version}))
 """
 
 
@@ -58,6 +60,7 @@ def check(version, launch, *, music, installed=True):
 
     info = json.loads(inside(IDENTITY_PROBE))
     assert info["version"] == version, info
+    assert info["sqlite_version"] == "3.55.0", info
     exported_version = inside("""
 import xml.etree.ElementTree as ET
 print(ET.parse('/app/share/metainfo/com.tuneconsole.TuneConsole.metainfo.xml').find('releases/release').get('version'))

@@ -1,7 +1,7 @@
 """Current-schema admission and explicit full-library audits."""
 from contextlib import closing
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace

@@ -1,7 +1,7 @@
 """Independent checks for upgrade identity safety and repaired evidence."""
 from contextlib import ExitStack
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 from tests.prepared_fixture_support import roots

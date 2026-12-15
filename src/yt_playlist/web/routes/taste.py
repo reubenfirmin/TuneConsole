@@ -216,6 +216,8 @@ class TasteSettings:
             if axis.startswith("lane:") and axis.removeprefix("lane:") not in rec_params.LANE_NAMES:
                 raise HTTPException(status_code=400, detail="Unknown recommendation source")
             self.taste.set_weight(axis, weight, self.ctx.now())
+            if (radio := getattr(self.ctx, 'radio', None)) is not None and hasattr(radio, 'notify_feedback'):
+                radio.notify_feedback()
         return _stale()
 
     def taste_genre_preference(self, request: Request, form=Depends(request_form)):
@@ -225,6 +227,8 @@ class TasteSettings:
             raise HTTPException(400, 'Unknown genre preference')
         now = self.ctx.now()
         self.taste.set_genre_preference(family, choice, now, half_life=rec_params.get_param(self.ctx.store, 'weight_revert_halflife_d'))
+        if (radio := getattr(self.ctx, 'radio', None)) is not None and hasattr(radio, 'notify_feedback'):
+            radio.notify_feedback()
         return self.ctx.templates.TemplateResponse(request, "_partials/taste_genre_preference.html",
             {"g": self.queries.genre_preference(family, now)}, headers={"HX-Trigger": "taste-stale"})
 
@@ -304,12 +308,16 @@ class TasteSettings:
 
     def taste_clear_feedback(self):
         self.taste.clear_feedback()
+        if (radio := getattr(self.ctx, 'radio', None)) is not None and hasattr(radio, 'notify_feedback'):
+            radio.notify_feedback()
         return _refresh()
 
     def taste_unban(self, request: Request, form=Depends(request_form)):
         key = form.get("key")
         if key:
             self.taste.unban(key, self.ctx.now())
+            if (radio := getattr(self.ctx, 'radio', None)) is not None and hasattr(radio, 'notify_feedback'):
+                radio.notify_feedback()
         return _refresh()
 
 

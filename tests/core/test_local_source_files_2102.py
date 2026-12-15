@@ -3,7 +3,7 @@ from contextlib import closing
 from copy import deepcopy
 import json
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

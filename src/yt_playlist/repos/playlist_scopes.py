@@ -64,7 +64,7 @@ _UNSET = object()
 
 
 def require_scope_owner(conn, scope_id, account_id, *, is_current=1):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     if scope_id is None:
         return
     if not conn.execute(
@@ -79,7 +79,7 @@ def require_scope_owner(conn, scope_id, account_id, *, is_current=1):
 
 
 def require_active_item_owner(conn, playlist_id, *, has_recording):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     flag = 1 if has_recording else 0
     if not conn.execute(
         'SELECT 1 FROM playlists p WHERE p.id=? AND p.is_current=1 AND ('
@@ -91,13 +91,13 @@ def require_active_item_owner(conn, playlist_id, *, has_recording):
 
 
 def require_retire_empty(conn, playlist_id):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     if conn.execute('SELECT 1 FROM playlist_items WHERE playlist_id=? LIMIT 1', (playlist_id,)).fetchone():
         raise sqlite3.IntegrityError('Remove playlist tracks before retiring the membership')
 
 
 def update_app_scope_provider(conn, scope_id, provider_playlist_id):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     row = conn.execute('SELECT kind,provider_playlist_id FROM playlist_scopes WHERE id=?', (scope_id,)).fetchone()
     if row is None or (
         provider_playlist_id != row[1]
@@ -109,7 +109,7 @@ def update_app_scope_provider(conn, scope_id, provider_playlist_id):
 
 def require_membership_update(conn, playlist_id, *, new_id=_UNSET, new_scope_id=_UNSET,
                               new_account_id=_UNSET, new_is_current=_UNSET):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     row = conn.execute(
         'SELECT id,playlist_scope_id,account_id,is_current FROM playlists WHERE id=?',
         (playlist_id,),
@@ -132,6 +132,6 @@ def require_membership_update(conn, playlist_id, *, new_id=_UNSET, new_scope_id=
 
 
 def require_not_radio_retained(conn, scope_id):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     if conn.execute('SELECT 1 FROM playlist_scopes WHERE id=? AND radio_origin=1', (scope_id,)).fetchone():
         raise sqlite3.IntegrityError('Radio retains this playlist scope')

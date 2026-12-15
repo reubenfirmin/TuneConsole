@@ -185,7 +185,7 @@ def test_discovery_finishes_and_queues_candidate_refresh_only_on_success(store, 
 def test_discovery_retries_an_actual_sql_deadline_without_an_exception_trace(
         file_backed_store, monkeypatch, caplog):
     import logging
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     from yt_playlist.core.activity import work_budget
     from yt_playlist.rec import discover
 

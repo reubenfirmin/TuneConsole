@@ -1,6 +1,6 @@
 """Date unions consume immutable choice DTOs; alias reconciliation stays integrated."""
 from copy import deepcopy
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

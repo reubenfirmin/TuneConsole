@@ -2,7 +2,7 @@
 import fcntl
 import json
 import os
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 

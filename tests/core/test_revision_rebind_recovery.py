@@ -1,6 +1,6 @@
 """Revision guards bind at admission and survive interrupted construction."""
 from contextlib import closing, nullcontext
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -18,22 +18,22 @@ def test_retry_initializes_attachment_after_image_load_is_interrupted(monkeypatc
             raise sqlite3.OperationalError('workspace load interrupted')
 
         with monkeypatch.context() as patched:
-            patched.setattr(conn, 'deserialize', interrupted)
+            patched.setattr(Revisions, '_load_workspace', interrupted)
             with pytest.raises(sqlite3.OperationalError, match='workspace load interrupted'):
                 Revisions(conn)
         assert not conn.in_transaction
 
-        deserialize = conn.deserialize
-        tx_during_deserialize = []
+        load_workspace = Revisions._load_workspace
+        tx_during_load = []
 
-        def checked_deserialize(*args, **kwargs):
-            tx_during_deserialize.append(conn.in_transaction)
-            return deserialize(*args, **kwargs)
+        def checked_load(*args, **kwargs):
+            tx_during_load.append(conn.in_transaction)
+            return load_workspace(*args, **kwargs)
 
         with monkeypatch.context() as checked:
-            checked.setattr(conn, 'deserialize', checked_deserialize)
+            checked.setattr(Revisions, '_load_workspace', checked_load)
             revisions = Revisions(conn)
-        assert tx_during_deserialize == [False]
+        assert tx_during_load == [False]
         conn.execute("INSERT INTO settings VALUES ('guard-input', 'committed')")
         counters = revisions.capture()
         assert counters['settings', 'key:guard-input'] > 0

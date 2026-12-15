@@ -6,7 +6,7 @@ their original IDs and times; identical text alone never proves redundancy.
 """
 from dataclasses import replace
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.artist_credits import Credit, Member, bind_credit, normalize_credit

@@ -119,7 +119,7 @@ def test_2624_coalesces_sparse_profile_packs(store):
 
 def test_2624_compact_sparse_database_vacuums_freed_pages(tmp_path):
     db_path = tmp_path / 'bloat.db'
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)')

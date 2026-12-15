@@ -327,7 +327,7 @@ def test_generated_playlist_repairs_any_observed_sequence_to_its_saved_occurrenc
 
 
 def test_generated_partial_write_recovers_the_latest_saved_order_after_restart(store, tmp_path, monkeypatch):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     from contextlib import closing
     from yt_playlist.composition.store import Store
 
@@ -386,7 +386,7 @@ def test_generated_partial_write_recovers_the_latest_saved_order_after_restart(s
 @pytest.mark.parametrize('remote_type', [MirrorClient, FullySubstitutingMirror])
 def test_extension_addition_needs_no_backend_receipt_after_restart(
         store, tmp_path, monkeypatch, generated, acknowledgement, remote_type):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     from contextlib import closing
     from yt_playlist.composition.store import Store
 

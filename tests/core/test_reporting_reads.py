@@ -1,5 +1,5 @@
 """Ordinary reporting reads do not retain a SQLite transaction."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 from yt_playlist.composition.store import Store

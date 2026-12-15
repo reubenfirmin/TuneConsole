@@ -2,7 +2,7 @@
 from contextvars import ContextVar
 import json
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 from types import SimpleNamespace
 

@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import subprocess
 import sys
 import time

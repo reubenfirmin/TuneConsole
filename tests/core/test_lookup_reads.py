@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from tests.derived_rating_support import seed_dislike
 from contextlib import ExitStack, contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest

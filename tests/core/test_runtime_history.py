@@ -1,5 +1,5 @@
 """Retirement must preserve current inputs and reject stale delivery selection."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

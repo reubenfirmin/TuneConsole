@@ -1,6 +1,6 @@
 """Registered source rows own local paths and survive installed-registry cutover."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import wave
 from copy import deepcopy
 from types import SimpleNamespace

@@ -1,5 +1,5 @@
 """Song actions save locally, mirror through the right account, and preserve metadata."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 from fastapi import APIRouter

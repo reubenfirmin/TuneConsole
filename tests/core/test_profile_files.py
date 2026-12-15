@@ -6,7 +6,7 @@ from tests.file_content_support import patch_byte_reads
 import hashlib
 import json
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest

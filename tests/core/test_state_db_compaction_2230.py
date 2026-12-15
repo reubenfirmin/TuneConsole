@@ -1,7 +1,7 @@
 """Focused regression tests for #2230 (metadata_provider_history, recording_relationships, auto_vacuum)."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

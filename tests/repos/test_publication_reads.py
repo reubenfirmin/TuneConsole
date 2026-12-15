@@ -1,7 +1,7 @@
 """Committed foreground reads remain available during an atomic bundle write."""
 from concurrent.futures import ThreadPoolExecutor
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest

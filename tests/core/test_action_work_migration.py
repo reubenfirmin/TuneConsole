@@ -1,7 +1,7 @@
 """Explicit action ownership survives supported legacy formats and lost workers."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

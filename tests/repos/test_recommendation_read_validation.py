@@ -1,5 +1,5 @@
 """Malformed bounded reads must be rejected before consulting SQLite."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest

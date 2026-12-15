@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from types import SimpleNamespace
 from uuid import uuid4

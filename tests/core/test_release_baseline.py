@@ -4,7 +4,7 @@ from dataclasses import replace
 import hashlib
 import json
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

@@ -131,7 +131,31 @@ class TrendsRepo(Repo):
             sql = TRACK_FIRST_PLAY_BRANCH_SQL
             params = ()
         elif kind == 'artist':
-            sql = ARTIST_FIRST_PLAY_BRANCH_SQL
+            # Aggregate per-recording first play days before mapping to canonical/redirected artists.
+            sql = '''
+                WITH rec_first AS MATERIALIZED (
+                    SELECT s.recording_id,
+                           min(min(coalesce(s.first_exact_day,'9999'),
+                                   coalesce(s.first_observed_day,'9999'),
+                                   coalesce(s.first_legacy_unknown_day,'9999'))) AS first_day_text
+                    FROM recording_listening_summary s
+                    WHERE s.first_exact_day IS NOT NULL
+                       OR s.first_observed_day IS NOT NULL
+                       OR s.first_legacy_unknown_day IS NOT NULL
+                    GROUP BY s.recording_id
+                ),
+                artist_recs AS (
+                    SELECT DISTINCT coalesce(ar.redirect_artist_id, ar.id) AS artist_id, ts.recording_id
+                    FROM entry_artists ea
+                    JOIN artists ar ON ar.id=ea.artist_id
+                    JOIN track_sources ts ON ts.id=ea.entry_id
+                )
+                SELECT '@artist:' || a.artist_id AS id_key,
+                       CAST(julianday(min(rf.first_day_text)) - julianday('1970-01-01') AS INTEGER) AS first_day
+                FROM artist_recs a
+                JOIN rec_first rf ON rf.recording_id=a.recording_id
+                GROUP BY a.artist_id
+            '''
             params = ()
         else:
             sql = 'SELECT id_key, first_day FROM trend_first_play WHERE kind = ?'

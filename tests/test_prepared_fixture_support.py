@@ -4,7 +4,7 @@ from contextlib import ExitStack, closing
 
 import os
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 from tests.recommendation_support import current_lists

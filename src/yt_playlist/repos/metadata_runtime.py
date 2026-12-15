@@ -274,7 +274,7 @@ def conflict(conn, entry, field):
 
 
 def store_conflict(conn, entry, recording, field, scope, identity, status, revision, at):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     target_entry = None if scope == 'recording' else entry
     target_recording = recording if scope == 'recording' else None
     existing = conn.execute(

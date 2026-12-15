@@ -1,6 +1,6 @@
 """Upgrade existing previews through the ordinary startup migration runner."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap

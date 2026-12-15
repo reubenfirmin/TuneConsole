@@ -128,7 +128,7 @@ def _head(conn, recording, kind, target, value):
 
 def require_revision_subject(conn, previous_id, recording_id, kind, work_id=None,
                              related_recording_id=None, version_group_id=None):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     if previous_id is None:
         return
     if not conn.execute(

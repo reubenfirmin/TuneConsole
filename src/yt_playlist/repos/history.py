@@ -389,8 +389,9 @@ class HistoryRepo(Repo):
                 'audible_s=CASE WHEN ? AND ?>COALESCE(browser_audible_s,0) '
                 'THEN COALESCE(audible_s,0)+?-COALESCE(browser_audible_s,0) ELSE audible_s END,'
                 'browser_audible_s=MAX(COALESCE(browser_audible_s,0),?) '
-                'WHERE account_id=? AND video_id=? AND browser_listen_id=?',
-                (audible, seconds, seconds, seconds, account, video, listen_id)).rowcount > 0
+                'WHERE account_id=? AND video_id=? AND browser_listen_id=? '
+                'AND (?>COALESCE(browser_audible_s,0) OR (browser_audible_s IS NULL AND ?=0))',
+                (audible, seconds, seconds, seconds, account, video, listen_id, seconds, seconds)).rowcount > 0
 
     @synchronized
     def project_event(self, event, day, source):

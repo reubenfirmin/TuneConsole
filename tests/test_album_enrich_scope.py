@@ -1,7 +1,7 @@
 """Album Enrich changes only songs present in the ordinary album table."""
 import json
 import re
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest

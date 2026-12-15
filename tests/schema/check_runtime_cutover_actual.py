@@ -1,7 +1,7 @@
 """Check historical provenance and retained data on a private installed snapshot."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

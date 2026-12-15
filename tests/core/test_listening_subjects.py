@@ -1,5 +1,5 @@
 """Canonical listening owners preserve raw evidence, precision and publication isolation."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

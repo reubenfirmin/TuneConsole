@@ -1,7 +1,7 @@
 """SQLite contention releases the connection lock and retains transaction ownership."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace

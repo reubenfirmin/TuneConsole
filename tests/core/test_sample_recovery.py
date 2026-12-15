@@ -3,7 +3,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 
 import pytest

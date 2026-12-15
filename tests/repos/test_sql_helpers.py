@@ -1,5 +1,5 @@
 """Unit tests for shared SQLite placeholder and chunking helpers."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import pytest
 
 from yt_playlist.core.sql import SQL_CHUNK_SIZE, chunked, fetch_in_chunks, in_placeholders
