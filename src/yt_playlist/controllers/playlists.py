@@ -179,8 +179,7 @@ class Playlists:
         def values(entry):
             if not isinstance(entry, dict):
                 return entry
-            return tuple(entry[key] for key in ('track_source_id', 'recording_id',
-                'recording_reference', 'playback_source_policy', 'source_pin_id'))
+            return tuple(entry[key] for key in ('track_source_id', 'recording_id', 'recording_reference'))
 
         entries = [values(entry) for entry in buckets[None]]
         positions = []
@@ -426,6 +425,9 @@ class Playlists:
     def home_preview(self, playlist_id):
         return self.repository.home_preview(playlist_id)
 
+    def home_preview_ids(self, playlist_ids):
+        return self.repository.home_preview_ids(playlist_ids)
+
     def get_playlist(self, playlist_id):
         return self.repository.get_playlist(playlist_id)
 
@@ -443,6 +445,9 @@ class Playlists:
 
     def get_playlist_tracks_with_meta(self, playlist_id):
         return self.repository.get_playlist_tracks_with_meta(playlist_id)
+
+    def version_groups_for_keys(self, identity_keys):
+        return self.repository.version_groups_for_keys(identity_keys)
 
     @finalizer
     def set_playlist_group(self, ytm, name, *, account_id=None):

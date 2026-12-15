@@ -787,6 +787,7 @@ class LocalSourcesRepo(Repo):
                          or has_corrected_field(mask, 'artist'))
             if not corrected:
                 row['performer_ids'] = catalog_artist_evidence.supported_credit(row, credits)
+                row['performer_profiles'] = catalog_artist_evidence.supported_performer_profiles(row, credits)
                 row['credits'] = names.get(row['source_id'], [])
         return [local_document_state.file_facts(self.conn, row) for row in rows]
 
@@ -881,17 +882,6 @@ class LocalSourcesRepo(Repo):
         by_recording = {row['recording_id']: row for row in result.values()}
         return result, by_recording
 
-    def _local_display_metadata_cached(self):
-        source = getattr(self._store, '_evidence_source', self._store)
-        stamp = source.db_epoch(self.conn)
-        previous = getattr(source, '_local_display_metadata', None)
-        if stamp is not None and previous is not None and previous[0] == stamp:
-            return previous[1], previous[2]
-        result, by_recording = self._build_local_display_metadata(self._local_display_metadata_rows())
-        if stamp is not None:
-            source._local_display_metadata = stamp, result, by_recording
-        return result, by_recording
-
     @lookup_read
     def local_display_metadata(self):
         """Share recording presentation with files, without a lookup per file.
@@ -899,18 +889,17 @@ class LocalSourcesRepo(Repo):
         Recording membership is already verified by the publisher. Never borrow
         artwork by title or artist: another version can have the same name.
         """
-        return self._local_display_metadata_cached()[0]
+        return self._build_local_display_metadata(self._local_display_metadata_rows())[0]
 
     @lookup_read
     def local_display_metadata_by_recording(self, recording_ids=None):
-        if recording_ids is None:
-            return self._local_display_metadata_cached()[1]
-        source = getattr(self._store, '_evidence_source', self._store)
-        stamp = source.db_epoch(self.conn)
-        previous = getattr(source, '_local_display_metadata', None)
-        if stamp is not None and previous is not None and previous[0] == stamp:
-            return previous[2]
         return self._build_local_display_metadata(self._local_display_metadata_rows(recording_ids))[1]
+
+    @lookup_read
+    def has_present_local_sources(self) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM track_sources WHERE source_type='local' AND local_present=1 LIMIT 1"
+        ).fetchone() is not None
 
     @snapshot_read
     def metadata_for_local(self, local_id) -> dict | None:

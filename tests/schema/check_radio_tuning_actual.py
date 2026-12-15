@@ -22,7 +22,7 @@ from tests.schema.actual_library import copy_readonly_library
 from tests.library_image.fixtures import report_file
 from tests.radio_session_support import radio_controller, wait_for_preparation
 from yt_playlist.composition.store import Store
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.rec import measurement, musical_character, mode_rules as mode_surfaces
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
@@ -110,7 +110,7 @@ def test_prepared_chill_fill_actual_library(request, tmp_path, monkeypatch):
     try:
         store.init_schema()
 
-        mode_composition.scheduled(store, at)
+        pool_composition.scheduled(store, at)
         read_ranks = RadioCatalogRepo.tuning_ranks
 
         def timed_ranks(repo, *args, **kwargs):

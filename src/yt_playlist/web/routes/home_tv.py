@@ -8,6 +8,7 @@ from yt_playlist.controllers.tv_queries import playlist_items as query_items
 from yt_playlist.rec import tv, tv_artwork
 from yt_playlist.web.context import Ctx, request_form
 from yt_playlist.web.routes.home_access import guard
+from yt_playlist.web.theme import genre_tint
 
 
 def playlist_items(store, pid, *, artwork=True):
@@ -36,13 +37,27 @@ def build(ctx):
     def prepared():
         return commands.status()
 
+    @router.get('/home/tv/controls')
+    def controls():
+        data = commands.controls()
+        return {**data, 'genre_options': [option | {'tint': genre_tint(option['family'])}
+                                          for option in data.get('genre_options', [])]}
+
     @router.get('/home/tv/artwork')
     def artwork(artist: str = ''):
         return commands.artist_artwork(artist)
 
     @router.post('/home/tv')
     def parameters(form=Depends(request_form)):
-        return call(commands.parameters, form.get('max_minutes'))
+        max_minutes = form.get('max_minutes') if 'max_minutes' in form else None
+        reset_tuning = form.get('reset_tuning') == '1'
+        genres = None
+        if 'genres' in form:
+            try:
+                genres = json.loads(form.get('genres') or '[]')
+            except (ValueError, TypeError):
+                return JSONResponse({'error': 'Invalid TV genres.'}, status_code=400)
+        return call(lambda: commands.parameters(max_minutes, genres=genres, reset_tuning=reset_tuning))
 
     @router.post('/home/tv/play', dependencies=[Depends(guard(ctx, 'tv'))])
     def play(form=Depends(request_form)):

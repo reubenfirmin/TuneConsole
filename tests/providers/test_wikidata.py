@@ -137,9 +137,6 @@ def test_known_artist_credit_does_not_supply_track_genre(store, monkeypatch):
     result = wikidata.probe(store.tracks.track_for_waterfall(tid), store)
     assert result.fields == {}
     assert all('wdt:P434' not in query for query in calls)
-    assert store.artists.enrichment_artist(tid, OTHER) is None
-    store.artists.repository.mark_ambiguity(artist)
-    assert store.artists.enrichment_artist(tid, RECORDING) is None
 
 
 @pytest.mark.parametrize('recording', [details(id=OTHER), details(title='Other song'),

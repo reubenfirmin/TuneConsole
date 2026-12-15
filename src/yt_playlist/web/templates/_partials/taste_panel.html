@@ -12,7 +12,7 @@
       <input id="music-group-search" type="search" x-model="query">
     </label>
   </div>
-  <div id="taste-grouping-preview-body" hx-get="/taste/grouping-preview" hx-trigger="intersect once, every 10s [document.visibilityState === 'visible' && document.getElementById('taste-grouping-preview-body').offsetParent !== null]">
+  <div id="taste-grouping-preview-body" hx-get="/taste/grouping-preview" hx-trigger="every 10s [document.visibilityState === 'visible' && document.getElementById('taste-grouping-preview-body')?.offsetParent !== null && document.querySelector('#taste-grouping-preview-body [data-group-phase]') !== null]">
     {% include "_partials/taste_grouping_preview.html" %}
   </div>
 </section>
@@ -125,7 +125,7 @@
   </div>
 </div>
 
-<h2 class="section" id="taste-banned-title">Banned tracks <span class="count">{{ bans|length }}</span></h2>
+<h2 class="section" id="taste-banned-title">Banned tracks <span class="count">{{ bans_total|default(bans|length) }}</span></h2>
 <p class="section-note">Tracks excluded from recommendations after a dislike. Unban a track to allow it again.</p>
 <div class="card library-table-card table-scroll">
   <table class="taste-feedback-table" x-data="rowSort()" aria-labelledby="taste-banned-title">
@@ -159,4 +159,12 @@
     </tbody>
   </table>
 </div>
+{% if bans_pages|default(1) > 1 %}
+<nav class="local-track-pages" aria-label="Banned track pages">
+  <span>{{ bans_first }}–{{ bans_last }} of {{ bans_total }} tracks</span>
+  {% if bans_page > 1 %}<button type="button" class="btn btn-ghost" hx-get="/taste/panels/feedback?page={{ bans_page - 1 }}" hx-target="#taste-feedback-panel .taste-panel-content" hx-swap="innerHTML">Previous</button>{% endif %}
+  <span>Page {{ bans_page }} of {{ bans_pages }}</span>
+  {% if bans_page < bans_pages %}<button type="button" class="btn btn-ghost" hx-get="/taste/panels/feedback?page={{ bans_page + 1 }}" hx-target="#taste-feedback-panel .taste-panel-content" hx-swap="innerHTML">Next</button>{% endif %}
+</nav>
+{% endif %}
 {% endif %}

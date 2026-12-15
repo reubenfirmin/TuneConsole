@@ -39,7 +39,7 @@ def source_credits(conn, source_ids):
     for batch in chunked(identities):
         placeholders = in_placeholders(batch)
         for row in conn.execute(f'''
-            SELECT original.id AS original_id,a.id,a.contextual_credit,
+            SELECT original.id AS original_id,a.id,a.name,a.contextual_credit,
                    p.provider,p.provider_id
             FROM artists original
             JOIN artists a ON a.id=COALESCE(original.redirect_artist_id,original.id)
@@ -48,6 +48,7 @@ def source_credits(conn, source_ids):
         ''', batch):
             member = profiles.setdefault(row['original_id'], {
                 'artist_id': row['id'],
+                'name': row['name'],
                 'ambiguous': bool(row['contextual_credit']), 'providers': []})
             if row['provider']:
                 member['providers'].append((row['provider'], row['provider_id']))
@@ -136,6 +137,16 @@ def recording_credit(conn, source):
     return dict(source_id=peer, recording_id=source['recording_id'], members=structured)
 
 
+def _chosen_capture(source, credits):
+    members = credits.get(source['source_id'], [])
+    if not _complete(members):
+        return ()
+    browse_id = source['artist_browse_id']
+    if browse_id and not any(('youtube', browse_id) in member['providers'] for member in members):
+        return ()
+    return tuple(members)
+
+
 def supported_credit(source, credits):
     """Identify every contributor to this YouTube source without using displayed names.
 
@@ -145,10 +156,31 @@ def supported_credit(source, credits):
     Neither one shared collaborator nor the scalar primary ID proves the whole
     performing credit. This function never changes artist identity.
     """
-    members = credits.get(source['source_id'], [])
-    if not _complete(members):
-        return None
-    browse_id = source['artist_browse_id']
-    if browse_id and not any(('youtube', browse_id) in member['providers'] for member in members):
+    members = _chosen_capture(source, credits)
+    if not members:
         return None
     return tuple(sorted({member['artist_id'] for member in members}))
+
+
+def supported_performer_profiles(source, credits):
+    """Performer keys and provider namespaces alongside supported_credit."""
+    members = _chosen_capture(source, credits)
+    if not members:
+        return ()
+    by_artist = {}
+    for member in members:
+        artist_id = member['artist_id']
+        providers = {provider for provider, _ in member['providers']}
+        entry = by_artist.get(artist_id)
+        if entry is None:
+            by_artist[artist_id] = {
+                'artist_id': artist_id,
+                'key': artist_key(member.get('name') or member.get('credit') or ''),
+                'providers': providers,
+            }
+        else:
+            entry['providers'].update(providers)
+    return tuple(
+        {'artist_id': entry['artist_id'], 'key': entry['key'], 'providers': frozenset(entry['providers'])}
+        for _, entry in sorted(by_artist.items())
+    )

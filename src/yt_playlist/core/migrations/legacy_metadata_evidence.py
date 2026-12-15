@@ -14,8 +14,8 @@ from yt_playlist.core.metadata_contract import clock as _clock
 
 
 def available(conn):
-    from yt_playlist.repos import metadata_runtime
-    if metadata_runtime.active(conn):
+    from .metadata_runtime_cutover import runtime_active
+    if runtime_active(conn):
         return False
     return conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='metadata_observations'").fetchone() is not None
 
@@ -161,9 +161,10 @@ def select(conn, entry_id, field, observation_id, *, now=None):
 
 def choose(conn, entry_id, field, value=None, *, withdraw=False, source='user', now=None, expected_recording_id=None):
     """Retain every explicit decision, including null, blank and withdrawal."""
+    from .metadata_runtime_cutover import runtime_active
     from yt_playlist.repos import metadata_runtime
     from yt_playlist.repos import recording_metadata
-    if metadata_runtime.active(conn):
+    if runtime_active(conn):
         return metadata_runtime.choose(conn, entry_id, field, value, withdraw=withdraw, source=source,
                                        now=now, expected_recording_id=expected_recording_id)
     now, scope = _clock(now), values.scope(field)
@@ -196,8 +197,9 @@ def choose(conn, entry_id, field, value=None, *, withdraw=False, source='user', 
 
 def effective(conn, entry_id, field):
     """Use a retained explicit choice, or the current typed base after withdrawal."""
+    from .metadata_runtime_cutover import runtime_active
     from yt_playlist.repos import metadata_runtime
-    if metadata_runtime.active(conn):
+    if runtime_active(conn):
         if field not in metadata_runtime.CODES:
             raise ValueError('Unknown metadata field')
         row = conn.execute(f'SELECT {field} FROM catalog_tracks WHERE id=?', (entry_id,)).fetchone()

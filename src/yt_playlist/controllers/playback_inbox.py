@@ -24,6 +24,7 @@ class PlaybackInbox:
         self._offer_lock = threading.Lock()
         self._offer_files = {}
         self._file_offers = {}
+        self._on_capture = None
 
     def capture(self, kind, identity, body, now):
         return self.capture_record(kind, identity, body, now)['capture_id']
@@ -38,6 +39,8 @@ class PlaybackInbox:
             self.file.append(row)
             if kind == 'choice_offer':
                 self._index_offer(row)
+        if (hook := self._on_capture) is not None:
+            hook(kind)
         return row
 
     def record(self, kind, data, now, *, deduplicate=False, validate=None, already_saved=None):

@@ -5,6 +5,9 @@
        @keydown="menuKey($event)">
     <button type="button" role="menuitem" @click="play()">Play</button>
     <button type="button" role="menuitem" @click="similar()">Songs like this</button>
+    <template x-if="context.radio">
+      <button type="button" role="menuitem" :disabled="!(song.video_id || song.recording_id)" @click="findAlternates()">Find alternate versions</button>
+    </template>
     <button type="button" role="menuitem" :disabled="readOnly" @click="openDialog('create')">Create playlist from song</button>
     <button type="button" role="menuitem" :disabled="readOnly" @click="openDialog('add')">Add song to playlist</button>
     <button type="button" role="menuitem" aria-label="Edit Metadata" :disabled="readOnly" @click="openDialog('metadata')">Edit Metadata
@@ -23,7 +26,6 @@
             @click="closeMenu(); $dispatch('command-run-open', {tracks: [song]})">Run command</button>
     <template x-if="context.playlist">
       <div role="group" aria-label="This playlist">
-        <button type="button" role="menuitem" x-show="context.source_editable" :disabled="readOnly" @click="localAction('chooseSource')">Choose audio source</button>
         <button type="button" role="menuitem" @click="localAction('findAlternates')">Find alternate versions</button>
         <button type="button" role="menuitem" class="danger" @click="localAction('removeTrack')">Remove from playlist</button>
       </div>

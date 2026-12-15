@@ -20,12 +20,13 @@ class RoadTrips:
 
     def save_road_trip_recipe(self, recipe_id, name, own_pct, artists, genres,
                               target_minutes, now, familiarity_pct=policy.DEFAULT_FAMILIARITY_PCT,
-                              blacklist_genres=None, song_source='all'):
+                              blacklist_genres=None, broad_genres=None, song_source='all'):
         policy.validate_recipe_values(own_pct, familiarity_pct, target_minutes, now)
         excluded = blacklist_genres or []
+        broad = broad_genres or []
         values = dict(name=name, own_pct=own_pct, target_minutes=target_minutes, familiarity_pct=familiarity_pct,
                       updated_at=now)
-        policy.validate_selections(artists, genres, excluded)
+        policy.validate_selections(artists, genres, excluded, broad)
         with self.repository.transaction():
             resolved_artists = []
             for label in artists:
@@ -47,7 +48,7 @@ class RoadTrips:
                 candidates = self.repository.artist_candidates(label, artist_id=identity)
                 resolved_artists.append((label, policy.select_identity(candidates)))
             resolved_genres, custom = [], {}
-            for role, labels in (('include', genres), ('exclude', excluded)):
+            for role, labels in (('include', genres), ('broad', broad), ('exclude', excluded)):
                 identities = []
                 for label in labels:
                     candidates = self.repository.genre_candidates(label, normalize(label))

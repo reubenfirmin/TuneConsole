@@ -40,8 +40,14 @@ def build(ctx):
 
     @router.get('/commands')
     def page(request: Request):
-        return ctx.templates.TemplateResponse(request, 'commands.html',
-                                              {'triggers': TRIGGERS, 'trigger_help': TRIGGER_HELP})
+        pending = commands.pending.unfinished_tasks > 0
+        initial_state = {
+            'definitions': commands.list(),
+            'history': {**commands.history.page(0), 'pending': pending},
+        }
+        return ctx.templates.TemplateResponse(request, 'commands.html', {
+            'triggers': TRIGGERS, 'trigger_help': TRIGGER_HELP, 'initial_state': initial_state,
+        })
 
     @router.get('/commands/definitions')
     def definitions():

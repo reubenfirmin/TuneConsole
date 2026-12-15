@@ -60,7 +60,7 @@ def clear_findings(conn, *, retain_serving=False):
     surfaces = recommendation_reports.SURFACES - {'listening_choices'} if retain_serving else recommendation_reports.SURFACES
     recommendation_reports.clear(conn, surfaces)
     if not retain_serving:
-        from yt_playlist.repos.tv_output_retention import clear_disposable
+        from yt_playlist.repos.tv_recommendation_state import clear_disposable
         clear_disposable(conn)
     from yt_playlist.repos import individual_rankings
     from yt_playlist.repos.state_document_files import PREPARATION

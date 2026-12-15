@@ -24,16 +24,22 @@ def test_device_generated_playlist_edits_do_not_bump_evidence_and_ordinary_appen
     gen_pid = store.playlists.create_device_playlist('On Air', entries[:5], generated=True)
     rev = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (gen_pid,)).fetchone()[0]
 
-    rf_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
+    def _refresh_rev():
+        return store.conn.execute(
+            'SELECT refresh_revision FROM rec_vibe_pending WHERE position=0'
+        ).fetchone()[0]
+
+    rf_before = _refresh_rev()
     assert store.playlists.edit_device_playlist(gen_pid, rev, 'append', added=[entries[5]])
-    assert int(store.settings.get_setting('recommendation_refresh_revision') or '0') == rf_before
+    assert _refresh_rev() == rf_before
 
     rev2 = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (gen_pid,)).fetchone()[0]
     first_occ = store.conn.execute(
         'SELECT id FROM playlist_items WHERE playlist_id=? ORDER BY position LIMIT 1', (gen_pid,)
     ).fetchone()[0]
     assert store.playlists.edit_device_playlist(gen_pid, rev2, 'truncate_after', occurrence=first_occ)
-    assert int(store.settings.get_setting('recommendation_refresh_revision')) == rf_before
+    assert _refresh_rev() == rf_before
+    assert store.settings.get_setting('recommendation_refresh_revision') is None
     assert store.conn.execute('SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?', (gen_pid,)).fetchone()[0] == 1
 
     # Ordinary device playlist append inserts only the new suffix row (+1, not 2N+1)

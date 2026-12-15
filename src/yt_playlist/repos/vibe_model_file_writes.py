@@ -1,7 +1,6 @@
 """Pending and ready shared-model file IDs, independent of model digests."""
 from yt_playlist.core.vibe_model_files import FILE_KIND
-from yt_playlist.core.sql import chunked, in_placeholders
-from yt_playlist.repos import vibe_model_queries
+from yt_playlist.repos import collection_file_writes, vibe_model_queries
 from yt_playlist.repos.collection_file_writes import validate_receipt
 
 _IDENTITY = 'CAST(owner_id AS INTEGER)'
@@ -25,11 +24,11 @@ def reserve(conn, generation, size):
 
 
 def complete(conn, identity, generation, size):
-    changed = conn.execute("UPDATE collection_file_writes SET file_status='ready' "
-        f"WHERE {_KIND} AND {_IDENTITY}=? AND content_digest=? AND byte_size=? AND file_status='pending'",
-        (identity, bytes.fromhex(generation).hex(), size)).rowcount
-    if changed != 1:
-        raise ValueError('Shared-model file reservation changed before completion')
+    collection_file_writes.complete_ready(
+        conn, FILE_KIND, f'{_IDENTITY}=? AND content_digest=? AND byte_size=?',
+        (identity, bytes.fromhex(generation).hex(), size),
+        error_message='Shared-model file reservation changed before completion',
+    )
     vibe_model_queries.accuracy_changed(conn)
 
 
@@ -47,14 +46,7 @@ def digest(conn, identity):
 
 
 def delete_identities(conn, identities):
-    ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
-    if not ids:
-        return 0
-    removed = 0
-    for batch in chunked(ids):
-        marks = in_placeholders(batch)
-        removed += conn.execute(
-            f'DELETE FROM collection_file_writes WHERE {_KIND} AND {_IDENTITY} IN ({marks})', batch).rowcount
+    removed = collection_file_writes.delete_identities(conn, FILE_KIND, identities, id_column=_IDENTITY)
     if removed:
         vibe_model_queries.accuracy_changed(conn)
     return removed

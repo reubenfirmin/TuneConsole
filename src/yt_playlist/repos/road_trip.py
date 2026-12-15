@@ -5,7 +5,7 @@ import json
 from yt_playlist.repos import genre_identity, track_sources
 from yt_playlist.repos import road_trip_selections
 from yt_playlist.repos.artist_keys import canonical_id
-from yt_playlist.repos.base import Repo, synchronized, snapshot_read
+from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
 from yt_playlist.repos import collection_file_writes
 from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos.state_document_files import RECIPES
@@ -29,8 +29,18 @@ class RoadTripRepo(Repo):
 
     @snapshot_read
     def list_road_trip_recipes(self):
-        return [self._recipe(row) for row in self.conn.execute(
-            'SELECT ' + _RECIPE_COLUMNS + ' FROM road_trip_recipes ORDER BY updated_at DESC').fetchall()]
+        rows = self.conn.execute(
+            'SELECT ' + _RECIPE_COLUMNS + ' FROM road_trip_recipes ORDER BY updated_at DESC').fetchall()
+        if not rows:
+            return []
+        docs = {row['id']: RECIPES.read(self.conn, f'road-trip:{row["id"]}') for row in rows}
+        projected = road_trip_selections.project_many(self.conn, docs)
+        recipes = []
+        for row in rows:
+            recipe = dict(row)
+            recipe.update(projected.get(row['id'], {}))
+            recipes.append(recipe)
+        return recipes
 
     @snapshot_read
     def get_road_trip_recipe(self, recipe_id):

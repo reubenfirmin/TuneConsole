@@ -24,11 +24,7 @@ SOURCES = {
         'genre_family', 'genre_catalog', 'genre_alias',
         'recommendation_pools', 'recommendation_candidates'},
     'eclecticism': CATALOG | {'play_events', 'play_event_sources', 'listening_observations', 'accounts', 'rec_feedback',
-        'albums', 'album_tracklists', 'album_item_observations', 'album_track_occurrences',
-        'album_occurrence_sources', 'account_albums', 'album_provider_ids',
-        'discovery_sources', 'discovery_origins',
-        'genre_family', 'genre_catalog', 'genre_alias',
-        'recording_vibes', 'predictions', 'measurements', 'sample_attributes', 'vibe_definitions'},
+        'genre_family', 'genre_catalog', 'genre_alias'},
 }
 SURFACES = {'trends': 'trend_rollups', 'cleanup': 'cleanup', 'analytics': 'listening_analytics',
             'model_health': 'model_health', 'library_taste': 'library_taste_summary',
@@ -39,6 +35,9 @@ for dependencies in DEPENDENCIES.values():
     dependencies.add(('recordings', 'group:catalog'))
     dependencies.remove(('artists', ''))
     dependencies.add(('artists', 'group:identity'))
+for kind in ('cleanup', 'analytics', 'model_health'):
+    DEPENDENCIES[kind].remove(('playlists', ''))
+    DEPENDENCIES[kind].add(('playlists', 'group:membership'))
 for table in ('playlists', 'playlist_scopes'):
     DEPENDENCIES['trends'].remove((table, ''))
     DEPENDENCIES['trends'].add((table, 'group:recap'))
@@ -48,7 +47,7 @@ DEPENDENCIES['model_health'].update(('settings', 'key:' + key) for key in (
     'rec_embed_method', 'rec_dim', 'rec_cooc_weighting', 'rec_param:max_track_minutes'))
 DEPENDENCIES['eclecticism'].add(('recordings', 'group:content_profile'))
 DEPENDENCIES['eclecticism'].update(('player_events', 'key:' + kind) for kind in (
-    'listen_start', 'tick', 'state', 'volume', 'track_exit', 'ended', 'bye'))
+    'listen_start', 'track_exit', 'ended', 'bye'))
 DEPENDENCIES['eclecticism'].add(('settings', 'key:listening_timezone'))
 
 

@@ -17,14 +17,14 @@ def test_track_artwork_loading(live_app, store, page, request, width, outcome):
                              thumbnail=fallback)
     requests, errors = [], []
     image = (Path(__file__).resolve().parents[2] /
-             'src/yt_playlist/web/static/nag/identities.png').read_bytes()
+             'src/yt_playlist/web/static/nag/identities.webp').read_bytes()
 
     def artwork(route):
         requests.append(route.request.url)
         success = (outcome == 'primary' and route.request.url == primary or
                    outcome == 'fallback' and route.request.url == fallback)
         if success:
-            route.fulfill(content_type='image/png', body=image)
+            route.fulfill(content_type='image/webp', body=image)
         else:
             route.abort()
 

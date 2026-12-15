@@ -114,7 +114,7 @@ def actual_entry(entry, playing, tracks):
             'actualRecordingId': tracks.recording_for_source(video)}
 
 
-def matching_album(collection, body, tracks):
+def matching_album(collection, body, tracks, *, browse_entries=None, browse_key=None):
     """Resolve a retained album candidate only through its current songs.
 
     Native autoplay can drop the original browse ID. The local album hint can
@@ -127,7 +127,9 @@ def matching_album(collection, body, tracks):
             return match
     browse = body.get('albumBrowseId') or body.get('album_browse_id')
     if browse:
-        return matching_occurrence(collection.playback_context_entries(browse), body, tracks)
+        entries = (browse_entries if browse_entries is not None and browse == browse_key
+                   else collection.playback_context_entries(browse))
+        return matching_occurrence(entries, body, tracks)
 
 
 def validated_body(store, body, account):

@@ -6,20 +6,20 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.rec import model_selection, rec_worker
-from yt_playlist.composition import mode_composition, model_composition
+from yt_playlist.composition import model_composition, pool_composition
 
 
 @pytest.mark.parametrize("module,method,warning", [
     (model_composition, "preparation", None),
     (model_selection, "maintain", "automatic model comparison failed"),
-    (mode_composition, "scheduled", "rec bundle preparation failed"),
+    (pool_composition, "scheduled", "rec bundle preparation failed"),
 ], ids=["models", "model-selection", "mode-bundles"])
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
 def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, module, method, warning, fail):
     monkeypatch.setattr(model_composition, "preparation", lambda owner:
         SimpleNamespace(rebuild=lambda now, **options: {}))
     monkeypatch.setattr(model_selection, "maintain", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mode_composition, "scheduled", lambda *args, **kwargs: False)
+    monkeypatch.setattr(pool_composition, "scheduled", lambda *args, **kwargs: False)
     calls = []
 
     def materialize(actual_store, now, **kwargs):
@@ -53,7 +53,7 @@ def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, mo
                 worker.rebuild()
         # Successful bundles hand off shadow grouping after the direct rebuild.
         # It owns Activity while queued/running, without showing a model spinner.
-        handoff = not (fail and module in (model_composition, mode_composition))
+        handoff = not (fail and module in (model_composition, pool_composition))
         if handoff:
             assert groups_started.wait(5)
             assert not worker.busy
@@ -61,7 +61,7 @@ def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, mo
             assert not worker.work.wait(0)
         else:
             assert not groups_started.is_set() and not worker.work.active
-        assert worker.jobs.retry['bundles'].dirty == (fail and module is mode_composition)
+        assert worker.jobs.retry['bundles'].dirty == (fail and module is pool_composition)
     finally:
         release_groups.set()
         worker.shutdown()

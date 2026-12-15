@@ -16,8 +16,8 @@ def complete(conn, kind, references):
         if packs.setdefault(identity, facts) != facts:
             raise ValueError('Conflicting profile file reservation')
     for identity, (digest, size) in packs.items():
-        changed = conn.execute("UPDATE collection_file_writes SET file_status='ready' "
-            "WHERE kind='profile' AND file_address=? AND owner_id=? AND content_digest=? AND byte_size=? "
-            "AND file_status='pending'", (identity, kind, digest.hex(), size)).rowcount
-        if changed != 1:
-            raise ValueError('Profile file reservation changed before completion')
+        collection_file_writes.complete_ready(
+            conn, 'profile', 'file_address=? AND owner_id=? AND content_digest=? AND byte_size=?',
+            (identity, kind, digest.hex(), size),
+            error_message='Profile file reservation changed before completion',
+        )

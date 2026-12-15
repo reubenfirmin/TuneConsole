@@ -21,11 +21,6 @@ class RecRefreshRepo(Repo):
         return read(self.conn, FIT_VERSION)
 
     @synchronized
-    def save_version(self, version):
-        with self.conn.atomic(join=True):
-            save(self.conn, FIT_VERSION, version)
-
-    @synchronized
     def complete_fit(self, version, revision):
         with self.conn.atomic(join=True):
             save(self.conn, FIT_VERSION, version)

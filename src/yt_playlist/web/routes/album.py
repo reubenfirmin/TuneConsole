@@ -28,17 +28,16 @@ def build(ctx):
     commands = Ctx.album_commands(ctx)
     templates = ctx.templates
 
-    def _needs_publish(browse):
-        return (not commands.paused() and commands.catalog(browse) is None
-                and not commands.collection.has_published_album_tracklist(browse))
-
     async def context(browse, opportunity, **kwargs):
-        if await run_in_threadpool(_needs_publish, browse):
+        preloaded, has_published = await run_in_threadpool(commands.preload, browse)
+        if preloaded is None and not has_published and not commands.paused():
             prepared = activity_for(ctx).start_worker(commands.context,
                 args=(browse, opportunity), kwargs={**kwargs, 'publish': True},
                 name='prepare album page', priority=URGENT)
             return await asyncio.shield(asyncio.wrap_future(prepared))
-        return await run_in_threadpool(commands.context, browse, opportunity, **kwargs)
+        return await run_in_threadpool(
+            commands.context, browse, opportunity,
+            preloaded_album=preloaded, has_published=has_published, **kwargs)
 
     def rejected(code):
         return JSONResponse({'validation': code}, status_code=422, headers={'HX-Reswap': 'none'})

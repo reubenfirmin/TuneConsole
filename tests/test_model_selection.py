@@ -134,12 +134,12 @@ def test_startup_recovers_interrupted_comparison_and_unchanged_refresh_reuses_mo
     monkeypatch.setattr(ms, "maintain", lambda *args, **kwargs: None)
     monkeypatch.setattr(worker, "_start_loop", lambda: None)
     try:
-        worker._do_rebuild()
+        worker._rebuild()
         before = store.rec_model.content_generation()
         def forbidden(*args, **kwargs):
             raise AssertionError("Unchanged inputs must reuse the completed model")
         monkeypatch.setattr(embed, "build_vectors_from_baskets", forbidden)
-        worker._do_rebuild()
+        worker._rebuild()
         assert store.rec_model.content_generation() == before
         assert not store.rec_refresh.has_pending_changes()
     finally:
@@ -187,7 +187,7 @@ def test_real_history_drives_automatic_comparison_without_manual_action(file_con
 
 
 def test_idle_worker_polls_daily_selection_without_library_changes(store, monkeypatch):
-    from yt_playlist.composition.worker_composition import maintenance_commands
+    from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
     from yt_playlist.rec import choice_evidence, daily_model_selection, recurring_choices
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
                                       logger=logging.getLogger('test')))
@@ -195,7 +195,7 @@ def test_idle_worker_polls_daily_selection_without_library_changes(store, monkey
     monkeypatch.setattr(recurring_choices, 'publication',
                         lambda s: {'document': {'expires_at': 2000, 'watermark': s.rec_ledger.evidence().generation()}})
     monkeypatch.setattr(recurring_choices, 'listening_changed', lambda *args: False)
-    commands = maintenance_commands(worker)
+    commands = MaintenanceCommands(store, lambda: 1000, worker.preparation)
     try:
         assert commands.choices_due() is True
         store.rec_proposals.put_proposals(daily_model_selection.SCHEDULE, {'next_at': 2000}, 1000)

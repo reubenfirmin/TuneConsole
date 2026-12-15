@@ -13,7 +13,7 @@ import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.test_onboarding_routes import _client
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import account_growth, rec_params
 from yt_playlist.rec.radio_candidates import RadioCandidates

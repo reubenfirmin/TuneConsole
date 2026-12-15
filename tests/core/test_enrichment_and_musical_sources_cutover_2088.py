@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 
 from yt_playlist.composition.store import Store
-from yt_playlist.core import fao, metadata_file_contract, profile_paths
+from yt_playlist.core import fao, file_paths, metadata_file_contract
 from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_CLASSIFIER_COLUMNS
 from yt_playlist.core.migrations import (
     MigrationError,
@@ -149,7 +149,7 @@ def test_populated_pre_cutover_upgrades_all_four_domains_and_preserves_detached_
                 (pack['digest'].hex(), pack['size']),
             )
             prof_root = profile_files.directory(conn)
-            prof_path = prof_root / profile_paths.record_path('source', 102)
+            prof_path = prof_root / file_paths.profile_record_path('source', 102)
             fao.write(prof_path, pack['raw'])
 
             ab_rowid = conn.execute(

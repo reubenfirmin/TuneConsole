@@ -15,6 +15,7 @@ from yt_playlist.core.native_metadata_policy import source_key as native_source_
 from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
 from yt_playlist.repos import profile_file_references, profile_file_writes
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
+from yt_playlist.repos.vibe_predictions import _served_fit_tuples
 from yt_playlist.core.sql import chunked, in_placeholders
 
 MAX_MASKED_SOURCE_LINKS = 4096
@@ -382,20 +383,35 @@ class MusicalProfilesRepo(Repo):
     @snapshot_read
     def readiness_rows(self, keys):
         """Read the current ranking and support for the prepared candidates."""
+        keys = list(dict.fromkeys(keys))
         if not keys:
             return []
-        qs = in_placeholders(keys)
-        with column_group_reads(self._store, 'recordings', 'identity'):
-            ids = [row[0] for row in self.conn.execute(
-                f'SELECT id FROM recordings WHERE identity_key IN ({qs})', keys)]
-        marks = in_placeholders(ids)
-        with keyed_reads(self._store, 'recordings', keys), \
-                keyed_reads(self._store, 'recording_vibes', ids):
-            return [tuple(row) for row in self.conn.execute(
-                'SELECT r.identity_key,r.musical_profile_version,r.musical_profile_digest,'
-                'v.vibe,v.score,v.support,v.source FROM recordings r '
-                f'LEFT JOIN (SELECT * FROM served_vibe_fits WHERE recording_id IN ({marks})) v ON v.recording_id=r.id '
-                + f' WHERE r.identity_key IN ({qs}) ORDER BY r.identity_key,v.vibe', (*ids, *keys)).fetchall()]
+        recordings = []
+        with keyed_reads(self._store, 'recordings', keys):
+            for batch in chunked(keys):
+                qs = in_placeholders(batch)
+                recordings.extend(self.conn.execute(
+                    'SELECT id,identity_key,musical_profile_version,musical_profile_digest '
+                    f'FROM recordings WHERE identity_key IN ({qs})', batch).fetchall())
+            if not recordings:
+                return []
+            ids = [row[0] for row in recordings]
+            fits_by_id = {}
+            with keyed_reads(self._store, 'recording_vibes', ids):
+                for fit in _served_fit_tuples(self.conn, ids, full_columns=False):
+                    fits_by_id.setdefault(fit[0], []).append(fit)
+        recordings.sort(key=lambda row: row[1])
+        rows = []
+        for rid, identity_key, version, digest in recordings:
+            fits = fits_by_id.get(rid)
+            if not fits:
+                rows.append((identity_key, version, digest, None, None, None, None))
+                continue
+            if len(fits) > 1:
+                fits.sort(key=lambda fit: fit[1])
+            for _, vibe, score, support, source in fits:
+                rows.append((identity_key, version, digest, vibe, score, support, source))
+        return rows
 
     @snapshot_read
     def profile_references(self, keys):
@@ -417,3 +433,60 @@ class MusicalProfilesRepo(Repo):
         references = {row[0]: row for row in profile_file_references.reference_rows(
             self.conn, 'source', [row[0] for row in rows])}
         return [references[source_id] for source_id, in rows]
+
+    @snapshot_read
+    def sparse_pack_heads(self, kind, *, min_rows=8, limit=128):
+        if kind not in profile_file_references.KINDS:
+            raise ValueError('Invalid profile kind')
+        table = 'recordings' if kind == 'recording' else 'rec_musical_sources'
+        sparse_packs = [
+            row[0] for row in self.conn.execute(
+                f'SELECT musical_profile_file_id FROM {table} '
+                'WHERE musical_profile_file_id IS NOT NULL AND musical_profile_version IS NOT NULL '
+                'GROUP BY musical_profile_file_id HAVING count(*)<? '
+                'ORDER BY musical_profile_file_id LIMIT ?',
+                (min_rows, limit),
+            )
+        ]
+        if not sparse_packs:
+            return [], 0
+        marks = in_placeholders(sparse_packs)
+        if kind == 'recording':
+            keys = [
+                row[0] for row in self.conn.execute(
+                    f'SELECT identity_key FROM recordings WHERE musical_profile_file_id IN ({marks}) '
+                    'ORDER BY musical_profile_publication, id LIMIT ?',
+                    (*sparse_packs, limit),
+                )
+            ]
+        else:
+            keys = [
+                row[0] for row in self.conn.execute(
+                    f'SELECT id FROM rec_musical_sources WHERE musical_profile_file_id IN ({marks}) '
+                    'ORDER BY musical_profile_publication, id LIMIT ?',
+                    (*sparse_packs, limit),
+                )
+            ]
+        return profile_file_references.reference_rows(self.conn, kind, keys), len(sparse_packs)
+
+    @synchronized
+    def commit_coalesced_pack(self, kind, references):
+        if not references:
+            return 0
+        if kind not in profile_file_references.KINDS:
+            raise ValueError('Invalid profile kind')
+        table = 'recordings' if kind == 'recording' else 'rec_musical_sources'
+        committed = []
+        with self.conn.atomic():
+            for ref in references:
+                _key, owner, publication, _size, version, digest, file_id, _pack_size = ref
+                changed = self.conn.execute(
+                    f'UPDATE {table} SET musical_profile_publication=?, musical_profile_file_id=? '
+                    'WHERE id=? AND musical_profile_version=? AND musical_profile_digest=?',
+                    (publication, file_id, owner, version, digest),
+                ).rowcount
+                if changed:
+                    committed.append(ref)
+            if committed:
+                profile_file_writes.complete(self.conn, kind, committed)
+        return len(committed)

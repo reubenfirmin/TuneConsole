@@ -49,7 +49,7 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
                           "SELECT n+1 FROM slow WHERE n<1000000000) SELECT sum(n) FROM slow").fetchone()
 
     monkeypatch.setattr(TrendsRepo, "first_play_map", slow_query)
-    monkeypatch.setattr(worker, "_rebuild", worker._refresh_trends)
+    monkeypatch.setattr(worker, "_rebuild", lambda: worker.projections.run("trends"))
 
     async def ui_interaction():
         # Deliberately execute these synchronous repository calls on an event loop, as some

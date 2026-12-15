@@ -1,6 +1,6 @@
 <div id="home-mode-cards" class="gen-lanes" data-genre-notice="{{ genre_notice or '' }}"
      {% if home_fragment is defined and not home_fragment %}data-home-opening{% endif %}
-     {% if prepare_attempt %}hx-get="/home/cards?prepare_attempt={{ prepare_attempt }}" hx-trigger="every {{ prepare_interval }}s" hx-swap="outerHTML"{% endif %}
+     {% if prepare_attempt %}hx-get="/home/cards?prepare_attempt={{ prepare_attempt }}" hx-trigger="every {{ prepare_interval }}s [document.visibilityState === 'visible' && document.getElementById('home-mode-cards')?.offsetParent !== null]" hx-swap="outerHTML"{% endif %}
      {% if swap_oob %}hx-swap-oob="outerHTML"{% endif %}
      data-genre-warning="{{ genre_warning or '' }}"
      data-vibe="{{ vibe|default('') }}"

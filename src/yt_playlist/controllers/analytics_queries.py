@@ -70,15 +70,21 @@ class AnalyticsQueries:
                 since = None if days is None else now - days * 86400.
                 return {'songs': reader.charts.top_tracks(100, since=since)}
 
-            sessions = reader.charts.playlist_session_starts() if dimension == 'playlist' else None
-            earliest = None
-            if days is None:
-                if dimension == 'playlist':
-                    earliest = sessions[0][1] if sessions else None
+            if dimension == 'playlist':
+                if days is not None:
+                    periods, close_days, span_days = ticker_periods(None, now, days)
+                    min_lo = min((lo for _, (lo, _) in periods if lo is not None), default=None)
+                    sessions = reader.charts.playlist_session_starts(since=min_lo)
                 else:
-                    earliest, _ = reader.charts.history_bounds()
+                    sessions = reader.charts.playlist_session_starts()
+                    earliest = sessions[0][1] if sessions else None
+                    periods, close_days, span_days = ticker_periods(earliest, now, days)
+                return {'dimension': dimension, 'ticker': self.ticker(reader, dimension, periods, sessions),
+                        'close_days': close_days, 'span_days': span_days}
+
+            earliest = None if days is not None else reader.charts.history_bounds()[0]
             periods, close_days, span_days = ticker_periods(earliest, now, days)
-            return {'dimension': dimension, 'ticker': self.ticker(reader, dimension, periods, sessions),
+            return {'dimension': dimension, 'ticker': self.ticker(reader, dimension, periods),
                     'close_days': close_days, 'span_days': span_days}
 
     def artist(self, name, browse_id=None, artist_id=None):
@@ -106,12 +112,17 @@ class AnalyticsQueries:
                 return None
         with self.reader() as reader:
             songs = reader.charts.artist_songs(canonical['id'], None) if canonical else []
-            saved_ids = reader.collection.saved_album_ids()
             collection = reader.collection.artist_albums(canonical['id'], None) if canonical else []
-            owners = reader.collection.saved_album_owners()
-            identities = reader.collection.canonical_album_ids(
-                [a.get('browse') for a in collection] +
-                [a.get('browse_id') for a in ((info or {}).get('albums') or [])])
+            album_browses = [
+                bid for bid in (
+                    *(a.get('browse') for a in collection),
+                    *(a.get('browse_id') for a in ((info or {}).get('albums') or ())),
+                )
+                if bid
+            ]
+            saved_ids = reader.collection.saved_album_ids(browse_ids=album_browses)
+            owners = reader.collection.saved_album_owners(browse_ids=album_browses)
+            identities = reader.collection.canonical_album_ids(album_browses)
         songs, collection = self.album_links(songs, collection)
         return {'artist': name, 'info': info, 'songs': songs, 'collection': collection,
                 'saved_ids': saved_ids, 'saved_owners': owners, 'identities': identities}

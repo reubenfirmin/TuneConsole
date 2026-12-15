@@ -16,11 +16,8 @@ from yt_playlist.repos import metadata_writes
 class MetadataChoiceRepo(Repo):
     @contextmanager
     def reservation(self):
-        with self._lock:
-            if self.conn.in_transaction:
-                raise ValueError('Metadata file reservation requires its own transaction')
-            with self.conn.atomic():
-                yield
+        with self._lock, metadata_file_writes.file_reservation(self.conn):
+            yield
 
     @contextmanager
     def transaction(self):

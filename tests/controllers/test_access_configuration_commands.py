@@ -12,7 +12,7 @@ from yt_playlist.controllers.artists import Artists
 from yt_playlist.controllers.settings import Settings
 from yt_playlist.controllers.youtube.accounts import AccountAccess
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.core.config_files import ConfigFiles
+from yt_playlist.core.config import ConfigFiles
 from yt_playlist.rec import access, account_growth, artist_start, home_preferences, onboarding
 
 pytestmark = pytest.mark.usefixtures('no_database')

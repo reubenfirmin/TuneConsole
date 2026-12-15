@@ -207,7 +207,8 @@ def _run_one(store, now, youtube, failures=None):
                 elif values['year'] is not None:
                     retain_year(values['year'], values['album_browse_id'], 'get_watch_playlist.tracks.year')
                 proof = {'video_id': source['video_id'], 'endpoint': 'get_watch_playlist',
-                         'title': row.get('title'), **source_fields(row)}
+                         **{key: item for key, item in values.items()
+                            if key != 'credits' and item is not None}}
                 accept(values, proof)
             if not song_only and has_get_song and 'video_type' in missing - fields.keys():
                 if not retain_partial():

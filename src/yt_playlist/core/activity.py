@@ -130,11 +130,23 @@ class Activity:
 
     def start_worker(self, target, *, args=(), kwargs=None, name=None, worker=None, outcome=None,
                      priority=BACKGROUND, parallel=False):
-        run = (self.worker(worker, target, *args, outcome=outcome, **(kwargs or {}))
-               if worker is not None else self.wrap(name or target.__name__, target, *args, **(kwargs or {})))
+        release = getattr(target, 'release', None)
+        token = getattr(release, 'token', None) if release is not None else None
+        admitted_name = None
+        if worker is None and token is not None and not args and not kwargs:
+            with self._condition:
+                admitted_name = self._active.get(token)
+        if worker is not None:
+            run = self.worker(worker, target, *args, outcome=outcome, **(kwargs or {}))
+        elif admitted_name is not None:
+            run = target
+        else:
+            run = self.wrap(name or target.__name__, target, *args, **(kwargs or {}))
         try:
-            future = self.coordinator.submit(run, name=name or worker or target.__name__,
-                                             priority=priority, parallel=parallel)
+            future = self.coordinator.submit(
+                run, name=name or worker or admitted_name or target.__name__,
+                priority=priority, parallel=parallel,
+            )
         except BaseException:
             run.release()
             raise
@@ -169,8 +181,7 @@ class Activity:
         release_request_read()
         run = self.wrap(getattr(target, '__name__', 'user command'), target, *args, **kwargs)
         try:
-            future = self.coordinator.submit(run, name=getattr(target, '__name__', 'user command'),
-                                             priority=URGENT)
+            future = self.coordinator.submit_mutation(run, name=getattr(target, '__name__', 'user command'))
         except BaseException:
             run.release()
             raise
@@ -186,6 +197,15 @@ class Activity:
                     return False
                 self._condition.wait(remaining)
         return True
+
+
+def step_turn(steps, *, default_delay=0):
+    """Advance a coordinator generator step cleanly, returning `(more, value)`."""
+    try:
+        delay = next(steps)
+    except StopIteration as finished:
+        return False, finished.value
+    return True, Again(default_delay if delay is None else delay)
 
 
 def activity_for(ctx):

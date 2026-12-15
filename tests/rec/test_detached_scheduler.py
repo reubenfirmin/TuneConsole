@@ -183,3 +183,31 @@ def test_in_progress_capture_is_resumed_without_another_source_admission():
     commands.capturing.return_value = True
     turns.capture(commands, 100)
     assert commands.mock_calls == [call.capturing(), call.advance()]
+
+
+def test_prepare_failure_backs_off_prepare_without_blaming_full_or_skipping_rebuild(scheduler):
+    s = scheduler
+    s.commands.prepare.side_effect = RuntimeError('capture failed')
+    expected_waits = [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0]
+
+    for step, wait in enumerate(expected_waits, start=1):
+        s.jobs.merge(Job.PREPARE)
+        s.jobs.merge(Job.FULL)
+        list(s.steps())
+        assert s.commands.prepare.call_count == step
+        assert s.commands.rebuild.call_count == step
+        assert s.jobs.retry[Job.PREPARE].failures == step
+        assert s.jobs.retry[Job.PREPARE].dirty
+        assert s.jobs.retry[Job.PREPARE].retry_at == s.clock[0] + wait
+        assert s.jobs.retry[Job.FULL].failures == 0
+        assert not s.jobs.retry[Job.FULL].dirty
+        s.clock[0] += wait - 1.0
+        s.jobs.merge(Job.PREPARE)
+        list(s.steps())
+        assert s.commands.prepare.call_count == step
+        assert s.jobs.retry[Job.PREPARE].dirty
+        s.clock[0] += 1.0
+
+    messages = [entry.args[0] for entry in s.dispatch.logger.warning.call_args_list]
+    assert messages and all('Content preparation failed' in msg for msg in messages)
+    assert not any('rec worker rebuild failed' in msg for msg in messages)

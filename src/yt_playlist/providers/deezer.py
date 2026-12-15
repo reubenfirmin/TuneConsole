@@ -9,8 +9,8 @@ _provider = IAOProvider(lambda: _iao)
 access, available, tripped = _provider.access, _provider.available, _provider.tripped
 
 
-def lookup(title, artist, *, duration=None, isrc=None):
-    with access():
+def lookup(title, artist, *, duration=None, isrc=None, store=None):
+    with access(store):
         return _iao.lookup(title, artist, duration=duration, isrc=isrc)
 
 

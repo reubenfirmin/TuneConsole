@@ -32,7 +32,7 @@ def test_only_verified_same_recording_videos_are_preferred(store, difference):
         assert store.tracks.track_detail('original')['playback_source']['video_id'] == 'playable'
         assert store.tracks.preferred_playback_sources(['playable']) == {}
         store.tracks.upsert_track('original', requested['title'], requested['artist'], '', 326, available=False)
-        assert store.radio_catalog.launch_seed('original')['video_id'] == 'playable'
+        assert store.tracks.preferred_playback_sources(['original'])['original']['video_id'] == 'playable'
         store.tracks.upsert_track('playable', accepted['title'], accepted['artist'], '', 326, available=False)
         assert store.tracks.preferred_playback_sources(['original']) == {}
     else:

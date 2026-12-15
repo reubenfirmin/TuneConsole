@@ -15,7 +15,7 @@ from yt_playlist.rec import (embedding_vectors, musical_character, musical_profi
                              radio_candidates, radio_tuning)
 from yt_playlist.rec.stored_radio import PreparedRadio, initial_pool
 from yt_playlist.repos.recommendation_publications import RecommendationPublicationsRepo
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 
 
 def _bundles():

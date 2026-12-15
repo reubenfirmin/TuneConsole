@@ -47,12 +47,6 @@ def has_corrected_field(mask, *fields):
     return bool((mask or 0) & bits)
 
 
-def corrected_field_names(mask):
-    active = mask or 0
-    if not active:
-        return frozenset()
-    return frozenset(name for name, bit in CORRECTED_FIELD_BITS.items() if active & bit)
-
 PROBABILITIES = ('danceability', 'mood_happy', 'mood_sad', 'mood_relaxed', 'mood_acoustic', 'instrumental')
 INTEGER_FIELDS = ('duration_s', 'available', 'popularity')
 NUMBER_FIELDS = (*PROBABILITIES, *INTEGER_FIELDS, 'bpm', 'loudness', 'dynamic_complexity', 'gain')

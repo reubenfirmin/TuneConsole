@@ -17,6 +17,12 @@ def managed_retention(database, inbox, memory_key, *, store=None):
         old_deliveries,
         file_paths.root_for_database(path, memory_key, 'archives'),
         file_paths.root_for_database(path, memory_key, 'groups'),
+        file_paths.root_for_database(path, memory_key, 'annotations'),
+        file_paths.root_for_database(path, memory_key, 'preparation'),
+    )
+    legacy_shard_roots = tuple(
+        file_paths.root_for_database(path, memory_key, domain)
+        for domain in ('recommendations', 'collections', 'vibe-models')
     )
     retired_files = ()
     retired_globs = ()
@@ -37,4 +43,5 @@ def managed_retention(database, inbox, memory_key, *, store=None):
     return ManagedFileRetention(
         database, ManagedFileRetentionRepo(store or database), contracts, pending_roots,
         retired_roots=retired_roots, retired_files=retired_files, retired_globs=retired_globs,
+        legacy_shard_roots=legacy_shard_roots,
     )

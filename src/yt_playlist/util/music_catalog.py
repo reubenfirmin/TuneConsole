@@ -63,7 +63,7 @@ def song(row):
         return None
     if row.get('isAvailable') is False:
         return None
-    credits = row.get('artists') or []
+    credits = _clean_credits(row.get('artists') or [])
     album = row.get('album') or {}
     return dict(video_id=video, title=row['title'],
                 artist=', '.join(item['name'] for item in credits if item.get('name')),
@@ -78,13 +78,26 @@ def song(row):
                                                   'uploaders', 'unclassified_credits') if field in row})
 
 
+_ALLOWED_CREDIT_KEYS = frozenset({'name', 'id', 'browseId', 'role', 'provider'})
+
+
+def _clean_credits(credits):
+    if not isinstance(credits, list):
+        return credits
+    return [
+        {k: v for k, v in item.items() if k in _ALLOWED_CREDIT_KEYS} if isinstance(item, dict) else item
+        for item in credits
+    ]
+
+
 def source_fields(row):
     """Preserve supplied YouTube source metadata in raw and normalized catalog rows.
 
     An album occurrence supplies no implicit availability or official-track
     status. Keep unknown values unknown, and retain the full performing credit.
     """
-    credits = row.get('credits') or row.get('artists')
+    raw_credits = row.get('credits') or row.get('artists')
+    credits = _clean_credits(raw_credits)
     album = row.get('album') or ''
     release = album if isinstance(album, dict) else {}
     return dict(album=release.get('name') if release else album,

@@ -88,10 +88,10 @@ def test_album_preparation_reuses_one_day_aggregate_across_both_spaces(store):
         snapshot.store.conn.set_trace_callback(statements.append)
         prepared = album_choices.prepare(snapshot.store, 100, [])
         assert [row['browse_id'] for row in prepared] == ['release']
-        assert sum('COUNT(DISTINCT d.day)' in sql for sql in statements) == 1
+        assert sum('COUNT(DISTINCT day)' in sql for sql in statements) == 1
         # Inclusion is a consumer filter; it must not poison the shared context memo.
         assert snapshot.store.collection.taste_album_contexts(include_browse={'missing'})
-        assert sum('COUNT(DISTINCT d.day)' in sql for sql in statements) == 1
+        assert sum('COUNT(DISTINCT day)' in sql for sql in statements) == 1
 
 
 def test_context_allocation_does_not_prefer_the_average_of_separated_interests():

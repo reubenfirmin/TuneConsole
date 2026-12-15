@@ -5,7 +5,6 @@ import json
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
 from tests.enrichment_support import complete_entries
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
-from yt_playlist.repos import metadata_runtime
 
 
 @pytest.fixture(scope='module')
@@ -14,11 +13,8 @@ def _pristine_current_schema():
         yield schema
 
 
-@pytest.fixture(params=['evidence', 'runtime'])
-def provider_store(store, request, monkeypatch):
-    if request.param == 'runtime':
-        with store.conn:
-            metadata_runtime.activate(store.conn)
+@pytest.fixture
+def provider_store(store, monkeypatch):
     monkeypatch.setattr(store.enrichment_reports, 'now_fn', lambda: 1_000_000.)
     return store
 

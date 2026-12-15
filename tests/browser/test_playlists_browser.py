@@ -114,9 +114,9 @@ def test_delete_then_action_log_undo_keeps_local_source_choice(
         playlist = next(item for item in store.playlists.get_playlists() if item.title == 'Beta')
         saved = store.playlists.device_playlist(playlist.id)
         store.playlists.edit_device_playlist(playlist.id, saved['content_hash'], 'append',
-                                             added=[(*local, 'local', local[0])])
+                                             added=[local])
     else:
-        pid = store.playlists.create_device_playlist('Local saved songs', [(*local, 'local', local[0])])
+        pid = store.playlists.create_device_playlist('Local saved songs', [local])
         playlist = store.playlists.get_playlist(pid)
     expected = _choices(store, playlist.id)
     page.goto(live_pl_app)

@@ -6,7 +6,7 @@ import time
 from . import fao, file_collection
 from .activity import check_cancellable_work
 from .collection_files import record_id
-from .action_backup_paths import record_id as backup_record_id
+from .file_paths import action_backup_record_id as backup_record_id
 
 
 class CollectionCandidates:

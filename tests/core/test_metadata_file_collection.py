@@ -14,7 +14,7 @@ from yt_playlist.core import fao
 from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import metadata_native
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
 from yt_playlist.repos.metadata_observations import MetadataObservation

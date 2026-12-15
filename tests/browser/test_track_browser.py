@@ -512,7 +512,7 @@ def test_variants_and_membership_tables_show_each_known_source(song_app, page, t
     page.on('pageerror', lambda error: errors.append(str(error)))
     store = song_app['store']
     store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', '', 180,
-                             thumbnail='/static/nag/identities.png')
+                             thumbnail='/static/nag/identities.webp')
     recording = store.tracks.recording_for_source('owned-song')
     page.set_viewport_size({'width': width, 'height': 900})
     page.goto(song_app['base'] + '/track/owned-song')
@@ -560,7 +560,7 @@ def test_variants_and_membership_tables_show_each_known_source(song_app, page, t
         source = variants.locator('tr.track-variant-row').filter(has=page.locator(f'.track-variant-variation [title$="{filename}"]'))
         expect(source.locator('.track-variant-variation')).to_have_text('Local')
         expect(source.locator('.track-variant-musicbrainz')).to_have_text(reference)
-        expect(source.locator('.pl-thumb')).to_have_attribute('src', '/static/nag/identities.png')
+        expect(source.locator('.pl-thumb')).to_have_attribute('src', '/static/nag/identities.webp')
         expect(source.locator('.unavail')).to_have_count(0)
     expect(variants.get_by_role('link', name=reference, exact=True)).to_have_count(2)
     expect(variants.locator('tr[data-vid]:not([data-vid=""]) .track-variant-musicbrainz a')).to_have_count(0)
@@ -599,7 +599,7 @@ def test_all_version_albums_keep_links_metadata_and_save_controls(song_app, page
     live = table.locator('tbody tr').filter(has=page.get_by_role('link', name='Live release', exact=True))
     expect(live.locator('td')).to_have_text(['', 'Live release', '1998', '1', '', '', 'Save'])
     expect(live.get_by_role('link', name='Live release', exact=True)).to_have_attribute('href', '/album?browse=MPRE_live')
-    expect(live.locator('.album-art-slot img')).to_have_attribute('src', '/static/nag/intro.png')
+    expect(live.locator('.album-art-slot img')).to_have_attribute('src', '/static/nag/intro.webp')
     expect(table.get_by_role('link', name='Unrelated release', exact=True)).to_have_count(0)
     for width in (1024, 1440, 1920):
         page.set_viewport_size({'width': width, 'height': 1000})
@@ -777,7 +777,7 @@ def test_native_position_disambiguates_repeated_videos_after_sorting(song_app, p
 @pytest.mark.parametrize('width', [1280])
 def test_track_details_actions_and_navigation(song_app, page, width, tmp_path):
     song_app['store'].tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', 'Album', 180,
-                                          thumbnail='/static/nag/identities.png')
+                                          thumbnail='/static/nag/identities.webp')
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 900})
@@ -830,7 +830,7 @@ def test_track_library_tables_align_artwork_and_show_album_details(song_app, pag
 
     store = song_app['store']
     store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', 'Album', 180,
-                             thumbnail='/static/nag/identities.png')
+                             thumbnail='/static/nag/identities.webp')
     seed_track_album(song_app)
     store.tracks.update_recording_metadata(store.tracks.recording_for_source('owned-song'), {
         'title': 'Paris 1985', 'artist': 'Lecomte de Brégeot, Elle Valenci',
@@ -1004,7 +1004,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
 
     # While the listener is inspecting a day, polling must not remove its focus.
     store.history.record_play_event(song_app['main_id'], track['identity_key'], 'owned-song', played + 3600)
-    page.clock.fast_forward(2100)
+    page.clock.fast_forward(10100)
     expect(days.first).to_be_focused()
     expect(tooltip).to_have_css('opacity', '1')
     page.keyboard.press('Tab')
@@ -1012,7 +1012,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
     expect(tooltip).to_have_text(days.last.get_attribute('aria-label'))
     days.last.blur()
     with page.expect_response(lambda response: '/history' in response.url):
-        page.clock.fast_forward(2100)
+        page.clock.fast_forward(10100)
     expect(days.first).to_have_attribute('data-count', '2')
     expect(tooltip).to_have_css('opacity', '0')
     days.first.focus()
@@ -1024,7 +1024,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
     page.route('**/history', lambda route: pending.append(route))
     days.first.blur()
     with page.expect_request(lambda request: '/history' in request.url):
-        page.clock.fast_forward(2100)
+        page.clock.fast_forward(10100)
     page.clock.run_for(50)
     assert len(pending) == 1
     days.first.focus()

@@ -1,5 +1,4 @@
 """Current explicit values and immutable file revision identities on sources."""
-import sqlite3
 
 from yt_playlist.repos import source_metadata
 
@@ -16,21 +15,11 @@ def head(conn, entry_id, field_code):
 
 
 def next_identity(conn):
-    try:
-        max_id = conn.execute(f'SELECT COALESCE(MAX(id), 0) FROM {TABLE}').fetchone()[0]
-    except sqlite3.OperationalError as error:
-        if f'no such table: {TABLE}' not in str(error):
-            raise
-        max_id = 0
-    try:
-        pending = conn.execute(
-            "SELECT COALESCE(MAX(subject_id), 0) FROM collection_file_writes "
-            "WHERE kind='runtime-metadata' AND receipt_subkind='choices'"
-        ).fetchone()[0]
-    except sqlite3.OperationalError as error:
-        if 'no such' not in str(error):
-            raise
-        pending = 0
+    max_id = conn.execute(f'SELECT COALESCE(MAX(id), 0) FROM {TABLE}').fetchone()[0]
+    pending = conn.execute(
+        "SELECT COALESCE(MAX(subject_id), 0) FROM collection_file_writes "
+        "WHERE kind='runtime-metadata' AND receipt_subkind='choices'"
+    ).fetchone()[0]
     return max(max_id, pending) + 1
 
 
@@ -54,9 +43,3 @@ def save(conn, entry_id, field_code, identity, provider, revision, kind, text, n
         (entry_id, field_code, choice_id, provider, revision, kind, text, number, genre),
     )
     source_metadata.refresh_entries(conn, (entry_id,))
-
-
-def relation(conn):
-    """Open the prior file inventory during an explicit offline export."""
-    installed = conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (VIEW,)).fetchone()
-    return VIEW if installed else 'metadata_runtime_choices'

@@ -17,7 +17,7 @@ from tests.store_fixture_support import (
     without_query_timing,
 )
 from yt_playlist.composition.store import Store
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.library import personal_scores
 from yt_playlist.rec import embedding_training as embed, rec_params, score_weights, recording_ranking
 from yt_playlist.core import personal_score_cache
@@ -97,7 +97,7 @@ def genre_ranking(preference_store, monkeypatch, taste_parameter_inputs):
 def test_genre_edits_reset_and_restore_update_scores_and_served_provenance(
         genre_ranking):
     store, key, axis = genre_ranking
-    assert mode_composition.scheduled(store, 2000) is not None
+    assert pool_composition.scheduled(store, 2000) is not None
     original = candidate(store, key)
     assert original is not None and len(pool(store, 'wheelhouse')) == 4
     original_pool = pool(store, 'wheelhouse')
@@ -105,7 +105,7 @@ def test_genre_edits_reset_and_restore_update_scores_and_served_provenance(
 
     def rerank():
 
-        assert mode_composition.scheduled(store, 2000) is not None
+        assert pool_composition.scheduled(store, 2000) is not None
 
     for weight in (.5, 1.5, 0):
         # This original workflow owns persisted edits, real rank changes and

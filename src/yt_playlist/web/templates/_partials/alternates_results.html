@@ -1,17 +1,30 @@
-{# Alternate-version search results, swapped into #alt-results by findAlternates. Each checkbox carries
-   the full track as JSON so /add-tracks can add the chosen versions without a server-side search cache
-   (the modal's "Add" button hx-includes #alt-results). The hidden after_video_id anchors the insert so
-   chosen versions land just below the source track. #}
-<div data-alternate-source="{{ source_video_id }}">
+{# Alternate-version search results, swapped into #alt-results. In playlist mode each checkbox carries
+   the full track as JSON so /add-tracks can add chosen versions below after_video_id. In collection_mode
+   (opened outside a playlist, e.g. On Air) each row carries hover-to-play, a track link, and a
+   toggleable Collection bookmark without triggering playback or recording song-equivalence links. #}
+{% from '_partials/thumbnails.html' import track_thumbnail %}
+{% from '_partials/music_library_control.html' import song_bookmark %}
+<div data-alternate-source="{{ source_video_id }}"{% if collection_mode|default(false) %} class="alt-collection"{% endif %}>
 {% if not results %}
-  <p class="muted">No other versions found.</p>
+  {% if not alt_error|default('') %}<p class="muted">No other versions found.</p>{% endif %}
 {% else %}
-<input type="hidden" name="after_video_id" value="{{ source_video_id }}">
+{% if not collection_mode|default(false) %}<input type="hidden" name="after_video_id" value="{{ source_video_id }}">{% endif %}
 <div class="alt-list">
   {% for r in results %}
+  {% if collection_mode|default(false) %}
+  <div class="alt-row" data-video-id="{{ r.videoId }}"{% if not r.duration %} data-missing-duration="true"{% endif %}>
+    {{ track_thumbnail(r.thumbnail, r.title, video_id=r.videoId) }}
+    <span class="alt-meta">
+      <a class="alt-title" href="{{ track_url(r) }}" @click.stop>{{ r.title }}</a>
+      <span class="alt-sub">{{ r.artist }}{% if r.album %} · {{ r.album }}{% endif %}
+        {% if r.kind %}<span class="alt-kind">{{ r.kind }}</span>{% endif %}</span>
+    </span>
+    <span class="mono alt-dur">{% if r.duration %}{{ '%d:%02d'|format(r.duration // 60, r.duration % 60) }}{% else %}<span class="muted">-</span>{% endif %}</span>
+    {{ song_bookmark({"video_id": r.videoId, "title": r.title, "artist": r.artist, "album": r.album, "album_browse_id": r.album_browse, "duration_s": r.duration, "thumbnail": r.thumbnail, "add_token": r.add_token|default(''), "remove_token": r.remove_token|default(''), "owned": r.owned|default(false), "retained": r.retained|default(false), "can_remove": r.can_remove|default(false)}) }}
+  </div>
+  {% else %}
   <label class="alt-row">
     <input type="checkbox" name="track" data-video-id="{{ r.videoId }}" value='{{ r|tojson }}'>
-    {% from '_partials/thumbnails.html' import track_thumbnail %}
     {{ track_thumbnail(r.thumbnail, r.title, video_id=r.videoId) }}
     <span class="alt-meta">
       <a class="alt-title" href="{{ track_url(r) }}" @click.stop>{{ r.title }}</a>
@@ -20,6 +33,7 @@
     </span>
     <span class="mono alt-dur">{% if r.duration %}{{ '%d:%02d'|format(r.duration // 60, r.duration % 60) }}{% else %}<span class="muted">-</span>{% endif %}</span>
   </label>
+  {% endif %}
   {% endfor %}
 </div>
 {% endif %}

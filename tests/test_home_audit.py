@@ -151,9 +151,30 @@ def test_audit_appends_across_reconfigure_and_rotates_separately(store, audit_pa
     record(1001)
     assert len(_rows(audit_path)) == 2
     handler = logging.getLogger("yt_playlist.home_audit").handlers[0]
-    assert handler.backupCount == 30
+    assert handler.backupCount == 3
     handler.doRollover()
     record(1002)
     assert len(_rows(audit_path)) == 1
     archives = list(audit_path.parent.glob("home-cards.jsonl.*"))
     assert len(archives) == 1 and len(_rows(archives[0])) == 2
+
+
+def test_audit_prunes_expired_archives_on_startup(tmp_path):
+    path = tmp_path / "home-cards.jsonl"
+    dates = [f"2026-12-0{day}" for day in range(1, 6)]
+    for day in dates:
+        (tmp_path / f"home-cards.jsonl.{day}").write_text("{}\n", encoding="utf-8")
+    logger = logging.getLogger("yt_playlist.home_audit")
+    saved = list(logger.handlers), logger.level, logger.propagate
+    try:
+        logsetup.configure_home_audit(path)
+        remaining = sorted(p.name for p in tmp_path.glob("home-cards.jsonl.*"))
+        assert remaining == [f"home-cards.jsonl.2026-12-0{day}" for day in (3, 4, 5)]
+    finally:
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
+        for handler in saved[0]:
+            logger.addHandler(handler)
+        logger.setLevel(saved[1])
+        logger.propagate = saved[2]

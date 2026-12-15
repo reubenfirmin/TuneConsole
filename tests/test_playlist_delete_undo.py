@@ -1,4 +1,4 @@
-"""Ordinary Delete/Undo keeps authoritative songs and their source choices."""
+"""Ordinary Delete/Undo keeps authoritative songs."""
 import json
 from contextlib import contextmanager
 
@@ -13,7 +13,7 @@ from yt_playlist.controllers.youtube.playlist_deletion import (
 from yt_playlist.web.app import create_app
 
 
-FIELDS = ('recording_id', 'recording_reference', 'playback_source_policy', 'source_pin_id')
+FIELDS = ('recording_id', 'recording_reference')
 
 
 def _choices(store, playlist):
@@ -38,7 +38,7 @@ def _mixed(store, tmp_path):
     account = store.accounts.upsert_account('main', None, True)
     local = _local(store, tmp_path)
     playlist = store.playlists.create_device_playlist('Saved songs', [
-        _video(store, 'one'), (*local, 'local', local[0]), _video(store, 'two')],
+        _video(store, 'one'), local, _video(store, 'two')],
         account_id=account, generated=True, now=1)
     scope = store.playlists.get_playlist(playlist).playlist_scope_id
     store.playlists.set_playlist_group(scope, 'Saved group')
@@ -63,7 +63,7 @@ def test_ordinary_delete_undo_restores_song_order_and_exact_choices(store, tmp_p
         clients = {account: provider}
     else:
         local = _local(store, tmp_path)
-        playlist = store.playlists.create_device_playlist('Saved songs', [(*local, 'local', local[0])])
+        playlist = store.playlists.create_device_playlist('Saved songs', [local])
         clients = {}
     expected = _choices(store, playlist)
     with _http(store, clients) as http:
@@ -139,7 +139,7 @@ def test_source_availability_changes_do_not_duplicate_saved_uploads(store, tmp_p
 @pytest.mark.parametrize('failure', ['backup', 'action', 'edit', 'pending-mirror'])
 def test_local_delete_does_not_lose_an_unprotected_playlist(store, tmp_path, monkeypatch, failure):
     local = _local(store, tmp_path)
-    playlist = store.playlists.create_device_playlist('Saved songs', [(*local, 'local', local[0])])
+    playlist = store.playlists.create_device_playlist('Saved songs', [local])
     expected = _choices(store, playlist)
 
     def unavailable(*args, **kwargs):

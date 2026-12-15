@@ -235,3 +235,30 @@ def append(conn, entry, recording, field, source, operation, value, at, *, genre
 def _refresh_source(conn, recording, field):
     if field in ('album', 'duration_s', 'mb_year', 'available'):
         recording_selection.refresh(conn, (recording,))
+
+
+def prune_routine_selections(conn, *, after_id=0, limit=2048):
+    """Prune routine automatic select rows that carry no repair evidence."""
+    if not conn.in_transaction:
+        raise RuntimeError('Metadata history pruning requires an outer transaction')
+    rows = conn.execute(
+        f"SELECT id, recording_id FROM {TABLE} "
+        "WHERE operation='select' AND id>? ORDER BY id LIMIT ?",
+        (int(after_id), int(limit)),
+    ).fetchall()
+    if not rows:
+        return 0, 0
+    next_cursor = rows[-1][0] if len(rows) == limit else 0
+    by_recording = {}
+    for event_id, rec_id in rows:
+        by_recording.setdefault(rec_id, []).append(event_id)
+    redirects_available = REDIRECTS.available(conn)
+    removable = []
+    for rec_id, ids in by_recording.items():
+        proofs = (REDIRECTS.read(conn, f'metadata-events:{rec_id}') or {}) if redirects_available else {}
+        for event_id in ids:
+            if str(event_id) not in proofs:
+                removable.append((event_id,))
+    if removable:
+        conn.executemany(f'DELETE FROM {TABLE} WHERE id=?', removable)
+    return len(removable), next_cursor

@@ -33,7 +33,8 @@ class TVCommands:
     def __init__(self, playlists, recipes, accounts, settings, sessions, proposals, *,
                  contents, status, queue, preparation_message, cached, artwork, request_artwork,
                  inspect, access, start, refill, refresh, observe, player, paused, now, logger,
-                 refill_lock=None):
+                 refill_lock=None, tv_preparation=None, genres_repo=None, tuning_state=None,
+                 genre_options=None, event_item=None, max_minutes=None):
         self.playlists, self.recipes, self.accounts = playlists, recipes, accounts
         self.settings, self.sessions, self.proposals = settings, sessions, proposals
         self.contents, self.query_status, self.queue = contents, status, queue
@@ -42,18 +43,61 @@ class TVCommands:
         self.access, self.start_session, self.refill_session, self.refresh = access, start, refill, refresh
         self.observe, self.player, self.paused, self.now, self.logger = observe, player, paused, now, logger
         self.refill_lock = Lock() if refill_lock is None else refill_lock
+        self.tv_preparation, self.genres_repo = tv_preparation, genres_repo
+        self.tuning_state = tuning_state or (lambda: {'genres': [], 'remaining': 0})
+        self.genre_options = genre_options or (lambda: [])
+        self._event_item = event_item
+        self._max_minutes = max_minutes
 
     def status(self):
         return self.query_status()
 
-    def parameters(self, value):
-        try:
-            maximum = None if value == 'unlimited' else int(value)
-        except (ValueError, TypeError):
-            raise ValueError('Choose a video length or Unlimited.') from None
-        if maximum is not None and maximum < 1:
-            raise ValueError('Choose at least one minute, or Unlimited.')
-        self.settings.set_setting('tv_max_minutes', 'unlimited' if maximum is None else str(maximum))
+    def controls(self):
+        minutes = self._max_minutes() if callable(self._max_minutes) else self.status()['max_minutes']
+        tuning = self.tuning_state()
+        return {
+            'max_minutes': minutes,
+            'genres': tuning['genres'],
+            'tuning_remaining': round(tuning['remaining']),
+            'genre_options': list(self.genre_options()),
+        }
+
+    def parameters(self, value=None, *, genres=None, reset_tuning=False):
+        if value is not None:
+            try:
+                maximum = None if value == 'unlimited' else int(value)
+            except (ValueError, TypeError):
+                raise ValueError('Choose a video length or Unlimited.') from None
+            if maximum is not None and maximum < 1:
+                raise ValueError('Choose at least one minute, or Unlimited.')
+            self.settings.set_setting('tv_max_minutes', 'unlimited' if maximum is None else str(maximum))
+        steering_changed = False
+        if reset_tuning:
+            if self.tv_preparation is not None:
+                self.tv_preparation.clear_tuning()
+            steering_changed = True
+        elif genres is not None:
+            if self.tv_preparation is None:
+                raise ValueError('TV tuning storage is not available.')
+            if (not isinstance(genres, list) or len(genres) > 100
+                    or any(not isinstance(item, str) or not 0 < len(item) <= 100 for item in genres)):
+                raise ValueError('Choose valid TV genres.')
+            tuning = self.tuning_state()
+            known = set(self.genres_repo.taxonomy()['families']) if self.genres_repo is not None else set()
+            known.update(option['family'] for option in self.genre_options() if option.get('family'))
+            known.update(tuning['genres'])
+            cleaned = list(dict.fromkeys(genres))
+            if any(genre not in known for genre in cleaned):
+                raise ValueError('Unknown TV genre.')
+            if cleaned:
+                self.tv_preparation.save_tuning(cleaned, self.now() + 4 * 3600)
+            else:
+                self.tv_preparation.clear_tuning()
+            steering_changed = True
+        if steering_changed:
+            if (pool := self.cached()) and pool.get('state') == 'exhausted':
+                self.proposals.put_proposals('tv_pool', {**pool, 'retry_at': 0, 'state': 'searching'}, self.now())
+            self.refresh()
         return self.status()
 
     def artist_artwork(self, artist):
@@ -143,7 +187,11 @@ class TVCommands:
     def event(self, pid, form):
         if self.paused():
             return {'ok': True}
-        contents = self.contents(pid, artwork=False)
+        video_id = form.get('video_id')
+        if callable(self._event_item):
+            contents = self._event_item(pid, video_id)
+        else:
+            contents = self.contents(pid, artwork=False)
         if contents is None:
             raise LookupError('Video playlist not found.')
         playlist, items = contents

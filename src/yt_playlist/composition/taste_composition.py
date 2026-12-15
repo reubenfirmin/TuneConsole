@@ -34,6 +34,7 @@ def taste(store, *, rec_worker=None):
         maintenance=lambda: progressive.maintenance_view(store),
         groups_published=lambda: group_viz.prepared(store), group_view=lambda: group_serving.view(store),
         group_progress=lambda: group_serving.progress(store),
+        group_summary=lambda: group_serving.summary(store),
         mix_choices=lambda now: taste_reading_composition.read(store, 'mix_choices', now),
         overview=lambda now, **kw: taste_reading_composition.read(store, 'overview', now, **kw),
         transparency=lambda now: taste_reading_composition.read(store, 'model_transparency', now),
@@ -61,6 +62,8 @@ def taste(store, *, rec_worker=None):
         scorecard=lambda start, end: scorecard.recommendation_scorecard(store, start, end))
     queries = TasteQueries(store.rec_model, store.rec_query, store.discovery, store.rec_proposals,
         store.rec_evidence, store.history, store.settings, coverage=store.enrichment_reports, readings=readings,
-        parameter=lambda name: rec_params.get_param(store, name), breadth=lambda: taste_analysis.taste_breadth(store),
+        parameter=lambda name: rec_params.get_param(store, name),
+        parameters=lambda names: rec_params.get_params(store, names),
+        breadth=lambda: taste_analysis.prepared_breadth(store),
         ranked=ranked, tuning=lambda now: album_tuning.state(store, now))
     return changes, queries

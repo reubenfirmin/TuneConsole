@@ -103,13 +103,6 @@ def scoped_fields(subject, data):
                 [data.get('entry_id'), data.get('input_video_id')]) == [subject['entry_id'], subject['video_id']]}
 
 
-def replaces_hint(layout, source, current, hints):
-    if layout == 'runtime':
-        return source in ('catalog_import', 'discovery_import')
-    return any(hint['value'].kind not in ('unresolved', 'withdrawn') and hint['value'].selected() == current
-               for hint in hints)
-
-
 def reusable_recording_fields(inputs):
     """An equivalent recording may supply absent base selections only."""
     if inputs['layout'] == 'runtime' and inputs['target_entry'] is None:
@@ -129,7 +122,9 @@ def reused_recording_selection(inputs, field):
         value, genre, at = history[5], history[6], history[7]
         evidence = {'recording_id': before['id'], 'selection_id': history[0]}
     else:
-        value, genre, at = before[field], before['genre_key'] if field == 'genre' else None, None
+        value = before[field]
+        genre = before['genre_key'] if field == 'genre' else None
+        at = inputs.get('selection_times', {}).get(field)
         evidence = {'recording_id': before['id']}
     prepared = metadata_values.prepare_value(field, value, genre=genre,
         unit=metadata_values.DEFAULT_UNIT.get(field) if value not in (None, '') else None)

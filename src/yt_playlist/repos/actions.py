@@ -162,6 +162,92 @@ class ActionRepo(Repo):
         return self._owned_records("WHERE kind<>'tv_launch'")
 
     @synchronized
+    def get_actions_by_ids(self, action_ids):
+        ids = sorted({int(aid) for aid in action_ids if aid is not None})
+        if not ids:
+            return []
+        rows = []
+        for batch in chunked(ids):
+            rows.extend(self._owned_records(
+                f"WHERE id IN ({in_placeholders(batch)}) AND kind<>'tv_launch'",
+                tuple(batch),
+            ))
+        rows.sort(key=lambda facts: facts['row']['id'], reverse=True)
+        return rows
+
+    @synchronized
+    def copy_playlist_headers(self):
+        rows = self.conn.execute(
+            "SELECT id, kind, recovery_filename, recovery_digest, recovery_bytes "
+            "FROM actions WHERE kind='copy_playlist' AND status<>'draft' ORDER BY id DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @synchronized
+    def get_actions_page(self, *, limit=50, offset=0, exclude_ids=()):
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+        excluded = sorted({int(aid) for aid in exclude_ids if aid is not None})
+        base_where = "WHERE status<>'draft' AND kind NOT IN ('tv_launch','gc_generated')"
+        conn = self.conn
+        borrowed = conn.in_transaction
+        if not borrowed:
+            conn.execute('BEGIN')
+        try:
+            if not excluded:
+                total = conn.execute(f'SELECT COUNT(*) FROM actions {base_where}').fetchone()[0]
+                if not total or offset >= total:
+                    return [], total
+                rows = conn.execute(
+                    f'SELECT * FROM actions {base_where} ORDER BY id DESC LIMIT ? OFFSET ?',
+                    (limit, offset),
+                ).fetchall()
+            elif len(excluded) <= 500:
+                ph = in_placeholders(excluded)
+                where = f'{base_where} AND id NOT IN ({ph})'
+                total = conn.execute(f'SELECT COUNT(*) FROM actions {where}', tuple(excluded)).fetchone()[0]
+                if not total or offset >= total:
+                    return [], total
+                rows = conn.execute(
+                    f'SELECT * FROM actions {where} ORDER BY id DESC LIMIT ? OFFSET ?',
+                    tuple(excluded) + (limit, offset),
+                ).fetchall()
+            else:
+                excluded_set = set(excluded)
+                all_ids = [
+                    row[0] for row in conn.execute(f'SELECT id FROM actions {base_where} ORDER BY id DESC')
+                    if row[0] not in excluded_set
+                ]
+                total = len(all_ids)
+                page_ids = all_ids[offset:offset + limit]
+                if not page_ids:
+                    return [], total
+                rows = conn.execute(
+                    f"SELECT * FROM actions WHERE id IN ({in_placeholders(page_ids)}) ORDER BY id DESC",
+                    tuple(page_ids),
+                ).fetchall()
+            if not rows:
+                return [], total
+            records = {}
+            for row in rows:
+                owner = dict(row)
+                backups = action_backup_inventory.records(conn, row['id'])
+                records[row['id']] = dict(row=owner, targets=[], steps=[], backups=backups)
+            action_ids = list(records)
+            for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
+                for batch in chunked(action_ids):
+                    for child in conn.execute(
+                        f'SELECT * FROM action_{table} WHERE action_id IN ({in_placeholders(batch)}) '
+                        f'ORDER BY action_id,{child_order}',
+                        batch,
+                    ):
+                        records[child['action_id']][table].append(dict(child))
+            return list(records.values()), total
+        finally:
+            if not borrowed:
+                conn.rollback()
+
+    @synchronized
     def versions(self, kind):
         """Small action headers for detecting writes across an external read."""
         return dict(self.conn.execute('SELECT id,status FROM actions WHERE kind=? ORDER BY id DESC', (kind,)))

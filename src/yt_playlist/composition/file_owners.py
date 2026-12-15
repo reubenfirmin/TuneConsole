@@ -1,7 +1,6 @@
 """File roots for SQL readers, maintenance and private database cleanup."""
 from contextlib import contextmanager, ExitStack
 import tempfile
-from types import SimpleNamespace
 
 from yt_playlist.composition import vibe_models, vibe_provenance
 from yt_playlist.core import (album_description_files, collection_recovery, evidence_ledger,
@@ -12,12 +11,9 @@ from yt_playlist.repos import (embedding_files, metadata_runtime_files, profile_
 from yt_playlist.repos.state_document_files import OWNERS as DOCUMENT_OWNERS
 
 
-_GROUP_DOCUMENTS = SimpleNamespace(
-    root_for_database=lambda path, memory_key: file_paths.root_for_database(path, memory_key, 'groups'),
-)
 _MODEL_FILES = {'vibe-provenance': vibe_provenance, 'vibe-models': vibe_models,
                 'profiles': profile_files, 'embeddings': embedding_files}
-_RETAINED = (evidence_ledger, served_facts, collection_recovery, _GROUP_DOCUMENTS,
+_RETAINED = (evidence_ledger, served_facts, collection_recovery,
              recommendation_outputs, metadata_runtime_files)
 
 
@@ -44,7 +40,6 @@ def maintenance_roots(path, key, inbox):
     pending.extend(file_paths.root_for_database(path, key, domain) for domain in _MODEL_FILES)
     pending.extend(owner.root_for_database(path, key) for owner in
                    (evidence_ledger, collection_recovery, recommendation_outputs, served_facts))
-    pending.append(file_paths.root_for_database(path, key, 'preparation'))
     return contracts, tuple(pending)
 
 

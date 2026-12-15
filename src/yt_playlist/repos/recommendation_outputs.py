@@ -1,6 +1,5 @@
 """Bounded opaque output files owned directly by recommendation publications."""
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 import time
 from contextlib import contextmanager
@@ -10,7 +9,7 @@ from yt_playlist.core.recommendation_files import RecommendationFiles
 from yt_playlist.repos import recommendation_file_writes, recommendation_output_records
 from yt_playlist.repos.recommendation_output_records import (
     OUTPUT_OWNERS, PUBLICATION_TABLES,
-    RADIO_SEED_OWNER, RADIO_SEED_SETTING, RADIO_SEED_SURFACE, REPORT_OWNER, REPORT_PARTS, SAVED_OUTPUTS,
+    RADIO_SEED_OWNER, RADIO_SEED_SETTING, RADIO_SEED_SURFACE, REPORT_OWNER, SAVED_OUTPUTS,
     protected_saved,
     saved_reference,
 )
@@ -61,7 +60,8 @@ class OrphanCollector:
     def __init__(self, root, *, owners=None):
         self.root = Path(root)
         self.owners = tuple((owner, 'filename') for owner in OUTPUT_OWNERS) if owners is None else tuple(owners)
-        self.paths = file_collection.walk_entries(self.root, max_depth=2)
+        self._cursor = None
+        self._cursor_finished = False
         self.batch = None
         self._batch_entries = 0
         self.removed = self.byte_size = 0
@@ -69,8 +69,19 @@ class OrphanCollector:
         self._collecting = False
         self._batch_limit = 256
 
+    def _ensure_cursor(self):
+        if self._cursor is None:
+            from yt_playlist.core import file_paths
+            self._cursor = file_collection.Cursor(
+                self.root, '.collect.json', file_paths.is_shard_dir, ('by-id', ''),
+            )
+        return self._cursor
+
     def close(self):
-        self.paths.close()
+        if self._cursor is not None:
+            self._cursor.close()
+            self._cursor = None
+        self._cursor_finished = False
         self.batch = None
         self._batch_entries = 0
 
@@ -79,35 +90,38 @@ class OrphanCollector:
         if not 1 <= limit <= 512:
             raise ValueError('Invalid prepared output collection batch')
         self._batch_limit = limit
-        if self.batch is None:
-            entries = list(islice(self.paths, limit))
-            self._batch_entries = len(entries)
-            self.batch = [path for path in entries if path is not None and record_id(path) is not None]
-        if not self._batch_entries:
-            yield []
-            return
-        with (self.root / '.readers.lock').open('a+b') as stream:
-            unlock = fao._try_file_lock(stream, exclusive=True)
-            if unlock is None:
+        with file_collection.collector(self.root) as admitted:
+            if not admitted:
                 yield None
                 return
+            if self.batch is None:
+                cursor = self._ensure_cursor()
+                cursor.finished = False
+                steps = 0
+                paths = []
+                for _ in range(limit):
+                    path = cursor.next()
+                    if cursor.finished:
+                        break
+                    steps += 1
+                    if path is not None and record_id(path) is not None:
+                        paths.append(path)
+                self._batch_entries = steps
+                self.batch = paths
+                self._cursor_finished = cursor.finished
+            self._collecting = True
             try:
-                self._collecting = True
                 yield [str(path) for path in self.batch]
             finally:
                 self._collecting = False
-                unlock()
 
     def remove_unowned(self, owned, *, now=None):
-        if not self._batch_entries:
-            self.close()
-            return CollectionProgress()
         if not self._collecting:
             raise RuntimeError('Prepared output collection requires its file protection')
         cutoff = (time.time() if now is None else now) - file_collection.ORPHAN_GRACE_SECONDS
         changed = set()
         try:
-            for path in self.batch:
+            for path in (self.batch or ()):
                 check_cancellable_work()
                 if str(path) not in owned:
                     try:
@@ -120,7 +134,7 @@ class OrphanCollector:
                         length = info.compressed_bytes
                         if not fao.delete(path, expected=info.identity, missing_ok=True):
                             continue
-                    except (FileNotFoundError, fao.FileChanged):
+                    except (FileNotFoundError, fao.FileChanged, fao.CorruptFile):
                         continue
                     changed.add(path.parent)
                     self.removed += 1
@@ -129,10 +143,12 @@ class OrphanCollector:
         finally:
             for parent in changed:
                 _sync_directory(parent)
+        if self._cursor is not None:
+            self._cursor.save()
         checked = self._batch_entries
+        pending = not self._cursor_finished
         self.batch = None
         self._batch_entries = 0
-        pending = checked == self._batch_limit
         if not pending:
             self.close()
         removed_ids = tuple(self.removed_ids)

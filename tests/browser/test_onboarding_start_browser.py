@@ -85,8 +85,12 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     page.clock.install()
     page.goto(f'{live_app}/?prepare_attempt=10#directions')
     board = page.locator('#home-mode-cards')
+    cards_trigger = (
+        "every 30s [document.visibilityState === 'visible' && "
+        "document.getElementById('home-mode-cards')?.offsetParent !== null]"
+    )
     ready_cards = board.locator('.gen-card:has(.gen-card-body[data-tracks])')
-    expect(board).to_have_attribute('hx-trigger', 'every 30s')
+    expect(board).to_have_attribute('hx-trigger', cards_trigger)
     expect(page.locator('#onboarding-feed')).to_have_count(0)
     expect(page.locator('.setup-banner')).to_be_hidden()
     expect(page.locator('.global-now-playing')).to_contain_text('Still playing')
@@ -101,7 +105,7 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     # Response delivery precedes HTMX's asynchronous swap/settle timers. Advance
     # them before the next poll so its replacement element owns the timer.
     page.clock.fast_forward(2000)
-    expect(board).to_have_attribute('hx-trigger', 'every 30s')
+    expect(board).to_have_attribute('hx-trigger', cards_trigger)
     publish_live_mix_inputs(store, now=1, count=1)
     with page.expect_response('**/home/cards?prepare_attempt=10') as recovered:
         page.clock.fast_forward(30_000)
@@ -116,7 +120,7 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     # One usable playlist dismisses the preparation note while the incomplete
     # board keeps polling for its remaining lanes.
     expect(board).to_have_attribute('hx-get', '/home/cards?prepare_attempt=10')
-    expect(board).to_have_attribute('hx-trigger', 'every 30s')
+    expect(board).to_have_attribute('hx-trigger', cards_trigger)
     page.clock.fast_forward(2000)
 
     # Publish the remaining ranks so the next ordinary request can assemble all four cards.

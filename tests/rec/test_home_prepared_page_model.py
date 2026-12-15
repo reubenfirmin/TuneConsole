@@ -79,17 +79,6 @@ def test_card_record_gate_other_allowed_paths_skip_mixes_ready():
             mixes_ready=_fail) is True
 
 
-def test_polling_schedule_stops_once_live_or_not_waiting_or_vibe_pending():
-    assert home_prepared.polling_schedule(0, live=True, waiting=True, vibe_pending=False) == (None, 3)
-    assert home_prepared.polling_schedule(0, live=False, waiting=False, vibe_pending=False) == (None, 3)
-    assert home_prepared.polling_schedule(0, live=False, waiting=True, vibe_pending=True) == (None, 3)
-
-
-def test_polling_schedule_advances_and_caps_the_attempt_and_interval():
-    assert home_prepared.polling_schedule(3, live=False, waiting=True, vibe_pending=False) == (4, 24)
-    assert home_prepared.polling_schedule(9, live=False, waiting=True, vibe_pending=False) == (10, 30)
-
-
 def test_with_starter_fallback_is_a_noop_once_anything_is_ready(store):
     from types import SimpleNamespace
     result = SimpleNamespace(protos=['already-ready'], slots=[], preparing=False, choice_context=None)

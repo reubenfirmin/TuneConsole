@@ -28,8 +28,7 @@ def build(ctx) -> APIRouter:
 
     @router.get("/worker-audit")
     def worker_audit(request: Request):
-        runs = ctx.work.executions.audit_records()
-        now, phases = ctx.work.executions.timings()
+        runs, now, phases = ctx.work.executions.audit_snapshot()
         return ctx.templates.TemplateResponse(request, "worker_audit.html", worker_audit_page(runs, phases, now=now))
 
     return router

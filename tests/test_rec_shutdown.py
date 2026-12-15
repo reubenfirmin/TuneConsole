@@ -100,7 +100,7 @@ def test_quit_interrupts_rollup_sql_rolls_back_and_releases_waiting_request(
 
 def test_cancelled_rebuild_does_not_continue_after_best_effort_stage(store, monkeypatch):
     from yt_playlist.controllers.model_preparation import ModelPreparation
-    from yt_playlist.composition import mode_composition
+    from yt_playlist.composition import pool_composition
 
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
@@ -111,7 +111,7 @@ def test_cancelled_rebuild_does_not_continue_after_best_effort_stage(store, monk
         work.close_admission()
         raise WorkClosing("stopped")
 
-    monkeypatch.setattr(mode_composition, "scheduled", cancel)
+    monkeypatch.setattr(pool_composition, "scheduled", cancel)
 
     def unexpected(*args, **kwargs):
         pytest.fail("A cancelled rebuild started another stage")

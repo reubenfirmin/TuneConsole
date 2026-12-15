@@ -4,7 +4,8 @@ import sqlite3
 import pytest
 
 from yt_playlist.repos import metadata_writes as metadata
-from yt_playlist.repos import catalog_writes as catalog, genre_classifications, metadata_history
+from tests import catalog_write_support as catalog
+from yt_playlist.repos import genre_classifications, metadata_history
 
 
 def pair(store):
@@ -59,20 +60,22 @@ def test_equivalent_recording_copies_selected_value_source_and_time(store):
     with store.conn:
         metadata.apply_provider(store.conn, old, 'first', {'genre': 'House'}, ['first', 'second'])
         metadata.select(store.conn, old, 'genre', 'House', 'first', now=42)
-    history = list(map(tuple, store.conn.execute('SELECT * FROM recording_metadata_history WHERE recording_id=?',
-                                                 (previous,))))
-    supplied = history[-1][0]
+    previous_selection = list(map(tuple, store.conn.execute(
+        'SELECT field,runtime_provider_id,selected_at FROM field_metadata_selections '
+        'WHERE recording_id=? ORDER BY field', (previous,))))
     associate(store, recording)
     assert genre_classifications.read(store.conn,'recordings',recording) == 'House'
     assert metadata.selected_source(store.conn,target,'genre')=='first'
-    assert tuple(store.conn.execute("SELECT value,source,changed_at FROM recording_metadata_history "
-        "WHERE recording_id=? AND field='genre' ORDER BY id DESC LIMIT 1", (recording,)).fetchone()) == ('House', 'first', 42)
-    assert metadata_history.event_tuples(store.conn, recording, operation='select')[-1][8]['selection_id'] == supplied
+    assert store.conn.execute(
+        'SELECT selected_at FROM field_metadata_selections WHERE recording_id=? AND field=?',
+        (recording, 'genre')).fetchone()[0] == 42
+    assert metadata_history.event_tuples(store.conn, recording, operation='select')[-1][8]['recording_id'] == previous
     with store.conn:
         metadata.apply_provider(store.conn, target, 'second', {'genre': 'Jazz'}, ['first', 'second'])
     assert store.tracks.get_track_enrichment(target)[0] == 'House'
-    assert list(map(tuple, store.conn.execute('SELECT * FROM recording_metadata_history WHERE recording_id=?',
-                                             (previous,)))) == history
+    assert list(map(tuple, store.conn.execute(
+        'SELECT field,runtime_provider_id,selected_at FROM field_metadata_selections '
+        'WHERE recording_id=? ORDER BY field', (previous,)))) == previous_selection
     assert store.conn.execute('SELECT album,duration_s FROM catalog_tracks WHERE id=?',
                                (old,)).fetchone()[:] == ('Old release', 200)
 
@@ -90,9 +93,9 @@ def test_target_selection_and_item_overrides_survive_equivalence(store, value):
     associate(store, recording)
     assert genre_classifications.read(store.conn,'recordings',recording) == value
     assert metadata.selected_source(store.conn,target,'genre')=='target-provider'
-    assert store.conn.execute('SELECT changed_at FROM recording_metadata_history '
-        "WHERE recording_id=? AND field='genre' AND operation='select' ORDER BY id DESC LIMIT 1",
-        (recording,)).fetchone()[0] == 43
+    assert store.conn.execute(
+        'SELECT selected_at FROM field_metadata_selections WHERE recording_id=? AND field=?',
+        (recording, 'genre')).fetchone()[0] == 43
     assert store.tracks.get_track_enrichment(old)[0] == ''
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (target,)).fetchone()[0] is None
     assert list(map(tuple, store.conn.execute('SELECT * FROM current_runtime_choices'))) == decisions

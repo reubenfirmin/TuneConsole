@@ -128,11 +128,12 @@ def test_album_choices_waiting_fragment_refreshes_until_worker_publishes(store, 
     c, _fc, _iid = _client(store)
     waiting = album_choices_page(c, store)
     assert waiting.status_code == 200
-    assert 'hx-get="/home/album-choices" hx-trigger="every 3s"' in waiting.text
+    assert 'hx-get="/home/album-choices" hx-trigger="every 3s [' in waiting.text
+    assert "document.visibilityState === 'visible'" in waiting.text
     publish_album_pool(store, [{'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X'}], 1)
     ready = album_choices_page(c, store)
     assert 'The Album' in ready.text
-    assert 'hx-get="/home/album-choices" hx-trigger="every 3s"' not in ready.text
+    assert 'hx-get="/home/album-choices" hx-trigger="every 3s' not in ready.text
 
 
 def test_refresh_excludes_the_held_four_without_editing_their_ledger(store, returning_album_listener):

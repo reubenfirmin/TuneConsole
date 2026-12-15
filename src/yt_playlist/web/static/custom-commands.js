@@ -1,53 +1,5 @@
 'use strict';
 
-async function commandRequest(path, method = 'GET', body, signal) {
-  const response = await fetch(path, {method, cache: 'no-store',
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
-    ...(body === undefined ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})});
-  const data = await response.json();
-  if (!response.ok) {
-    const detail = typeof data.detail === 'string' ? data.detail : null;
-    throw new Error(detail || 'Request was not confirmed.');
-  }
-  return data;
-}
-
-function commandRun() {
-  return {
-    tracks: [], definitions: [], command: '', loading: false, busy: false, status: '',
-    async show(tracks) {
-      if (this.busy) return;
-      this.tracks = tracks.map(track => ({recording_id: track.recording_id ?? track.track_id ?? null,
-        video_id: track.video_id ?? null, local_id: track.local_id ?? null}));
-      this.command = '';
-      this.definitions = [];
-      this.status = '';
-      this.loading = true;
-      this.$root.showModal();
-      try {
-        this.definitions = (await commandRequest('/commands/definitions')).items.filter(item => item.enabled);
-      } catch (error) { console.debug('Command definitions unavailable', error); }
-      finally { this.loading = false; }
-    },
-    close() { if (!this.busy) this.tracks = []; },
-    async run() {
-      if (this.busy || !this.command || !this.tracks.length) return;
-      this.busy = true;
-      try {
-        await commandRequest('/commands/run', 'POST', {command_id: this.command, tracks: this.tracks});
-        this.command = '';
-        this.$root.close();
-        this.tracks = [];
-        window.dispatchEvent(new CustomEvent('command-run-queued'));
-      } catch (error) {
-        console.debug('Command submission unconfirmed', error);
-        this.status = 'Submission was not confirmed. Check execution history before trying again.';
-        this.command = '';
-      } finally { this.busy = false; }
-    },
-  };
-}
-
 function customCommands() {
   return {
     labels: {}, definitions: [], loading: true, draft: {}, triggerOpen: false, saving: false, editStatus: '',
@@ -56,13 +8,45 @@ function customCommands() {
     previewJson: '', previewStatus: '', previewSequence: 0, previewContext: '{}', previewLoadedTrack: null,
     previewAbort: null,
     runs: [], historyPage: 0, historyMore: false, historyLoading: false, historyTimer: null, historyAbort: null,
+    historyPendingPoll: false, _onVisibility: null,
     async init() {
       // A restored document can retain a dialog's open attribute without its
       // prior Alpine task state. Keep the ordinary page closed on entry.
       if (this.$refs.editor?.open) this.$refs.editor.close();
       if (this.$refs.workspace?.open) this.$refs.workspace.close();
       this.labels = JSON.parse(document.getElementById('command-trigger-labels').textContent);
+      this._onVisibility = () => {
+        if (!document.hidden && this.historyPendingPoll && this.$root.isConnected) {
+          this.historyPendingPoll = false;
+          this.history(0);
+        }
+      };
+      document.addEventListener('visibilitychange', this._onVisibility);
+      const initialEl = document.getElementById('command-initial-state');
+      if (initialEl) {
+        try {
+          const initial = JSON.parse(initialEl.textContent);
+          this.definitions = initial.definitions || [];
+          this.loading = false;
+          if (initial.history) {
+            this.runs = initial.history.items || [];
+            this.historyPage = 0;
+            this.historyMore = Boolean(initial.history.has_more);
+            if (initial.history.pending && !document.hidden) {
+              this.historyTimer = setTimeout(() => this.history(0), 500);
+            } else if (initial.history.pending) {
+              this.historyPendingPoll = true;
+            }
+          }
+          return;
+        } catch (_) {}
+      }
       await Promise.allSettled([this.load(), this.history(0)]);
+    },
+    destroy() {
+      clearTimeout(this.historyTimer);
+      this.historyAbort?.abort();
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
     },
     async load() {
       try { this.definitions = (await commandRequest('/commands/definitions')).items; }
@@ -244,7 +228,12 @@ function customCommands() {
     async history(page) {
       clearTimeout(this.historyTimer);
       if (!this.$root.isConnected) return;
+      if (document.hidden && page === 0) {
+        this.historyPendingPoll = true;
+        return;
+      }
       if (this.historyLoading) {
+        if (document.hidden) { this.historyPendingPoll = true; return; }
         this.historyTimer = setTimeout(() => this.history(page), 500);
         return;
       }
@@ -257,7 +246,10 @@ function customCommands() {
         this.runs = result.items;
         this.historyPage = page;
         this.historyMore = result.has_more;
-        if (result.pending && page === 0) this.historyTimer = setTimeout(() => this.history(0), 500);
+        if (result.pending && page === 0) {
+          if (document.hidden) this.historyPendingPoll = true;
+          else this.historyTimer = setTimeout(() => this.history(0), 500);
+        }
       } catch (error) { console.debug('Command history unavailable', error); }
       finally { this.historyLoading = false; this.historyAbort = null; }
     },

@@ -11,7 +11,7 @@ from tests.genre_catalog_support import bound_catalog
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.composition.store import Store
 from yt_playlist.composition import model_composition
 from yt_playlist.rec import recording_ranking, rec_params, mode_rules
@@ -170,7 +170,7 @@ def established_rankings(established_modes):
 
 
 def real_rankings(store):
-    mode_composition.scheduled(store, 2000)
+    pool_composition.scheduled(store, 2000)
     while store.recommendations.repository.sweep_underway():
         recording_ranking.run_batch(store, 2000)
     return {lane: store.recommendations.candidate_page('home', 'all', lane)['tracks']

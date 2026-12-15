@@ -17,7 +17,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from yt_playlist.core import radio_journal
-from yt_playlist.core.activity import activity_for, cancellable_work, check_stopping, WorkClosing
+from yt_playlist.core.activity import activity_for, cancellable_work, check_stopping, step_turn, WorkClosing
 from yt_playlist.core.domain_lock import DomainLock
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.rec.radio_candidates import RadioCandidates
@@ -115,10 +115,10 @@ class PlaylistRadio:
         steps = self._background_steps.get(name)
         if steps is None:
             return
-        try:
-            return Again(next(steps))
-        except StopIteration:
-            self._background_steps.pop(name, None)
+        more, result = step_turn(steps)
+        if more:
+            return result
+        self._background_steps.pop(name, None)
 
     def _wake(self, s):
         """Bring the existing coordinator turn forward after a user action.
@@ -160,12 +160,22 @@ class PlaylistRadio:
         # App session ownership survives absent or changing provider output.
         return bool(s and not s.stop.is_set() and not s.stopped_by_user)
 
+    def is_active(self) -> bool:
+        """Report whether a live radio session is currently active in memory."""
+        with self.lock:
+            return bool(self._is_current(self.session))
+
     def record_rating(self, recording, status, at):
         # A local dislike can advance the queue before its rating write finishes.
         with self.lock:
             s = self.session
             if not self._is_current(s) or at < s.started_at:
                 return
+            for collection in (s.tracks, s.heard):
+                for track in collection:
+                    if track.get('recording_id') == recording:
+                        track['rating_status'] = status
+                        track['liked'] = status == 'LIKE'
             visit = next((event for event in reversed(s.journal) if event['kind'] == 'slot'
                           and event['at'] is not None and event['at'] <= at), None)
             if visit and visit['recording'] == recording:
@@ -236,11 +246,20 @@ class PlaylistRadio:
     def bootstrap(self, *, reader=None):
         """Return the panel's session and currently eligible seed suggestions."""
         store = self.ctx.store if reader is None else reader
+        state = self.state(reader=reader)
+        with self.lock:
+            known_menu = self.session is not None or self.used_seed_menu is not None
+        if state.get('active') and known_menu:
+            return {"state": state, "seeds": [], "seedMenu": None,
+                    "playback": {"connected": self.ctx.bridge.connected, "now_playing": self._playing() or None}}
         # Older saved offers may have a durable choice receipt without the
         # separate used-menu pointer. Recover that receipt before projecting an
         # active saved job, whose panel intentionally omits the starter grid.
         menu_id, tracks = self._seed_offer(store)
-        state = self.state(reader=reader)
+        with self.lock:
+            used_menu = self.used_seed_menu
+        if used_menu is not None and 'used_seed_menu' not in state:
+            state['used_seed_menu'] = used_menu
         if state.get('active'):
             return {"state": state, "seeds": [], "seedMenu": None,
                     "playback": {"connected": self.ctx.bridge.connected, "now_playing": self._playing() or None}}
@@ -506,12 +525,32 @@ class PlaylistRadio:
     def history_tracks(self, state, *, reader=None):
         """Render live metadata even when repair deliberately discarded catalog writes."""
         history = state.get('history', [])
+        if not history:
+            return []
+        with self.lock:
+            s = self.session
+            live = self._is_current(s)
+            live_tracks = [dict(t) for t in s.tracks] if live and s else []
+        by_pair = {(t.get('key'), t.get('video_id')): t for t in live_tracks if t.get('key')}
+        by_key = {t.get('key'): t for t in live_tracks if t.get('key')}
+        merged = [
+            {**t, **live_row} if (live_row := by_pair.get((t.get('key'), t.get('video_id'))) or by_key.get(t.get('key')))
+            else dict(t)
+            for t in history
+        ]
+        missing_details = [
+            t['key'] for t in merged
+            if not live or not t.get('title') or not t.get('artist') or t.get('recording_id') is None
+            or 'rating_status' not in t
+        ]
         store = self.ctx.store if reader is None else reader
-        stored = store.radio_catalog.recording_details([t['key'] for t in history])
-        durations = store.tracks.durations_for_videos(list({t['video_id'] for t in history if t.get('video_id')}))
-        return [{**t, **stored.get(t['key'], {}),
+        stored = store.radio_catalog.recording_details(missing_details) if missing_details else {}
+        enriched = [{**t, **stored.get(t['key'], {})} for t in merged]
+        missing_durations = list({t['video_id'] for t in enriched if t.get('video_id') and not t.get('duration')})
+        durations = store.tracks.durations_for_videos(missing_durations) if missing_durations else {}
+        return [{**t,
                  'duration': durations[t['video_id']] if t.get('video_id') in durations
-                 else stored.get(t['key'], {}).get('duration', t.get('duration'))} for t in history]
+                 else stored.get(t['key'], {}).get('duration', t.get('duration'))} for t in enriched]
 
     def _finish_episode(self, s, episode_id, ending, at):
         return radio_launch.finish_episode(self, s, episode_id, ending, at)
@@ -538,7 +577,7 @@ class PlaylistRadio:
                     or now - candidates.now_sampled_at < radio_tuning.NOW_REFRESH_SECONDS
                     or (s.now_requested_at is not None
                         and now - s.now_requested_at < radio_tuning.NOW_REFRESH_SECONDS)):
-                return
+                return False
             s.now_refreshing, s.now_requested_at = True, now
 
         def refresh():
@@ -559,6 +598,7 @@ class PlaylistRadio:
                     s.now_refreshing = False
         try:
             self.work.start_worker(refresh, name="radio-now")
+            return True
         except Exception:
             with self.lock:
                 s.now_refreshing = False
@@ -586,7 +626,7 @@ class PlaylistRadio:
                                          option_id=choice_payload[1], details=choice_payload[2])
         if entry_position is not None:
             result = {**result, 'entries': self.recordings.entries(s, position=entry_position, count=1)}
-        self._notify_ui()
+        self._notify_ui(playback=True)
         return {**status, **result}
 
     def select(self, proposal_id, menu_id, video_id=None, *, recording_key=None, serial=None, intent=None):

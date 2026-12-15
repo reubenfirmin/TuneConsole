@@ -34,6 +34,8 @@ class ServedFiles:
                 encoded = stream.read(served_facts.MAX_BYTES + 1)
         except FileNotFoundError:
             raise ValueError('Unexpectedly missing served diagnostic: ' + str(row['id'])) from None
+        except fao.CorruptFile:
+            raise ValueError('Served diagnostic differs from its captured owner') from None
         if len(encoded) > served_facts.MAX_BYTES:
             raise ValueError('Served diagnostic exceeds its byte budget')
         return served_facts._verified_diagnostic(encoded, row)

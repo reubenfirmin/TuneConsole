@@ -70,14 +70,16 @@ class RecCandidatesRepo(Repo):
         if scoped_listening and not getattr(self.conn, '_is_reader', False):
             scoped_listening = self.conn.execute(
                 "SELECT 1 FROM sqlite_temp_schema WHERE type='view' "
-                "AND name IN ('play_event_subjects','listening_days') LIMIT 1"
+                "AND name IN ('play_event_subjects','listening_days','play_event_calendar') LIMIT 1"
             ).fetchone() is None
         if scoped_listening:
             # Probe only the prepared recordings and their unresolved aliases.
-            exact_plays = ('SELECT n.key,p.id,p.account_id,p.played_at FROM names n '
+            exact_plays = ('SELECT n.key,p.id,p.account_id,p.played_at,p.day FROM names n '
                 'CROSS JOIN play_events p ON p.recording_id=n.recording_id '
-                'UNION ALL SELECT n.key,p.id,p.account_id,p.played_at FROM names n '
+                'UNION ALL SELECT n.key,p.id,p.account_id,p.played_at,p.day FROM names n '
                 'CROSS JOIN play_events p ON p.recording_id IS NULL AND p.unresolved_subject_key=n.key')
+            exact_days = ('SELECT DISTINCT CAST(pe.key AS TEXT) identity_key,pe.account_id,pe.day '
+                'FROM exact_plays pe WHERE pe.day IS NOT NULL')
             # Exact plays already count, including generated plays. Any date
             # left over can only come from a calendar observation.
             calendar_days = ('SELECT n.key identity_key,o.account_id,o.day FROM names n '
@@ -87,6 +89,8 @@ class RecCandidatesRepo(Repo):
         else:
             exact_plays = ('SELECT pe.identity_key key,pe.id,pe.account_id,pe.played_at '
                            'FROM play_event_subjects pe WHERE pe.identity_key IN (SELECT key FROM names)')
+            exact_days = ('SELECT CAST(pe.key AS TEXT) identity_key,pe.account_id,c.day '
+                          'FROM exact_plays pe JOIN play_event_calendar c ON c.event_id=pe.id')
             calendar_days = 'SELECT identity_key,account_id,day FROM listening_days WHERE identity_key IN (SELECT key FROM names)'
         # Give the reconciled listening key text affinity for indexed joins.
         with liked_music_selection(self._store) as (ratings, rating_params):
@@ -97,8 +101,7 @@ class RecCandidatesRepo(Repo):
                 f'{representatives} '
                 'GROUP BY t.identity_key), '
                 f'exact_plays AS MATERIALIZED ({exact_plays}), '
-                'exact_days AS MATERIALIZED (SELECT CAST(pe.key AS TEXT) identity_key,pe.account_id,c.day '
-                'FROM exact_plays pe JOIN play_event_calendar c ON c.event_id=pe.id), '
+                f'exact_days AS MATERIALIZED ({exact_days}), '
                 f'calendar_days AS ({calendar_days}), heard AS ('
                 'SELECT pe.key identity_key,pe.played_at at FROM exact_plays pe '
                 "UNION ALL SELECT d.identity_key,CAST(strftime('%s',d.day||' 12:00:00') AS REAL)+86400 "

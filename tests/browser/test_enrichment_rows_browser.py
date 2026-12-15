@@ -27,10 +27,19 @@ def test_replaced_rows_keep_metadata_menu(live_app, store, page, scope):
     page.on("request", lambda request: metadata_requests.append(request.url)
             if '/songs/metadata?' in request.url and request.method == "GET" else None)
     for iteration in range(3):
-        page.evaluate("""() => enrichPanel(1).applyRow({video_id: 'live-row',
-            row_html: window.liveRowHTML})""")
-        page.wait_for_function("n => window.rowLifecycle.initialized === n", arg=iteration + 1)
-        assert page.evaluate("window.rowLifecycle.destroyed") == iteration
+        page.evaluate("""passIndex => {
+            const holder = document.createElement('template');
+            holder.innerHTML = window.liveRowHTML;
+            holder.content.firstElementChild.setAttribute('data-replace-pass', String(passIndex));
+            enrichPanel(1).applyRow({video_id: 'live-row',
+                row_html: holder.innerHTML});
+        }""", iteration + 1)
+        if scope == "playlist":
+            expect(row).to_have_attribute("data-replace-pass", str(iteration + 1))
+            assert page.evaluate("window.rowLifecycle.initialized") == 0
+        else:
+            page.wait_for_function("n => window.rowLifecycle.initialized === n", arg=iteration + 1)
+            assert page.evaluate("window.rowLifecycle.destroyed") == iteration
         row.get_by_role("button", name="More actions for Live row song").click()
         page.get_by_role('menuitem', name='Edit Metadata').click()
         modal = page.get_by_role('dialog', name='Edit Metadata')

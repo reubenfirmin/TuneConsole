@@ -74,6 +74,134 @@ function genreLookupStatus(event) {
   return 'Looking up genres…';
 }
 
+function tcSongBookmark(initial) {
+  let queue = Promise.resolve();
+  let requestSeq = 0;
+  return {
+    video_id: initial.video_id || '',
+    title: initial.title || '',
+    artist: initial.artist || '',
+    album: initial.album || '',
+    album_browse_id: initial.album_browse_id || '',
+    duration_s: initial.duration_s || null,
+    thumbnail: initial.thumbnail || '',
+    add_token: initial.add_token || '',
+    remove_token: initial.remove_token || '',
+    owned: !!initial.owned,
+    retained: !!initial.retained,
+    can_remove: !!initial.can_remove,
+    status: '',
+    get currentState() {
+      return this.status || (this.owned ? 'saved' : 'new');
+    },
+    get label() {
+      return {
+        saved: !this.can_remove ? 'In library' : 'Remove from library',
+        retry: 'Retry',
+        new: 'Add to library',
+      }[this.currentState];
+    },
+    toggle() {
+      if (!this.video_id || (this.owned && !this.can_remove)) return;
+      const nextSaved = !this.owned;
+      const previous = {owned: this.owned, can_remove: this.can_remove};
+      this.owned = nextSaved;
+      this.can_remove = nextSaved && !this.retained;
+      this.status = '';
+      const seq = ++requestSeq;
+      const payload = {
+        video_id: this.video_id,
+        saved: nextSaved,
+        title: this.title,
+        artist: this.artist,
+        album: this.album || null,
+        album_browse_id: this.album_browse_id || null,
+        duration_s: this.duration_s,
+        thumbnail: this.thumbnail || null,
+        add_token: this.add_token || '',
+        remove_token: this.remove_token || '',
+      };
+      queue = queue.then(async () => {
+        try {
+          const response = await fetch('/track/collection', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(15000),
+          });
+          if (!response.ok) throw new Error('Save failed: ' + response.status);
+          const result = await response.json();
+          if (seq !== requestSeq) return;
+          this.owned = !!result.owned;
+          this.can_remove = !!result.can_remove;
+          this.status = '';
+          window.dispatchEvent(new CustomEvent('music-song-saved', {
+            detail: {video_id: this.video_id, owned: this.owned, can_remove: this.can_remove, state: result.state},
+          }));
+        } catch (error) {
+          console.debug('[Song bookmark] collection save failed', error);
+          if (seq !== requestSeq) return;
+          this.owned = previous.owned;
+          this.can_remove = previous.can_remove;
+          this.status = 'retry';
+        }
+      });
+    },
+  };
+}
+
+let activeAlternateDurationRequest = null;
+function tcFillAlternateDurations(results, durationUrlFor, isActive = () => true) {
+  activeAlternateDurationRequest?.abort();
+  const checkboxRows = Array.from(results.querySelectorAll('input[name="track"]'))
+    .filter(input => !JSON.parse(input.value).duration)
+    .map(input => {
+      const track = JSON.parse(input.value);
+      return {node: input, row: input.closest('.alt-row'), videoId: track.videoId, track, input};
+    });
+  const missingRows = checkboxRows.length ? checkboxRows
+    : Array.from(results.querySelectorAll('.alt-row[data-missing-duration="true"][data-video-id]'))
+      .map(row => ({node: row, row, videoId: row.dataset.videoId, track: null, input: null}));
+  if (!missingRows.length) return Promise.resolve();
+  const controller = new AbortController();
+  activeAlternateDurationRequest = controller;
+  const current = () => activeAlternateDurationRequest === controller &&
+    results.isConnected && !controller.signal.aborted && isActive();
+  const cancel = () => controller.abort();
+  const timer = setTimeout(cancel, 20000);
+  window.addEventListener('pagehide', cancel, {once: true});
+  window.addEventListener('app-page-leaving', cancel, {once: true});
+  const fill = async () => {
+    while (missingRows.length && current()) {
+      const entry = missingRows.shift();
+      try {
+        const response = await fetch(durationUrlFor(entry.videoId), {signal: controller.signal});
+        if (!response.ok) continue;
+        const data = await response.json();
+        if (!current() || !entry.node.isConnected) return;
+        if (data.video_id !== entry.videoId || !Number.isInteger(data.duration) || data.duration <= 0) continue;
+        if (entry.input && entry.track) {
+          const value = JSON.stringify({...entry.track, duration: data.duration});
+          entry.input.value = value;
+          entry.input.setAttribute('value', value);
+        } else if (entry.row) {
+          delete entry.row.dataset.missingDuration;
+        }
+        const durEl = entry.row?.querySelector('.alt-dur');
+        if (durEl) durEl.textContent = `${Math.floor(data.duration / 60)}:${String(data.duration % 60).padStart(2, '0')}`;
+      } catch (error) {
+        if (current()) console.debug('[Alternate versions] duration unavailable', error);
+      }
+    }
+  };
+  return Promise.all(Array.from({length: Math.min(3, missingRows.length)}, fill)).finally(() => {
+    clearTimeout(timer);
+    window.removeEventListener('pagehide', cancel);
+    window.removeEventListener('app-page-leaving', cancel);
+    if (activeAlternateDurationRequest === controller) activeAlternateDurationRequest = null;
+  });
+}
+
 function metadataTarget(song) {
   const field = song.local_metadata && song.local_id ? 'local_id' :
     song.recording_id ? 'recording_id' : song.local_id ? 'local_id' : 'video_id';
@@ -86,12 +214,100 @@ function metadataValues(track, local = false) {
     ...(local ? { album: track.album ?? '' } : {}) };
 }
 
+function openLoadingModal(containerId, { dialogLabel, modalClass, headingTitle, headingSuffix = '', waitingText, onClose = () => {} }) {
+  const container = document.getElementById(containerId);
+  if (!container) return null;
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  const modal = document.createElement('div');
+  modal.className = modalClass;
+  if (dialogLabel) {
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-label', dialogLabel);
+    modal.setAttribute('aria-modal', 'true');
+  }
+  const head = document.createElement('header');
+  head.className = 'modal-head';
+  const heading = document.createElement('h3');
+  heading.textContent = headingTitle;
+  if (headingSuffix) {
+    const suffix = document.createElement('span');
+    suffix.className = 'muted';
+    suffix.textContent = headingSuffix;
+    heading.append(document.createTextNode(' '), suffix);
+  }
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'song-dialog-close';
+  closeBtn.setAttribute('aria-label', 'Close');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', 'm6 6 12 12M6 18 18 6');
+  svg.append(path);
+  closeBtn.append(svg);
+  head.append(heading, closeBtn);
+  const statusEl = document.createElement('p');
+  statusEl.className = 'muted';
+  statusEl.setAttribute('role', 'status');
+  statusEl.textContent = waitingText;
+  modal.append(head, statusEl);
+  backdrop.append(modal);
+  container.replaceChildren(backdrop);
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    window.removeEventListener('keydown', onKeyDown);
+    if (backdrop.parentNode === container) container.replaceChildren();
+    onClose();
+  };
+  const onKeyDown = event => { if (event.key === 'Escape') close(); };
+  backdrop.addEventListener('click', close);
+  modal.addEventListener('click', event => event.stopPropagation());
+  closeBtn.addEventListener('click', close);
+  window.addEventListener('keydown', onKeyDown);
+
+  return {
+    isOpen: () => !closed && modal.isConnected,
+    fail(message) {
+      if (closed || !modal.isConnected) return;
+      statusEl.textContent = message;
+    },
+    fillFromHtml(html) {
+      if (closed || !modal.isConnected) return null;
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const serverModal = doc.querySelector('.modal');
+      if (!serverModal) return null;
+      statusEl.remove();
+      const serverHeading = serverModal.querySelector('.modal-head h3');
+      if (serverHeading) heading.replaceChildren(...serverHeading.childNodes);
+      const bodyNodes = Array.from(serverModal.children).filter(el => !el.matches('.modal-head'));
+      for (const node of bodyNodes) {
+        const adopted = document.adoptNode(node);
+        modal.append(adopted);
+        window.Alpine?.initTree(adopted);
+        window.htmx?.process(adopted);
+      }
+      return modal;
+    },
+    close,
+  };
+}
+
 function songActions() {
   // Keep DOM nodes and the originating Alpine scope outside reactive data.
   let trigger = null, owner = null, request = 0, lookupStream = null, maintenanceObserver = null;
-  let lookupTimer, lookupController;
+  let lookupTimer, lookupController, alternatesController = null, similarController = null;
   const stopStream = () => { clearTimeout(lookupTimer); lookupStream?.close(); lookupStream = null; };
-  const stopLookup = () => { stopStream(); lookupController?.abort(); lookupController = null; };
+  const stopModalLoads = () => {
+    alternatesController?.abort(); alternatesController = null;
+    similarController?.abort(); similarController = null;
+    activeAlternateDurationRequest?.abort(); activeAlternateDurationRequest = null;
+  };
+  const stopLookup = () => { stopStream(); lookupController?.abort(); lookupController = null; stopModalLoads(); };
   const metadataSaves = new Map();
   const metadataEdits = new Map();
   function markMetadataEdit({field, id}, pending) {
@@ -182,12 +398,80 @@ function songActions() {
         else await tcPlaySong(this.song);
       } catch (error) { console.debug('[Song playback] request not confirmed', error); }
     },
-    similar() {
+    async similar() {
       this.closeMenu();
       const pid = this.context.playlist ? owner.pid : this.context.pid;
       const query = pid ? '?pid=' + encodeURIComponent(pid) : '';
-      htmx.ajax('GET', trackUrl(this.song).split('?')[0] + '/similar' + query,
-        { target: '#similar-modal', swap: 'innerHTML' });
+      const url = trackUrl(this.song).split('?')[0] + '/similar' + query;
+      similarController?.abort();
+      const controller = similarController = new AbortController();
+      const modal = openLoadingModal('similar-modal', {
+        modalClass: 'modal modal-similar',
+        headingTitle: `Songs like “${this.song.title || 'this track'}”`,
+        waitingText: 'Finding similar songs…',
+        onClose: () => { if (similarController === controller) { controller.abort(); similarController = null; } },
+      });
+      if (!modal) return;
+      try {
+        const response = await fetch(url, {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)])});
+        if (!response.ok) throw new Error('Similar tracks unavailable');
+        const html = await response.text();
+        if (similarController !== controller || !modal.isOpen()) return;
+        if (!modal.fillFromHtml(html)) modal.fail('Similar songs unavailable right now. Try again.');
+      } catch (error) {
+        if (similarController === controller && !controller.signal.aborted && modal.isOpen()) {
+          modal.fail('Similar songs unavailable right now. Try again.');
+        }
+      } finally {
+        if (similarController === controller) similarController = null;
+      }
+    },
+    async findAlternates() {
+      this.closeMenu();
+      const base = this.song.recording_id
+        ? '/track/recording/' + encodeURIComponent(this.song.recording_id) + '/alternates'
+        : '/track/' + encodeURIComponent(this.song.video_id) + '/alternates';
+      const params = new URLSearchParams();
+      if (this.song.title) params.set('title', this.song.title);
+      if (this.song.artist) params.set('artist', this.song.artist);
+      const query = params.toString();
+      const url = base + (query ? '?' + query : '');
+      alternatesController?.abort();
+      activeAlternateDurationRequest?.abort();
+      const controller = alternatesController = new AbortController();
+      const modal = openLoadingModal('alternates-modal', {
+        dialogLabel: 'Alternate versions',
+        modalClass: 'modal modal-wide modal-similar',
+        headingTitle: 'Alternate versions',
+        headingSuffix: this.song.title ? `· ${this.song.title}` : '',
+        waitingText: 'Searching YouTube…',
+        onClose: () => {
+          if (alternatesController === controller) { controller.abort(); alternatesController = null; }
+          activeAlternateDurationRequest?.abort();
+        },
+      });
+      if (!modal) return;
+      try {
+        const response = await fetch(url, {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)])});
+        if (!response.ok) throw new Error('Alternate versions unavailable');
+        const html = await response.text();
+        if (alternatesController !== controller || !modal.isOpen()) return;
+        const mounted = modal.fillFromHtml(html);
+        const results = mounted?.querySelector('#alt-results');
+        if (results) {
+          tcFillAlternateDurations(
+            results,
+            vid => '/track/alternates/duration?video_id=' + encodeURIComponent(vid),
+            () => results.isConnected && modal.isOpen(),
+          );
+        }
+      } catch (error) {
+        if (alternatesController === controller && !controller.signal.aborted && modal.isOpen()) {
+          modal.fail('Search not completed. Try again.');
+        }
+      } finally {
+        if (alternatesController === controller) alternatesController = null;
+      }
     },
     reviewLocal() {
       this.closeMenu();
@@ -202,10 +486,26 @@ function songActions() {
     async mood(direction) {
       this.closeMenu();
       const target = owner;
+      const btn = trigger;
       await htmx.ajax('POST', '/recs/mood', { values: {
         keys: JSON.stringify([this.context.mood_key]), dir: direction
       }, swap: 'none' });
-      target.mood = direction;
+      if (target && 'mood' in target) target.mood = direction;
+      if (btn) {
+        btn.classList.toggle('has-mood-more', direction > 0);
+        btn.classList.toggle('has-mood-less', direction < 0);
+        btn.dataset.mood = String(direction);
+        btn.title = direction > 0 ? 'More actions · More like this is active' :
+          direction < 0 ? 'More actions · Less like this is active' : 'More actions';
+        const flag = btn.querySelector('.mood-flag');
+        if (flag) {
+          flag.hidden = direction === 0;
+          const flame = flag.querySelector('.mood-flag-flame');
+          const less = flag.querySelector('.mood-flag-less');
+          if (flame) flame.hidden = !(direction > 0);
+          if (less) less.hidden = !(direction < 0);
+        }
+      }
     },
     dismiss(reason) {
       this.closeMenu();
@@ -218,6 +518,8 @@ function songActions() {
     leavePage() {
       request++;
       stopLookup();
+      document.getElementById('alternates-modal')?.replaceChildren();
+      document.getElementById('similar-modal')?.replaceChildren();
       this.closeMenu();
       this.$refs.dialog.close();
       this.busy = false;
@@ -267,18 +569,27 @@ function songActions() {
       const local = field !== 'video_id';
       const query = new URLSearchParams({[field]: id});
       if (!acknowledged && edit?.changes.genre !== undefined) query.set('proposed_genre', edit.changes.genre);
-      let data;
-      try {
-        data = await this.json('/songs/metadata?' + query);
-      } catch (error) {
-        if (!edit) throw error;
+      let data, track, values, pending, confirmed;
+      const probeDelays = !acknowledged && closeOnMatch && edit ? [0, 150, 250] : [0];
+      for (const delay of probeDelays) {
+        if (delay > 0) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (current !== request) break;
+        }
+        try {
+          data = await this.json('/songs/metadata?' + query);
+        } catch (error) {
+          if (!edit) throw error;
+          data = undefined;
+        }
+        track = data?.metadata;
+        values = metadataValues(track ?? (edit?.song ?? this.song), local);
+        pending = Object.fromEntries(Object.entries(edit?.changes ?? {}).filter(([field, value]) =>
+          !track || (field === 'genre' ? !data.genre_matches : values[field] !== value)));
+        confirmed = Boolean(edit && track && (acknowledged || !Object.keys(pending).length));
+        if (!data || confirmed || current !== request) break;
       }
       if (!closeOnMatch && current !== request) return;
-      const track = data?.metadata;
-      const values = metadataValues(track ?? (edit?.song ?? this.song), local);
-      const pending = Object.fromEntries(Object.entries(edit?.changes ?? {}).filter(([field, value]) =>
-        !track || (field === 'genre' ? !data.genre_matches : values[field] !== value)));
-      const confirmed = edit && track && (acknowledged || !Object.keys(pending).length);
       if (edit) {
         if (confirmed) metadataEdits.delete(key);
         else metadataEdits.set(key, edit);

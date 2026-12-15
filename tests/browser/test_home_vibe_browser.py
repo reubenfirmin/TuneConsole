@@ -74,12 +74,12 @@ def test_opening_mix_controls_checks_vibes_on_demand(live_app, store, page, monk
     store.tv_preparation.record_draw([])
     evaluated = []
 
-    from yt_playlist.composition import vibes_access_composition
-    allowed = vibes_access_composition.allowed
+    from yt_playlist.rec import account_growth
+    allowed = account_growth.vibes_allowed
     def saved_access(reader, now):
         evaluated.append(now)
         return allowed(reader, now)
-    monkeypatch.setattr(vibes_access_composition, 'allowed', saved_access)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', saved_access)
     monkeypatch.setattr(type(store.readiness), 'has_vibe_evidence', lambda _reader: True)
     page.route('**/home/growth*', lambda route: route.fulfill(status=503))
     page.goto(live_app + '/')

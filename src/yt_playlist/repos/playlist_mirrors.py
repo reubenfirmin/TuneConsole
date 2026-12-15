@@ -97,7 +97,7 @@ class PlaylistMirrorRepo(Repo):
         header['mirror_baseline'] = read_mirror_baseline(self.conn, playlist_id, baseline_rev)
         header['mirror_attempt'] = read_mirror_attempt(self.conn, playlist_id, attempt_active)
         entries = [dict(item) for item in self.conn.execute(f'''
-            SELECT i.id,i.position,i.track_source_id,i.playback_source_policy,i.source_pin_id,
+            SELECT i.id,i.position,i.track_source_id,
                    source.source_type,source.video_id,source.available,
                    effective.id AS recording_id,
                    CASE WHEN source.source_type='youtube' AND source.available IS NOT 0
@@ -258,7 +258,7 @@ class PlaylistMirrorRepo(Repo):
                             if replace_projected_ids is None else set(replace_projected_ids))
             surviving = {item['local_id'] for item in remote if item.get('local_id') is not None}
             old = [list(item) for item in self.conn.execute('''
-                SELECT id,track_source_id,recording_id,recording_reference,playback_source_policy,source_pin_id
+                SELECT id,track_source_id,recording_id,recording_reference
                 FROM playlist_items WHERE playlist_id=? ORDER BY position
             ''', (playlist_id,))]
             by_id = {item[0]: item for item in old}
@@ -288,7 +288,7 @@ class PlaylistMirrorRepo(Repo):
                     source = sources_by_video.get(item['video_id'])
                     if source is None:
                         return False
-                    ordered.append([None, source[0], source[1], None, None, None])
+                    ordered.append([None, source[0], source[1], None])
                 ordered.extend(buckets.get(local_id, ()))
             from yt_playlist.repos import recording_library
             previous = recording_library.affected(self.conn, playlists=(playlist_id,), include_sources=False)
@@ -303,15 +303,15 @@ class PlaylistMirrorRepo(Repo):
             if existing_rows:
                 self.conn.executemany('''
                     INSERT INTO playlist_items(id,playlist_id,position,track_source_id,recording_id,
-                        recording_reference,playback_source_policy,source_pin_id)
-                    VALUES (?,?,?,?,?,?,?,?)
+                        recording_reference)
+                    VALUES (?,?,?,?,?,?)
                 ''', existing_rows)
             for position, item in enumerate(ordered):
                 if item[0] is None:
                     cursor = self.conn.execute('''
                         INSERT INTO playlist_items(id,playlist_id,position,track_source_id,recording_id,
-                            recording_reference,playback_source_policy,source_pin_id)
-                        VALUES (?,?,?,?,?,?,?,?)
+                            recording_reference)
+                        VALUES (?,?,?,?,?,?)
                     ''', (None, playlist_id, position, *item[1:]))
                     item[0] = cursor.lastrowid
             new_by_video = {}

@@ -148,14 +148,6 @@ def mode_prior(store, now):
     return shares, rec_params.get_param(store, 'session_alpha')
 
 
-def mode_preferences(store, modes, now, facets, *, prior=None):
-    """Supply one effective multiplier per mode to fallback allocation."""
-    weights = _family_preferences(facets, ((mode['mode_id'], mode) for mode in modes))
-    posterior, gain = mode_prior(store, now) if prior is None else prior
-    return {identity: weight * (1. + gain * posterior.get(identity, 0.)) if posterior else weight
-            for identity, weight in weights.items()}
-
-
 def album_group_scores(store, now, scores, albums, release_vectors, content_matrix, content_index, genre_axes):
     """Use current membership or a supported match to group representatives."""
     head = group_viz.prepared(store)

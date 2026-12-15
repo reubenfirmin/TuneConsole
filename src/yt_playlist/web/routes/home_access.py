@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from fastapi import HTTPException, Request
 
 from yt_playlist.rec import access, account_growth
-from yt_playlist.composition import vibes_access_composition
 
 
 def state(ctx, request=None):
@@ -41,7 +40,7 @@ def vibe_selection(ctx):
         # Readiness interprets expired controls without mutating them. Reject
         # unavailable or invalid choices before ever asking for the writer.
         with ctx.store.read_view() as reader:
-            if not vibes_access_composition.allowed(reader, now):
+            if not account_growth.vibes_allowed(reader, now):
                 raise HTTPException(409, access.DENIED_MESSAGE)
     yield now
 

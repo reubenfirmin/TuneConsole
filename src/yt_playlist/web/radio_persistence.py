@@ -158,12 +158,13 @@ class RadioPersistence:
         """Avoid entering the SQLite writer on idle monitor ticks when unchanged."""
         encoded = self.snapshot(session)
         if encoded is None:
-            return
+            return False
         if self.transient is None and self.last_saved is not None and (
                 encoded == self.last_saved
                 or _durable_signature(encoded) == _durable_signature(self.last_saved)):
-            return
+            return False
         self.save(session)
+        return True
 
     @finalizer
     def save(self, session: Session, *, store=None, now=None):

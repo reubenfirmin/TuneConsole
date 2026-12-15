@@ -19,11 +19,6 @@ def choice_key(choice):
     return key
 
 
-def project_choice(choice, key):
-    """Apply the typed branch ID without discarding captured menu attribution."""
-    return {**choice, 'id': key} if isinstance(choice, dict) else key
-
-
 def normalize(state):
     state = dict(state)
     if state.get('version') != 2:

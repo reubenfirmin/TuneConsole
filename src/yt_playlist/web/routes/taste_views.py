@@ -2,8 +2,9 @@
 from datetime import datetime, timezone
 
 from yt_playlist.controllers.taste_experiments import PARAMETERS
-from yt_playlist.rec import rec_params, rose
+from yt_playlist.rec import rec_params
 from yt_playlist.util import genre_catalog
+from yt_playlist.web import chart_series, rose
 
 
 def profile_context(profiles):
@@ -155,4 +156,44 @@ def settings_context(data):
                             for name in rec_params.SEMANTIC_PARAMS],
         "discovery_sections": _feature_sections(controls),
         "learning_sections": _learning_sections(learning_controls),
+    }
+
+
+def selection_context(data):
+    selection = data.get('selection')
+    if not selection:
+        return data
+    enriched, runs = {}, []
+    for run in selection.get('runs', []):
+        followup = dict(run.get('followup', {}))
+        start = run['ran_at']
+        followup.update(chart_series.comparison_paths(
+            followup.get('points', []), start, followup.get('updated_at', start)))
+        item = {**run, 'followup': followup}
+        enriched[id(run)] = item
+        runs.append(item)
+    return {
+        **data,
+        'selection': {
+            **selection,
+            'runs': runs,
+            'last': enriched.get(id(selection.get('last')), selection.get('last')),
+            'latest': enriched.get(id(selection.get('latest')), selection.get('latest')),
+        },
+    }
+
+
+def vibe_training_context(data):
+    if 'vibe_training' not in data:
+        return data
+    return {
+        **data,
+        'vibe_training': [{
+            **row,
+            'distributions': [
+                {'label': label, 'style': style, **chart_series.frequency_polygon(row[f'{style}_distribution'])}
+                for label, style in (('Measured from audio', 'sample'), ('Estimated', 'predicted'),
+                                     ('Confidence', 'confidence'))
+            ],
+        } for row in data['vibe_training']],
     }

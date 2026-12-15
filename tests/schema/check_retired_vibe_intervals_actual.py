@@ -7,7 +7,15 @@ import pytest
 from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.composition.store import Store
 from yt_playlist.core.migrations import migrate, regular, retire_vibe_intervals as change
-from yt_playlist.repos.research_audio import checkpoint_predictions
+
+
+def checkpoint_predictions(conn):
+    fits = [dict(row) for row in conn.execute('SELECT * FROM recording_vibes ORDER BY recording_id,vibe')]
+    predictions = [dict(row) for row in conn.execute(
+        'SELECT id,recording_id,vibe,score,support,subgenre_key,kind,lineage_complete,predicted_at '
+        'FROM predictions WHERE id IN (SELECT prediction_id FROM recording_vibes '
+        'WHERE prediction_id IS NOT NULL) ORDER BY id')]
+    return fits, predictions
 
 
 def test_installed_predictions_and_current_jobs_survive_retirement(monkeypatch):

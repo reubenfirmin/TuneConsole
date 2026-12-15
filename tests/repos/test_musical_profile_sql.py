@@ -6,7 +6,8 @@ import pytest
 from yt_playlist.core import fao
 from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.rec import musical_preparation
-from yt_playlist.repos import catalog_writes, metadata_runtime, prepared_inputs
+from tests import catalog_write_support as catalog_writes
+from yt_playlist.repos import prepared_inputs
 from yt_playlist.repos.track_sources import save_to_library
 
 
@@ -63,11 +64,7 @@ def test_profile_files_are_written_before_the_repository_transaction(store, monk
     assert not store.conn.in_transaction
 
 
-@pytest.mark.parametrize('runtime', [False, True])
-def test_library_facts_match_recording_facts_with_missing_heads_and_corrections(store, runtime):
-    if runtime:
-        with store.conn:
-            metadata_runtime.activate(store.conn)
+def test_library_facts_match_recording_facts_with_missing_heads_and_corrections(store):
     source = seed_source(store)
     assert musical_preparation.source_step(store, 30)
     key = 'song|artist'

@@ -17,7 +17,7 @@ from yt_playlist.core import audio_embedding
 from yt_playlist.repos import audio_vibe_metadata, sample_files
 from experiments.audio_lab_tools.legacy import audio_vibe_external, audio_vibe_model
 from yt_playlist.rec import home_vibe, musical_profiles
-from yt_playlist.repos import research_audio
+from ..replay import research_audio
 from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 
 from ..support.external_experiment import OUT, digest, normalize, save, stamp

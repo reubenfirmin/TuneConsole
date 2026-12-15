@@ -6,7 +6,8 @@ import weakref
 
 import pytest
 
-from yt_playlist.repos import catalog_writes as catalog, track_sources
+from tests import catalog_write_support as catalog
+from yt_playlist.repos import track_sources
 from yt_playlist.core.db_revisions import Revisions, column_group_reads
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.repos.base import GENERATED_GROUP

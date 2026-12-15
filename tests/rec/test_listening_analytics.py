@@ -370,7 +370,7 @@ def test_worker_schedules_telemetry_separately_and_throttles_it(store, monkeypat
     event(store, iid, 'tick', NOW-30, 0)
     worker.projections.poll()
     assert not worker.jobs.has('analytics')  # at most one generation every two minutes
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     worker.projections.poll()
     assert worker.jobs.has('analytics') and not worker.jobs.has('trends')
     assert not worker.jobs.visible
@@ -382,7 +382,7 @@ def test_worker_schedules_telemetry_separately_and_throttles_it(store, monkeypat
 
     monkeypatch.setattr(analytics,'build',build_without_model_spinner)
     worker.work.coordinator.call(lambda: list(worker._run_pending()))
-    assert worker.projections.failures['analytics'] == 0
+    assert worker.projections.retry['analytics'].failures == 0
 
 
 def test_conflicting_sources_keep_last_good_and_scans_require_private_reader(store, monkeypatch):

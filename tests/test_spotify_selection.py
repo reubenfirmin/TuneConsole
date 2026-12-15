@@ -1,7 +1,7 @@
 import json
 
 from yt_playlist.core.import_selections import ImportSelections
-from yt_playlist.web.spotify_import import save_job
+from tests.spotify_import_support import save_job
 
 
 def test_selection_expiry_capacity_and_single_use():

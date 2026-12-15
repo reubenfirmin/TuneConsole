@@ -611,19 +611,6 @@ def test_an_unrelated_video_cannot_satisfy_an_acknowledged_append(store, monkeyp
     assert store.playlists.device_playlist(playlist) == saved
 
 
-def test_stale_source_pin_keeps_local_dispatch_without_changing_confirmed_mirror(store, tmp_path):
-    account = store.accounts.upsert_account('main', None, True)
-    playlist = _playlist(store, account, 'one')
-    client = MirrorClient()
-    assert settle_mirror(store.youtube, playlist, {account: client}) == 'confirmed'
-    unrelated_local, *_ = _local(store, tmp_path)
-    with store.conn:
-        store.conn.execute("UPDATE playlist_items SET source_pin_id=?,playback_source_policy='local' WHERE playlist_id=?",
-                           (unrelated_local, playlist))
-    assert store.youtube.playback_plan(playlist) == {'kind': 'local'}
-    assert store.youtube.transfer_projection(playlist)[0][0]['video_id'] == 'one'
-
-
 def test_generated_queue_confirmation_preserves_a_newer_local_playlist_edit(store, monkeypatch):
     account = store.accounts.upsert_account('main', None, True)
     playlist = store.playlists.create_device_playlist('Radio',
@@ -698,7 +685,7 @@ def test_combining_playlists_keeps_repeats_from_the_contributing_source(store):
         'four', 'one', 'one', 'two', 'three']
 
 
-def test_saved_entry_identity_and_source_choice_agree_across_readers_and_copies(store, tmp_path):
+def test_saved_entry_identity_agrees_across_readers_and_copies(store, tmp_path):
     from yt_playlist.library.playlist_creation import copy_into_playlist, copy_playlist
     from yt_playlist.repos import catalog_keys
     from yt_playlist.repos.music_api import MusicAPIRepo
@@ -707,8 +694,8 @@ def test_saved_entry_identity_and_source_choice_agree_across_readers_and_copies(
     local, placeholder, reference = _local(store, tmp_path)
     _, identified, _ = _video(store, 'identified')
     _, redirected, _ = _video(store, 'redirected')
-    pinned = (local, placeholder, reference, 'local', local)
-    source = store.playlists.create_device_playlist('Saved local', [pinned, pinned], account_id=account)
+    saved_entry = (local, placeholder, reference)
+    source = store.playlists.create_device_playlist('Saved local', [saved_entry, saved_entry], account_id=account)
     repository = MusicAPIRepo(store)
 
     def assert_readers_agree(recording):
@@ -723,15 +710,11 @@ def test_saved_entry_identity_and_source_choice_agree_across_readers_and_copies(
         assert [row['recording_id'] for row in copy_rows] == [recording, recording]
         assert [row['recording_id'] for row in choices] == [recording, recording]
         assert [row['recording_id'] for row in projected] == [recording, recording]
-        assert [row['source_pin_id'] for row in saved] == [local, local]
-        assert [row['source_pin_id'] for row in copy_rows] == [local, local]
-        assert [row['source_pin_id'] for row in choices] == [local, local]
-        assert [row['playback_source_policy'] for row in projected] == ['local', 'local']
         assert saved[0]['id'] != saved[1]['id']
 
     assert_readers_agree(placeholder)
     # Identification changes the file's recording, while its saved occurrence
-    # still names the placeholder and keeps the exact local source pin.
+    # still names the placeholder and keeps its saved source identity.
     with store.conn:
         store.conn.execute('UPDATE track_sources SET recording_id=? WHERE id=?', (identified, local))
     assert_readers_agree(identified)
@@ -744,9 +727,8 @@ def test_saved_entry_identity_and_source_choice_agree_across_readers_and_copies(
     assert copy_into_playlist(store, [source], target, None, 10)['added'] == 2
     for playlist in (copied, target):
         entries = store.playlists.device_playlist(playlist)['entries'][-2:]
-        assert [(row['recording_id'], row['track_source_id'], row['recording_reference'],
-                 row['playback_source_policy'], row['source_pin_id']) for row in entries] == [
-            (redirected, local, reference, 'local', local)] * 2
+        assert [(row['recording_id'], row['track_source_id'], row['recording_reference'])
+                for row in entries] == [(redirected, local, reference)] * 2
         assert entries[0]['id'] != entries[1]['id']
 
 

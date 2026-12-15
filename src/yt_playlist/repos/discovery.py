@@ -645,15 +645,26 @@ class DiscoveryRepo(Repo):
         return {row['identity_key']: dict(row) for row in rows}
 
     @snapshot_read
+    def discovery_counts(self) -> dict:
+        return {
+            'tracks': self.conn.execute('SELECT COUNT(*) FROM discovered_tracks').fetchone()[0],
+            'albums': self.conn.execute('SELECT COUNT(*) FROM discovered_albums').fetchone()[0],
+            'artists': self.conn.execute('SELECT COUNT(*) FROM discovered_artists').fetchone()[0],
+        }
+
+    @snapshot_read
     def discovery_track_rows(self) -> list:
         """Discovered tracks with actual play count, library-playlist membership count, offered
         count, saved metadata, and the first presentation used for expiry. Newest first."""
         rows = self.conn.execute(
-            "WITH plays AS MATERIALIZED (SELECT identity_key,COUNT(*) n FROM play_event_subjects "
-            "                            GROUP BY identity_key), "
+            "WITH pooled AS MATERIALIZED (SELECT * FROM discovered_tracks), "
+            "     plays AS MATERIALIZED (SELECT s.identity_key,COUNT(*) n FROM play_event_subjects s "
+            "                            WHERE s.identity_key IN (SELECT identity_key FROM pooled) "
+            "                            GROUP BY s.identity_key), "
             "     memberships AS MATERIALIZED (SELECT t.identity_key,COUNT(DISTINCT pt.playlist_id) n "
-            "         FROM catalog_tracks t JOIN playlist_tracks pt ON pt.track_id=t.id GROUP BY t.identity_key) "
-            'SELECT dt.*,COALESCE(p.n,0) plays,COALESCE(m.n,0) playlists FROM discovered_tracks dt '
+            "         FROM catalog_tracks t JOIN playlist_tracks pt ON pt.track_id=t.id "
+            "         WHERE t.identity_key IN (SELECT identity_key FROM pooled) GROUP BY t.identity_key) "
+            'SELECT dt.*,COALESCE(p.n,0) plays,COALESCE(m.n,0) playlists FROM pooled dt '
             "LEFT JOIN plays p ON p.identity_key=dt.identity_key "
             "LEFT JOIN memberships m ON m.identity_key=dt.identity_key ORDER BY dt.found_at DESC").fetchall()
         out = []
@@ -666,17 +677,22 @@ class DiscoveryRepo(Repo):
     @snapshot_read
     def discovery_album_rows(self) -> list:
         """Album pool rows with song totals and actual plays of their recordings."""
-        rows = self.conn.execute('''WITH totals AS MATERIALIZED (
-                SELECT album_id,expected_count,
-                       ROW_NUMBER() OVER (PARTITION BY album_id ORDER BY fetched_at DESC,id DESC) position
-                FROM album_tracklists WHERE status IN ('complete','partial') AND expected_count IS NOT NULL
-            ), pooled AS MATERIALIZED (
-                SELECT d.*,a.id album_id,a.current_tracklist_id,COALESCE(t.expected_count,totals.expected_count) songs
+        rows = self.conn.execute('''WITH raw_pooled AS MATERIALIZED (
+                SELECT d.*,a.id album_id,a.current_tracklist_id
                 FROM discovered_albums d
                 JOIN album_provider_ids p ON p.provider='youtube' AND p.provider_id=d.browse_id
                 JOIN albums a ON a.id=p.album_id
-                LEFT JOIN album_tracklists t ON t.id=a.current_tracklist_id
-                LEFT JOIN totals ON totals.album_id=a.id AND totals.position=1
+            ), totals AS MATERIALIZED (
+                SELECT album_id,expected_count,
+                       ROW_NUMBER() OVER (PARTITION BY album_id ORDER BY fetched_at DESC,id DESC) position
+                FROM album_tracklists
+                WHERE album_id IN (SELECT album_id FROM raw_pooled)
+                  AND status IN ('complete','partial') AND expected_count IS NOT NULL
+            ), pooled AS MATERIALIZED (
+                SELECT p.*,COALESCE(t.expected_count,totals.expected_count) songs
+                FROM raw_pooled p
+                LEFT JOIN album_tracklists t ON t.id=p.current_tracklist_id
+                LEFT JOIN totals ON totals.album_id=p.album_id AND totals.position=1
             ), occurrences AS MATERIALIZED (
                 SELECT p.album_id,o.recording_id FROM pooled p
                 JOIN album_track_occurrences o ON o.tracklist_id=p.current_tracklist_id
@@ -689,9 +705,12 @@ class DiscoveryRepo(Repo):
                 FROM pooled p JOIN album_item_observations i ON i.album_id=p.album_id
                 LEFT JOIN track_sources s ON s.id=i.entry_id
                 WHERE p.current_tracklist_id IS NULL
+            ), member_keys AS MATERIALIZED (
+                SELECT DISTINCT r.identity_key FROM members m JOIN recordings r ON r.id=m.recording_id
             ), listening AS MATERIALIZED (
-                SELECT identity_key,COUNT(*) n FROM play_event_subjects
-                GROUP BY identity_key
+                SELECT s.identity_key,COUNT(*) n FROM play_event_subjects s
+                WHERE s.identity_key IN (SELECT identity_key FROM member_keys)
+                GROUP BY s.identity_key
             ), plays AS (
                 SELECT m.album_id,SUM(d.n) n FROM members m
                 JOIN recordings r ON r.id=m.recording_id

@@ -9,7 +9,7 @@ from tests.prepared_fixture_support import assert_upgrade_phase, historical_temp
 from tests.rec.test_ranking_playback_publication import _seed_ranker_inputs
 from tests.store_fixture_support import reuse_reporting_reader
 from yt_playlist.repos import genre_identity
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.repos import radio_provenance
 from yt_playlist.rec import album_feedback_state, measurement, recording_ranking
 
@@ -91,7 +91,7 @@ def test_real_installed_rankings_publish_after_listening_index_invalidation(inst
         return result
 
     monkeypatch.setattr(recording_ranking, '_placements', during_playback)
-    mode_composition.scheduled(store, 2000)
+    pool_composition.scheduled(store, 2000)
     assert store.recommendations.available('home')
     with store.read_view() as reader:
         page = reader.recommendations.candidate_page('home', 'all', 'wheelhouse', limit=10)

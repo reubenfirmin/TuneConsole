@@ -90,7 +90,7 @@ def test_mix_tape_save_uses_interactive_priority_and_logs_rejections(store, monk
         original_start = work.start_worker
 
         def recorded_start(*args, **kwargs):
-            if kwargs.get('worker') == 'create generated playlist':
+            if (kwargs.get('name') or kwargs.get('worker')) == 'create generated playlist':
                 priorities.append(kwargs.get('priority'))
             return original_start(*args, **kwargs)
 

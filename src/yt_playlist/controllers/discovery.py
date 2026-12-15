@@ -128,6 +128,9 @@ class Discovery:
                                                      'first_shown', 'offered_count')}, **explanation})
             return result
 
+    def discovery_counts(self):
+        return self.repository.discovery_counts()
+
     def discovery_track_view(self, now, gc_days):
         return [{**row, 'gc_at': policy.expiry(row['first_shown'], gc_days)}
                 for row in self.repository.discovery_track_rows()]

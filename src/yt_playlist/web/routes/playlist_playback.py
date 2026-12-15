@@ -44,28 +44,4 @@ def build(ctx):
         return {'entry': music_api(ctx).playlist_source(pid, occurrence, source=source,
                                                       media_id=media_id, video_id=video_id)}
 
-    @router.get('/playlist/{pid}/source/{occurrence}')
-    def source_choices(pid: int, occurrence: int):
-        choices = music_api(ctx).playlist_source_choices(pid, occurrence)
-        if choices is None:
-            raise HTTPException(404, 'Playlist occurrence not found')
-        playlist = ctx.store.playlists.device_playlist(pid)
-        return {**choices, 'revision': playlist['content_hash']}
-
-    @router.post('/playlist/{pid}/source/{occurrence}')
-    def source_choice(pid: int, occurrence: int, revision: str = Form(max_length=32),
-                      policy: Literal['automatic', 'local', 'youtube', 'pin'] = Form(),
-                      pin: int | None = Form(None)):
-        if policy == 'pin' and pin is None:
-            raise HTTPException(422, 'Choose a source')
-        try:
-            changed = music_api(ctx).set_playlist_source(pid, occurrence, revision,
-                policy=None if policy in ('automatic', 'pin') else policy,
-                pin=pin if policy == 'pin' else None)
-        except ActionInputError:
-            return Response(status_code=409)
-        if not changed:
-            raise HTTPException(404, 'Playlist occurrence not found')
-        return {'saved': True}
-
     return router

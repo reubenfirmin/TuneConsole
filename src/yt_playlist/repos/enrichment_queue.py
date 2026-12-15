@@ -7,7 +7,10 @@ from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.metadata_contract import CAUGHT_UP, clock
 from yt_playlist.repos import graph_gap, worker_settings
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
-from yt_playlist.repos.enrichment_sql import LASTFM_READY, WIKIDATA_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED, TRACKS_CTE, pending_coverage
+from yt_playlist.repos.enrichment_sql import (
+    LASTFM_READY, WIKIDATA_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED, TRACKS_CTE,
+    actionable_pending_coverage, degraded_provider_sql, pending_coverage,
+)
 from yt_playlist.repos.catalog_query import enrichment_tracks_sql
 from yt_playlist.core.sql import in_placeholders
 
@@ -43,9 +46,28 @@ def _eligible_providers(*, coverage=False):
         f"AND {mb_cycle})))"
         " OR p.value NOT IN ('acousticbrainz','wikidata'))"
     )
+    degraded_pred = (
+        f"{degraded_provider_sql('p.value', mb_cycle=mb_cycle)} "
+        f"AND (p.value<>'wikidata' OR ({WIKIDATA_READY}))"
+    )
+    stranded_guard = ("t.first_enriched_at IS NULL AND " if coverage
+                      else "(t.first_enriched_at IS NULL OR t.last_enriched_at < :stale_before) AND ")
+    stranded_degraded = (
+        f"({stranded_guard}EXISTS ("
+        "SELECT 1 FROM json_each(:providers) p "
+        "JOIN enrichment_provider_state s ON s.recording_id=t.recording_id "
+        "  AND s.provider=p.value AND s.cycle=COALESCE(t.last_enriched_at,-1) "
+        "  AND s.status IN ('found','no_match') AND s.queued=0 "
+        f"WHERE {input_ready}) "
+        f"AND EXISTS (SELECT 1 {pending} AND {degraded_pred}) "
+        f"AND NOT EXISTS (SELECT 1 {pending} AND NOT ({degraded_pred}) "
+        f"  AND (p.value<>'wikidata' OR ({WIKIDATA_READY}))) "
+        f"AND NOT EXISTS (SELECT 1 FROM json_each(:providers) p WHERE p.value='lastfm' AND NOT ({LASTFM_READY})))"
+    )
     return (f"(:providers IS NULL OR EXISTS (SELECT 1 {pending} AND {input_ready}"
             " AND COALESCE(s.retry_at,0)<=:now AND COALESCE(c.cooldown_retry_at,0)<=:now"
             f" AND COALESCE(ca.cooldown_retry_at,0)<=:now AND {mb_ready}) "
+            f"OR {stranded_degraded} "
             f"OR (NOT EXISTS (SELECT 1 {pending}) AND EXISTS "
             f"(SELECT 1 FROM json_each(:providers) p WHERE {input_ready})))")
 
@@ -54,12 +76,12 @@ _PRIMARY_ELIGIBILITY = (f"(t.first_enriched_at IS NULL OR {pending_coverage()}) 
                         f"AND {_eligible_providers(coverage=True)}")
 _PRIORITY_ELIGIBILITY = ("(genre IS NULL OR genre='' OR mb_year IS NULL OR mb_year='') "
     "AND (first_enriched_at IS NULL OR last_enriched_at<:stale_before OR "
-    f"{pending_coverage()}) AND {_eligible_providers()}")
+    f"{actionable_pending_coverage()}) AND {_eligible_providers()}")
 def _resweep_eligibility(conn):
     return ("t.first_enriched_at IS NOT NULL AND t.last_enriched_at < :stale_before "
         "AND (t.genre IS NULL OR t.genre='' OR t.mb_year IS NULL OR t.mb_year='' "
         f"OR t.bpm IS NULL OR t.danceability IS NULL OR {graph_gap.sql('t', conn=conn)}) "
-        f"AND NOT {pending_coverage()} AND {_eligible_providers()}")
+        f"AND NOT {actionable_pending_coverage()} AND {_eligible_providers()}")
 
 
 class EnrichmentQueueRepo(Repo):
@@ -77,8 +99,14 @@ class EnrichmentQueueRepo(Repo):
         with self.conn.atomic(join=True):
             return self._active_run()
 
+    @lookup_read
+    def active_run_id(self):
+        return worker_settings.read(self.conn, _ACTIVE_RUN)
+
     @synchronized
     def finish_run(self):
+        if worker_settings.read(self.conn, _ACTIVE_RUN) is None:
+            return
         with self.conn.atomic(join=True):
             worker_settings.save(self.conn, _ACTIVE_RUN, None)
 

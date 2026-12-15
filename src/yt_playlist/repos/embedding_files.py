@@ -1,7 +1,9 @@
 """Exact binary embedding chunks and typed canonical subject heads (#694)."""
+from collections import OrderedDict
 import hashlib
 import os
 import struct
+import threading
 from pathlib import Path
 
 from yt_playlist.core import fao, file_collection, file_paths
@@ -11,6 +13,9 @@ MAX_ROWS = 128
 MAX_BYTES = 8 * 1024 * 1024
 HEADER = struct.Struct('>16sII')
 MAGIC = b'TC-embedding-1'.ljust(16, b'\0')
+_CHUNK_CACHE_LOCK = threading.Lock()
+_CHUNK_CACHE: OrderedDict[tuple, bytes] = OrderedDict()
+_CHUNK_CACHE_MAX = 4096
 
 
 class EmbeddingFiles:
@@ -49,6 +54,31 @@ def load_many(conn, kind, rows):
     return _load_many(directory(conn), kind, rows)
 
 
+def _read_chunk(path, publication):
+    cache_key = None
+    try:
+        st = os.stat(path)
+        cache_key = (str(path), publication, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        with _CHUNK_CACHE_LOCK:
+            cached = _CHUNK_CACHE.get(cache_key)
+            if cached is not None:
+                _CHUNK_CACHE.move_to_end(cache_key)
+                return cached
+    except OSError:
+        cache_key = None
+    try:
+        raw = fao.read(path, max_bytes=MAX_BYTES, digest=publication.hex()).bytes
+    except fao.CorruptFile as exc:
+        raise fao.CorruptFile('Embedding chunk differs from its publication') from exc
+    if cache_key is not None:
+        with _CHUNK_CACHE_LOCK:
+            _CHUNK_CACHE[cache_key] = raw
+            _CHUNK_CACHE.move_to_end(cache_key)
+            while len(_CHUNK_CACHE) > _CHUNK_CACHE_MAX:
+                _CHUNK_CACHE.popitem(last=False)
+    return raw
+
+
 def _load_many(root, kind, rows):
     """Read each selected chunk once, restoring the caller's original order."""
     result, chunks = [], {}
@@ -58,10 +88,7 @@ def _load_many(root, kind, rows):
             chunks.setdefault(publication, []).append((len(result)-1, dimensions, position))
     for publication, positions in chunks.items():
         path = root / relative(kind, publication)
-        try:
-            raw = fao.read(path, max_bytes=MAX_BYTES, digest=publication.hex()).bytes
-        except fao.CorruptFile as exc:
-            raise fao.CorruptFile('Embedding chunk differs from its publication') from exc
+        raw = _read_chunk(path, publication)
         if len(raw) < HEADER.size:
             raise fao.CorruptFile('Embedding chunk differs from its publication')
         magic, count, dimensions = HEADER.unpack(raw[:HEADER.size])

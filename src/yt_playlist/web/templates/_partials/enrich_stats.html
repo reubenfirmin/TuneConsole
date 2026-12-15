@@ -1,7 +1,9 @@
 {# Live enrichment stats: worker state + pause, coverage bars, queue/conflict tiles, and dated runs.
    Re-rendered standalone by /enrich/stats (the page polls it) and by /enrich/toggle. #}
+{% from "charts/bars.html" import percent_bar %}
 {% from "charts/series.html" import run_timeline %}
-<section class="card workflow-console enrich-status-card" aria-label="Enrichment status">
+<section class="card workflow-console enrich-status-card" aria-label="Enrichment status"
+         data-enrich-active="{{ '1' if enabled and state in ('running', 'retrying', 'queued') else '0' }}">
   <div class="enrich-status-summary" role="status">
     <strong class="enrich-state state-{{ state }}">
       {% if state == 'running' %}Enriching
@@ -35,8 +37,8 @@
   <div class="cov-row">
     <span class="cov-label">{{ label }}</span>
     <div class="cov-bars">
-      <div class="cov-bar"><i style="width:{{ pct[key] }}%"></i></div>
-      {% if run_coverage %}<div class="cov-bar cov-bar-run"><i style="width:{{ run_pct[key] }}%"></i></div>{% endif %}
+      {{ percent_bar(pct[key], 'cov-bar') }}
+      {% if run_coverage %}{{ percent_bar(run_pct[key], 'cov-bar cov-bar-run') }}{% endif %}
     </div>
     <div class="cov-values"><span class="cov-pct">{{ '%g'|format(pct[key]) }}%</span>{% if run_coverage %}<span class="cov-pct cov-run-value">{{ '%g'|format(run_pct[key]) }}%</span>{% endif %}</div>
     <div class="cov-values"><span class="cov-raw">{{ '{:,}'.format(library_cov[key]) }}/{{ '{:,}'.format(library_cov.total) }}</span>{% if run_coverage %}<span class="cov-raw cov-run-value">{{ '{:,}'.format(run_coverage[key]) }}/{{ '{:,}'.format(library_cov.total) }}</span>{% endif %}</div>

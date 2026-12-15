@@ -4,7 +4,7 @@ import hashlib
 from contextlib import contextmanager
 
 from yt_playlist.core import fao, paths
-from yt_playlist.core.playlist_backup_paths import record_path
+from yt_playlist.core.file_paths import playlist_backup_record_path as record_path
 
 MAX_BYTES = 64 * 1024 * 1024
 

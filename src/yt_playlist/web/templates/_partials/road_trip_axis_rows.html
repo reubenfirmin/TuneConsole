@@ -1,16 +1,34 @@
+{% from '_partials/thumbnails.html' import artist_thumbnail %}
 {% set axes = s.axes.get(party) or [] %}
 {% set rows = axes | selectattr('kind', 'equalto', kind) | list %}
+{% set lock = namespace(on=false, non_widen=false) %}
+{% if s.building %}
+  {% if not s.pending %}
+    {% set lock.on = true %}
+  {% else %}
+    {% for item in s.pending %}
+      {% if not item.get('widen_key') %}{% set lock.non_widen = true %}{% endif %}
+    {% endfor %}
+    {% set lock.on = lock.non_widen %}
+  {% endif %}
+{% endif %}
 {% if rows %}
-<div class="rt-axis-rows" x-data='roadTripBalance({{ rows | tojson }})'
+<div class="rt-axis-rows is-{{ kind }}" x-data='roadTripBalance({{ rows | tojson }}, {{ "true" if kind == "artist" else "false" }})'
      @htmx:response-error="requestFailed($event)"
      aria-busy="{{ 'true' if s.building else 'false' }}">
   {% for a in rows %}
   {% set target = a.get('target') %}
   {% set pct = a.get('balance_pct', ((target if target is not none else a.get('share', 0)) * 100) | round | int) %}
+  {% set akey = a.get('artist_key') or (a.key.split(':', 1)[1] if kind == 'artist' else '') %}
   <div class="fp-row{{ ' is-pinned' if target is not none }}">
-    <span class="fp-name" title="{{ a.name }}{{ 's' if a.kind == 'era' }} — {{ pct }}%">{{ a.name }}{{ 's' if a.kind == 'era' }}{% if party == 'theirs' and kind == 'genre' %}<small class="rt-axis-context"
+    {% if kind == 'artist' %}
+    {% set athumb = (artist_thumbnails or {}).get(akey) %}
+    <span class="fp-name rt-axis-artist" title="{{ a.name }} — {{ pct }}%">{% if athumb %}{{ artist_thumbnail(athumb, a.name, css='rt-row-avatar') }}{% else %}{{ artist_thumbnail("artistThumb('" ~ (akey | replace('\\', '\\\\') | replace("'", "\\'")) ~ "')", '', css='rt-row-avatar', dynamic=true) }}{% endif %}<span class="rt-axis-artist-name">{{ a.name }}</span></span>
+    {% else %}
+    <span class="fp-name" title="{{ a.name }}{{ 's' if a.kind == 'era' }} — {{ pct }}%">{{ a.name }}{{ 's' if a.kind == 'era' }}{% if party == 'theirs' and kind == 'genre' and not a.get('broad') %}<small class="rt-axis-context"
       x-show="genreArtists({{ a.name | tojson | forceescape }}).length"
       x-text="'Like ' + genreArtists({{ a.name | tojson | forceescape }}).join(', ')">Like {{ a.get('artists', []) | join(', ') }}</small>{% endif %}</span>
+    {% endif %}
     {# Override the enclosing form's repeated share fields with this slider's value. #}
     <span class="fp-slider-wrap"><input type="range" class="fp-slider pct-slider" min="0" max="100"
       step="1" value="{{ pct }}" style="--p:{{ pct }}%" name="share"
@@ -18,26 +36,23 @@
       :value="shares[{{ loop.index0 }}]" :style="'--p:' + shares[{{ loop.index0 }}] + '%'"
       @pointerdown="dragBase = null" @keydown="dragBase = null"
       @input="rebalance({{ loop.index0 }}, $event.target.value)"
-      {{ 'disabled' if s.building else '' }}
+      {{ 'disabled' if lock.on else '' }}
       hx-post="/road_trip/draft/{{ rid }}/tilt" hx-target="#road-trip-body" hx-swap="innerHTML"
       hx-trigger="change" hx-params="party,axis,share"
       hx-vals='{{ {"party": party, "axis": a.key} | tojson }}'
       hx-on::config-request="event.detail.parameters.share = this.value"></span>
     <span class="rt-axis-pct" x-text="Math.round(shares[{{ loop.index0 }}]) + '%'">{{ pct }}%</span>
+    {% if party == 'theirs' and kind == 'artist' %}
+    <button type="button" class="rt-row-remove" @click="removeArtist({{ akey | tojson | forceescape }})" aria-label="Remove {{ a.name }}" title="Remove {{ a.name }}">×</button>
+    {% elif party == 'theirs' and kind == 'genre' and a.get('broad') %}
+    <button type="button" class="rt-row-remove" @click="removeBroadGenre({{ a.name | tojson | forceescape }})" aria-label="Remove broad {{ a.name }}" title="Remove {{ a.name }}">×</button>
+    {% elif party == 'theirs' and kind == 'genre' %}
+    <button type="button" class="rt-row-remove" @click="removeGenreByName({{ a.name | tojson | forceescape }}, {{ rid }})" aria-label="Remove {{ a.name }}" title="Remove {{ a.name }}">×</button>
+    {% endif %}
   </div>
   {% endfor %}
   <p class="notice warning" x-show="error" x-text="error" x-cloak></p>
-  {% if s.building %}<p class="section-note">Updating the mix…</p>{% endif %}
-  {% if not s.building and kind in s.stats.get('balance_short', {}).get(party, []) %}
-  <p class="section-note">The playlist fell short of this {{ 'genre' if kind == 'genre' else 'year' }} balance.</p>
-  {% endif %}
-  {% if rows | selectattr('target', 'number') | list %}
-  <button type="button" class="btn-ghost btn-sm" {{ 'disabled' if s.building else '' }}
-    hx-post="/road_trip/draft/{{ rid }}/unpin"
-    hx-vals='{{ {"party": party, "axis": rows[0].key} | tojson }}' hx-params="party,axis"
-    hx-target="#road-trip-body" hx-swap="innerHTML">Reset {{ 'genre' if kind == 'genre' else 'year' }} balance</button>
-  {% endif %}
 </div>
-{% elif draft and not s.building %}
+{% elif draft and not s.building and kind != 'artist' %}
 <p class="section-note">No {{ 'genres' if kind == 'genre' else 'years' }} in this side yet.</p>
 {% endif %}

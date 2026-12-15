@@ -1,0 +1,19 @@
+{# Standalone alternate-versions modal (opened from On Air): renders results with Collection bookmark toggles. #}
+<div class="modal-backdrop" x-data="{ open: true }" x-show="open" x-cloak x-transition.opacity
+     @click="open = false" @keydown.escape.window="open = false">
+  <div class="modal modal-wide modal-similar" role="dialog" aria-label="Alternate versions" aria-modal="true"
+       @click.stop x-transition.scale.origin.center>
+    <header class="modal-head">
+      <h3>Alternate versions{% if seed and seed.title %} <span class="muted">· {{ seed.title }}</span>{% endif %}</h3>
+      <button type="button" class="song-dialog-close" aria-label="Close" @click="open = false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+      </button>
+    </header>
+    {% if alt_error %}
+    <p class="muted" role="status">{{ alt_error }}</p>
+    {% endif %}
+    <div id="alt-results" x-init="$nextTick(() => window.tcFillAlternateDurations?.($el, vid => '/track/alternates/duration?video_id=' + encodeURIComponent(vid)))">
+      {% include "_partials/alternates_results.html" %}
+    </div>
+  </div>
+</div>

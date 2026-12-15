@@ -21,7 +21,7 @@ from tests.live_server import LiveServer
 from tests.metadata_provenance_support import provider_result
 from tests.playback_script_support import load_playback_controller
 from yt_playlist.integrations.acoustid import FingerprintMatch
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.library import local_identification, local_audio_files, local_music
 from yt_playlist.providers import acoustid, coverart, musicbrainz
 from yt_playlist.web.app import create_app
@@ -168,7 +168,7 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
                 page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'ordinary-recording-radio.png')
                 assert len(page.context.pages) == 1 and not store.accounts.get_accounts()
                 return
-            assert mode_composition.scheduled(store, 2200) is not None
+            assert pool_composition.scheduled(store, 2200) is not None
             page.goto(f'{base}/?panel=directions')
             card = page.locator('#gen-explore')
             selected = card.locator('[data-tracks]').evaluate('card => JSON.parse(card.dataset.tracks)')
@@ -264,7 +264,7 @@ def test_playlist_radio_replacement_preserves_interrupted_audible_play(store, tm
                 "SELECT id AS source_id, recording_id FROM track_sources WHERE source_type='local' ORDER BY id"
             ).fetchall()
             assert len(rows) >= 8
-            members = [(row['source_id'], row['recording_id'], None, None, None) for row in rows[:8]]
+            members = [(row['source_id'], row['recording_id'], None) for row in rows[:8]]
             first_playlist = store.playlists.create_device_playlist('Set One', members[:4])
             second_playlist = store.playlists.create_device_playlist('Set Two', members[4:8])
 
@@ -906,88 +906,6 @@ def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, req
     expect(page.get_by_role('dialog', name='Recording match')).to_be_visible()
 
 
-def test_playlist_source_picker_keeps_pin_and_offers_recovery(mixed_app, page, store, request):
-    base, playlist, _ = mixed_app
-    page.set_viewport_size({'width': 1440, 'height': 900})
-    occurrence = store.playlists.device_playlist(playlist)['entries'][0]['id']
-    page.goto(f'{base}/playlist/{playlist}')
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    row.hover()
-    row.get_by_role('button', name='More actions for First YouTube').click()
-    expect(page.get_by_role('menuitem', name='Repeat after this')).to_have_count(0)
-    page.get_by_role('menuitem', name='Choose audio source').click()
-    dialog = page.get_by_role('dialog', name='Choose audio source')
-    expect(dialog).to_be_visible()
-    expect(dialog.get_by_text('Choose how this recording plays.', exact=False)).to_be_visible()
-    dialog.get_by_text('Pin one specific copy').click()
-    dialog.get_by_label('This YouTube source').check()
-    with page.expect_navigation():
-        with page.expect_response(lambda response: response.url.endswith(f'/playlist/{playlist}/source/{occurrence}')
-                                  and response.request.method == 'POST') as saved_response:
-            dialog.get_by_role('button', name='Use this source').click()
-    assert saved_response.value.status == 200, saved_response.value.text()
-    saved = store.playlists.device_playlist(playlist)['entries'][0]
-    assert saved['id'] == occurrence and saved['source_pin_id'] == saved['track_source_id']
-
-    store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
-    page.reload()
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    page.wait_for_function("document.querySelector('[role=dialog][aria-label=\"Choose audio source\"]') !== null")
-    missing = row.get_by_role('button', name='Chosen audio unavailable · Review choice')
-    expect(missing).to_be_visible()
-    row.hover()
-    row.locator('button.pl-play').click()
-    expect(dialog).to_be_visible()
-    expect(dialog.get_by_text('No audio copy of this recording is available right now.', exact=False)).to_be_visible()
-    expect(dialog.get_by_label('Local music only')).to_be_hidden()
-    expect(dialog.get_by_label('YouTube only')).to_be_hidden()
-    dialog.get_by_label('Automatic · clear saved choice').check()
-    page.screenshot(path=Path(request.config.getoption('output')) / 'playlist-source-recovery.png', full_page=True)
-    with page.expect_navigation():
-        with page.expect_response(lambda response: response.url.endswith(f'/playlist/{playlist}/source/{occurrence}')
-                                  and response.request.method == 'POST') as reset_response:
-            dialog.get_by_role('button', name='Clear saved choice').click()
-    assert reset_response.value.status == 200, reset_response.value.text()
-    expect(row.get_by_role('button', name='Chosen audio unavailable · Review choice')).to_have_count(0)
-    expect(row.get_by_text('No playable audio copy available')).to_be_visible()
-    assert page.request.get(f'{base}/playback/playlist/{playlist}/{occurrence}').json()['entry'] is None
-    assert store.playlists.device_playlist(playlist)['entries'][0]['source_pin_id'] is None
-    page.screenshot(path=Path(request.config.getoption('output')) / 'playlist-audio-unavailable.png', full_page=True)
-
-
-def test_unavailable_source_policy_cannot_be_saved_again_as_playable(mixed_app, page, store, request):
-    base, playlist, _ = mixed_app
-    occurrence = store.playlists.device_playlist(playlist)['entries'][0]['id']
-    page.goto(f'{base}/playlist/{playlist}')
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    row.hover()
-    row.get_by_role('button', name='More actions for First YouTube').click()
-    page.get_by_role('menuitem', name='Choose audio source').click()
-    dialog = page.get_by_role('dialog', name='Choose audio source')
-    dialog.get_by_label('YouTube only').check()
-    with page.expect_navigation():
-        dialog.get_by_role('button', name='Use this source').click()
-    assert store.playlists.device_playlist(playlist)['entries'][0]['playback_source_policy'] == 'youtube'
-
-    store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
-    page.reload()
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    row.get_by_role('button', name='Chosen audio unavailable · Review choice').click()
-    expect(dialog).to_be_visible()
-    expect(dialog.get_by_label('YouTube only')).to_be_disabled()
-    expect(dialog.get_by_text('No audio copy of this recording is available right now.', exact=False)).to_be_visible()
-    page.screenshot(path=Path(request.config.getoption('output')) / 'playlist-unavailable-policy.png', full_page=True)
-    expect(dialog.get_by_role('button', name='Use this source')).to_be_disabled()
-    dialog.get_by_label('Automatic · clear saved choice').check()
-    clear = dialog.get_by_role('button', name='Clear saved choice')
-    expect(clear).to_be_enabled()
-    with page.expect_navigation():
-        clear.click()
-    assert store.playlists.device_playlist(playlist)['entries'][0]['playback_source_policy'] is None
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    expect(row.get_by_text('No playable audio copy available')).to_be_visible()
-
-
 def test_generated_redirect_without_a_mirror_starts_the_complete_local_playlist(mixed_app, page, store):
     base, _, music = mixed_app
     for index, path in enumerate(sorted(music.rglob('*.wav'))):
@@ -1607,14 +1525,8 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
     source_row = page.locator('.srow').first
     source_row.hover()
     source_row.get_by_role('button', name='More actions for First YouTube').click()
-    page.get_by_role('menuitem', name='Choose audio source').click()
-    source_dialog = page.get_by_role('dialog', name='Choose audio source')
-    expect(source_dialog.get_by_label('Local music only')).to_be_visible()
-    expect(source_dialog.get_by_label('YouTube only')).to_be_visible()
-    expect(source_dialog.get_by_role('radio')).to_have_count(3)
-    expect(source_dialog.get_by_text('This local file')).to_be_hidden()
-    page.screenshot(path=Path(request.config.getoption('output')) / 'dual-source-choice.png', full_page=True)
-    source_dialog.get_by_role('button', name='Cancel').click()
+    expect(page.get_by_role('menuitem', name='Choose audio source')).to_have_count(0)
+    page.keyboard.press('Escape')
     store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
     page.goto(f'{base}{saved["href"]}')
     row = page.locator('.srow').first

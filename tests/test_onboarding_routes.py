@@ -215,7 +215,7 @@ def test_home_shows_onboarding_when_thin(store, home_routes_only):
     html = c.get("/").text
     assert '<h1 id="arrival-title">Welcome to TuneConsole</h1>' in html
     assert html.count('class="festival-map"') == 1
-    assert 'festival-grounds-v4.png' in html
+    assert 'festival-grounds-v4.webp' in html
     assert 'class="account-health"' not in html
     assert 'hx-get="/home/onboard/start"' in html          # imported music is immediately playable
     assert "onboard-progress" not in html
@@ -255,7 +255,8 @@ def test_first_mix_polls_until_verified_songs_arrive(store, home_routes_only):
     assert 'hx-get="/home/onboard/start"' in html
     assert "30 seconds" not in html
     empty = c.get("/home/onboard/start").text
-    assert 'hx-trigger="every 3s"' in empty
+    assert 'hx-trigger="every 3s [' in empty
+    assert "document.visibilityState === 'visible'" in empty
     assert 'id="gen-onboard_library"' not in empty
 
     # Catalog observations from incomplete pages are not owned songs.

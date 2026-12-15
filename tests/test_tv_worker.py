@@ -19,7 +19,7 @@ def test_tv_preparation_runs_without_opening_home_and_coalesces(scheduled, monke
     worker, targets = scheduled
     calls, now = [], [100]
     monkeypatch.setattr(rec_worker.time, 'monotonic', lambda: now[0])
-    monkeypatch.setattr(worker.tasks, 'tv', lambda: calls.append('tv') or True)
+    monkeypatch.setattr(worker.tasks, 'tv', lambda: calls.append('tv') or (True, available < tv.QUEUE_SIZE))
     monkeypatch.setattr(tv, 'queue', lambda *_: [{}] * available)
     worker._poll_tv()
     worker.trigger_tv_refresh()

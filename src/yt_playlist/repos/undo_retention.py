@@ -2,7 +2,7 @@
 import json
 
 from yt_playlist.core.action_policy import SETTLED_STATUSES, UNDO_RETENTION_SECONDS
-from yt_playlist.core.playlist_backup_paths import record_id as backup_record_id
+from yt_playlist.core.file_paths import playlist_backup_record_id as backup_record_id
 from yt_playlist.repos import action_backup_inventory, recording_relationships
 from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos import playlist_undo

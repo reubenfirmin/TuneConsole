@@ -5,7 +5,7 @@
 {% from "charts/meters.html" import transition_curve %}
 {% set refreshing_groups = mode_refreshing and (not viz.recent.has_styles or not viz.recent.styles_current) %}
 <div class="taste-overview-cards"{% if refreshing_groups %}
-     hx-get="/taste/panels/overview" hx-trigger="every 3s"
+     hx-get="/taste/panels/overview" hx-trigger="every 3s [document.visibilityState === 'visible' && document.querySelector('.taste-overview-cards')?.offsetParent !== null]"
      hx-target="closest .taste-panel-content" hx-swap="innerHTML settle:0ms"{% endif %}>
   <section class="card card--data taste-summary">
     <header class="taste-summary-head">

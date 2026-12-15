@@ -157,12 +157,14 @@ class StoryPreparation:
         summaries = summaries or {}
         with self.snapshot() as source:
             reader = source.inputs
-            original_charts = reader.charts
-            reader.charts = _PublishCharts(original_charts)
+            original_charts = getattr(reader, 'charts', None)
+            if original_charts is not None:
+                reader.charts = _PublishCharts(original_charts)
             try:
                 return self._publish_pool_with_reader(source, reader, now, summaries)
             finally:
-                reader.charts = original_charts
+                if original_charts is not None:
+                    reader.charts = original_charts
 
     def _publish_pool_with_reader(self, source, reader, now, summaries):
             song_choices = {}

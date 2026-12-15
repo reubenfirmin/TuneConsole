@@ -122,11 +122,8 @@ def test_create_device_playlist_preserves_order_without_implicit_source_pins(sto
     assert result['status'] == 'confirmed'
     saved = store.playlists.repository.device_playlist(result['playlist_id'])
     assert [r['recording_id'] for r in saved['entries']] == [b, a]
-    assert all(row['source_pin_id'] is None for row in saved['entries'])
-    assert all(row['playback_source_policy'] is None for row in saved['entries'])
     queue = music_api.queue(PlayMusic(kind='playlist', id=result['playlist_id']))
     assert [r['videoId'] for r in queue] == ['second', 'first']
-    assert all('sourcePolicy' not in entry for entry in queue)
     results = music_api.search(SearchMusic(kind='playlists', query='Ordered'))
     assert results['results'][0]['id'] == result['playlist_id']
 
@@ -228,7 +225,6 @@ def test_append_preserves_existing_occurrences_order_repeats_and_undo(store, mus
     after = store.playlists.device_playlist(pid)
     assert [row['recording_id'] for row in after['entries']] == [a, b, a, b]
     assert after['entries'][0]['id'] == before['entries'][0]['id']
-    assert all(row['source_pin_id'] is None for row in after['entries'])
     assert store.playlists.edit_device_playlist(pid, after['content_hash'], 'undo')
     assert store.playlists.device_playlist(pid)['entries'] == before['entries']
 
@@ -697,21 +693,18 @@ def test_playlist_creation_saves_order_and_repeats_without_implicit_source_pins(
     assert playlist.title == 'User choice'
     assert playlist.account_id == account and playlist.provider_playlist_id is None
     assert store.playlists.get_playlist_track_ids(playlist.id) == [sa, sb, sa]
-    saved = store.playlists.device_playlist(playlist.id)['entries']
-    assert all(item['source_pin_id'] is None for item in saved)
-    assert all(item['playback_source_policy'] is None for item in saved)
 
 
-def test_radio_playlist_entries_use_the_same_ordered_pinned_playback_as_music_api(store, music_api):
+def test_radio_playlist_entries_use_the_same_ordered_playback_as_music_api(store, music_api):
     from yt_playlist.web.radio_recording_playback import RecordingRadioPlayback
 
     first, first_source = song(store, 'radio-first')
     second, second_source = song(store, 'radio-second')
     account = store.accounts.get_accounts()[0].id
     playlist = store.playlists.create_device_playlist('On Air', [
-        (first_source, first, None, 'youtube', first_source),
-        (second_source, second, None, 'youtube', second_source),
-        (first_source, first, None, 'youtube', first_source),
+        (first_source, first, None),
+        (second_source, second, None),
+        (first_source, first, None),
     ], account_id=account, generated=True)
     radio = RecordingRadioPlayback(store, lambda: music_api, lambda: 0)
     session = SimpleNamespace(local_id=playlist, episode_id='radio-copy')
@@ -725,57 +718,6 @@ def test_radio_playlist_entries_use_the_same_ordered_pinned_playback_as_music_ap
     assert starting[-1]['sourceId'] == continuing[0]['sourceId'] == first_source
     assert starting[-1]['occurrenceId'] == continuing[0]['occurrenceId']
     assert all(row['radio']['episode_id'] == 'radio-copy' for row in starting + continuing)
-
-
-def test_saved_exact_pin_fails_closed_and_unpinned_occurrence_uses_available_source(store, music_api):
-    _, local_id, recording, local, video_source = local_album_track(store, music_api, 'dual', 'Dual album')
-    pid = music_api.create_playlist(CreateMusicPlaylist(name='Recording', tracks=[{
-        'track_id': recording, 'source_id': local, 'source_pin_id': local, 'source': 'local',
-    }]))['playlist_id']
-    occurrence = store.playlists.device_playlist(pid)['entries'][0]['id']
-    saved = store.playlists.device_playlist(pid)['entries'][0]
-    assert (saved['source_pin_id'], saved['playback_source_policy']) == (local, 'local')
-    music_api.music.catalog['tracks'][local_id]['available'] = False
-    queued, = music_api.queue(PlayMusic(kind='playlist', id=pid))
-    assert queued['recordingId'] == recording and 'sourceId' not in queued
-    assert music_api.playlist_source(pid, occurrence) is None
-    assert music_api.playlist_source(pid, occurrence, media_id=local_id) is None
-    flexible = music_api.create_playlist(CreateMusicPlaylist(name='Automatic', tracks=[{
-        'track_id': recording,
-    }]))['playlist_id']
-    flexible_occurrence = store.playlists.device_playlist(flexible)['entries'][0]['id']
-    assert music_api.playlist_source(flexible, flexible_occurrence)['sourceId'] == video_source
-
-
-def test_saved_source_choice_can_be_recovered_without_changing_occurrence(store, music_api):
-    _, local_id, recording, local, video_source = local_album_track(store, music_api, 'choice', 'Choice album')
-    pid = music_api.create_playlist(CreateMusicPlaylist(name='Choice', tracks=[{
-        'track_id': recording, 'source_pin_id': local,
-    }]))['playlist_id']
-    before = store.playlists.device_playlist(pid)
-    occurrence = before['entries'][0]['id']
-    music_api.music.catalog['tracks'][local_id]['available'] = False
-
-    choices = music_api.playlist_source_choices(pid, occurrence)
-    assert choices['pin'] == local
-    assert {source['source_id'] for source in choices['sources']} == {local, video_source}
-    assert music_api.playlist_unavailable_sources(pid)[occurrence]
-    assert music_api.playlist_source(pid, occurrence) is None
-    with pytest.raises(ActionInputError):
-        music_api.set_playlist_source(pid, occurrence, before['content_hash'], pin=local)
-
-    assert music_api.set_playlist_source(pid, occurrence, before['content_hash'])
-    after = store.playlists.device_playlist(pid)
-    assert after['entries'][0]['id'] == occurrence
-    assert after['entries'][0]['recording_id'] == recording
-    assert after['entries'][0]['source_pin_id'] is None
-    assert occurrence not in music_api.playlist_unavailable_sources(pid)
-    assert music_api.playlist_source(pid, occurrence)['sourceId'] == video_source
-    assert music_api.set_playlist_source(pid, occurrence, after['content_hash'], pin=video_source)
-    assert store.playlists.device_playlist(pid)['entries'][0]['source_pin_id'] == video_source
-    pinned = store.playlists.device_playlist(pid)
-    assert store.playlists.edit_device_playlist(pid, pinned['content_hash'], 'undo')
-    assert store.playlists.device_playlist(pid)['entries'][0]['source_pin_id'] is None
 
 
 def test_playlist_creation_does_not_depend_on_provider_write(store, music_api):

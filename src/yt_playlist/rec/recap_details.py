@@ -52,7 +52,10 @@ def new_this_month(data, month):
             artist_days.setdefault(aid, set()).update(track_days.get(key, ()))
     artists = [{"title": artist_names[a], "detail": f"{n} plays over {len(artist_days[a])} days",
                 "plays": n, "days": len(artist_days[a])}
-               for a, n in sorted(artist_counts.items(), key=lambda pair: (-pair[1], pair[0]))
+               for a, n in sorted(
+                   artist_counts.items(),
+                   key=lambda pair: (-pair[1], str(artist_names.get(pair[0]) or '').casefold(), isinstance(pair[0], str), pair[0]),
+               )
                if established and n >= MIN_NEW_PLAYS and len(artist_days[a]) >= MIN_NEW_DAYS
                and artist_first[a] >= since
                and a not in data["familiar_artists"]]
@@ -181,7 +184,10 @@ def comparison_screens(current, previous, artist_labels=None):
         # Compare shares of ALL plays only when metadata covers at least 70% in every month.
         if any(sum(getattr(p, attr).values()) / p.plays < .70 for p in [current, *previous]):
             continue
-        labels = sorted(set(counts).union(*(getattr(p, attr) for p in previous)))
+        labels = sorted(
+            set(counts).union(*(getattr(p, attr) for p in previous)),
+            key=lambda label: (isinstance(label, str), label),
+        )
         for label in labels:
             count = counts[label]
             days = len(getattr(current, day_attr).get(label, ()))

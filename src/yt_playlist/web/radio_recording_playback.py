@@ -68,8 +68,7 @@ class RecordingRadioPlayback:
         api = self.music()
         # Use the same recording/source policy as the eventual ordinary On Air
         # occurrence. No catalog-wide version policy or playlist is needed.
-        sources = playlist_sources({'sources': api.repository.sources(seed['recording_id']),
-            'source_pin_id': None, 'playback_source_policy': None, 'on_air': True})
+        sources = playlist_sources({'sources': api.repository.sources(seed['recording_id']), 'on_air': True})
         entry = api.select(TrackSelection(track_id=seed['recording_id']), sources=sources)[2]
         return {**entry, 'recordingKey': seed['key'], 'generated': True}
 
@@ -420,7 +419,7 @@ class RecordingRadioPlayback:
                 if native and entry.get('source') == 'youtube' and entry.get('videoId') == native[1]:
                     removed.append({'after': playlist['entries'][index - 1]['id'], 'index': native[0],
                         'item': [item[key] for key in ('id', 'track_source_id', 'recording_id',
-                            'recording_reference', 'playback_source_policy', 'source_pin_id')],
+                            'recording_reference')],
                         'entry': entry})
             if removed:
                 # Keep the confirmed native tail in the existing recovery

@@ -1,8 +1,11 @@
 """TrackRepo: track rows and their genre/year enrichment."""
 from contextlib import contextmanager
+import json
+from yt_playlist.core import recording_matching
 from yt_playlist.repos import recording_relationships, recording_reviews, recording_versions, version_group_rollout
-from yt_playlist.repos import local_sources, metadata_writes as metadata
+from yt_playlist.repos import local_document_state, local_sources, metadata_writes as metadata
 from yt_playlist.repos import recording_library
+from yt_playlist.repos.state_document_files import WORKERS
 from yt_playlist.repos import rating_observations
 from yt_playlist.repos import association_work, catalog_keys as catalog, content_work
 from yt_playlist.repos import track_detail_queries, track_rating_queries, track_sources
@@ -13,11 +16,38 @@ from yt_playlist.core.sql import chunked, in_placeholders
 
 
 YOUTUBE_RECORDING_ACTIONS = ('confirm_musicbrainz_recording', 'unlink_musicbrainz_recording', 'undo_musicbrainz_recording')
+DUPLICATE_DEDUPE_STATE = 'catalog_duplicate_dedupe_sweep'
+_DEFAULT_VERSION_POLICY = recording_versions.policy
 
 
 class TrackRepo(Repo):
+    def _load_version_policy(self):
+        loaded = recording_versions.policy(self.conn)
+        memberships = tuple((key, tuple(groups)) for key, groups in loaded['confirmed_memberships'].items())
+        return memberships, loaded['membership_revision']
+
+    @lookup_read
+    def version_revision(self):
+        return recording_versions.revision(self.conn)
+
     @snapshot_read
     def version_policy(self, *, destination=()):
+        source = getattr(self._store, '_evidence_source', self._store)
+        db_epoch = getattr(source, 'db_epoch', None)
+        if (recording_versions.policy is _DEFAULT_VERSION_POLICY
+                and getattr(self.conn, '_is_reader', False)
+                and db_epoch is not None
+                and db_epoch(self.conn) is not None):
+            memberships, revision = self._epoch_cached(
+                '_recording_version_policy_cache',
+                ('recording_relationships', 'recordings', 'state_documents'),
+                self._load_version_policy,
+            )
+            return {
+                'confirmed_memberships': {key: list(groups) for key, groups in memberships},
+                'destination_recordings': list(destination),
+                'membership_revision': revision,
+            }
         policy = self._store.memoized_read('recording-version-policy',
             lambda: recording_versions.policy(self.conn))
         return {**policy, 'destination_recordings': list(destination)}
@@ -177,6 +207,10 @@ class TrackRepo(Repo):
         """
         return track_detail_queries.track_play_ledger(self.conn, recording_id, page=page, limit=limit)
 
+    @snapshot_read
+    def track_play_ledger_version(self, recording_id, *, limit=2000):
+        return track_detail_queries.track_play_ledger_version(self.conn, recording_id, limit=limit)
+
     @synchronized
     def resolve_identity_key(self, key, video_id=None):
         return catalog.resolve_key(self.conn, key, video_id)
@@ -189,6 +223,81 @@ class TrackRepo(Repo):
         their own release/duration; artist credits are fetched once, not per song.
         """
         return track_detail_queries.recording_matching_inputs(self.conn)
+
+    @snapshot_read
+    def recording_matching_aliases(self):
+        return track_detail_queries.recording_matching_aliases(self.conn)
+
+    @snapshot_read
+    def duplicate_mbid_candidates(self):
+        mbids = [row[0] for row in self.conn.execute(
+            "SELECT effective_mb_recording_id FROM recordings "
+            "WHERE redirect_recording_id IS NULL AND effective_mb_recording_id IS NOT NULL "
+            "AND effective_mb_recording_id<>'' "
+            "GROUP BY effective_mb_recording_id HAVING COUNT(*)>1 LIMIT 20"
+        )]
+        if not mbids:
+            return []
+        marks = in_placeholders(mbids)
+        return [dict(row) for row in self.conn.execute(
+            f"SELECT s.id, s.recording_id, s.source_type, s.video_id, "
+            f"r.effective_mb_recording_id AS mb_recording_id, "
+            f"r.effective_title AS title, r.effective_artist AS artist, "
+            f"s.effective_album AS album, s.effective_duration_s AS duration_s, "
+            f"s.effective_available AS available "
+            f"FROM recordings r JOIN track_sources s ON s.recording_id=r.id "
+            f"WHERE r.redirect_recording_id IS NULL AND r.effective_mb_recording_id IN ({marks}) "
+            f"ORDER BY r.id, s.id", mbids
+        )]
+
+    @snapshot_read
+    def next_unresolved_spotify_subject(self, revisit_before):
+        row = self.conn.execute(
+            "SELECT s.id, s.recording_id, s.source_ref, r.effective_title AS title, "
+            "r.effective_artist AS artist, s.effective_album AS album, "
+            "s.effective_duration_s AS duration_s, s.metadata_checked_at, "
+            "(SELECT COUNT(*) FROM play_events pe WHERE pe.recording_id=s.recording_id) AS plays "
+            "FROM track_sources s JOIN recordings r ON r.id=s.recording_id "
+            "WHERE s.source_type='unresolved' AND s.source_ref LIKE 'spotify:track:%' "
+            "AND r.redirect_recording_id IS NULL "
+            "AND (s.metadata_checked_at IS NULL OR s.metadata_checked_at < ?) "
+            "ORDER BY plays DESC, s.id ASC LIMIT 1",
+            (revisit_before,),
+        ).fetchone()
+        if row is None:
+            return None
+        subject = dict(row)
+        credits = [{'name': credit_row['credit']} for credit_row in self.conn.execute(
+            'SELECT credit FROM entry_artists WHERE entry_id=? ORDER BY position', (subject['id'],)
+        )]
+        if credits:
+            subject['credits'] = credits
+        return subject
+
+    @snapshot_read
+    def unresolved_spotify_subjects(self, limit=200, *, after_id=0):
+        return track_sources.unresolved_spotify_subjects(self.conn, limit, after_id=after_id)
+
+    @synchronized
+    def mark_unresolved_checked(self, entry_id, now):
+        with self.conn.atomic(join=True):
+            self.conn.execute(
+                "UPDATE track_sources SET metadata_checked_at=? WHERE id=? AND source_type='unresolved'",
+                (now, entry_id),
+            )
+
+    @synchronized
+    def promote_unresolved_entry(self, entry_id, video_id, title, artist, *, now):
+        with self.conn.atomic(join=True):
+            return track_sources.promote_unresolved(self.conn, entry_id, video_id, title, artist, checked_at=now)
+
+    @synchronized
+    def merge_unresolved_recording(self, previous_recording_id, target_recording_id, *, source, evidence_json):
+        with self.conn.atomic(join=True):
+            return track_sources.merge_unresolved_recording(
+                self.conn, previous_recording_id, target_recording_id,
+                source=source, evidence_json=evidence_json,
+            )
 
     @synchronized
     def catalog_subject(self, track_id):
@@ -207,8 +316,9 @@ class TrackRepo(Repo):
     @synchronized
     def entry_for_source(self, video_id, source_ref):
         column = 'video_id' if video_id else 'source_ref'
-        row = self.conn.execute('SELECT id,recording_id,video_id,source_ref FROM track_sources WHERE ' + column + '=?',
-                                (video_id or source_ref,)).fetchone()
+        row = self.conn.execute(
+            'SELECT id,recording_id,video_id,source_ref,source_type FROM track_sources WHERE ' + column + '=?',
+            (video_id or source_ref,)).fetchone()
         return dict(row) if row else None
 
     @synchronized
@@ -288,6 +398,31 @@ class TrackRepo(Repo):
             'WHERE a.entry_id=e.id) retained FROM track_sources e WHERE e.video_id=?', (video,)).fetchone()
         retained = bool(row and row['retained'])
         return {'owned': bool(row and row['owned']) or retained, 'retained': retained}
+
+    @snapshot_read
+    def song_library_memberships(self, videos):
+        """Batched YouTube source ownership and retained status by video ID."""
+        ordered = list(dict.fromkeys(video for video in videos if video))
+        result = {video: {'owned': False, 'retained': False} for video in ordered}
+        for batch in chunked(ordered):
+            placeholders = in_placeholders(batch)
+            seen = set()
+            for row in self.conn.execute(
+                'SELECT e.video_id, '
+                'e.library_origin IS NOT NULL owned, '
+                'EXISTS(SELECT 1 FROM playlist_items p WHERE p.track_source_id=e.id) OR '
+                f'EXISTS(SELECT 1 FROM {self.album_tracks_table} a '
+                'JOIN saved_album_memberships m ON m.album_id=a.album_id '
+                f'WHERE a.entry_id=e.id) retained FROM track_sources e WHERE e.video_id IN ({placeholders})',
+                batch,
+            ):
+                vid = row['video_id']
+                if vid in seen:
+                    continue
+                seen.add(vid)
+                retained = bool(row['retained'])
+                result[vid] = {'owned': bool(row['owned']) or retained, 'retained': retained}
+        return result
 
     @lookup_read
     def entry_key(self, entry):
@@ -371,6 +506,22 @@ class TrackRepo(Repo):
         row = self.conn.execute(
             "SELECT identity_key FROM catalog_tracks WHERE video_id=? LIMIT 1", (video_id,)).fetchone()
         return row["identity_key"] if row else None
+
+    @lookup_read
+    def identity_keys_for_videos(self, video_ids) -> dict[str, str]:
+        unique = [vid for vid in dict.fromkeys(video_ids or ()) if vid]
+        if not unique:
+            return {}
+        result = {}
+        for batch in chunked(unique):
+            marks = in_placeholders(batch)
+            for row in self.conn.execute(
+                f"SELECT video_id, identity_key FROM catalog_tracks WHERE video_id IN ({marks})",
+                batch,
+            ):
+                if row['video_id'] not in result and row['identity_key']:
+                    result[row['video_id']] = row['identity_key']
+        return result
 
     @lookup_read
     def library_identity_key_for_video(self, video_id) -> str | None:
@@ -506,6 +657,23 @@ class TrackRepo(Repo):
             'SELECT id,thumbnail FROM catalog_tracks WHERE id=?', (track_id,)).fetchone()
         return {**row, 'chosen': metadata.has_choice(self.conn, track_id, 'thumbnail')} if row is not None else None
 
+    @lookup_read
+    def sibling_thumbnail(self, recording_id, *, exclude_entry_id=None):
+        """Return a valid cover from another source of the same recording."""
+        rows = self.conn.execute(
+            "SELECT id,source_type,effective_thumbnail FROM track_sources "
+            "WHERE recording_id=? AND id IS NOT ? "
+            "AND effective_thumbnail IS NOT NULL AND effective_thumbnail<>'' "
+            "ORDER BY (source_type<>'youtube'), id",
+            (recording_id, exclude_entry_id),
+        ).fetchall()
+        from yt_playlist.util.thumbnails import is_placeholder_art
+        return next(
+            (row['effective_thumbnail'] for row in rows
+             if not is_placeholder_art(row['effective_thumbnail'])),
+            None,
+        )
+
     @synchronized
     def artwork_source(self, track_id):
         """Current artwork origin; an explicit choice always belongs to the user."""
@@ -570,3 +738,256 @@ class TrackRepo(Repo):
         return {r["browse_id"] for r in self.conn.execute(
             f"SELECT DISTINCT a.browse_id FROM {TRACK_LINKS} a "
             "JOIN track_sources e ON e.id=a.entry_id AND e.library_origin IS NOT NULL")}
+
+    @lookup_read
+    def duplicate_dedupe_state(self) -> dict:
+        return dict(WORKERS.read(self.conn, DUPLICATE_DEDUPE_STATE) or {})
+
+    @synchronized
+    def save_duplicate_dedupe_state(self, state: dict) -> None:
+        with self.conn.atomic(join=True):
+            WORKERS.write(self.conn, DUPLICATE_DEDUPE_STATE, state)
+
+    @snapshot_read
+    def duplicate_recording_candidates(self, *, after_id=0, bucket_limit=50):
+        """Return multi-recording title buckets and safety evidence in shared enrichment scope (#1363)."""
+        scope_rows = self.conn.execute(
+            f"WITH scope AS ({recording_library.ENRICHMENT_SQL}) "
+            "SELECT r.id, r.effective_title, r.effective_artist, "
+            "       EXISTS (SELECT 1 FROM track_sources ts "
+            "               WHERE ts.recording_id=r.id AND ts.source_type='youtube' "
+            "                 AND ts.video_id IS NOT NULL) AS has_youtube "
+            "FROM scope JOIN recordings r ON r.id=scope.recording_id "
+            "WHERE r.redirect_recording_id IS NULL "
+            "  AND trim(COALESCE(r.effective_title, ''))<>'' "
+            "  AND trim(COALESCE(r.effective_artist, ''))<>'' "
+            "  AND EXISTS ("
+            "      SELECT 1 FROM track_sources ts WHERE ts.recording_id=r.id "
+            "        AND ((ts.source_type='youtube' AND ts.video_id IS NOT NULL) "
+            "             OR (ts.source_type='local' AND ts.local_present=1))"
+            "  ) "
+            "ORDER BY r.id"
+        ).fetchall()
+        youtube_ids = {row['id'] for row in scope_rows if row['has_youtube']}
+        buckets_by_key = {}
+        for row in scope_rows:
+            keys = recording_matching.title_keys({
+                'title': row['effective_title'],
+                'artist': row['effective_artist'],
+            })
+            for key, _ in keys:
+                if key:
+                    buckets_by_key.setdefault(key, set()).add(row['id'])
+        eligible = [
+            (max(rec_ids), min(rec_ids), key, sorted(rec_ids))
+            for key, rec_ids in buckets_by_key.items()
+            if len(rec_ids) >= 2 and max(rec_ids) > after_id and (rec_ids & youtube_ids)
+        ]
+        eligible.sort()
+        has_more = len(eligible) > bucket_limit
+        chosen = eligible[:bucket_limit]
+        if not chosen:
+            return {'buckets': [], 'recordings': {}, 'excluded_recordings': set(),
+                    'unlinked_videos': set(), 'unlinked_recordings': set(), 'has_more': False}
+
+        candidate_ids = sorted({rid for _, _, _, rec_ids in chosen for rid in rec_ids})
+        recordings = {}
+        entry_to_rec = {}
+        unlinked_videos = set()
+        unlinked_recordings = set()
+        for batch in chunked(candidate_ids):
+            marks = in_placeholders(batch)
+            for row in self.conn.execute(
+                f"SELECT r.id AS rec_id, r.identity_key, r.effective_title, r.effective_artist, "
+                f"r.effective_mb_recording_id, r.first_enriched_at, "
+                f"s.id AS source_id, s.source_type, s.video_id, s.local_id, s.effective_video_type AS video_type, "
+                f"s.effective_orig_title AS orig_title, s.effective_orig_artist AS orig_artist, "
+                f"s.effective_album AS album, s.effective_duration_s AS duration_s, "
+                f"s.effective_available AS available, s.effective_artist_browse_id AS artist_browse_id, "
+                f"s.mix_context, s.corrected_fields_mask, "
+                f"{local_document_state.FILE_COLUMNS} "
+                f"FROM recordings r JOIN track_sources s ON s.recording_id=r.id "
+                f"{local_document_state.FILE_JOIN} "
+                f"WHERE r.id IN ({marks}) AND r.redirect_recording_id IS NULL "
+                f"  AND (s.source_type<>'local' OR s.local_present=1) "
+                f"ORDER BY r.id, s.id",
+                batch,
+            ):
+                if row['source_type'] == 'local' and row['local_id'] and row['local_file_address'] is not None:
+                    local_file = local_document_state.file_facts(self.conn, dict(row))['local_file']
+                    unlinked = (((local_file or {}).get('details') or {})
+                                .get('identity_review') or {}).get('source_association') or {}
+                    if unlinked.get('video_id'):
+                        unlinked_videos.add((row['rec_id'], unlinked['video_id']))
+                    if unlinked.get('recording_id') is not None:
+                        unlinked_recordings.add((row['rec_id'], unlinked['recording_id']))
+                rec = recordings.setdefault(row['rec_id'], {
+                    'recording_id': row['rec_id'],
+                    'identity_key': row['identity_key'],
+                    'title': row['effective_title'],
+                    'artist': row['effective_artist'],
+                    'mbids': {row['effective_mb_recording_id'].strip().lower()}
+                             if row['effective_mb_recording_id'] and row['effective_mb_recording_id'].strip() else set(),
+                    'first_enriched_at': row['first_enriched_at'],
+                    'plays': 0,
+                    'sources': [],
+                })
+                entry_to_rec[row['source_id']] = row['rec_id']
+                rec['sources'].append({
+                    'source_id': row['source_id'],
+                    'recording_id': row['rec_id'],
+                    'source_type': row['source_type'],
+                    'video_id': row['video_id'],
+                    'video_type': row['video_type'],
+                    'orig_title': row['orig_title'],
+                    'orig_artist': row['orig_artist'],
+                    'album': row['album'],
+                    'duration_s': row['duration_s'],
+                    'available': row['available'],
+                    'artist_browse_id': row['artist_browse_id'],
+                    'mix_context': row['mix_context'],
+                    'corrected_fields_mask': row['corrected_fields_mask'],
+                    'credits': [],
+                    'performer_ids': [],
+                    'performer_profiles': (),
+                    'in_playlist': False,
+                })
+
+        sources_by_id = {
+            src['source_id']: src
+            for rec in recordings.values()
+            for src in rec['sources']
+        }
+        unresolved_ids = [
+            sid for sid, src in sources_by_id.items() if src['source_type'] == 'unresolved'
+        ]
+        for batch in chunked(unresolved_ids):
+            marks = in_placeholders(batch)
+            for sid, in self.conn.execute(
+                f"SELECT DISTINCT track_source_id FROM playlist_items WHERE track_source_id IN ({marks})",
+                batch,
+            ):
+                sources_by_id[sid]['in_playlist'] = True
+
+        identified_by_source = {sid: True for sid in sources_by_id}
+        artist_names_by_id = {}
+        for batch in chunked(list(sources_by_id)):
+            marks = in_placeholders(batch)
+            for row in self.conn.execute(
+                f"SELECT ea.entry_id, COALESCE(a.redirect_artist_id, a.id) AS artist_id, ea.credit, "
+                f"       COALESCE(ca.name, ea.credit) AS artist_name, "
+                f"       EXISTS(SELECT 1 FROM artist_provider_ids p WHERE p.artist_id=COALESCE(a.redirect_artist_id, a.id)) AS identified "
+                f"FROM entry_artists ea JOIN artists a ON a.id=ea.artist_id "
+                f"LEFT JOIN artists ca ON ca.id=COALESCE(a.redirect_artist_id, a.id) "
+                f"WHERE ea.entry_id IN ({marks}) ORDER BY ea.entry_id, ea.position",
+                batch,
+            ):
+                src = sources_by_id[row['entry_id']]
+                src['credits'].append({'name': row['credit']})
+                if not row['identified']:
+                    identified_by_source[row['entry_id']] = False
+                elif row['artist_id'] not in src['performer_ids']:
+                    src['performer_ids'].append(row['artist_id'])
+                    artist_names_by_id.setdefault(row['artist_id'], row['artist_name'])
+        providers_by_artist = {}
+        for batch in chunked(list(artist_names_by_id)):
+            marks = in_placeholders(batch)
+            for artist_id, provider in self.conn.execute(
+                f"SELECT DISTINCT artist_id, provider FROM artist_provider_ids WHERE artist_id IN ({marks})",
+                batch,
+            ):
+                providers_by_artist.setdefault(artist_id, set()).add(provider)
+        for sid, all_identified in identified_by_source.items():
+            if not all_identified:
+                sources_by_id[sid]['performer_ids'] = []
+                sources_by_id[sid]['performer_profiles'] = ()
+            else:
+                sources_by_id[sid]['performer_profiles'] = tuple(
+                    {
+                        'artist_id': artist_id,
+                        'key': recording_matching.artist_key(artist_names_by_id.get(artist_id) or ''),
+                        'providers': frozenset(providers_by_artist.get(artist_id, ())),
+                    }
+                    for artist_id in sources_by_id[sid]['performer_ids']
+                )
+
+        excluded = set()
+        for batch in chunked(candidate_ids):
+            marks = in_placeholders(batch)
+            for rec_id, c in self.conn.execute(
+                f"SELECT recording_id, COUNT(*) FROM play_events "
+                f"WHERE recording_id IN ({marks}) AND day IS NOT NULL GROUP BY recording_id",
+                batch,
+            ):
+                if rec_id in recordings:
+                    recordings[rec_id]['plays'] = c
+
+            for rec_id, val in self.conn.execute(
+                f"SELECT recording_id, value FROM recording_identifiers "
+                f"WHERE recording_id IN ({marks}) AND scheme='musicbrainz' AND entity_type='recording' "
+                f"  AND status IN ('accepted','conflicting')",
+                batch,
+            ):
+                if rec_id in recordings and val and val.strip():
+                    recordings[rec_id]['mbids'].add(val.strip().lower())
+
+            latest_ops = {}
+            for rec_id, field, operation, rn in self.conn.execute(
+                f"SELECT recording_id, field, operation, "
+                f"       ROW_NUMBER() OVER (PARTITION BY recording_id, field ORDER BY id DESC) AS rn "
+                f"FROM recording_metadata_events "
+                f"WHERE recording_id IN ({marks}) "
+                f"  AND operation IN ('edit','resolve','reset') "
+                f"  AND field IN ('title','artist')",
+                batch,
+            ):
+                if rn == 1:
+                    latest_ops.setdefault(rec_id, {})[field] = operation
+            for rec_id, ops in latest_ops.items():
+                if any(op != 'reset' for op in ops.values()):
+                    excluded.add(rec_id)
+
+            for rec_id, in self.conn.execute(
+                f"SELECT DISTINCT recording_id FROM recording_identifiers "
+                f"WHERE recording_id IN ({marks}) AND source='user' "
+                f"  AND review_disposition IN ('confirmed','unlinked')",
+                batch,
+            ):
+                excluded.add(rec_id)
+
+            for rec_id, related_id in self.conn.execute(
+                f"SELECT recording_id, related_recording_id FROM recording_relationships "
+                f"WHERE (recording_id IN ({marks}) OR related_recording_id IN ({marks})) "
+                f"  AND source='user' "
+                f"  AND (status IN ('rejected','withdrawn') "
+                f"       OR (kind='version_group' AND version_group_id LIKE 'manual:%'))",
+                (*batch, *batch),
+            ):
+                if rec_id in recordings:
+                    excluded.add(rec_id)
+                if related_id in recordings:
+                    excluded.add(related_id)
+
+        for batch in chunked(list(sources_by_id)):
+            marks = in_placeholders(batch)
+            for rec_id, prev_id in self.conn.execute(
+                f"SELECT DISTINCT recording_id, previous_recording_id FROM source_association_events "
+                f"WHERE entry_id IN ({marks}) AND source IN ('musicbrainz_upload_review','musicbrainz_upload_review_undo')",
+                batch,
+            ):
+                if rec_id in recordings:
+                    excluded.add(rec_id)
+                if prev_id in recordings:
+                    excluded.add(prev_id)
+
+        return {
+            'buckets': [
+                {'max_id': max_id, 'key': key, 'recording_ids': rec_ids}
+                for max_id, _, key, rec_ids in chosen
+            ],
+            'recordings': recordings,
+            'excluded_recordings': excluded,
+            'unlinked_videos': unlinked_videos,
+            'unlinked_recordings': unlinked_recordings,
+            'has_more': has_more,
+        }

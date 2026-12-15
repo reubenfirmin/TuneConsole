@@ -37,6 +37,14 @@ class Song:
     collection: str
     duration: float | None
     genre: str
+    art: str | None = None
+
+
+def _artwork_url(row):
+    raw = row.get('artworkUrl100')
+    if not isinstance(raw, str) or not raw.startswith('https://'):
+        return None
+    return re.sub(r'/100x100bb(?=\.[a-zA-Z]+$)', '/500x500bb', raw)
 
 
 def _songs(response):
@@ -62,7 +70,8 @@ def _songs(response):
                 or not isinstance(collection, str) or not isinstance(genre, str)
                 or millis is not None and (type(millis) is not int or not 0 <= millis < 2 ** 53)):
             raise ValueError('iTunes Search response has an invalid song')
-        songs.append(Song(track_id, title, artist, collection, millis / 1000 if millis else None, genre))
+        songs.append(Song(track_id, title, artist, collection, millis / 1000 if millis else None, genre,
+                          art=_artwork_url(row)))
     return tuple(songs)
 
 

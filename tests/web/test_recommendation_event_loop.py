@@ -154,10 +154,10 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
         monkeypatch.setattr(rating_actions, 'deliver', observe_rating_delivery)
     if path == '/home/vibe':
         from tests.web.test_vibe_event_loop import render_preset
-        from yt_playlist.composition import vibes_access_composition
+        from yt_playlist.rec import account_growth
         from yt_playlist.web.routes.home_views import HomeViews
 
-        assert vibes_access_composition.allowed(store, 1000)
+        assert account_growth.vibes_allowed(store, 1000)
         monkeypatch.setattr(HomeViews, 'cards_safe', render_preset)
     elif guarded_home:
         from yt_playlist.web.routes.home_access import state

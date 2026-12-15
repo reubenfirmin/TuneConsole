@@ -125,3 +125,45 @@ async function fixture(ids=['legacy']) {
     result = subprocess.run([node, '--experimental-vm-modules', '-e', script], cwd=Path(__file__).resolve().parents[1],
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_idle_audio_vibe_boot_skips_banner_import_and_diagnostic_posts():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync('src/yt_playlist/web/static/audio-vibe-collection.js', 'utf8');
+const settle = async () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  const fetches = [];
+  let bannerImports = 0;
+  const root = {dataset: {extensionIds: 'absent', taxonomyVersion: 'current', choices: '{}'}};
+  const storage = new Map();
+  const realm = vm.createContext({
+    URL, AbortController, console, crypto: require('node:crypto').webcrypto, Date,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    window: {playbackStatus: {snapshot: {connected: false}}, addEventListener() {}},
+    navigator: {}, location: {pathname: '/playlists'},
+    document: {querySelector: () => root, addEventListener() {}, hidden: false, readyState: 'complete'},
+    localStorage: {getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v)},
+    fetch: async url => { fetches.push(url); return {ok: true, json: async () => ({})}; },
+    chrome: {runtime: {connect() { throw Error('missing'); }}},
+  });
+  const module = new vm.SourceTextModule(source, {
+    context: realm,
+    initializeImportMeta: meta => { meta.url = 'http://fixture/static/audio-vibe-collection.js?v=owned-asset'; },
+    importModuleDynamically: async () => { bannerImports++; throw Error('Should not import banner on idle boot'); },
+  });
+  await module.link(() => { throw Error('Unexpected link'); });
+  await module.evaluate();
+  await settle();
+  assert.equal(bannerImports, 0);
+  assert.deepEqual(fetches, []);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '--experimental-vm-modules', '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

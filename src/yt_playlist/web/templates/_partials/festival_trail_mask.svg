@@ -1,4 +1,4 @@
-{# Hand-traced visible walking surfaces in festival-grounds-v4.png, 1536 × 1024.
+{# Hand-traced visible walking surfaces in festival-grounds-v4.webp, 1536 × 1024.
    White admits trail light; black preserves foreground branches, posts, rails
    and furniture. Apply to the routes' parent AFTER each route's blur so its
    light cannot bleed back across the silhouettes. Keep in native art coordinates. #}

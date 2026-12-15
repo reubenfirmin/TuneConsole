@@ -42,11 +42,10 @@ from yt_playlist.web.routes.bridge import EXTENSION_ORIGINS, build as build_brid
 from yt_playlist.web.routes.home import preload_templates as preload_home_templates
 from yt_playlist.web.routes import local_music as local_music_routes
 from yt_playlist.web.routes import playlist_playback as playlist_playback_routes
-from yt_playlist.rec import home_vibe
-from yt_playlist.composition import vibes_access_composition
+from yt_playlist.rec import account_growth, home_vibe
 
 
-home_vibe.configure_access(vibes_access_composition.allowed)
+home_vibe.configure_access(lambda store, now: account_growth.vibes_allowed(store, now))
 
 
 def provider_search_url(provider, title, artist, mb_recording_id=None):
@@ -108,6 +107,7 @@ def _install_idle_shutdown(app, templates):
         return
     templates.env.globals["exit_on_idle"] = True
     presence = _UIPresence()
+    app.state._ui_presence = presence
 
     @app.post("/heartbeat")
     def _heartbeat(page: str = ""):
@@ -174,22 +174,32 @@ _COMPRESSIBLE_CONTENT_TYPES = (
     'text/html',
     'application/json',
     'text/css',
-    'application/javascript',
     'text/javascript',
+    'application/javascript',
     'image/svg+xml',
 )
 
 
+def _vary_header(response, value):
+    existing = [part.strip() for part in (response.headers.get('vary') or '').split(',') if part.strip()]
+    if value.lower() not in {item.lower() for item in existing}:
+        response.headers['vary'] = ', '.join([*existing, value])
+
+
 class _SafeGZipResponder(GZipResponder):
-    """Compress only complete text/asset payloads; never touch SSE or byte-range audio streams."""
+    """Compress only complete non-streaming HTML/JSON payloads without mutating cached headers."""
 
     async def send_with_compression(self, message) -> None:
-        if message['type'] == 'http.response.debug':
+        message_type = message['type']
+        if message_type == 'http.response.debug':
             await self.send(message)
             return
-        if message['type'] == 'http.response.start':
+        if message_type == 'http.response.start':
+            # Copy the header list so cached/reused Response objects never keep
+            # a mutated Content-Encoding header across independent replays.
+            message = {**message, 'headers': list(message['headers'])}
             await super().send_with_compression(message)
-            headers = Headers(raw=message['headers'])
+            headers = Headers(raw=self.initial_message['headers'])
             content_type = headers.get('content-type', '').lower()
             if 'content-range' in headers or not any(
                 content_type.startswith(prefix) for prefix in _COMPRESSIBLE_CONTENT_TYPES
@@ -200,10 +210,10 @@ class _SafeGZipResponder(GZipResponder):
 
 
 class _SafeGZipMiddleware(GZipMiddleware):
-    """Apply HTTP gzip compression safely alongside SSE and range audio routes."""
+    """Apply HTTP gzip compression safely alongside static, SSE, and range routes."""
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope['type'] != 'http':
+        if scope['type'] != 'http' or scope.get('method') == 'HEAD':
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)
@@ -397,11 +407,15 @@ def create_app(store, client_provider, *, now_fn=time.time,
             except WorkClosing:
                 return PlainTextResponse('TuneConsole is closing.', status_code=503)
         try:
-            with home_vibe.access_policy(vibes_access_composition.allowed):
+            with home_vibe.access_policy(account_growth.vibes_allowed):
                 if release is not None:
                     with ctx.work.entered(release):
-                        return await call_next(request)
-                return await call_next(request)
+                        result = await call_next(request)
+                else:
+                    result = await call_next(request)
+            if result.headers.get('content-type', '').lower().startswith('text/html'):
+                _vary_header(result, 'X-App-Nav')
+            return result
         finally:
             if release is not None:
                 release()
@@ -521,6 +535,17 @@ def create_app(store, client_provider, *, now_fn=time.time,
     def storage_maintenance_status():
         status = maintenance_notice(include_pending=True)
         return {**status, 'auth_labels': [] if status['active'] else list(ctx.auth_expired.values())}
+
+    ctx.maintenance_status = storage_maintenance_status
+
+    def _ws_heartbeat(page: str = ''):
+        presence = getattr(app.state, '_ui_presence', None)
+        if presence is not None:
+            presence.heartbeat(page)
+        if hasattr(ctx, 'work'):
+            ctx.work.resume_idle()
+
+    ctx.on_ws_heartbeat = _ws_heartbeat
 
     from yt_playlist.web.commands import include_commands
     include_commands(app, build_bridge_route(ctx), ctx.work)

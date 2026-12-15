@@ -1,5 +1,6 @@
 """Bounded SQL facts and immutable identities for shared vibe models."""
 from itertools import batched
+import math
 import sqlite3
 
 from yt_playlist.core.activity import WorkBudgetExceeded, check_stopping
@@ -283,3 +284,37 @@ def referenced_generations(conn):
         if generation and generation not in seen:
             seen.add(generation)
             yield generation
+
+
+def prune_unused_measurements(conn, now, *, retain_seconds=7 * 86400, limit=512):
+    """Prune superseded or ineligible measurements and their samples; preserve active fits & model inputs."""
+    if not conn.in_transaction or not math.isfinite(now):
+        raise RuntimeError('Measurement pruning requires an outer transaction and finite time')
+    rows = conn.execute(
+        'SELECT m.id FROM measurements m '
+        'WHERE m.used_by_model=0 '
+        '  AND NOT EXISTS ('
+        '      SELECT 1 FROM recording_vibes rv '
+        '      WHERE rv.recording_id=m.recording_id AND rv.vibe=m.vibe AND rv.measurement_id=m.id'
+        '  ) '
+        '  AND ('
+        "      m.source='provider_measurement' "
+        '      OR (m.measured_at IS NOT NULL AND m.measured_at<?) '
+        '      OR EXISTS (SELECT 1 FROM recording_vibes rv2 WHERE rv2.recording_id=m.recording_id AND rv2.vibe=m.vibe)'
+        '  ) '
+        'ORDER BY m.id LIMIT ?',
+        (now - retain_seconds, limit),
+    ).fetchall()
+    removed_measurements = 0
+    removed_samples = 0
+    if rows:
+        ids = [row[0] for row in rows]
+        for batch in chunked(ids):
+            marks = in_placeholders(batch)
+            removed_samples += conn.execute(
+                f'DELETE FROM measurement_samples WHERE measurement_id IN ({marks})', batch
+            ).rowcount
+            removed_measurements += conn.execute(
+                f'DELETE FROM measurements WHERE id IN ({marks})', batch
+            ).rowcount
+    return removed_measurements, removed_samples

@@ -158,3 +158,43 @@ def test_merge_apply_repeat_and_gone_playlists_redirect_without_unavailable_erro
     assert "Choose at least two" not in stale.text
 
 
+def test_merge_editor_collapses_same_recording_uploads_and_normalizes_legacy_draft(store, monkeypatch, tmp_path):
+    monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
+    iid = store.accounts.upsert_account("main", None, True)
+    a = store.playlists.upsert_playlist(iid, "PLA", "Alpha", 2, "h", 1.0)
+    b = store.playlists.upsert_playlist(iid, "PLB", "Beta", 2, "h", 1.0)
+    t1 = store.tracks.upsert_track("v1", "Shared Song", "Artist", None, 200, 1)
+    t2 = store.tracks.upsert_track("v2", "Shared Song", "Artist", None, 200, 1)
+    t3 = store.tracks.upsert_track("v3", "Unique B", "Artist", None, 180, 1)
+    rec1 = store.tracks.catalog_subject(t1)["recording_id"]
+    key1 = store.tracks.catalog_subject(t1)["identity_key"]
+    store.tracks.associate_youtube_item("v2", rec1, source="test", evidence={"basis": "test"}, now=1.0, same_recording=True)
+    store.playlists.set_playlist_tracks(a, [t1])
+    store.playlists.set_playlist_tracks(b, [t3, t2])
+    # Pre-seed an in-flight legacy draft referencing v:v1 in excluded and v:v2 in pick.
+    import json as _json
+    store.actions.record_action(
+        "merge_draft",
+        _json.dumps(dict(excluded=["v:v1"], pick={"v:v2": 1}, sort="playlist", mode="interleaved", keep=str(a), return_to="/cleanup")),
+        f"{a},{b}", "draft", None, 1.0,
+    )
+    client = FakeClient(tracks={"PLA": [_track("v1", "Shared Song", "Artist")],
+                                "PLB": [_track("v2", "Shared Song", "Artist"), _track("v3", "Unique B", "Artist")]})
+    c = _client(store, lambda: {iid: client})
+
+    body = c.get(f"/merge?ids={a},{b}").text
+    # Shared Song appears ONCE (2 total rows, not 3), and legacy v:v1 exclusion renders as 1 / 2.
+    assert body.count("Shared Song") == 1
+    assert "1 / 2" in body
+    # Re-including canonical song works and Apply keeps only one copy of Shared Song + Unique B.
+    upd = complete_merge_update(c, f"/merge/update?ids={a},{b}", data={"field": "toggle", "value": f"k:{key1}"})
+    assert "2 / 2" in upd.text
+    assert _json.loads(store.actions.get_draft(f"{a},{b}").params_json)["pick"] == {f"k:{key1}": 1}
+    r = c.post(f"/merge/apply?ids={a},{b}")
+    assert r.status_code == 200 and r.headers.get("hx-redirect")
+    kept_entries = store.playlists.device_playlist(a)["entries"]
+    assert [e["primary_video_id"] for e in kept_entries] == ["v3", "v1"]
+    assert kept_entries[1]["track_source_id"] == t1
+
+
+

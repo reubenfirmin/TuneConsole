@@ -26,7 +26,7 @@ def readings(store):
         group_layers=lambda now, preview, **kw: group_viz.mode_layers(store, now, preview, **kw),
         listening_windows=lambda now, preview, **kw: listening_effect_inputs.read(store, now, preview, **kw),
         playlist_taste=lambda: taste_context.playlist_taste(store), home_exclusions=lambda keys, now: home_exclusions(store, keys, now),
-        breadth=lambda: taste_analysis.taste_breadth(store), era_shares=lambda: taste_analysis.era_distribution(store),
+        breadth=lambda: taste_analysis.prepared_breadth(store), era_shares=lambda: taste_analysis.prepared_eras(store),
         facet_breakdown=lambda now, **kw: score_weights.facet_breakdown(store, now, **kw),
         today_coverage=lambda now: layers.today_coverage(store, now),
         recent_sources=lambda now: transient.recent_sources(store, now),
@@ -45,8 +45,11 @@ def readings(store):
 
 
 def read(store, operation, *args, **kwargs):
-    if operation in ('overview', 'model_transparency', 'playlist_influence_panel', 'centroid_tilt_panel', '_stored_examples',
-                     'learning_progress', 'listening_windows', 'facet_evidence'):
+    if operation in (
+        'overview', 'model_transparency', 'playlist_influence_panel', 'centroid_tilt_panel',
+        '_stored_examples', 'learning_progress', 'listening_windows', 'facet_evidence',
+        'generated_playlists',
+    ):
         if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
             with store.read_view() as reader:
                 return getattr(readings(reader), operation)(*args, **kwargs)

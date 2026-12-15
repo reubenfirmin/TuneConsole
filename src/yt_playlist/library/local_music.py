@@ -36,6 +36,14 @@ FOLDER_UNAVAILABLE = "This music folder is unavailable. Restore TuneConsole's fo
 _registered_files = local_music_review.registered_files
 
 
+def _collect_dir_mtimes(root_path):
+    mtimes = {}
+    for directory, subdirs, _ in os.walk(root_path, followlinks=False):
+        subdirs.sort()
+        mtimes[directory] = Path(directory).lstat().st_mtime_ns
+    return mtimes
+
+
 def _folder_available(root, folder):
     try:
         info = root.lstat()
@@ -79,6 +87,8 @@ class LocalMusic:
         self._scan_cancel = Event()
         self._auto_scan_queue = []
         self._metadata_associations_started = False
+        self._folder_dir_mtimes = {}
+        self._folder_full_check_at = {}
 
     def _run_mutation(self, target, *args, **kwargs):
         if getattr(self.store, '_read_only', False) and hasattr(self.work, 'command'):
@@ -104,19 +114,24 @@ class LocalMusic:
             available = True
         return row if available else None
 
+    def published_state(self):
+        """Return a consistent `(snapshot, catalog)` pair after refreshing once if needed."""
+        self.catalog
+        with self.lock:
+            return self._published
+
     @property
     def snapshot(self):
         # Catalog imports can associate a file while Local music is already open.
         # Refresh the file facts with the same cached revision check as its art.
-        self.catalog
-        return self._published[0]
+        return self.published_state()[0]
 
     @property
     def catalog(self):
         with self.lock:
             snapshot, catalog = self._published
         shared = self.store.tracks.local_display_metadata()
-        if catalog.get('shared') is shared:
+        if catalog.get('shared') == shared:
             return catalog
         stored = self.store.tracks.load_local_music(self.now())
         updated = local_catalog.build(stored, previous=snapshot, catalog=catalog, shared=shared)
@@ -192,8 +207,8 @@ class LocalMusic:
         except Exception:
             logger.exception('Could not record unavailable music folder: %s', root)
 
-    def setup_status(self):
-        snapshot = self.snapshot
+    def setup_status(self, *, snapshot=None):
+        snapshot = self.snapshot if snapshot is None else snapshot
         folders = snapshot.get('folders', {})
         progress = self.progress
         return {'local_folders': folders,
@@ -215,9 +230,13 @@ class LocalMusic:
         self.store.settings.set_setting(local_filename_formats.SETTING, json.dumps(rows))
         self.schedule_identification()
 
-    def local_tracks(self):
+    def local_tracks(self, *, catalog=None, snapshot=None):
+        if catalog is None or snapshot is None:
+            current_snapshot, current_catalog = self.published_state()
+            snapshot = current_snapshot if snapshot is None else snapshot
+            catalog = current_catalog if catalog is None else catalog
         return local_music_review.local_track_rows(
-            self.catalog, self.snapshot, acoustid.configured(self.store.settings),
+            catalog, snapshot, acoustid.configured(self.store.settings),
             verified=verified_identification, confirmed=confirmed_source, is_available=source_available)
 
     @staticmethod
@@ -244,6 +263,18 @@ class LocalMusic:
         # needs no track metadata refresh or filesystem inspection.
         return bool(self._published[0].get('folders'))
 
+    def _dirs_unchanged(self, root):
+        cached = getattr(self, '_folder_dir_mtimes', {}).get(root)
+        if not cached:
+            return False
+        try:
+            for directory, mtime_ns in cached.items():
+                if os.lstat(directory).st_mtime_ns != mtime_ns:
+                    return False
+        except OSError:
+            return False
+        return True
+
     def check_folders(self):
         """Find changed audio in every registered folder without probing unchanged files."""
         snapshot = self.snapshot
@@ -259,6 +290,13 @@ class LocalMusic:
             seen = set()
             try:
                 if folder.get('available', True):
+                    now_mono = time.monotonic()
+                    last_full = getattr(self, '_folder_full_check_at', {}).get(root, 0.0)
+                    if (root in getattr(self, '_folder_dir_mtimes', {})
+                            and self.last_failure != 'scan'
+                            and now_mono - last_full < 600
+                            and self._dirs_unchanged(root)):
+                        continue
                     for path, info in local_scan.audio_files(Path(root)):
                         worker_checkpoint()
                         if self.stopping():
@@ -271,15 +309,22 @@ class LocalMusic:
                             break
                     else:
                         if seen == known.keys():
+                            if self.last_failure != 'scan':
+                                self._folder_dir_mtimes[root] = _collect_dir_mtimes(Path(root))
+                                self._folder_full_check_at[root] = time.monotonic()
                             continue
             except OSError:
                 self._mark_offline(root)
                 continue
+            self._folder_dir_mtimes.pop(root, None)
+            self._folder_full_check_at.pop(root, None)
             self._queue_auto_scan(root)
 
     @finalizer
     def _queue_auto_scan(self, root):
         with self.lock:
+            self._folder_dir_mtimes.pop(root, None)
+            self._folder_full_check_at.pop(root, None)
             if root in self._published[0].get('folders', {}) and root not in self._auto_scan_queue:
                 self._auto_scan_queue.append(root)
         self._start_next_auto_scan()
@@ -304,7 +349,8 @@ class LocalMusic:
             logger.info('Automatic local music scan skipped for %s: %s', root, error)
 
     def acoustid_reminder_due(self, settings, now):
-        configured_at = self.snapshot.get('configured_at')
+        with self.lock:
+            configured_at = self._published[0].get('configured_at')
         if configured_at is None or now - configured_at < ACOUSTID_REMINDER_DELAY or acoustid.configured(settings):
             return False
         return not settings.get_setting(ACOUSTID_REMINDER_DISMISSED)
@@ -323,6 +369,9 @@ class LocalMusic:
                 valid = snapshot.get('files', {}).keys()
                 if self._catalog_reviews:
                     self._catalog_reviews = {k: v for k, v in self._catalog_reviews.items() if k in valid}
+                if finish_scan:
+                    self._folder_dir_mtimes.clear()
+                    self._folder_full_check_at.clear()
                 self.library_revision = uuid4().hex
                 return
             current, display = self._published
@@ -338,6 +387,8 @@ class LocalMusic:
 
     def _mark_offline_unlocked(self, root, *, require_idle=False):
         with self.lock:
+            self._folder_dir_mtimes.pop(root, None)
+            self._folder_full_check_at.pop(root, None)
             if require_idle and self.progress is not None:
                 return
             snapshot = self._published[0]
@@ -501,6 +552,8 @@ class LocalMusic:
                             or identity == registered.get('identity')):
                         return 'This folder overlaps a registered music folder.'
             if offline_root is None:
+                self._folder_dir_mtimes.pop(str(root), None)
+                self._folder_full_check_at.pop(str(root), None)
                 self._scan_cancel.clear()
                 self.last_scan_folder = str(root)
                 self._start('scan', self._scan, (root, identity), {'folder': str(root), 'checked': 0,
@@ -524,6 +577,8 @@ class LocalMusic:
             if folders.pop(root, None) is None:
                 return None
             self._auto_scan_queue = [queued for queued in self._auto_scan_queue if queued != root]
+            self._folder_dir_mtimes.pop(root, None)
+            self._folder_full_check_at.pop(root, None)
             snapshot['folders'] = folders
             if not folders:
                 snapshot.pop('configured_at', None)

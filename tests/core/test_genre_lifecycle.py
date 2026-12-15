@@ -80,7 +80,8 @@ def test_alias_edit_does_not_change_existing_selected_key(store):
         store.conn.execute("INSERT INTO genre_alias VALUES ('a historical label','A historical label','synth pop','custom')")
     entry = store.tracks.upsert_track('v','Song','Artist',None,None)
     with store.conn:
-        metadata.select(store.conn,entry,'genre','A historical label','provider',now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', 'A historical label', 'provider',
+                                now=10, evidence=PROVEN_CAPTURE)
     with store.conn:
         store.conn.execute("UPDATE genre_alias SET genre_key='drum bass' WHERE label_key='a historical label'")
     assert genre_identity.resolve(store.conn,'A historical label') == ('drum bass',None)
@@ -141,6 +142,9 @@ def test_detached_family_consumers_use_current_relationships(store):
         {'inputs':{'genres':['Jazz']},'genre_families':{g:row[0] for g,row in axes.items()}})
 
 
+PROVEN_CAPTURE = {'capture': 'provider'}
+
+
 def retained_genre(store, recording):
     return store.conn.execute("SELECT * FROM recording_metadata_history WHERE recording_id=? "
                               "AND field='genre' AND operation='select' ORDER BY id DESC LIMIT 1",
@@ -152,7 +156,7 @@ def replay_or_transfer(store, operation, entry, original):
         prepared = metadata_values.prepare_value('genre', original['value'], genre=original['genre_key'])
         with store.conn:
             metadata_runtime.select(store.conn, entry, 'genre', original['value'], original['source'],
-                                    now=original['changed_at'], prepared=prepared)
+                                    now=original['changed_at'], prepared=prepared, evidence=PROVEN_CAPTURE)
         return entry, original['recording_id']
     target = store.tracks.upsert_track('equivalent', 'Equivalent song', 'Artist', None, 200)
     recording = store.tracks.catalog_subject(target)['recording_id']
@@ -174,7 +178,7 @@ def test_retained_genre_evidence_keeps_captured_identity_after_alias_reassignmen
         store.conn.execute("INSERT INTO genre_alias VALUES (?,?,'synth pop','custom')", (label.casefold(), label))
     entry = store.tracks.upsert_track('retained', 'Original song', 'Artist', None, 200)
     with store.conn:
-        metadata.select(store.conn, entry, 'genre', label, 'provider', now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', label, 'provider', now=10, evidence=PROVEN_CAPTURE)
     recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
     original = retained_genre(store, recording)
     assert (original['value'], original['genre_key']) == (label, 'synth pop')
@@ -214,7 +218,8 @@ def test_retained_genre_evidence_follows_chained_merges_without_rewriting_captur
         store.genres.add_genre(label)
     entry = store.tracks.upsert_track('merged-genre', 'Original song', 'Artist', None, 200)
     with store.conn:
-        metadata.select(store.conn, entry, 'genre', 'Captured original style', 'provider', now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', 'Captured original style', 'provider',
+                                now=10, evidence=PROVEN_CAPTURE)
     recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
     original = retained_genre(store, recording)
     assert (original['value'], original['genre_key']) == ('Captured original style', 'captured original style')
@@ -248,7 +253,7 @@ def test_retained_unresolved_genre_is_not_reinterpreted_by_a_new_alias(store, op
     label = 'An unresolved historical provider label'
     entry = store.tracks.upsert_track('unknown-genre', 'Original song', 'Artist', None, 200)
     with store.conn:
-        metadata.select(store.conn, entry, 'genre', label, 'provider', now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', label, 'provider', now=10, evidence=PROVEN_CAPTURE)
     original = retained_genre(store, store.tracks.catalog_subject(entry)['recording_id'])
     assert original['genre_key'] is None
     assert original['value'] == label

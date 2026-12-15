@@ -53,8 +53,12 @@ def prepare_cached(store, now):
     try:
         with store.read_snapshot(memo=preparation_memo(store, SURFACE)) as snapshot:
             reader = snapshot.store
+            previous = reader.rec_proposals.get_proposals(SURFACE)
+            computed = False
 
             def calculate():
+                nonlocal computed
+                computed = True
                 leans = score_weights.facet_preferences(reader, now).recent
                 discoveries = discover.pick_discovered_albums(reader, 60, now, facet_leans=leans)
                 items = prepare(reader, now, discoveries)
@@ -64,6 +68,11 @@ def prepare_cached(store, now):
                 return payload
 
             prepared = reader.memoized_read(('album-choices', 8, int(now // MAX_AGE_S)), calculate)
+            if (not computed and isinstance(previous, dict)
+                    and previous.get('built_at') == prepared.get('built_at')
+                    and isinstance(previous.get('album_pool'), str)
+                    and isinstance(previous.get('context'), dict)):
+                return {**previous, 'items': album_choice_capture.items(prepared['items'])}
             payload = _retain_prepared(store, prepared)
             encoded = json.dumps(payload, separators=(',', ':'))
             with store.rec_proposals.prepare_home(encoded, payload['built_at'], surface=SURFACE) as publication:

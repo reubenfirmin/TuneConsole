@@ -121,7 +121,7 @@ def build(ctx):
                 if receipt is not None:
                     receipt.done = True
 
-        future = activity_for(ctx).start_worker(run, worker='create generated playlist', priority=INTERACTIVE)
+        future = activity_for(ctx).start_worker(run, name='create generated playlist', priority=INTERACTIVE)
         if receipt is not None:
             receipt.future = future
         return await asyncio.shield(asyncio.wrap_future(future))
@@ -154,8 +154,7 @@ def build(ctx):
         else:
             try:
                 began = time.perf_counter()
-                res = activity_for(ctx).wrap('create generated playlist', commands.home,
-                    name, tracks, recipe)()
+                res = commands.home(name, tracks, recipe)
                 ctx.logger.info('Mix save timing: local save=%.2fs', time.perf_counter() - began)
                 result.update(ytm=res.get("new_ytm"), pid=res["pid"], added=res["added"])
                 adopted = None

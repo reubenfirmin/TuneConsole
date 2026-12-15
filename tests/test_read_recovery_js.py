@@ -86,7 +86,7 @@ def test_home_has_one_read_and_cancels_it_when_disposed(view, network, leaving):
         'view': view, 'network': network, 'leaving': leaving}),
         text=True, capture_output=True, check=True, timeout=10)
     state = json.loads(result.stdout)
-    assert state['before'] == {'requests': 1, 'retries': int(network == 'deferred')}
+    assert state['before'] == {'requests': 1, 'retries': int(network == 'deferred') + int(view == 'home')}
     requests = 3 if leaving == 'pagehide' else 1
     assert state['requests'] == requests and state['retries'] == 0 and state['polls'] == 0
     assert state['disposed']

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.genre_catalog_support import bound_catalog
-from yt_playlist.core import fao, proposal_codec
+from yt_playlist.core import fao, json_cache
 from yt_playlist.core.migrations import migrate
 from yt_playlist.core.migrations import home_menu_retirement as retirement
 from yt_playlist.core.migrations import regular, schema_bootstrap
@@ -86,7 +86,7 @@ def test_startup_retires_only_complete_menus_without_opening_their_files(pre_ret
         store.conn.execute(trigger)
 
         for idx, (surface, payload) in enumerate(kept_payloads.items(), start=1):
-            raw = proposal_codec.encode_proposals(surface, payload)
+            raw = json_cache.encode_proposals(surface, payload)
             encoded = recommendation_outputs.encode(surface, '0', raw)
             ref = _legacy_publish_output(store.conn, 'home_display_files', surface, '0', encoded)
             _legacy_save_display(store.conn, publication_files.HOME + surface, {

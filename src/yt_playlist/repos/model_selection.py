@@ -47,9 +47,14 @@ class ModelSelectionRepo(Repo):
                 self.conn.execute('UPDATE rec_model_selection_runs SET forecast_started_at=NULL WHERE id=?', (identity,))
 
     @lookup_read
-    def selection_runs(self, limit=6):
+    def selection_runs_count(self) -> int:
+        return int(self.conn.execute('SELECT COUNT(*) FROM rec_model_selection_runs').fetchone()[0])
+
+    @lookup_read
+    def selection_runs(self, limit=6, offset=0):
         return [self.selection_run(row[0]) for row in self.conn.execute(
-            'SELECT id FROM rec_model_selection_runs ORDER BY id DESC LIMIT ?', (limit,))]
+            'SELECT id FROM rec_model_selection_runs ORDER BY id DESC LIMIT ? OFFSET ?',
+            (int(limit), max(0, int(offset))))]
 
     @lookup_read
     def selection_run(self, run_id):

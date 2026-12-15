@@ -4,7 +4,7 @@ from pathlib import Path
 
 from yt_playlist.core import collection_files, collection_recovery, fao, file_paths, recommendation_content
 from yt_playlist.core.collection_owners import SYNC_ATTEMPT, TASTE_CONTROLS, OWNERS
-from yt_playlist.core.document_paths import record_id
+from yt_playlist.core.file_paths import document_record_id as record_id
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos import collection_documents, collection_recovery_epoch, model_state, spotify_records
 from yt_playlist.repos import publication_files, recommendation_file_writes, recommendation_outputs

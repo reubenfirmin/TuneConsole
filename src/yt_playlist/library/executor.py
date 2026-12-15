@@ -6,7 +6,6 @@ from dataclasses import dataclass, asdict
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.util.matching import fuzzy_ratio, normalize, track_artist
 from yt_playlist.library.playlist_backups import backup_playlist, backup_playlist_local
 from yt_playlist.controllers.youtube.playlist_positions import cancel_insertions
 from yt_playlist.controllers.youtube.playlist_snapshot import read_playlist, saved_video
@@ -78,26 +77,6 @@ def store_plan(store, plan, mode, source_provider_playlist_id, now) -> int:
 def _tracks_with_meta(store, playlist_id):
     return store.playlists.get_playlist_tracks_with_meta(playlist_id)
 
-def resolve_search(key, title, artist, source_vid, source_dur, fuzzy_threshold, results):
-    """Choose a recording from detached search facts, preserving exact YouTube source identity."""
-    want = normalize(f"{title} {artist}")
-    best = None  # (within3s: bool, score: float, video_id)
-    for r in results:
-        score = fuzzy_ratio(want, normalize(f"{r.get('title','')} {track_artist(r)}"))
-        if score < fuzzy_threshold:
-            continue
-        cand_dur = r.get("duration_seconds")
-        within = source_dur is not None and cand_dur is not None and abs(cand_dur - source_dur) <= 3
-        cand = (within, score, r.get("videoId"))
-        if best is None or (cand[0], cand[1]) > (best[0], best[1]):
-            best = cand
-    # Only accept a search match we're confident is the SAME recording: either its duration matches
-    # (within 3s) or the title/artist is near-exact. A merely-similar title (e.g. a 7-min extended mix
-    # for the 3-min original) is left unresolved, so a move won't delete the source for a wrong substitute.
-    if best is not None and (best[0] or best[1] >= 0.95):
-        return Resolution(key, source_vid, best[2], "search")
-    return Resolution(key, source_vid, None, "unresolved")
-
 
 def _remote_keys(client, provider_playlist_id):
     """Exact remote video IDs, or None if the complete contents cannot be established."""
@@ -147,8 +126,17 @@ def _verify_and_delete(store, source_playlist_id, source_client, target_client, 
     return backup_path
 
 def _entry_tid(entry):
+    key = entry.get('identity_key')
+    if key:
+        return 'k:' + key
     video = entry.get('primary_video_id')
-    return 'v:' + video if video else 'k:' + entry['identity_key']
+    return 'v:' + video if video else None
+
+
+def _entry_rank(entry):
+    has_video = bool(entry.get('primary_video_id'))
+    available = entry.get('available') != 0
+    return (not (has_video and available), not available, not has_video)
 
 
 def _entry_tuple(entry, *, keep_id):
@@ -157,8 +145,6 @@ def _entry_tuple(entry, *, keep_id):
         entry['track_source_id'],
         entry['recording_id'],
         entry['recording_reference'],
-        entry['playback_source_policy'],
-        entry['source_pin_id'],
     )
 
 
@@ -166,8 +152,13 @@ def _merged_keeper_entries(store, keeper_entries, all_entries, *, ordered_tids=N
     """Build the keeper's ordered local occurrences, preserving existing occurrence IDs."""
     by_key = {}
     if ordered_tids is not None:
-        keys = list(dict.fromkeys(ordered_tids))
         key_fn = _entry_tid
+        legacy = {
+            'v:' + entry['primary_video_id']: tid
+            for entry in all_entries
+            if entry.get('primary_video_id') and (tid := key_fn(entry))
+        }
+        keys = list(dict.fromkeys(legacy.get(tid, tid) for tid in ordered_tids if tid))
     else:
         keys = list(dict.fromkeys(v for v in result_video_ids if v))
         key_fn = lambda entry: entry.get('primary_video_id')
@@ -179,7 +170,7 @@ def _merged_keeper_entries(store, keeper_entries, all_entries, *, ordered_tids=N
             keeper_pool.setdefault(key, deque()).append(entry)
     for entry in all_entries:
         key = key_fn(entry)
-        if key and key not in by_key:
+        if key and (key not in by_key or _entry_rank(entry) < _entry_rank(by_key[key])):
             by_key[key] = entry
 
     merged, kept_ids, added = [], set(), 0
@@ -196,7 +187,7 @@ def _merged_keeper_entries(store, keeper_entries, all_entries, *, ordered_tids=N
             track_id = store.tracks.track_ids_for_videos([key]).get(key)
             if track_id is not None:
                 subject = store.tracks.catalog_subject(track_id)
-                merged.append((None, track_id, subject['recording_id'], None, None, None))
+                merged.append((None, track_id, subject['recording_id'], None))
                 added += 1
     removed = sum(1 for entry in keeper_entries if entry['id'] not in kept_ids)
     return merged, added, removed

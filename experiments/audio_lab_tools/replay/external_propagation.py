@@ -11,7 +11,7 @@ import time
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.rec import vibe_prediction as policy
+from . import vibe_prediction as policy
 
 from ..studies.external_checkpoint import RUN
 from ..support.external_experiment import OUT, digest, save, stamp

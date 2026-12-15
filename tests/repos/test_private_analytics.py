@@ -173,7 +173,7 @@ def test_chart_sections_allow_commits_between_queries(library, monkeypatch, char
     store, account, _ = library
     original, changed = AnalyticsQueries.ticker, []
 
-    def ticker(reader, dimension, periods, playlist_sessions):
+    def ticker(reader, dimension, periods, playlist_sessions=None):
         result = original(reader, dimension, periods, playlist_sessions)
         if not changed:
             changed.append(True)

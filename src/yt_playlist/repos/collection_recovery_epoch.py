@@ -9,7 +9,6 @@ REFERENCES = {
     'radio_sessions': 'id,recovery_filename',
     'road_trip_recipes': 'id,draft_id,recovery_filename',
     'artists': 'id,discovery_recovery_filename',
-    'settings': "key,value->>'recovery_filename'",
 }
 OWNED = {
     'actions': "1",
@@ -18,9 +17,6 @@ OWNED = {
     'radio_sessions': 'recovery_filename IS NOT NULL',
     'road_trip_recipes': 'recovery_filename IS NOT NULL',
     'artists': 'discovery_recovery_filename IS NOT NULL',
-    'settings': "CASE WHEN key IN ('recording_model_state','artist_model_state','library_sync_attempt',"
-                "'taste_saved_checkpoint','taste_saved_comparison') OR key GLOB 'spotify_*_record:*' "
-                "THEN value->>'recovery_filename' END IS NOT NULL",
 }
 
 

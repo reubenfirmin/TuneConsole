@@ -103,6 +103,12 @@ def admit(kind, accounts, body, now):
     return Observation(kind, account, deepcopy(body), now) if account is not None else None
 
 
+def _text_body(raw):
+    if not isinstance(raw, str) or raw.startswith(('\x1f\x8b', '\x1f\ufffd')) or '\x00' in raw:
+        return ''
+    return raw[:_BODY_CAP]
+
+
 def player_projection(body):
     """Interpret an admitted frame without repositories or worker callbacks."""
     kind = (body.get('kind') or '').strip()
@@ -117,7 +123,7 @@ def player_projection(body):
     else:
         video, playlist, action = _curation_fields(kind, body)
         position = duration = None
-        payload = {'url': body.get('url'), 'body': (body.get('body') or '')[:_BODY_CAP], 'href': body.get('href')}
+        payload = {'url': body.get('url'), 'body': _text_body(body.get('body')), 'href': body.get('href')}
         if action:
             payload['action'] = action
         payload.update({key: body[key] for key in ('phase', 'success', 'httpStatus', 'error') if key in body})

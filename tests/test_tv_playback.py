@@ -50,6 +50,7 @@ global.window = new EventTarget();
 browserApis();
 global.document = {
   addEventListener() {},
+  removeEventListener() {},
   body: {classList: {toggle() {}}},
   createElement() { return {remove() {}}; },
   head: {append(script) { scriptTag = script; }},
@@ -162,7 +163,7 @@ global.window = Object.assign(new EventTarget(), {YT: {Player: class {
   destroy() {}
 }}});
 browserApis();
-global.document = {addEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
+global.document = {addEventListener() {}, removeEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
 global.location = {origin: 'http://127.0.0.1'};
 global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
   url.endsWith('/refill') ? Promise.resolve(Response.json({preparing: true}, {status: 202})) :
@@ -225,7 +226,7 @@ global.window = Object.assign(new EventTarget(), {YT: {Player: class {
   destroy() {}
 }}});
 browserApis();
-global.document = {addEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
+global.document = {addEventListener() {}, removeEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
 global.location = {origin: 'http://127.0.0.1'};
 global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
   url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :

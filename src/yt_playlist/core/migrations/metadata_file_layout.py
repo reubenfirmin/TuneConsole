@@ -5,7 +5,7 @@ from collections import defaultdict
 from itertools import batched, groupby
 from pathlib import Path
 
-from yt_playlist.core import fao, file_paths, metadata_file_contract as contract, profile_paths
+from yt_playlist.core import fao, file_paths, metadata_file_contract as contract
 from yt_playlist.core.metadata_contract import EXPIRY
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos import (metadata_file_writes, metadata_runtime_files, profile_file_references,
@@ -46,7 +46,7 @@ def installed_profile_paths(conn):
                 selected.extend((kind, *row) for row in conn.execute(
                     f'SELECT DISTINCT publication,{column} FROM {table}'))
     for kind, digest, file_id in selected:
-        yield (root / profile_paths.record_path(kind, file_id) if file_id is not None
+        yield (root / file_paths.profile_record_path(kind, file_id) if file_id is not None
                else profile_path(root, kind, digest))
 
 
@@ -166,7 +166,7 @@ def _profiles(conn):
             raw = content.bytes
             file_id, = profile_file_writes.reserve(conn, [
                 {'kind': kind, 'digest': digest, 'size': len(raw)}])
-            fao.write(_checked(root / profile_paths.record_path(kind, file_id)), content.replacing(raw))
+            fao.write(_checked(root / file_paths.profile_record_path(kind, file_id)), content.replacing(raw))
             rows = conn.execute(f'SELECT {key},musical_profile_size,musical_profile_version,'
                                 f'musical_profile_digest FROM {table} '
                                 'WHERE musical_profile_publication=? AND musical_profile_file_id IS NULL',
@@ -191,7 +191,9 @@ def _old_documents(root, kind):
             continue
         content = fao.read_asset(_checked(path), max_bytes=contract.MAX_BYTES)
         raw = content.bytes
-        body = json.loads(raw)['body']
+        decoded = json.loads(raw)
+        # XXX: legacy metadata-runtime v1 {body, sha256} envelope reader in migration layout (#2628)
+        body = decoded['body'] if isinstance(decoded, dict) and 'body' in decoded else decoded
         owner, revision = tuple(body['owner']), body['revision']
         if path == metadata_path(root, kind, owner, revision):
             yield path, owner, revision, content.replacing(raw)
@@ -279,7 +281,7 @@ def cleanup(conn):
                         and path.stem.startswith(shard.name)):
                     # A pack could already have an ID before this upgrade.
                     for identity in selected.get((kind, path.stem), ()):
-                        target = _checked(root / profile_paths.record_path(kind, identity))
+                        target = _checked(root / file_paths.profile_record_path(kind, identity))
                         _, digest = fao.read(target, max_bytes=profile_files.MAX_BYTES).digest
                         if digest != path.stem:
                             raise MigrationError(f'Changed profile replacement at {target}')

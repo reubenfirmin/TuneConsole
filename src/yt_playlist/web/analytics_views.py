@@ -1,5 +1,6 @@
 """Analytics presentation over supplied facts, without acquisition."""
-from yt_playlist.rec.ticker import candle_geometry, ticker_rows
+from yt_playlist.rec.ticker import ticker_rows
+from yt_playlist.web.chart_series import candle_geometry
 from yt_playlist.util.navigation import album_url, artist_url, playlist_url
 
 

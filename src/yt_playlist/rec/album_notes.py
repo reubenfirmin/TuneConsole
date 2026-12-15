@@ -20,7 +20,12 @@ _editorial = EditorialCatalog()
 
 
 def read(store, album):
-    note = _release_only((store.rec_proposals.get_proposals('album_notes') or {}).get(album['browse_id'], {}))
+    browse = album['browse_id']
+    outputs_for = getattr(getattr(store, 'album_notes', None), 'outputs_for', None)
+    raw = outputs_for((browse,)).get(browse, {}) if callable(outputs_for) else (
+        (store.rec_proposals.get_proposals('album_notes') or {}).get(browse, {})
+    )
+    note = _release_only(raw or {})
     note['description'] = album_descriptions.read(store, album) or note.get('description')
     return note
 

@@ -81,18 +81,6 @@ def card_record_gate(path, *, activity_paused, mixes_ready):
     return True
 
 
-def polling_schedule(attempt, *, live, waiting, vibe_pending):
-    """Pure: how long before Home polls again while content prepares.
-
-    Preparation can outlast the first minute after a restart. Keep checking at
-    a bounded rate until usable offers arrive instead of stranding the board
-    after ten requests.
-    """
-    next_attempt = min(10, attempt + 1) if not live and waiting and not vibe_pending else None
-    interval = min(30, 3 * 2 ** min(attempt, 4))
-    return next_attempt, interval
-
-
 def with_starter_fallback(store, result, now):
     """Substitute the artist-choice starter set, in place, when nothing else is ready yet."""
     if result.protos or home_vibe.current(store, now):
@@ -184,8 +172,11 @@ def prepare_discovery(store, now):
             reader = snapshot.store
             previous_display = reader.rec_proposals.display_publication_id(DISCOVERY_SURFACE)
             previous = load_discovery(reader) or {}
+            computed = False
 
             def calculate():
+                nonlocal computed
+                computed = True
                 leans = transient.facet_leans(reader, now)
                 tracks = fresh_pool.pick(reader, now, size=40, minimum=1)
                 if not (reader.recommendations.available('home') or reader.recommendations.available('fresh')):
@@ -197,6 +188,8 @@ def prepare_discovery(store, now):
                 }
 
             payload = reader.memoized_read(('discovery', int(now // MAX_AGE_S)), calculate)
+            if not computed and previous_display is not None and previous == payload:
+                return payload
             encoded = json.dumps(payload, separators=(',', ':'))
             with store.rec_proposals.prepare_home(encoded, now, surface=DISCOVERY_SURFACE) as publication:
                 installed = False
@@ -234,6 +227,24 @@ def prepare_revisit(store, now):
     targets = (lambda reader: surfaces.rediscover_playlists(reader, now, count=8, pool=8),
                lambda reader: surfaces.rediscover_albums(reader, now, count=9, pool=9),
                lambda reader: surfaces.rediscover_tracks(reader, now))
+    deferred_display = None
+    deferred_skipped = False
+
+    def _flush_deferred_cursor():
+        if not deferred_skipped or not remaining:
+            return
+        from yt_playlist.core.worker_coordinator import _CURRENT, finalize
+
+        def write_cursor():
+            if (store.rec_proposals.display_publication_id(REVISIT_SURFACE) == deferred_display
+                    and store.rec_proposals.revisit_remaining() == []):
+                store.rec_proposals.save_revisit_remaining(list(remaining))
+
+        if _CURRENT.get() is not None:
+            finalize(write_cursor)
+        else:
+            write_cursor()
+
     try:
         completed = True
         with maintenance_job(REVISIT_PHASE):
@@ -248,6 +259,11 @@ def prepare_revisit(store, now):
                     latest = snapshot.store.rec_proposals.get_proposals(REVISIT_SURFACE) or {}
                     next_remaining = [pending for pending in remaining if pending != field]
                     changed = latest.get(field) != value
+                    if not changed and previous_display is not None and previous_remaining == []:
+                        remaining[:] = next_remaining
+                        deferred_display = previous_display
+                        deferred_skipped = True
+                        continue
                     payload = {key: item for key, item in latest.items() if key != 'remaining'}
                     prepared = (store.rec_proposals.prepare_home(json.dumps({**payload, field: value}), now,
                                 surface=REVISIT_SURFACE) if changed else nullcontext(None))
@@ -255,7 +271,7 @@ def prepare_revisit(store, now):
                         installed = False
 
                         def publish():
-                            nonlocal installed
+                            nonlocal installed, deferred_skipped
                             if (store.rec_proposals.display_publication_id(REVISIT_SURFACE) != previous_display
                                     or store.rec_proposals.revisit_remaining() != previous_remaining):
                                 return
@@ -264,6 +280,7 @@ def prepare_revisit(store, now):
                                 store.rec_proposals.publish_home(publication, input_revision=snapshot._changes)
                             store.rec_proposals.save_revisit_remaining(next_remaining)
                             remaining[:] = next_remaining
+                            deferred_skipped = False
                             installed = True
 
                         if not (snapshot.publish(publish) and installed):
@@ -277,11 +294,18 @@ def prepare_revisit(store, now):
         if completed:
             store.maintenance_diagnostics.record('completed', phase=REVISIT_PHASE)
     except WorkBudgetExceeded:
-        # The failed component has not completed. Its predecessor's durable
-        # cursor already points here; never skip it or reset completed work.
+        # The failed component has not completed. Persist any skipped unchanged
+        # prefix so the next pass resumes here without republishing displays.
+        _flush_deferred_cursor()
         store.maintenance_diagnostics.record('deferred', reasons=('time_budget',),
                                              phase=REVISIT_PHASE)
         return False
+    except BaseException:
+        try:
+            _flush_deferred_cursor()
+        except Exception:
+            pass
+        raise
     return completed
 
 
@@ -309,6 +333,27 @@ def collections(store, payload, now):
     return {**revisit(store, now), **discovery(store, payload, now)}
 
 
+def _attach_revisit_credits(store, playlists):
+    artists = getattr(store, 'artists', None)
+    batch_credits = getattr(artists, 'video_credits_many', None)
+    if not callable(batch_credits) or not playlists:
+        return
+    videos = [
+        track['video_id']
+        for playlist in playlists
+        for track in playlist.get('tracks', ())
+        if track.get('video_id') and track.get('artist_credits') is None
+    ]
+    if not videos:
+        return
+    credits_by_video = batch_credits(videos)
+    for playlist in playlists:
+        for track in playlist.get('tracks', ()):
+            vid = track.get('video_id')
+            if vid and track.get('artist_credits') is None:
+                track['artist_credits'] = credits_by_video.get(vid, [])
+
+
 def revisit(store, now):
     identities = (('rediscover', 'id'), ('rediscover_albums', 'browse_id'), ('rediscover_tracks', 'key'))
     revisit = store.rec_proposals.get_proposals(REVISIT_SURFACE) or {}
@@ -316,14 +361,23 @@ def revisit(store, now):
     # collection cannot break the other Home cards.
     payload = _collection_fields(revisit, identities)
     epoch = max(0, store.rec_ledger.card_views('rediscover')-1)
-    playlists = [{**p, **current} for p in payload.get('rediscover', [])
-                 if (current := store.playlists.home_preview(p['id']))]
+    raw_playlists = payload.get('rediscover', [])
+    home_preview_ids = getattr(store.playlists, 'home_preview_ids', None)
+    if callable(home_preview_ids):
+        existing = home_preview_ids([p['id'] for p in raw_playlists])
+        chosen = surfaces.revisit_page([p for p in raw_playlists if p['id'] in existing], 2, epoch, 'playlists')
+        playlists = [{**p, **current} for p in chosen if (current := store.playlists.home_preview(p['id']))]
+    else:
+        all_playlists = [{**p, **current} for p in raw_playlists
+                         if (current := store.playlists.home_preview(p['id']))]
+        playlists = surfaces.revisit_page(all_playlists, 2, epoch, 'playlists')
+    _attach_revisit_credits(store, playlists)
     saved = store.collection.saved_album_ids(browse_ids=[a['browse_id'] for a in payload.get('rediscover_albums', [])])
     recency = store.collection.saved_albums_recency(include_generated=True, browse_ids=saved)
     albums = [a for a in payload.get("rediscover_albums", []) if a["browse_id"] in saved
               and recency.get(a['browse_id']) is not None and recency[a['browse_id']] <= now-30*86400]
     tracks = surfaces.rediscover_tracks(store, now, keys=[t['key'] for t in payload.get('rediscover_tracks', [])])
-    return {"rediscover": surfaces.revisit_page(playlists, 2, epoch, 'playlists'),
+    return {"rediscover": playlists,
             "rediscover_albums": surfaces.revisit_page(albums, 3, epoch, 'albums'),
             "rediscover_tracks": surfaces.revisit_page(tracks, 15, epoch, 'songs')}
 
@@ -334,14 +388,19 @@ def _collection_fields(payload, identities):
         for field, identity in identities if (rows := payload.get(field)) is not None}
 
 
-def discovery(store, payload, now):
+def discovery(store, payload, now, *, sections=None):
+    wanted = set(sections) if sections is not None else {'albums', 'artists', 'tracks'}
+    want_albums = 'albums' in wanted
+    want_artists = 'artists' in wanted
+    want_tracks = 'tracks' in wanted
     identities = (('discovery_albums', 'browse_id'), ('discovery_artists', 'artist_id'), ('discovery_tracks', 'key'))
-    saved = load_discovery(store)
-    payload = _collection_fields(saved or {}, identities)
+    saved_doc = load_discovery(store)
+    payload = _collection_fields(saved_doc or {}, identities)
     epoch = home_cards._epoch(store, "discover")
     muted_artists, unresolved_mutes = store.rec_model.artist_mute_targets(now)
     weights = store.rec_model.get_weights(now=now)
-    album_pool, artist_pool = payload.get("discovery_albums", []), payload.get("discovery_artists", [])
+    album_pool = payload.get("discovery_albums", []) if want_albums else []
+    artist_pool = payload.get("discovery_artists", []) if want_artists else []
     def visible(item):
         family, subgenre = axes.get(item.get('genre'),('',None))
         return (item.get("artist") not in unresolved_mutes and weights.get(f"genre:{family}", 1) != 0
@@ -352,10 +411,11 @@ def discovery(store, payload, now):
                                     and artist_identity.token(identity) not in unresolved_mutes)
     album_ids, artist_ids = store.discovery.present_home_tiles(
         [a["browse_id"] for a in album_pool], [a["artist_id"] for a in artist_pool],
-        recheck_artist_ownership=True)
+        recheck_artist_ownership=want_artists)
     muted_albums = (store.rec_model.muted_album_ids([tile['browse_id'] for tile in album_ids.values()], now)
-                    if muted_artists else set())
-    saved = store.collection.saved_album_ids(browse_ids=[a['browse_id'] for a in album_pool])
+                    if want_albums and muted_artists else set())
+    saved = (store.collection.saved_album_ids(browse_ids=[a['browse_id'] for a in album_pool])
+             if want_albums and album_pool else set())
     albums, displayed_releases = [], set()
     for candidate in album_pool:
         browse_id = candidate['browse_id']
@@ -367,7 +427,7 @@ def discovery(store, payload, now):
         displayed_releases.add(tile['browse_id'])
     artists = [{**a, **tile} for a in artist_pool
                if (tile := artist_ids.get(a['artist_id'])) is not None and artist_visible(tile)]
-    tracks = payload.get("discovery_tracks", [])
+    tracks = payload.get("discovery_tracks", []) if want_tracks else []
     # Reuse bounded offer eligibility, allowing discovery grids smaller than a mix.
     if tracks:
         keys = [t["key"] for t in tracks]
@@ -382,6 +442,6 @@ def discovery(store, payload, now):
     axes = store.genres.feature_axes(item.get('genre') for item in [*albums, *artists, *tracks])
     publication = store.rec_proposals.display_publication_id(DISCOVERY_SURFACE)
     return {"discovery_offer_id": f'home-discover:{publication}' if publication is not None else '',
-            "discovery_albums": surfaces.rotate_page([a for a in albums if visible(a)], 15, epoch),
-            "discovery_artists": surfaces.rotate_page([a for a in artists if visible(a)], 10, epoch),
-            "discovery_tracks": surfaces.rotate_page([t for t in tracks if visible(t)], 10, epoch)}
+            "discovery_albums": surfaces.rotate_page([a for a in albums if visible(a)], 15, epoch) if want_albums else [],
+            "discovery_artists": surfaces.rotate_page([a for a in artists if visible(a)], 10, epoch) if want_artists else [],
+            "discovery_tracks": surfaces.rotate_page([t for t in tracks if visible(t)], 10, epoch) if want_tracks else []}

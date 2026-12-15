@@ -11,6 +11,18 @@ from yt_playlist.rec.radio_restored import RestoredCandidates
 logger = logging.getLogger(__name__)
 
 
+def _store_epoch(store):
+    if store is None:
+        return None
+    read_view = getattr(store, 'read_view', None)
+    if callable(read_view):
+        with read_view() as reader:
+            db_epoch = getattr(reader, 'db_epoch', None)
+            return db_epoch() if callable(db_epoch) else None
+    db_epoch = getattr(store, 'db_epoch', None)
+    return db_epoch() if callable(db_epoch) else None
+
+
 def observe_recording_progress(radio, s, *, resolve_identity_fn):
     """Advance the active session forward from confirmed live YouTube playback."""
     bridge = getattr(radio.ctx, 'bridge', None)
@@ -100,12 +112,14 @@ def monitor_recordings(radio, s):
                     # Recover the requested preparation after restart even
                     # if this app never received a now-playing event.
                     radio.queue.prepare(s)
-                with radio.work.worker_run('radio_session'), cancellable_work(cancelled):
-                    radio._observe_recording_progress(s)
-                    radio.playback.sync(radio._delivery(s))
-                    radio._maintain_recordings(s)
-                    radio._refresh_now(s)
-                    radio.persistence.save_if_dirty(s)
+                with radio.work.worker_run('radio_session') as execution, cancellable_work(cancelled):
+                    progressed = bool(radio._observe_recording_progress(s))
+                    synced = bool(radio.playback.sync(radio._delivery(s)))
+                    maintained = bool(radio._maintain_recordings(s))
+                    refreshed = bool(radio._refresh_now(s))
+                    saved = bool(radio.persistence.save_if_dirty(s))
+                    if execution is not None and not (progressed or synced or maintained or refreshed or saved):
+                        execution.record = False
             except WorkClosing:
                 if cancelled():
                     break
@@ -122,16 +136,30 @@ def maintain_recordings(radio, s, *, radio_candidates_cls):
         return radio.work.start_worker(lambda: radio._maintain_recordings(s),
                                        worker='radio_session').result()
     now = time.monotonic()
+    epoch = _store_epoch(radio.ctx.store)
+    meta_key = None
+    fb_key = None
     with radio.lock:
         if s is not radio.session or s.stop.is_set() or s.directions is None:
-            return
+            return False
         source = s.candidates
         metadata_due = bool(s.seen_menus and now - s.metadata_checked_at >= 6)
         upgrade_due = (getattr(source, 'model_ready', True) and not source.modes
                        and now - s.candidates_checked_at >= 6)
         feedback_due = now - s.feedback_checked_at >= 6
+        if metadata_due and epoch is not None:
+            meta_key = (epoch, len(s.tracks), len(s.heard), len(s.seen_menus), s.directions.active,
+                        tuple(branch['id'] if branch else None for branch in s.directions.slots))
+            if meta_key == getattr(s, '_last_metadata_key', None):
+                s.metadata_checked_at = now
+                metadata_due = False
+        if feedback_due and epoch is not None:
+            fb_key = (epoch, int(radio.ctx.now_fn() // 60), s.feedback_context())
+            if fb_key == getattr(s, '_last_feedback_key', None):
+                s.feedback_checked_at = now
+                feedback_due = False
         if not metadata_due and not upgrade_due and not feedback_due:
-            return
+            return False
         if metadata_due:
             s.metadata_checked_at = now
         if upgrade_due:
@@ -145,15 +173,27 @@ def maintain_recordings(radio, s, *, radio_candidates_cls):
         branch = view.directions.slots[active]
         selected = (active, branch['id'] if branch else None)
         feedback_context = s.feedback_context()
+    did_work = False
     if feedback_due:
-        radio._publish_recording_feedback(s, source, radio.preparation.feedback(view, feedback_context))
+        fb = radio.preparation.feedback(view, feedback_context)
+        if getattr(getattr(fb, 'update', None), 'changed', False):
+            did_work = True
+        radio._publish_recording_feedback(s, source, fb)
+        with radio.lock:
+            if epoch is not None and s is radio.session:
+                s._last_feedback_key = fb_key
     if metadata_due:
         result = radio.preparation.metadata(view, history, active)
         if result is not None:
+            did_work = True
             radio._publish_recording_metadata(s, source, result)
+        with radio.lock:
+            if epoch is not None and s is radio.session:
+                s._last_metadata_key = meta_key
     if upgrade_due:
         upgrade = radio.preparation.upgrade(view, history, radio_candidates_cls)
         if upgrade is not None:
+            did_work = True
             swapped = [False]
             try:
                 radio._publish_recording_upgrade(s, source, selected, upgrade, swapped=swapped)
@@ -162,6 +202,7 @@ def maintain_recordings(radio, s, *, radio_candidates_cls):
                     source.close()
                 else:
                     upgrade.candidates.close()
+    return did_work
 
 
 def publish_recording_feedback(radio, s, source, result):

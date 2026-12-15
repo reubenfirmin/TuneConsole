@@ -45,7 +45,7 @@ def rebase(connection, source, logical):
                                                      description_access_in_provider_row, description_access_receipts,
                                                      document_file_references, publication_file_references, quote, setting_file_references)
     from yt_playlist.repos import publication_files
-    from yt_playlist.core.sqlite_lifecycle import coordinate_updates
+    from yt_playlist.core.migrations.repair_compaction_file_paths import coordinate_updates
 
     fields = [(table, column) for table, column in connection.execute(
         "SELECT s.name,p.name FROM sqlite_schema s JOIN pragma_table_info(s.name) p "

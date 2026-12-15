@@ -5,7 +5,8 @@ and does not open, join or coordinate transactions.
 """
 import sqlite3
 
-from yt_playlist.core.document_paths import record_id
+from yt_playlist.core.file_paths import document_record_id as record_id
+from yt_playlist.core.sql import chunked, in_placeholders
 
 _RUNTIME_METADATA_KINDS = frozenset({'alternatives', 'native', 'choices', 'conflicts', 'history'})
 _EVIDENCE_KINDS = frozenset({'opportunity', 'response', 'forecast', 'artifact', 'report', 'checkpoint'})
@@ -104,11 +105,38 @@ def reserve(conn, kind, owner, integrity, *, identity=None):
                         "VALUES (?,?,?,?,?,'pending')", (identity, kind, owner_text, *integrity)).lastrowid
 
 
+def complete_ready(conn, kind, where_sql, params, *, error_message):
+    changed = conn.execute(
+        "UPDATE collection_file_writes SET file_status='ready' "
+        f"WHERE kind=? AND {where_sql} AND file_status='pending'",
+        (kind, *params),
+    ).rowcount
+    if changed != 1:
+        raise ValueError(error_message)
+
+
+def delete_identities(conn, kind, identities, *, id_column='file_address', extra_where=''):
+    ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+    if not ids:
+        return 0
+    where_kind = 'kind=? AND ' if kind is not None else ''
+    suffix = f' AND {extra_where}' if extra_where else ''
+    removed = 0
+    for batch in chunked(ids):
+        marks = in_placeholders(batch)
+        params = (kind, *batch) if kind is not None else tuple(batch)
+        removed += conn.execute(
+            f'DELETE FROM collection_file_writes WHERE {where_kind}{id_column} IN ({marks}){suffix}',
+            params,
+        ).rowcount
+    return removed
+
+
 def complete(conn, identity, kind, owner, reference):
     if record_id(reference[0]) != identity:
         raise ValueError('Collection document reservation changed before completion')
-    changed = conn.execute("UPDATE collection_file_writes SET file_status='ready' "
-        "WHERE id=? AND kind=? AND owner_id=? AND content_digest=? AND byte_size=? AND file_status='pending'",
-        (identity, kind, str(owner), *reference[1:])).rowcount
-    if changed != 1:
-        raise ValueError('Collection document reservation changed before completion')
+    complete_ready(
+        conn, kind, 'id=? AND owner_id=? AND content_digest=? AND byte_size=?',
+        (identity, str(owner), *reference[1:]),
+        error_message='Collection document reservation changed before completion',
+    )

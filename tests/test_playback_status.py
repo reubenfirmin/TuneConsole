@@ -38,6 +38,7 @@ const homeElement = {closest: () => null, querySelector: () => null};
 document.getElementById = id => id === 'home' && homePage ? homeElement : null;
 document.querySelectorAll = selector => selector === 'tr[data-vid]' ? rows : [];
 document.querySelector = selector => selector === 'tr[data-vid]' ? rows[0] :
+  selector === 'tr[data-vid] .ghint' ? (location.pathname.startsWith('/playlist/') ? {} : null) :
   rows.find(r => selector === 'tr[data-vid="' + r.vid + '"]') || null;
 let nextTimer = 0;
 const intervals = new Map(), timeouts = new Map(), calls = [], sockets = [];
@@ -202,7 +203,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   tickTimeout(250);
   assert.equal(sockets.length, 2);
   sockets[1].open(); await flush();
-  assert.deepEqual(sockets[1].sent.at(-1), {type: 'subscribe', radio: true});
+  assert(sockets[1].sent.some(msg => msg.type === 'subscribe' && msg.radio === true));
+  if (home) assert(sockets[1].sent.some(msg => msg.type === 'subscribe' && msg.sync === true));
   sockets[1].push({type:'radio', state:{menu_id:4}});
   assert.deepEqual(radios, [1, 3, 4]);
 

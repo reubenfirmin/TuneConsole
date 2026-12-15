@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import fao
 from .bounded_json import decode_json
-from .document_paths import record_id, record_path
+from .file_paths import document_record_id as record_id, document_record_path as record_path
 from .evidence_ledger import canonical
 
 FORMAT = 'prepared-recommendation-output-1'

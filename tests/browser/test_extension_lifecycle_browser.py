@@ -613,6 +613,45 @@ def test_native_like_reaches_now_playing_after_the_player_update(installed_bridg
     assert len(_plays(h)) == 1
 
 
+@pytest.mark.parametrize("installed_bridge", ["full_app"], indirect=True)
+def test_native_like_updates_now_playing_across_next_track_and_large_payload(installed_bridge):
+    from playwright.sync_api import expect
+
+    h = installed_bridge
+    first, second = "listen00123", "listen00123-next"
+    for vid, title in ((first, "First song"), (second, "Second song")):
+        h.store.tracks.upsert_track(vid, title, "Recording artist", duration_s=30)
+    music = _music(h, f"?v={first}&playing=true&audible=true")
+    _sample(h, music)
+    h.eventually(lambda: len(_plays(h)) == 1)
+    page = h.context.new_page()
+    page.goto(h.worker.evaluate("TC_CONFIG.appOrigin") + "/artists")
+    heart = page.locator(".global-now-playing").get_by_role("button", name="Like", exact=True)
+    expect(heart).to_have_attribute("aria-pressed", "false")
+
+    # Advance natively to a second consecutive track without reloading the extension,
+    # then send a >4KB Innertube Like payload (context header before target.videoId).
+    music.evaluate("fixture.title = 'Second song';")
+    music.locator(".next-button button").click()
+    _sample(h, music)
+    h.eventually(lambda: (h.bridge.now_playing or {}).get("video_id") == second)
+    expect(page.locator(".global-now-playing")).to_contain_text("Second song")
+    expect(heart).to_have_attribute("aria-pressed", "false")
+
+    music.evaluate("""async videoId => {
+      const resp = await fetch('/youtubei/v1/like/like?key=fixture', {
+        method: 'POST',
+        body: JSON.stringify({
+          context: {client: {padding: 'x'.repeat(5000)}},
+          target: {videoId},
+        }),
+      });
+      if (resp.ok) { fixture.setRating('LIKE'); }
+    }""", second)
+    h.eventually(lambda: (h.store.tracks.item_rating(h.brand, second) or {}).get("status") == "LIKE")
+    expect(heart).to_have_attribute("aria-pressed", "true")
+
+
 def test_worlds_delayed_metadata_and_ratings_keep_account_and_video_identity(installed_bridge):
     h = installed_bridge
     page = _music(h, "?playing=true&known=false")

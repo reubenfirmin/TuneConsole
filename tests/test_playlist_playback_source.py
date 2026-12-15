@@ -55,8 +55,6 @@ def test_explicit_source_survives_dispatch_and_next(store, music_api, requested,
     assert observed['errors'] == [], observed
     assert observed['index'] == 1, observed
     assert observed['starts'] == [expected, expected], observed
-    assert all(item['source_pin_id'] is None and item['playback_source_policy'] is None
-               for item in store.playlists.device_playlist(pid)['entries'])
 
 
 @pytest.mark.parametrize('requested', ['local', 'youtube'])
@@ -88,8 +86,6 @@ def test_explicit_unavailable_source_never_uses_the_other_copy(store, music_api,
     assert observed['starts'] == [], observed
     assert observed['errors'], observed
     assert len(observed['requests']) == 1, observed
-    saved = store.playlists.device_playlist(pid)['entries'][0]
-    assert saved['source_pin_id'] is None and saved['playback_source_policy'] is None
 
 
 def run_playback(initial, dispatch, *, advance=True):

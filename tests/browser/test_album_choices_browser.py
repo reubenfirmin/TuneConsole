@@ -210,9 +210,13 @@ def test_album_tab_visibility_and_remembered_default(live_app, store, page, widt
     # A hidden tab was rendered, but browser visibility must not be invented.
     assert not [row for row in store.rec_ledger.evidence().records("response")
                 if row["kind"] == "visible" and row["option_id"].startswith("album-")]
+    def _choice_items(request):
+        data = request.post_data_json or {}
+        return data.get('items', [data])
+
     with page.expect_response(lambda response: response.url.endswith('/home/listening-response')
-            and response.request.post_data_json.get('kind') == 'visible'
-            and response.request.post_data_json.get('option_id', '').startswith('album-')) as visible:
+            and any(item.get('kind') == 'visible' and item.get('option_id', '').startswith('album-')
+                    for item in _choice_items(response.request))) as visible:
         page.get_by_role("tab", name="Long play", exact=True).click()
     assert visible.value.ok
     # Visible cards post concurrently; receiving the first response does not
@@ -403,11 +407,15 @@ def test_album_tab_recovers_when_preparation_finishes_after_initial_load(live_ap
     assert not store.rec_proposals.get_proposals('album_prepared')
     page.goto(live_app + '/', wait_until='domcontentloaded')
     page.get_by_role('tab', name='Long play', exact=True).click()
-    expect(page.locator('#home-album-choices')).to_have_attribute('hx-trigger', 'every 3s')
+    album_trigger = (
+        "every 3s [document.visibilityState === 'visible' && "
+        "document.getElementById('home-album-choices')?.offsetParent !== null]"
+    )
+    expect(page.locator('#home-album-choices')).to_have_attribute('hx-trigger', album_trigger)
     publish_album_pool(store, [
         {'browse_id': f'late-{index}', 'title': f'Late record {index}',
          'artist': f'Artist {index}', 'year': '2020', 'genre': 'Jazz',
          'classification': 'discovery', 'score': 1 - index / 10}
         for index in range(4)], 1)
     expect(page.locator('.album-choice')).to_have_count(4, timeout=8000)
-    expect(page.locator('#home-album-choices')).not_to_have_attribute('hx-trigger', 'every 3s')
+    expect(page.locator('#home-album-choices[hx-trigger]')).to_have_count(0)

@@ -153,8 +153,16 @@ def _model_context(store, now, *, facet_leans=None):
               "method": store.settings.get_setting("rec_embed_method"),
               "dim": store.settings.get_setting("rec_dim")}
     def taste(value):
-        return {"titles": value.titles, "centroids": value.centroids.tolist(),
-                "weights": value.weights.tolist(), "sources": getattr(value, "sources", [])}
+        import base64
+        import numpy as np
+        arr = np.asarray(value.centroids, dtype='<f4')
+        encoded_centroids = (
+            {'$f32': base64.b64encode(arr.tobytes()).decode('ascii'), 'shape': list(arr.shape)}
+            if arr.size else []
+        )
+        return {"titles": value.titles, "centroids": encoded_centroids,
+                "weights": [round(float(weight), 6) for weight in value.weights],
+                "sources": getattr(value, "sources", [])}
     return {"schema": 2, "at": now, "policy": policy,
         "layers": {"now": {"groups": current, "events": count},
                    "today": {"groups": session, "events": session_count,

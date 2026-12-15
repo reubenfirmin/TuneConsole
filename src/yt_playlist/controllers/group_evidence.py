@@ -27,11 +27,12 @@ class GroupEvidence:
             return len(missing)
 
     def collect_output_files(self, collector):
-        with self.output_guard(), collector.candidates() as names:
+        with collector.candidates() as names:
             if names is None:
                 return CollectionProgress(pending=True, blocked=True)
-            owned = self.repository.protected_output_files(names, collector.owners)
-            progress = collector.remove_unowned(owned)
+            with self.output_guard():
+                owned = self.repository.protected_output_files(names, collector.owners)
+                progress = collector.remove_unowned(owned)
         if collector.owners and progress.removed_ids:
             finalize(self.repository.delete_unowned_output_receipts, progress.removed_ids)
         return progress

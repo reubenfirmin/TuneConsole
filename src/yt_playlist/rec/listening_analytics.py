@@ -9,8 +9,9 @@ def capture_start(store, identity, video, playlist, status, at, *, album=False, 
     from yt_playlist.core.features import listening_charts_enabled
     if not listening_charts_enabled():
         return
+    payload = {'album': album} if status is None else {'rating': status, 'album': album}
     args = (identity, 'listen_start', video, None, None, playlist,
-            json.dumps({'rating': status, 'album': album}), at)
+            json.dumps(payload), at)
     if inline:
         store.player_events.record_player_event(*args)
     else:

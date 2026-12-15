@@ -47,9 +47,9 @@ def test_summary_input_deferral_does_not_increment_failures_or_backoff_1997(stor
     # Three consecutive deferrals (result=None) keep failures at 0 and retry quickly (2s, not 2/4/8s).
     for _ in range(3):
         assert projections.run('trends') is None
-        assert projections.failures.get('trends', 0) == 0
+        assert projections.retry['trends'].failures == 0
         assert not projections.failed('trends')
-        assert projections.retry_at['trends'] == clock[0] + 2
+        assert projections.retry['trends'].retry_at == clock[0] + 2
         clock[0] += 2
 
     # Next pass succeeds and records completion cleanly.
@@ -60,14 +60,14 @@ def test_summary_input_deferral_does_not_increment_failures_or_backoff_1997(stor
     # Genuine exceptions still increment failures and enter exponential backoff.
     outcomes.extend([RuntimeError('db busy'), RuntimeError('db busy')])
     assert projections.run('trends') is None
-    assert projections.failures['trends'] == 1
+    assert projections.retry['trends'].failures == 1
     assert projections.failed('trends')
-    assert projections.retry_at['trends'] == clock[0] + 2
+    assert projections.retry['trends'].retry_at == clock[0] + 2
 
     clock[0] += 2
     assert projections.run('trends') is None
-    assert projections.failures['trends'] == 2
-    assert projections.retry_at['trends'] == clock[0] + 4
+    assert projections.retry['trends'].failures == 2
+    assert projections.retry['trends'].retry_at == clock[0] + 4
 
 
 # --- #1993: Listening analytics, Trends/Recap, and Model Health publication ---

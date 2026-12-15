@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from yt_playlist.rec import access
 from yt_playlist.core.worker_coordinator import INTERACTIVE
 from yt_playlist.web.context import Ctx
+from yt_playlist.web import artist_links
 from yt_playlist.web.artist_links import radio_navigation
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,7 @@ def build(ctx):
     def playlist(request: Request):
         state = radio.state()
         tracks = radio.history_tracks(state)
+        artist_links.preload(request, ctx.store.artists, tracks=tracks)
         return ctx.templates.TemplateResponse(request, "_partials/radio_playlist.html", {
             "session": state, "tracks": tracks,
         })

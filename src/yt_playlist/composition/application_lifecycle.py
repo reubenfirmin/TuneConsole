@@ -3,9 +3,15 @@ import shutil
 import uuid
 
 from yt_playlist.composition import file_owners
-from yt_playlist.composition.playback_inbox_composition import inbox_for_database
 from yt_playlist.composition.store_composition import bind
+from yt_playlist.controllers.playback_inbox import PlaybackInbox
+from yt_playlist.core.playback_inbox_file import InboxFile, inbox_path
 from yt_playlist.library.command_hooks import CommandHooks
+
+
+def inbox_for_database(database, memory_key):
+    file = InboxFile(inbox_path(database, memory_key))
+    return PlaybackInbox(file)
 
 
 class ApplicationLifecycle:

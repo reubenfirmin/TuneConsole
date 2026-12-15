@@ -17,7 +17,7 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, reuse_reporting_reader)
 from yt_playlist.composition.store import Store
 from yt_playlist.composition import pool_composition
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.util import genre_catalog, genre_map
 from yt_playlist.rec import (fresh_pool, home_cards, home_prepared, home_vibe, library_pool_inputs as library_pool,
                              mix_tuning, musical_character, musical_profiles,
@@ -373,8 +373,8 @@ def test_taste_breaks_equal_vibe_scores_and_preserves_small_score_differences():
 def test_clicked_library_fallback_prepares_the_shared_pools(store, monkeypatch):
     store.settings.set_setting(home_vibe.SETTING, 'release')
     calls = []
-    from yt_playlist.composition import mode_composition
-    monkeypatch.setattr(mode_composition, 'scheduled', lambda owner, now: calls.append((owner, now)))
+    from yt_playlist.composition import pool_composition
+    monkeypatch.setattr(pool_composition, 'scheduled', lambda owner, now: calls.append((owner, now)))
     with home_vibe.access_policy(lambda owner, now: True):
         pool_composition.prepare_library(store, 1000, {'lane': 'explore', 'include_genres': ['jazz'], 'avoid_genres': []})
     assert calls == [(store, 1000)]

@@ -14,7 +14,7 @@ from tests.test_music_search import wait_for_projection
 from tests.store_fixture_support import (_file_consumer_store, bounded_consumer_schema,
                                          initialize_consumer, reuse_reporting_reader)
 from yt_playlist.repos import schema_inspection
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.core.activity import Activity
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import home_prepared, home_themes, recording_ranking, taste_analysis
@@ -139,12 +139,12 @@ def test_reporting_failure_does_not_prevent_live_mixes(store, cached_home_http):
     assert all(f'"key": "{track["key"]}"' in response.text for track in tracks)
 
 def test_explicit_metadata_choice_during_build_allows_captured_candidate_heads_to_finish(metadata_import, monkeypatch):
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
 
     store = metadata_import
     entries = sorted(store.tracks.track_ids_for_videos([f'import-{i}' for i in range(4)]).values())
     assert len(entries) == 4
-    mode_composition.scheduled(store, 1000)
+    pool_composition.scheduled(store, 1000)
     calculate = recording_ranking._placements
 
     def choose_during_calculation(reader, subjects, cached, now, cuts):
@@ -153,13 +153,21 @@ def test_explicit_metadata_choice_during_build_allows_captured_candidate_heads_t
             catalog.choose_field(store.conn, entries[0], 'genre', 'House', 'user', now=now)
         return result
 
+    applied = []
+    orig_apply = store.recommendations.apply_ranking_batch
+    def record_apply(placements, progress, now, cuts=None):
+        applied.append(now)
+        return orig_apply(placements, progress, now, cuts)
+
     monkeypatch.setattr(recording_ranking, '_placements', choose_during_calculation)
-    mode_composition.scheduled(store, 1001)
-    assert store.conn.execute("SELECT count(*) FROM recommendation_candidates WHERE evaluated_at=1001").fetchone()[0]
+    monkeypatch.setattr(store.recommendations, 'apply_ranking_batch', record_apply)
+    pool_composition.scheduled(store, 1001)
+    assert applied == [1001]
+    assert store.conn.execute("SELECT count(*) FROM recommendation_candidates").fetchone()[0]
     assert store.tracks.track_detail('import-0')['genre'] == 'House'
 
 @pytest.mark.parametrize('method,path', [
-    ('get', '/'), ('get', '/home/cards'), ('get', '/home/feed'),
+    ('get', '/'), ('get', '/home/cards'), ('get', '/?panel=directions&fragment=1'),
     ('get', '/home/discovery'), ('get', '/home/genres'),
     ('post', '/home/refresh-cards'), ('post', '/home/refresh-card/wheelhouse'),
 ], ids=['page', 'cards', 'feed', 'discovery', 'genres', 'refresh', 'refresh-wheelhouse'])
@@ -211,9 +219,10 @@ def test_ordinary_home_assembles_from_ranks_without_loading_a_finished_board(
             assert rendered[-1][2]['home_panel_deferred']
             response = client.get('/?panel=directions&fragment=1')
             assert response.status_code == 200
-        if path in ("/", "/home/cards", "/home/feed"):
+        if path in ("/", "/home/cards", "/?panel=directions&fragment=1"):
             rendered_path, _, context = rendered[-1]
-            assert rendered_path == path
+            expected_path = '/' if path == '/?panel=directions&fragment=1' else path
+            assert rendered_path == expected_path
             assert not context['preparing']
             assert {proto['lane'] for proto in context['protos']} == {
                 'wheelhouse', 'explore', 'comfort', 'fresh'}
@@ -245,7 +254,7 @@ def test_visible_live_home_without_modes_records_exposures(store, cached_home_ht
     # A displayed mix exposes its theme, not each song it might later play.
     assert offered == {key: 0 for key in offered}
     held = store.rec_proposals.get_proposals('home_choice')
-    for path in ('/home/cards', '/home/feed', '/'):
+    for path in ('/home/cards', '/'):
         repeated = client.get(path)
         assert repeated.status_code == 200
         if path == '/':
@@ -264,7 +273,7 @@ def test_live_empty_slot_stays_clickable_and_polls_for_a_replacement(store, cach
     returning_listener(store, 'mixes', now=1000)
     client = TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1001),
                         base_url='http://127.0.0.1')
-    response = client.get('/home/feed')
+    response = client.get('/?panel=directions&fragment=1')
     assert response.status_code == 200
     assert 'id="gen-wheelhouse"' in response.text
     assert 'hx-post="/home/library-pool"' in response.text
@@ -350,7 +359,11 @@ def test_startup_cards_keep_polling_until_ranks_arrive(store, cached_home_http,
     response = client.get(f'/home/cards?prepare_attempt={attempt}')
     assert response.status_code == 200
     assert f'hx-get="/home/cards?prepare_attempt={next_attempt}"' in response.text
-    assert f'hx-trigger="every {interval}s"' in response.text
+    assert (
+        f'hx-trigger="every {interval}s '
+        "[document.visibilityState === 'visible' && document.getElementById('home-mode-cards')?.offsetParent !== null]\""
+        in response.text
+    )
     publish_live_mix_inputs(store)
     recovered = client.get(f'/home/cards?prepare_attempt={next_attempt}')
     assert recovered.status_code == 200

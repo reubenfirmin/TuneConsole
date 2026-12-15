@@ -50,20 +50,21 @@
     </div>
 
     {% if learning.events %}
-    <details class="learning-event-log" x-data="{source: 'all'}">
+    <details class="learning-event-log" x-data="{source: 'all', limit: 50}">
       <summary>Activity history</summary>
       {% if learning.activity|selectattr('count')|list|length > 1 %}
       <label class="learning-event-filter">Activity type
-        <select x-model="source">
+        <select x-model="source" @change="limit = 50">
           <option value="all">All activity</option>
           {% for item in learning.activity if item.count %}<option value="{{ item.key }}">{{ item.title }}</option>{% endfor %}
         </select>
       </label>
       {% endif %}
       <div class="learning-events">
-        {% for event in learning.events %}
+        {% set shown_events = learning.events[:150] %}
+        {% for event in shown_events %}
         {% set recordings = event['keys'] %}
-        <details x-show="source === 'all' || source === '{{ event.kind }}'">
+        <details x-show="(source === 'all' || source === '{{ event.kind }}') && {{ loop.index0 }} < limit">
           <summary>
             <span>{{ {'play': 'Play', 'like': 'Like', 'mood': 'More/less request', 'skip': 'Skip'}[event.kind] }}
             {% if recordings %} · {{ learning.tracks[recordings[0]].title }}{% endif %}{% if recordings|length > 1 %} + {{ recordings|length - 1 }} more{% endif %}</span>
@@ -79,6 +80,11 @@
           </div>
         </details>
         {% endfor %}
+        {% if shown_events|length > 50 %}
+        <p class="section-note" x-show="limit < {{ shown_events|length }}">
+          <button type="button" class="btn-ghost btn-sm" @click="limit += 50">Show more activity</button>
+        </p>
+        {% endif %}
       </div>
     </details>
     {% endif %}

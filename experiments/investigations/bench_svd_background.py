@@ -34,12 +34,12 @@ from yt_playlist.core.db_snapshot import ReadSnapshot
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.composition.store import Store
 from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
-from yt_playlist.composition import mode_composition, model_composition
+from yt_playlist.composition import model_composition, pool_composition
 from yt_playlist.controllers.rec_model import RecommendationModel
 from yt_playlist.rec import embedding_training as training, trend_rollups
 from yt_playlist.rec import group_ranking
 from yt_playlist.composition.vibe_readiness_pass import ReadinessPass
-from yt_playlist.repos import research_benchmarks as storage
+from . import research_benchmarks as storage
 from yt_playlist.core import sqlite_lifecycle
 from yt_playlist.util.matching import identity_key
 from yt_playlist.web.app import create_app
@@ -161,7 +161,7 @@ def measure(path, *, full_generation=False, refresh=None, projection=None, inlin
         limit_native_threads()
         started, cpu = time.monotonic(), time.thread_time()
         if projection:
-            build = {'trends': trend_rollups.build, 'bundles': mode_composition.scheduled}[projection]
+            build = {'trends': trend_rollups.build, 'bundles': pool_composition.scheduled}[projection]
             prepared = timed('projection', build)(store, float(os.environ.get('TUNECONSOLE_BENCH_NOW', time.time())))
             metadata.update(published=prepared is not None, tracks=store.rec_model.rec_vectors_count(),
                             background_wall_s=time.monotonic() - started,
@@ -172,7 +172,7 @@ def measure(path, *, full_generation=False, refresh=None, projection=None, inlin
             prepared = timed("full_generation", model_composition.preparation(store).rebuild)(time.time())
             if full_generation and prepared is not None:
                 at = time.time()
-                timed("recordings", mode_composition.scheduled)(store, at)
+                timed("recordings", pool_composition.scheduled)(store, at)
                 timed("groups", group_ranking.GroupPass().run)(store, at)
                 timed("vibe", ReadinessPass().run)(store, at)
                 with store.read_view() as reader:

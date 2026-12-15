@@ -11,7 +11,7 @@ from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import album_choices, album_notes, choice_evidence, home_prepared, measurement, permanent_taste
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.rec.worker_tasks import ServingTasks
 from tests.recommendation_support import current_lists
@@ -195,7 +195,7 @@ def test_bundle_failure_preserves_traceback_retry_and_last_good_pool(store, monk
         saved = current_lists(store)
         raise RuntimeError('forced preparation failure')
 
-    monkeypatch.setattr(mode_composition, 'scheduled', failed)
+    monkeypatch.setattr(pool_composition, 'scheduled', failed)
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
                                       logger=logging.getLogger('test')))
     try:

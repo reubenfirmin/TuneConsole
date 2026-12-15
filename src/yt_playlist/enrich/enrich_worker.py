@@ -22,6 +22,7 @@ class EnrichWorker:
         self._activity = {}
         self._priority = {}
         self._priority_revision = 0
+        self._idle_streak = 0
         self.work = activity_for(ctx)
         from yt_playlist.enrich import artwork
         self.commands = EnrichmentDrain(ctx.store.settings, ctx.store.enrichment_queue,
@@ -64,12 +65,14 @@ class EnrichWorker:
                 return
             self._started = True
             self._shutdown = False
+            self._idle_streak = 0
         self.ctx.store.enrichment_queue.save_caught_up_at(self._now(), initialize=True)
         self.work.schedule('enrichment', self._turn, interval=self.idle_sleep_s)
 
     def trigger(self):
         """Make the next turn due now, coalescing repeated arrivals."""
         if self._started and not self._shutdown:
+            self._idle_streak = 0
             self.work.schedule('enrichment', self._turn, interval=self.idle_sleep_s)
 
     def prioritize(self, keys):
@@ -100,7 +103,12 @@ class EnrichWorker:
                 count = self.drain_once(limit=1)
         except WorkClosing:
             return
-        return Again(0 if count else self.idle_sleep_s)
+        if count:
+            self._idle_streak = 0
+            return Again(0)
+        self._idle_streak += 1
+        delay = min(60.0, self.idle_sleep_s * (2 ** min(self._idle_streak - 1, 5)))
+        return Again(delay)
 
     # --- the drain step (synchronous; the unit tests call this directly) -------------------------
     def drain_once(self, limit=None) -> int:
@@ -121,9 +129,11 @@ class EnrichWorker:
             with self._lock:
                 for key in completed:
                     self._priority.pop(key, None)
-            providers = [row['name'] for row in enrichment.load_config(self.ctx.store)
-                         if row.get('enabled') and row['name'] in registry
-                         and registry[row['name']].available(self.ctx.store)]
+            providers = self.commands.last_available_providers
+            if providers is None:
+                providers = [row['name'] for row in enrichment.load_config(self.ctx.store)
+                             if row.get('enabled') and row['name'] in registry
+                             and registry[row['name']].available(self.ctx.store)]
             return count + self.conflicts.drain(providers,
                 lambda: self._batch_stopped(priority_revision), self._update_activity)
         finally:

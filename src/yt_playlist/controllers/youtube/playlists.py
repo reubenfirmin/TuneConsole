@@ -104,13 +104,8 @@ class YouTubeController:
         baseline = state['mirror_baseline']
         projected = self.projection(state)
         all_mirrored = len(projected) == len(state['entries'])
-        # A mirror may contain the same recording while an occurrence deliberately
-        # requests its local file or a particular YouTube source. Dispatch those locally.
-        explicit_source = any(item['source_pin_id'] is not None or
-                              item['playback_source_policy'] == 'local'
-                              for item in state['entries'])
         matching = bool(projected and baseline and state['provider_playlist_id'] and all_mirrored
-                        and not explicit_source and not state['mirror_attempt']
+                        and not state['mirror_attempt']
                         and baseline.get('local_revision') == state['local_revision']
                         and [(item['local_id'], item['video_id']) for item in baseline.get('items', ())]
                         == [(item['local_id'], item['video_id']) for item in projected])

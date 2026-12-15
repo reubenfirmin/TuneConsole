@@ -1,5 +1,5 @@
 <div class="rt-library-bar">
-<details class="rt-saved-routes rt-drawer"{% if form_recipe and form_recipe.id and not draft %} open{% endif %}>
+<details class="rt-saved-routes rt-drawer">
   <summary>
     <strong>Saved routes</strong>
     <small>{{ recipes|length }} saved</small>
@@ -10,18 +10,13 @@
       <button type="button" class="rt-recipe-select" hx-post="/road_trip/recipes/{{ r.id }}/edit"
               hx-target="#road-trip-body" hx-swap="innerHTML">
         <span class="rt-recipe-title"><strong>{{ r.name }}</strong>{% if form_recipe and form_recipe.id == r.id %}<span class="rt-editing">Current</span>{% endif %}</span>
-        <span class="rt-recipe-summary">{{ (r.own_pct * 2 / 3)|round|int }}% yours · {{ ((100 - r.own_pct) * 2 / 3)|round|int }}% theirs · {{ (r.target_minutes / 60) | round(1) }}h</span>
+        <span class="rt-recipe-summary">{{ r.own_pct }}% yours · {{ 100 - r.own_pct }}% theirs · {% if r.target_minutes >= 60 and r.target_minutes % 60 == 0 %}{{ r.target_minutes // 60 }}h{% elif r.target_minutes >= 60 %}{{ r.target_minutes // 60 }}h {{ r.target_minutes % 60 }}m{% else %}{{ r.target_minutes }}m{% endif %}</span>
         <span class="rt-recipe-seeds">{{ (r.artists + r.genres)|join(', ') }}</span>
       </button>
       <div class="rt-recipe-actions">
-        <button type="button" class="btn btn-primary rt-gen-btn" hx-post="/road_trip/recipes/{{ r.id }}/build"
-                hx-target="#road-trip-body" hx-swap="innerHTML" hx-disabled-elt="this">
-          <span class="rt-gen-label">Build playlist</span>
-          <span class="rt-gen-loading htmx-indicator"><span class="spinner"></span> Building…</span>
-        </button>
         <button type="button" class="btn-ghost rt-delete" hx-delete="/road_trip/recipes/{{ r.id }}"
                 hx-target="#road-trip-body" hx-swap="innerHTML"
-                hx-confirm="Delete the &quot;{{ r.name }}&quot; recipe?">Delete</button>
+                hx-confirm="Delete the &quot;{{ r.name }}&quot; route?">Delete</button>
         {% if r.last_playlist_id and r.last_playlist_id.startswith(('playlist:', 'device:')) %}
         <a class="muted" href="{{ playlist_url(r.last_playlist_id.split(':', 1)[1]) }}">Last saved</a>
         {% elif r.last_playlist_id %}
@@ -35,6 +30,6 @@
   {% endfor %}
   </div>
 </details>
-<button type="button" class="btn-ghost" hx-post="/road_trip/new" hx-target="#road-trip-body"
+<button type="button" class="btn-ghost btn-sm rt-new-route" hx-post="/road_trip/new" hx-target="#road-trip-body"
         hx-swap="innerHTML">New route</button>
 </div>

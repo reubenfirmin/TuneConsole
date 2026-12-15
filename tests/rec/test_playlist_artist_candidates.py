@@ -44,7 +44,7 @@ def test_completion_ranks_once_without_public_names_or_repeated_credit_reads(sto
     suggestions = surfaces.complete_playlist(store, target, limit=4, now=1)
     assert [item.video_id for item in suggestions] == ["one", "two"]
     assert [item.score for item in suggestions] == [0.8, 0.6]
-    assert ranks == [{artists[0]}] and reads == [{}]
+    assert ranks == [{artists[0]}] and reads == [{'keys': {'anchor|seed'}}]
 
 
 def test_shared_artist_scores_expand_owned_and_discovered_tracks_without_reranking(store, monkeypatch):

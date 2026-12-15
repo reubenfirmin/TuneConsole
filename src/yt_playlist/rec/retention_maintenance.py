@@ -3,18 +3,41 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 
 from yt_playlist.core.activity import WorkClosing
+from yt_playlist.core.retry_schedule import RetrySchedule
 
 RETRY_SECONDS = 5
 IDLE_SECONDS = 300
 
 
 @dataclass
-class Progress:
+class Progress(RetrySchedule):
     result: object = None
     pending: bool = False
-    failures: int = 0
     error: str | None = None
-    retry_at: float = 0
+    base: float = RETRY_SECONDS
+    cap: float = IDLE_SECONDS
+    exponent_cap: int = 6
+
+
+def _did_work(result):
+    if isinstance(result, int) and not isinstance(result, bool):
+        return result > 0
+    if isinstance(result, dict):
+        if 'reclaimed' in result or 'compacted' in result:
+            return bool(
+                result.get('reclaimed', 0) > 0
+                or (result.get('wal') or {}).get('checkpointed', 0) > 0
+                or (result.get('compacted') or {}).get('vacuumed')
+            )
+        return any(
+            bool(value)
+            for key, value in result.items()
+            if key not in {
+                'pending', 'published', 'skipped', 'before_bytes', 'after_bytes',
+                'remaining', 'wal_bytes', 'busy', 'log',
+            }
+        )
+    return False
 
 
 class Retention:
@@ -24,14 +47,20 @@ class Retention:
         self.execute, self.monotonic = execute, monotonic
         self.progress = {}
         self.worker_run = worker_run or (lambda job: nullcontext())
+        self._last_run_worked = False
 
     def run(self):
         with self.worker_run('retention') as execution:
+            self._last_run_worked = False
             try:
                 return self._run()
             finally:
-                if execution is not None and any(state.error for state in self.progress.values()):
-                    execution.status = 'failed'
+                if execution is not None:
+                    has_errors = any(state.error for state in self.progress.values())
+                    if has_errors:
+                        execution.status = 'failed'
+                    elif not self._last_run_worked:
+                        execution.record = False
 
     def _run(self):
         from yt_playlist.rec import group_roots, measurement, vibe_accuracy
@@ -42,7 +71,8 @@ class Retention:
         self._step('Vibe prediction accuracy', vibe_accuracy.prepare, self.store, accuracy.result,
                    pending=lambda result: result.pending)
         self._step('managed file lifecycle', repository.maintain_managed_files, now,
-                   pending=lambda _result: getattr(repository, 'managed_pending', lambda: False)())
+                   pending=lambda _result: getattr(repository, 'managed_pending', lambda: False)(),
+                   contention=lambda: bool(getattr(getattr(repository, 'managed', None), 'contention_deferred', False)))
         self._step('prediction provenance retirement', repository.maintain_prediction_provenance, now,
                    pending=lambda _result: getattr(repository, 'provenance_pending', lambda: False)())
         self._step('musical profile file collection', repository.collect_musical_profiles, now,
@@ -63,7 +93,7 @@ class Retention:
                        pending=lambda result: bool(result and result['pending']))
         return min(state.retry_at for state in self.progress.values())
 
-    def _step(self, name, target, *args, pending=None, **kwargs):
+    def _step(self, name, target, *args, pending=None, contention=None, **kwargs):
         state = self.progress.setdefault(name, Progress())
         if self.monotonic() < state.retry_at:
             return
@@ -74,15 +104,23 @@ class Retention:
             # Shutdown cancels the bundle, rather than becoming an owner retry.
             raise
         except Exception as exc:
-            state.failures += 1
+            self._last_run_worked = True
             state.error = f'{type(exc).__name__}: {exc}'
+            delay = state.failed(self.monotonic())
             state.pending = True
-            delay = min(IDLE_SECONDS, RETRY_SECONDS * 2 ** min(state.failures - 1, 6))
-            state.retry_at = self.monotonic() + delay
             self.logger.warning('%s failed; retrying in %ss', name, delay, exc_info=True)
         else:
+            worked = _did_work(result)
+            if worked:
+                self._last_run_worked = True
             state.result, state.pending = result, more
-            state.failures, state.error = 0, None
-            state.retry_at = self.monotonic() + (RETRY_SECONDS if more else IDLE_SECONDS)
+            state.error = None
+            if more and not worked and (
+                (contention is not None and contention())
+                or name == 'database page reclamation'
+            ):
+                state.deferred(self.monotonic(), base=30, cap=IDLE_SECONDS)
+            else:
+                state.succeeded(self.monotonic(), cooldown=RETRY_SECONDS if more else IDLE_SECONDS)
             self.logger.debug('%s: %s', name, result)
             return result

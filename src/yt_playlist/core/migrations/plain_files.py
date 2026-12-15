@@ -1,7 +1,7 @@
 """Normalize installed bodies before any earlier upgrade has to read them."""
 from pathlib import Path
 
-from .. import fao, file_collection, file_paths, playlist_backup_paths
+from .. import fao, file_collection, file_paths
 from ..sqlite_lifecycle import database_path
 from yt_playlist.repos.state_document_files import OWNERS
 
@@ -50,6 +50,6 @@ def upgrade(conn):
             convert(path)
     backups = database.parent / 'backups'
     for owner, in conn.execute("SELECT owner_id FROM collection_file_writes WHERE kind='playlist-backup'"):
-        path = playlist_backup_paths.record_path(backups, owner)
+        path = file_paths.playlist_backup_record_path(backups, owner)
         if path.resolve() == path and path.is_file():
             convert(path, durable=True)

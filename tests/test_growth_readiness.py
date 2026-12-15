@@ -284,7 +284,6 @@ def measured_readiness_worker(store, monkeypatch):
     import sqlite3
 
     from tests.genre_catalog_support import bound_catalog
-    from yt_playlist.repos import metadata_runtime
     from yt_playlist.core.db_diagnostics import DiagnosticConnection
     from yt_playlist.rec import vibe_pools
 
@@ -302,12 +301,6 @@ def measured_readiness_worker(store, monkeypatch):
     # excluding per-row timing and handle admission below the worker contract.
     for operation in ('execute', 'executemany'):
         monkeypatch.setattr(DiagnosticConnection, operation, getattr(sqlite3.Connection, operation))
-    # This completed consumer schema never migrates or switches storage during
-    # the worker updates. Format admission has separate owners; observe this
-    # fixture's real format once instead of probing sqlite_schema per field.
-    for owner, name in ((metadata_runtime, 'active'),):
-        installed = getattr(owner, name)(store.conn)
-        monkeypatch.setattr(owner, name, lambda _conn, installed=installed: installed)
     # Start the first cyclic pass on the empty catalog within measured setup.
     vibe_preparation.step(store, batch=512)
     assert not vibe_preparation.due(store)

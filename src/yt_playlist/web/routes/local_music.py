@@ -184,7 +184,8 @@ class LocalMusicHandlers:
         partial = request.url.path.endswith('/tracks')
         if partial and revision == current_revision:
             return Response(status_code=204)
-        rows = list(self.music.local_tracks())
+        snapshot, catalog = self.music.published_state()
+        rows = list(self.music.local_tracks(catalog=catalog, snapshot=snapshot))
         terms = q.casefold().split()
         if terms:
             matching = []
@@ -211,10 +212,11 @@ class LocalMusicHandlers:
         # including ratings and play counts. Read only the visible page, not the whole folder.
         details = {track['requested_local_id']: track for track in
                    self.music.store.charts.registered_album_tracks([row['id'] for row in visible])}
-        catalog = self.music.catalog
-        recording_counts = Counter(
-            track['recordingId'] for track in catalog['tracks'].values()
-            if track.get('recordingId') is not None)
+        recording_counts = catalog.get('recording_counts')
+        if recording_counts is None:
+            recording_counts = Counter(
+                track['recordingId'] for track in catalog['tracks'].values()
+                if track.get('recordingId') is not None)
         copies = catalog['copies']
         stale_detail = False
         for row in visible:
@@ -252,7 +254,7 @@ class LocalMusicHandlers:
 
         refresh_revision = '' if stale_detail else current_revision
         return self.ctx.templates.TemplateResponse(request, '_partials/local_tracks.html' if partial else 'local_tracks.html', {
-            **(self.music.setup_status() if not partial else {}),
+            **(self.music.setup_status(snapshot=snapshot) if not partial else {}),
             **parameters, 'columns': TRACK_COLUMNS, 'counts': counts, 'tracks_url': tracks_url,
             'rows': visible, 'first': first + 1,
             'last': min(first + TRACKS_PER_PAGE, len(rows)), 'total': len(rows), 'pages': pages,

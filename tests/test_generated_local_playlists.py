@@ -310,7 +310,7 @@ def test_local_cleanup_rechecks_changes_and_requires_a_complete_backup(store, lo
 @pytest.mark.parametrize('empty', [False, True])
 def test_local_cleanup_backup_restores_order_repeats_sources_recipe_and_provenance(store, local_case, empty):
     sources = list(store.conn.execute("SELECT id,recording_id FROM track_sources WHERE source_type='local' ORDER BY id"))
-    items = [(row['id'], row['recording_id'], str(uuid4()), 'local', row['id']) for row in sources]
+    items = [(row['id'], row['recording_id'], str(uuid4())) for row in sources]
     items.append(items[0])
     pid = store.playlists.create_device_playlist('Repeated songs', items, generated=True, now=1)
     if empty:
@@ -331,7 +331,7 @@ def test_local_cleanup_backup_restores_order_repeats_sources_recipe_and_provenan
     restored = store.playlists.get_quarantined_playlists()
     assert len(restored) == 1
     saved = store.playlists.device_playlist(restored[0].id)
-    fields = ('track_source_id', 'recording_id', 'recording_reference', 'playback_source_policy', 'source_pin_id')
+    fields = ('track_source_id', 'recording_id', 'recording_reference')
     assert [tuple(item[field] for field in fields) for item in saved['entries']] == items
     assert store.playlist_recipes.get_recipe(restored[0].playlist_scope_id)['model'] == 'test'
     assert store.playlists.get_playlist_groups()[restored[0].playlist_scope_id] == 'A saved group'
@@ -375,12 +375,12 @@ def test_local_cleanup_keeps_playlist_when_its_recovery_record_cannot_be_saved(s
 
 
 def test_live_player_protects_paused_playlist_until_stop_or_disconnect(store, local_case):
-    from yt_playlist.composition.worker_composition import collection_commands
+    from yt_playlist.controllers.recommendation_jobs import CollectionCommands
 
     pid = save_generated(store, local_case)
     worker = SimpleNamespace(ctx=local_case.app.state.ctx,
         work=SimpleNamespace(worker=lambda *args, **kwargs: None))
-    protection = collection_commands(worker).protected_playlists
+    protection = CollectionCommands.for_context(local_case.app.state.ctx, worker.work).protected_playlists
     player = local_case.app.state.ctx.music_player
 
     async def received(expected):

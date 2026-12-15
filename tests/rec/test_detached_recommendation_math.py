@@ -189,8 +189,6 @@ def test_musical_profiles_require_admitted_inputs_and_keep_unknown_explicit():
     assert musical_preparation.recordings(rows, inputs={})[0][1] is None
     with pytest.raises(TypeError):
         musical_preparation.recordings(rows)
-    with pytest.raises(TypeError):
-        musical_preparation.masked_recordings(rows)
 
 
 def test_detached_evaluation_retains_missing_and_causal_boundaries(monkeypatch):

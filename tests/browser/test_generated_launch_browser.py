@@ -669,32 +669,25 @@ def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
     expect(link).to_be_visible()
     page.reload()
     expect(link).to_be_visible()
-    # Hold the panel response so the initial Home shell is observable. A
-    # normal click can use app navigation, while opening the link directly
-    # must send the panel to the server without relying on hash handling.
-    pending = []
-    page.route(base + '/?panel=radio&fragment=1', lambda route: pending.append(route))
+    # Returning to an already active On Air session renders the panel inline on
+    # the first response without firing a deferred fragment request.
+    fragments = []
+    page.route(base + '/?panel=radio&fragment=1', lambda route: (fragments.append(route.request.url), route.continue_()))
     for direct in (False, True):
         if direct:
             page.goto(base + '/artists')
             expect(link).to_be_visible()
         expect(link).to_have_attribute('href', '/?panel=radio#radio')
-        with page.expect_request(base + '/?panel=radio&fragment=1'):
-            if direct:
-                page.goto(link.evaluate('a => a.href'), wait_until='domcontentloaded')
-            else:
-                link.click()
-        try:
-            expect(page.locator('#home')).to_have_attribute('data-home-panel', 'radio')
-            expect(page.get_by_role('tab', name='On air', exact=True)).to_have_attribute('aria-selected', 'true')
-            expect(page.locator('[data-dash="directions"] [data-home-skeleton]')).to_have_count(0)
-            assert len(pending) == 1
-        finally:
-            for route in pending:
-                route.continue_()
-            pending.clear()
+        if direct:
+            page.goto(link.evaluate('a => a.href'), wait_until='domcontentloaded')
+        else:
+            link.click()
+        expect(page.locator('#home')).to_have_attribute('data-home-panel', 'radio')
+        expect(page.get_by_role('tab', name='On air', exact=True)).to_have_attribute('aria-selected', 'true')
         expect(page.locator('.radio-session')).to_be_visible()
+        expect(page.locator('[data-dash="radio"] [data-home-skeleton]')).to_have_count(0)
         expect(link).to_have_count(0)
+        assert fragments == []
         assert len(frames) == dispatched
     # Replacing radio with an ordinary track must not keep its return context.
     entries = music_api(ctx).queue(PlayMusic(kind='track', id=selected[-1]['recording_id']))
@@ -1216,15 +1209,20 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     card = page.locator('#gen-wheelhouse')
     option = card.get_attribute('data-choice-option')
     assert option
+    def _choice_items(request):
+        data = request.post_data_json or {}
+        return data.get('items', [data])
+
     with page.expect_response(lambda response: response.url.endswith('/home/listening-response')
-            and response.request.post_data_json['kind'] == 'visible'
-            and response.request.post_data_json['option_id'] == option) as shown:
+            and any(item.get('kind') == 'visible' and item.get('option_id') == option
+                    for item in _choice_items(response.request))) as shown:
         page.reload()
         card.scroll_into_view_if_needed()
     assert shown.value.status == 204
     selected = _selected(card)
     recipe = json.loads(card.locator('.gen-card-body').get_attribute('data-recipe'))
-    assert shown.value.request.post_data_json['opportunity_id'] == recipe['opportunity_id']
+    assert any(item.get('option_id') == option and item.get('opportunity_id') == recipe['opportunity_id']
+               for item in _choice_items(shown.value.request))
     popups = []
     page.on('popup', lambda popup: popups.append(popup))
     card.locator('.gen-poster').focus()

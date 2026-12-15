@@ -8,27 +8,64 @@ never by restoring event triggers, debounce timers or request-time fitting.
 import logging
 import threading
 import time
+from types import SimpleNamespace
 
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.rec import model_selection, measurement
-from yt_playlist.core.activity import (activity_for, cancellable_work, check_stopping, WorkClosing,
+from yt_playlist.controllers.recommendation_jobs import (
+    CollectionCommands, GroupCommands, MaintenanceCommands,
+)
+from yt_playlist.core.activity import (activity_for, cancellable_work, check_stopping, step_turn, WorkClosing,
                                        WorkBudgetExceeded)
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.core.numerics import limit_native_threads
-from yt_playlist.core.evidence_ledger import EvidenceBudgetExceeded
-from yt_playlist.core.worker_coordinator import Again
+from yt_playlist.core.worker_coordinator import Again, finalize
+from yt_playlist.core.worker_phases import set_current_status, skip_current_record
 from yt_playlist.rec.worker_queue import Job, PendingJobs
 from yt_playlist.rec.worker_tasks import ServingTasks
 
 GROOM_INTERVAL_S = 15 * 60
+_GROUP_RANK_DEPS = frozenset({
+    ('taste_groups', ''), ('group_members', ''), ('play_events', ''), ('playlist_items', ''),
+    ('recordings', 'group:catalog'), ('recommendation_pools', ''),
+    ('settings', 'key:rec_param:ppr_alpha'), ('settings', 'key:rec_param:ppr_iters'),
+    ('settings', 'key:rec_param:ppr_tol'), ('settings', 'key:rec_param:ppr_rank_depth'),
+})
+
+
+def _readiness_deps():
+    from yt_playlist.rec import mix_tuning
+    return frozenset({
+        ('recommendation_candidates', ''), ('recommendation_pools', ''),
+        ('recordings', 'group:content_profile'), ('recordings', 'group:vibe_evidence'),
+        ('recording_vibes', ''), *mix_tuning.PUBLICATION_INPUTS,
+    })
+
+
+def _rank_sweep_deps():
+    from yt_playlist.rec import mix_tuning
+    return frozenset({
+        ('recordings', 'group:catalog'), ('recordings', 'group:content_profile'),
+        ('recordings', 'group:vibe_evidence'), ('recording_vibes', ''),
+        ('play_events', ''), ('playlist_items', ''), ('rec_feedback', ''), ('item_ratings', ''),
+        ('taste_axes', ''), ('taste_groups', ''), ('group_members', ''), *mix_tuning.PUBLICATION_INPUTS,
+    })
+
+
+def _store_epoch(store):
+    read_view = getattr(store, 'read_view', None)
+    if callable(read_view):
+        with read_view() as reader:
+            db_epoch = getattr(reader, 'db_epoch', None)
+            return db_epoch() if callable(db_epoch) else None
+    db_epoch = getattr(store, 'db_epoch', None)
+    return db_epoch() if callable(db_epoch) else None
 
 
 class RecWorker:
     def __init__(self, ctx, discovery_tick_s=1800, gc_tick_s=86400, gc_initial_s=60,
                  *, enabled=True, groom_interval_s=GROOM_INTERVAL_S):
-        from yt_playlist.rec import home_vibe
-        from yt_playlist.composition import vibes_access_composition
-        home_vibe.configure_access(vibes_access_composition.allowed)
+        from yt_playlist.rec import account_growth, home_vibe
+        home_vibe.configure_access(lambda store, now: account_growth.vibes_allowed(store, now))
         self.ctx = ctx
         self.groom_interval_s = groom_interval_s
         self.discovery_tick_s = discovery_tick_s   # background discovery scan cadence (~30 min)
@@ -46,6 +83,12 @@ class RecWorker:
         self._pending_steps = None
         self._catalog_groom_check = 0.
         self._first_ranking_pass = True
+        self._rank_sweep_rev = None
+        self._rank_sweep_at = 0.0
+        self._group_rev = None
+        self._readiness_rev = None
+        self._rank_db_epoch = None
+        self._rank_day = None
         from yt_playlist.rec.group_ranking import GroupPass
         from yt_playlist.composition.vibe_readiness_pass import ReadinessPass
         self._group_rankings = GroupPass()
@@ -79,19 +122,18 @@ class RecWorker:
         self._periodic('discovery', self._discovery_turn, self.discovery_tick_s, self.discovery_tick_s)
         self._periodic('catalog work', self._catalog_work_turn, 60, 2)
         self._periodic('history reconciliation', self._reconcile_history, 60, 2)
-        self._periodic('recommendation grooming', self._groom, self.groom_interval_s, 0)
-        self._periodic('recording rankings', self._rank_recordings, 60, 1)
-        for name, target in (
-                ('preparation expiry', self._release_idle_preparation),
-                ('maintenance diagnostics', self.ctx.store.maintenance_diagnostics.flush),
-                ('album feedback', self._poll_album_feedback),
-                ('evidence storage', self._poll_evidence_storage),
-                ('retention', self._poll_retention),
-                ('catalog grooming', self._poll_catalog_groom),
-                ('projections', self.projections.poll)):
-            self._periodic(name, target, 5.0, .5)
-        from yt_playlist.composition.worker_composition import collection_commands
-        commands = collection_commands(self)
+        self._periodic('recommendation grooming', self._groom, self.groom_interval_s, 3)
+        self._periodic('recording rankings', self._rank_recordings, 60, 10)
+        for name, target, interval, delay in (
+                ('preparation expiry', self._release_idle_preparation, 30.0, 15.0),
+                ('maintenance diagnostics', self.ctx.store.maintenance_diagnostics.flush, 15.0, 10.0),
+                ('album feedback', self._poll_album_feedback, 15.0, 5.0),
+                ('evidence storage', self._poll_evidence_storage, 30.0, 20.0),
+                ('retention', self._poll_retention, 30.0, 25.0),
+                ('catalog grooming', self._poll_catalog_groom, 15.0, 12.0),
+                ('projections', self.projections.poll, 15.0, 8.0)):
+            self._periodic(name, target, interval, delay)
+        commands = CollectionCommands.for_context(self.ctx, self.work)
         self._periodic('generated collection', lambda: commands.generated(True),
                        self.gc_tick_s, self.gc_initial_s)
         self._periodic('generated retries', lambda: commands.generated(False),
@@ -140,22 +182,131 @@ class RecWorker:
             return Again(delay)
         return Again(2 if worked else 60)
 
+    def _capture_scoped_revisions(self, groups):
+        store = self.ctx.store
+        capture = getattr(store, 'capture_revisions', None)
+        if callable(capture):
+            union_deps = set().union(*groups.values())
+            rev_id, gen, captured, external = finalize(capture, union_deps)
+            return {
+                name: (rev_id, gen, {k: v for k, v in captured.items() if k in deps}, external)
+                for name, deps in groups.items()
+            }
+        epoch = _store_epoch(store)
+        return dict.fromkeys(groups, epoch)
+
     def _rank_recordings(self):
         from yt_playlist.rec import recording_ranking
         if self._accepting():
+            store = self.ctx.store
+            now = self.ctx.now_fn()
+            cur_day = int(now // 86400)
+            cur_epoch = _store_epoch(store)
+            sweep_fn = getattr(getattr(getattr(store, 'recommendations', None), 'repository', None),
+                               'sweep_underway', None)
+            if (not self._first_ranking_pass
+                    and self._rank_sweep_rev is not None
+                    and self._group_rev is not None
+                    and self._readiness_rev is not None
+                    and not self._group_rankings.remaining
+                    and not self._vibe_readiness.pools
+                    and cur_epoch is not None and cur_epoch == self._rank_db_epoch
+                    and cur_day == self._rank_day
+                    and not (callable(sweep_fn) and sweep_fn())):
+                pending = store.prepared_content.has_pending()
+                now_mono = time.monotonic()
+                retry_at = self.jobs.retry[Job.PREPARE].retry_at
+                if pending and now_mono >= retry_at:
+                    self._schedule(full=False, prepare=True)
+                    return Again(5)
+                if pending and now_mono < retry_at:
+                    return Again(max(5.0, min(60.0, retry_at - now_mono)))
+                return Again(300)
+
+            now_mono = time.monotonic()
+            rank_deps = _rank_sweep_deps()
+            readiness_deps = _readiness_deps()
+            revs = self._capture_scoped_revisions({
+                'rank': rank_deps,
+                'group': _GROUP_RANK_DEPS,
+                'readiness': readiness_deps,
+            })
+            cur_rank_rev = revs['rank']
+            allow_new_sweep = (
+                self._rank_sweep_rev != cur_rank_rev
+                or (self._rank_day is not None and cur_day != self._rank_day)
+            )
             busy = self.work.run_worker(Job.BUNDLES, recording_ranking.run_batch,
-                                        self.ctx.store, self.ctx.now_fn(), skip_empty=True,
-                                        catch_up=self._first_ranking_pass)
+                                        store, now, skip_empty=True,
+                                        catch_up=self._first_ranking_pass,
+                                        allow_new_sweep=allow_new_sweep)
+            ran = bool(busy)
+            groups_more = False
+            post_groups = {}
             if not busy:
                 self._first_ranking_pass = False
-            groups = self.work.run_worker(Job.BUNDLES, self._group_rankings.run,
-                                          self.ctx.store, self.ctx.now_fn(), skip_empty=True)
-            self.work.run_worker(Job.BUNDLES, self._vibe_readiness.run,
-                                 self.ctx.store, self.ctx.now_fn(), skip_empty=True)
-            pending = self.ctx.store.prepared_content.has_pending()
-            if pending and time.monotonic() >= self.jobs.retry[Job.PREPARE].retry_at:
+                if ran or allow_new_sweep or self._rank_sweep_rev is None:
+                    post_groups['rank'] = rank_deps
+                else:
+                    self._rank_sweep_rev = cur_rank_rev
+                self._rank_sweep_at = now_mono
+            else:
+                self._rank_sweep_rev = None
+
+            batch_checked = ran or allow_new_sweep or self._rank_sweep_rev is None
+            post_batch_revs = (
+                self._capture_scoped_revisions({'group': _GROUP_RANK_DEPS, 'readiness': readiness_deps})
+                if batch_checked else revs
+            )
+
+            cur_group_rev = post_batch_revs['group']
+            group_ran = False
+            if self._group_rankings.remaining or self._group_rev is None or self._group_rev != cur_group_rev:
+                ran = True
+                group_ran = True
+                groups_more = bool(self.work.run_worker(
+                    Job.BUNDLES, self._group_rankings.run, store, self.ctx.now_fn(), skip_empty=True))
+                if not self._group_rankings.remaining:
+                    post_groups['group'] = _GROUP_RANK_DEPS
+
+            cur_readiness_rev = post_batch_revs['readiness']
+            readiness_ran = False
+            if self._vibe_readiness.pools or self._readiness_rev is None or self._readiness_rev != cur_readiness_rev:
+                ran = True
+                readiness_ran = True
+                self.work.run_worker(
+                    Job.BUNDLES, self._vibe_readiness.run, store, self.ctx.now_fn(), skip_empty=True)
+                if not self._vibe_readiness.pools:
+                    post_groups['readiness'] = readiness_deps
+
+            if post_groups:
+                if ran or allow_new_sweep or self._rank_sweep_rev is None:
+                    post_revs = self._capture_scoped_revisions(post_groups)
+                else:
+                    post_revs = {name: revs[name] for name in post_groups}
+                if 'rank' in post_revs:
+                    self._rank_sweep_rev = post_revs['rank']
+                if 'group' in post_revs:
+                    self._group_rev = post_revs['group']
+                if 'readiness' in post_revs:
+                    self._readiness_rev = post_revs['readiness']
+
+            if (not busy and not groups_more and not self._group_rankings.remaining
+                    and not self._vibe_readiness.pools):
+                self._rank_db_epoch = _store_epoch(store)
+                self._rank_day = cur_day
+
+            pending = store.prepared_content.has_pending()
+            now_mono = time.monotonic()
+            retry_at = self.jobs.retry[Job.PREPARE].retry_at
+            if pending and now_mono >= retry_at:
                 self._schedule(full=False, prepare=True)
-            return Again(2 if busy or groups else 5 if pending else 60)
+                return Again(5)
+            if pending and now_mono < retry_at:
+                return Again(max(5.0, min(60.0, retry_at - now_mono)))
+            if busy or groups_more:
+                return Again(2)
+            return Again(60 if ran else 300)
 
     def _reconcile_history(self):
         if self._accepting():
@@ -166,10 +317,9 @@ class RecWorker:
         """Read accumulated evidence on the clock, independently of request activity."""
         if not self._accepting():
             return
-        from yt_playlist.composition.worker_composition import maintenance_commands
         from yt_playlist.rec import mix_tuning
         mix_tuning.expire(self.ctx.store, self.ctx.now_fn())
-        commands = maintenance_commands(self)
+        commands = MaintenanceCommands(self.ctx.store, self.ctx.now_fn, self.preparation)
         now, retry = time.monotonic(), self.jobs.retry
         self._prepare_mix_listening()
         self._prepare_personal_scores()
@@ -192,10 +342,12 @@ class RecWorker:
         from yt_playlist.rec import album_feedback
         if not self.enabled or self._stop.is_set() or not self.work.accepting:
             return 0
+
         def drain():
             # Keep admission ownership through SQL cancellation translation.
             with cancellable_work(self._stop.is_set):
                 return album_feedback.try_drain(self.ctx.store, execute=self.work.run_worker)
+
         try:
             run = self.work.wrap('album feedback responses', drain)
         except WorkClosing:
@@ -214,7 +366,7 @@ class RecWorker:
             with cancellable_work(self._stop.is_set):
                 return mix_listening.prepare(self.ctx.store, self.ctx.now_fn())
 
-        return self.work.worker('mix_listening', refresh, skip_empty=True)()
+        return self.work.run_worker('mix_listening', refresh, skip_empty=True)
 
     def _prepare_personal_scores(self):
         from yt_playlist.library import personal_scores
@@ -226,24 +378,25 @@ class RecWorker:
             with cancellable_work(self._stop.is_set):
                 return personal_scores.prepare(self.ctx.store, self.ctx.now_fn())
 
-        return self.work.worker('personal_scores', refresh, skip_empty=True)()
+        return self.work.run_worker('personal_scores', refresh, skip_empty=True)
 
     def _poll_catalog_groom(self):
-        if not self._accepting() or time.monotonic() < self._catalog_groom_check:
+        next_check = getattr(self, '_catalog_groom_check', 0.0)
+        if not self._accepting() or time.monotonic() < next_check:
             return
-        self._catalog_groom_check = time.monotonic() + 5
         with cancellable_work(self._stop.is_set):
             now = self.ctx.now_fn()
             if self.ctx.store.tracks.catalog_groom_due(now):
-                self.work.worker('catalog_groom',
-                               lambda: self.ctx.store.tracks.groom_catalog_batch(now))()
+                self._catalog_groom_check = time.monotonic() + 5
+                self.work.run_worker('catalog_groom', self.ctx.store.tracks.groom_catalog_batch, now)
+            else:
+                self._catalog_groom_check = time.monotonic() + 60
 
     def _poll_tv(self):
-        from yt_playlist.composition.worker_composition import maintenance_commands
         state = self.jobs.retry[Job.TV]
         if self.jobs.has(Job.TV) or time.monotonic() < state.retry_at:
             return
-        if maintenance_commands(self).tv_due(state.dirty):
+        if MaintenanceCommands(self.ctx.store, self.ctx.now_fn, self.preparation).tv_due(state.dirty):
             self._schedule(full=False, tv=True)
 
     def _poll_evidence_storage(self):
@@ -400,9 +553,9 @@ class RecWorker:
             limit_native_threads()
             if self._pending_steps is None:
                 self._pending_steps = self._run_pending()
-            next(self._pending_steps)
-            return Again(0)
-        except StopIteration:
+            more, result = step_turn(self._pending_steps)
+            if more:
+                return result
             self._pending_steps = None
         except WorkClosing:
             # Application admission may close before shutdown() is called.
@@ -430,9 +583,27 @@ class RecWorker:
             raise
 
     def _run_pending(self):
-        from yt_playlist.composition.worker_composition import pending_commands
         from yt_playlist.rec.worker_dispatch import PendingDispatch
-        dispatch = PendingDispatch(self.jobs.retry, pending_commands(self), lock=self._lock,
+        commands = SimpleNamespace(
+            observations_pending=self.tasks.observations_pending,
+            evidence=self.tasks.evidence,
+            retention=self.retention.run,
+            ratings=self.tasks.ratings,
+            taste=self.tasks.taste,
+            prepare=self._prepare_content,
+            full_due=lambda: self.preparation.full_due(self.ctx.now_fn()),
+            rebuild=self._rebuild,
+            bundles=self._refresh_bundles,
+            projection=self.projections.run,
+            home=self.tasks.home,
+            poll_tv=self._poll_tv,
+            choices=self.tasks.choices,
+            artwork=self.tasks.artwork,
+            stories=self.tasks.stories,
+            tv=self.tasks.tv,
+            groups=self._prepare_groups,
+        )
+        dispatch = PendingDispatch(self.jobs.retry, commands, lock=self._lock,
             checkpoint=self.work.checkpoint, schedule=self._schedule,
             clock=time.monotonic, logger=self.ctx.logger, execute=self.work.run_worker)
         return self._run_batches(dispatch)
@@ -474,7 +645,7 @@ class RecWorker:
             self._running = True
             self._model_active = True
         try:
-            self.work.worker(Job.FULL, self._do_rebuild)()
+            self.work.worker(Job.FULL, self._rebuild)()
         finally:
             with self._lock:
                 again = bool(self.jobs)
@@ -503,40 +674,29 @@ class RecWorker:
 
     def _prepare_groups(self):
         """Shadow work runs after serving jobs; background arrivals cannot starve it."""
-        from yt_playlist.composition.worker_composition import group_commands
         state = self.jobs.retry[Job.GROUPS]
         if time.monotonic() < state.retry_at:
             state.dirty = True
             return
         state.started(time.monotonic())
 
-        outcome = group_commands(self).prepare()
+        outcome = GroupCommands(self.ctx.store, self.ctx.now_fn, self._stage,
+                                self._stop.is_set, self.ctx.logger).prepare()
         # Current membership is projected when Home and On Air read their
         # shared ranks. Grooming a batch does not republish those ranks.
         if outcome.state == 'deferred':
             state.deferred(time.monotonic())
         elif outcome.state == 'failed':
-            state.failed(time.monotonic(), base=60, cap=3600)
+            state.failed(time.monotonic())
         else:
             state.succeeded()
-        if outcome.refresh_home:
-            self._schedule(full=False, home=True)
         return {'status': 'completed' if outcome.state == 'ready' else outcome.state}
 
-    def _do_rebuild(self):
-        # Source removal waits for publication, then clears every derived cache
-        # before scheduling a build from the remaining evidence.
-        self._rebuild()
-
-    def _refresh_trends(self):
-        return self.projections.run('trends')
-
     def _refresh_bundles(self):
-        with self.work.worker_run(Job.BUNDLES) as execution:
-            return self._prepare_bundles(execution)
+        return self._prepare_bundles(None)
 
-    def _prepare_bundles(self, execution):
-        from yt_playlist.composition import mode_composition
+    def _prepare_bundles(self, execution=None):
+        from yt_playlist.composition import pool_composition
         store = self.ctx.store
         # Model fitting can succeed while ranking fails. Keep the pool's retry
         # clock separate so it cannot stall ratings or reset its own backoff.
@@ -544,6 +704,7 @@ class RecWorker:
             state = self.jobs.retry[Job.BUNDLES]
             if time.monotonic() < state.retry_at:
                 state.dirty = True
+                skip_current_record()
                 if execution is not None:
                     execution.record = False
                 return None
@@ -551,19 +712,21 @@ class RecWorker:
             state.dirty = False
             state.started(time.monotonic())
         try:
-            result = self._stage("recommendation maintenance", mode_composition.scheduled,
+            result = self._stage("recommendation maintenance", pool_composition.scheduled,
                                  store, self.ctx.now_fn(), checkpoint=self.work.checkpoint)
         except WorkClosing:
             raise
         except Exception:
+            set_current_status('failed')
             if execution is not None:
                 execution.status = 'failed'
             with self._lock:
-                backoff = state.failed(time.monotonic(), base=5, cap=300, exponent_cap=6)
+                backoff = state.failed(time.monotonic())
             self.ctx.logger.warning('rec bundle preparation failed: attempt=%d retry_backoff=%.1fs; '
                                     'retaining published pools', state.failures, backoff, exc_info=True)
             return None
         if result is None:
+            set_current_status('deferred')
             if execution is not None:
                 execution.status = 'deferred'
             self.ctx.logger.debug("rec mode bundles deferred; retaining published pools")
@@ -581,22 +744,42 @@ class RecWorker:
 
     def _rebuild(self):
         """Fit privately; keep the last completed model available throughout the work."""
-        with self.work.worker_run(Job.FULL) as execution:
-            return self._fit_models(execution)
+        return self._fit_models(None)
 
-    def _fit_models(self, execution):
-        from yt_playlist.composition.worker_composition import model_commands
+    def _fit_models(self, execution=None):
+        from yt_playlist.composition import model_composition
+        from yt_playlist.rec import model_calculations, model_selection
         with self._lock:
             state = self.jobs.retry[Job.FULL]
             if time.monotonic() < state.retry_at:
                 state.dirty = True
+                skip_current_record()
                 if execution is not None:
                     execution.record = False
                 return
             state.started(time.monotonic())
-        command = model_commands(self)
-        result = command.fit()
-        if result is None:
+        store, now_fn = self.ctx.store, self.ctx.now_fn
+        restore = store.settings.get_setting('rec_selection_restore')
+        restored = False
+        if restore:
+            self._stage('model followup', model_selection.update_followup, store, now_fn(), now_fn=now_fn)
+            restored = store.model_selection.restore_model_selection(int(restore), now_fn())
+            store.settings.delete_setting('rec_selection_restore')
+        checkpoint = self.preparation.full_checkpoint(now_fn())
+        rebuild_model = model_composition.preparation(store).rebuild
+
+        def calculate():
+            try:
+                return rebuild_model(now_fn(), keep_collaborative=restored,
+                    memory_bytes=self.preparation.budget.full_memory_bytes, fit_cache=self._fit_cache)
+            except model_calculations.MemoryBudgetExceeded:
+                store.maintenance_diagnostics.record('deferred', reasons=('full-fit-memory-budget',))
+            except WorkBudgetExceeded:
+                store.maintenance_diagnostics.record('deferred', reasons=('full-fit-time-budget',))
+
+        built = self._stage('recommendation models', calculate)
+        if built is None:
+            set_current_status('deferred')
             if execution is not None:
                 execution.status = 'deferred'
             self.ctx.logger.debug('rec models deferred: inputs changed during fitting; retaining published model')
@@ -604,9 +787,15 @@ class RecWorker:
                 state.deferred(time.monotonic())
             # Candidate caches can use the last coherent model while metadata is
             # still arriving. Their independent retry clock bounds ranking work.
-            self._refresh_bundles()
+            self.work.run_worker(Job.BUNDLES, self._refresh_bundles)
             return
         with self._lock:
             state.succeeded()
-        command.complete(result[1])
-        self._refresh_bundles()
+        self.preparation.completed_full(checkpoint)
+        try:
+            self._stage('model selection', model_selection.maintain, store, now_fn(), now_fn=now_fn)
+        except WorkClosing:
+            raise
+        except Exception:
+            self.ctx.logger.warning('automatic model comparison failed; retaining published models', exc_info=True)
+        self.work.run_worker(Job.BUNDLES, self._refresh_bundles)

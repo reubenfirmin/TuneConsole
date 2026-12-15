@@ -1,5 +1,5 @@
 """Catalog rekeys preserve exact draft decisions and fence earlier workers."""
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 
 
 def test_draft_admission_retains_labels_without_replacing_existing_corrections(store):

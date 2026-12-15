@@ -317,10 +317,8 @@ class RecommendationModel:
     def vectors_by_keys(self, keys, *, content=False):
         if content:
             return self.content_vector_pools(keys)['library']
-        keys, result = list(dict.fromkeys(keys)), {}
-        for start in range(0, len(keys), 500):
-            result.update(self.vectors.rows('rec_vectors', keys=keys[start:start + 500]))
-        return result
+        keys = list(dict.fromkeys(keys))
+        return dict(self.vectors.rows('rec_vectors', keys=keys)) if keys else {}
 
     def content_vector_pools(self, keys, *, encoder=...):
         keys, pools = list(dict.fromkeys(keys)), {'library': {}, 'discovered': {}}
@@ -335,8 +333,8 @@ class RecommendationModel:
                     continue
                 if not expected and scope == 'discovered' and heads['library'] and basis != heads['library']:
                     continue
-                for start in range(0, len(keys), 500):
-                    pools[scope].update(self.vectors.rows(table, keys=keys[start:start + 500]))
+                if keys:
+                    pools[scope] = dict(self.vectors.rows(table, keys=keys))
         return pools
 
     def content_vectors_by_keys(self, keys):
@@ -391,8 +389,11 @@ class RecommendationModel:
     def disliked_key_page(self, *, after=None, limit=128):
         return self.repository.disliked_key_page(after=after, limit=limit)
 
-    def list_dislikes(self):
-        return self.repository.list_dislikes()
+    def list_dislikes(self, *, limit=None, offset=0):
+        return self.repository.list_dislikes(limit=limit, offset=offset)
+
+    def dislike_count(self):
+        return self.repository.dislike_count()
 
     def recent_liked_keys(self, limit=None):
         return self.repository.recent_liked_keys(limit)

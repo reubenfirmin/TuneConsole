@@ -10,7 +10,6 @@ from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, INTENSITY_CHANNELS
 from yt_playlist.controllers.vibe_prediction import configured
 from yt_playlist.rec import audio_vibe_values, vibe_fit, vibe_presets
-from yt_playlist.rec.chart_series import frequency_polygon
 
 
 
@@ -317,18 +316,17 @@ class VibePredictions:
                 boundaries={vibe: boundaries.get(vibe) for vibe in vibe_presets.PRESETS})
             for row in stats.values():
                 row['confidence_distribution'] = [0] * 10
-            for vibe, strength, variance in reader.confidence_rows():
-                value = confidence(strength, variance)
-                if value is not None and vibe in stats:
-                    stats[vibe]['confidence_distribution'][min(9, int(value * 10))] += 1
-        return [{
-            **row, 'key': vibe, 'label': preset['label'],
-            'distributions': [
-                {'label': label, 'style': style, **frequency_polygon(row[f'{style}_distribution'])}
-                for label, style in (('Measured from audio', 'sample'), ('Estimated', 'predicted'),
-                                     ('Confidence', 'confidence'))
-            ],
-        } for vibe, preset in vibe_presets.PRESETS.items() if (row := stats.get(vibe)) is not None]
+            if hasattr(reader, 'confidence_histogram'):
+                for vibe, band, songs in reader.confidence_histogram():
+                    if vibe in stats and 0 <= band <= 9:
+                        stats[vibe]['confidence_distribution'][band] += songs
+            else:
+                for vibe, strength, variance in reader.confidence_rows():
+                    value = confidence(strength, variance)
+                    if value is not None and vibe in stats:
+                        stats[vibe]['confidence_distribution'][min(9, int(value * 10))] += 1
+        return [{**row, 'key': vibe, 'label': preset['label']}
+                for vibe, preset in vibe_presets.PRESETS.items() if (row := stats.get(vibe)) is not None]
 
     def ranked(self, vibe, limit=100):
         return self.repository.ranked(vibe, limit)

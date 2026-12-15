@@ -137,7 +137,7 @@ def test_track_genre_returns_row_fragment(store):
     assert "<!doctype html>" not in r.text.lower()
     assert 'class="srow"' in r.text and 'data-vid="v0"' in r.text   # the <tr> swap unit
     assert "Jazz" in r.text                                          # rendered into the genre cell
-    assert f'tcPlayPlaylist({a}, 0)' in r.text
+    assert f'data-play-playlist="{a}"' in r.text and 'data-play-index="0"' in r.text
     assert {t["video_id"]: t["genre"] for t in store.charts.playlist_tracks_detail(a)} == {"v0": "Jazz"}
     assert r.headers['hx-trigger'] == 'playlist-metadata-changed'
 
@@ -193,7 +193,7 @@ def test_track_row_uses_song_menu_for_metadata(store):
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.get(f"/playlist/{a}")
     assert 'Edit Metadata' in r.text
-    assert f'tcPlayPlaylist({a}, 0)' in r.text
+    assert f'data-play-playlist="{a}"' in r.text and 'data-play-index="0"' in r.text
     for inline_control in ('startEditTitle(', 'startEditArtist(', 'startEditYear(', 'class="editpen"'):
         assert inline_control not in r.text
 
@@ -217,7 +217,7 @@ def test_enrich_track_events_carry_rendered_row(store, monkeypatch):
     hit = next(e for e in track_evs if e["video_id"] == "v0")
     assert 'class="srow"' in hit["row_html"] and "1998" in hit["row_html"]
     assert hit['year'] == '1998' and hit['genre'] == ''
-    assert f'tcPlayPlaylist({a}, 0)' in hit["row_html"]
+    assert f'data-play-playlist="{a}"' in hit["row_html"] and 'data-play-index="0"' in hit["row_html"]
 
 
 # --- remove track / reorder ---
@@ -567,6 +567,72 @@ def test_add_tracks_with_anchor_records_only_newly_added_versions(store):
     assert events[0]["account_id"] == iid and events[0]["playlist_ytm_id"] == "PL1"
     assert events[0]["video_id"] == "v2" and events[0]["at"] == 1.0
     assert json.loads(events[0]["payload"]) == {"old": "v0", "new": "v2"}
+
+
+def test_track_alternates_renders_collection_bookmark_without_alt_version(store):
+    class AlternateCatalog(FakeClient):
+        def search(self, query, filter=None, **kwargs):
+            if filter == 'songs':
+                return []
+            if filter in (None, 'videos'):
+                return [{
+                    'videoId': 'altvid00001', 'title': 'Song A (Live)',
+                    'artists': [{'name': 'Artist X', 'id': 'UCx'}],
+                    'album': {'name': 'Live Album', 'id': 'MPRElive'},
+                    'duration': '4:10', 'resultType': 'video',
+                    'thumbnails': [{'url': 'https://example.com/alt.jpg'}],
+                }]
+            return []
+
+    iid = store.accounts.upsert_account("main", None, True)
+    store.tracks.upsert_track("v0000000001", "Song A", "Artist X", "Alb", 200, 1)
+    rec_id = store.tracks.recording_for_source("v0000000001")
+    c = _client(store, lambda: {iid: AlternateCatalog()})
+    for url in ("/track/v0000000001/alternates", f"/track/recording/{rec_id}/alternates"):
+        r = c.get(url)
+        assert r.status_code == 200
+        assert 'id="alt-results"' in r.text
+        assert 'class="alt-collection"' in r.text
+        assert 'Song A (Live)' in r.text
+        assert 'class="pl-play"' in r.text
+        assert 'class="alt-title"' in r.text
+        assert 'tcSongBookmark(' in r.text
+        assert 'name="track"' not in r.text
+
+    dur = c.get("/track/alternates/duration?video_id=v0000000001")
+    assert dur.status_code == 200 and dur.json() == {'video_id': 'v0000000001', 'duration': 200}
+
+    # Collection toggle works directly for video alternates without feedbackTokens, removes cleanly,
+    # respects retained playlist ownership, and records zero alt_version or search_choices links.
+    added = c.post("/track/collection", json={
+        "video_id": "altvid00001", "saved": True, "title": "Song A (Live)",
+        "artist": "Artist X", "album": "Live Album", "duration_s": 250,
+    })
+    assert added.status_code == 200
+    assert added.json() == {'video_id': 'altvid00001', 'state': 'saved', 'owned': True, 'can_remove': True}
+    assert store.tracks.song_library_membership("altvid00001")['owned'] is True
+
+    removed = c.post("/track/collection", json={"video_id": "altvid00001", "saved": False})
+    assert removed.status_code == 200
+    assert removed.json() == {'video_id': 'altvid00001', 'state': 'removed', 'owned': False, 'can_remove': False}
+    assert store.tracks.song_library_membership("altvid00001")['owned'] is False
+
+    pid = store.playlists.upsert_playlist(iid, "PLret", "Retained", 1, "h", 1.0)
+    store.playlists.set_playlist_tracks(pid, [store.tracks.recording_for_source("v0000000001")])
+    retained_res = c.post("/track/collection", json={"video_id": "v0000000001", "saved": False})
+    assert retained_res.status_code == 200
+    assert retained_res.json() == {'video_id': 'v0000000001', 'state': 'saved', 'owned': True, 'can_remove': False}
+
+    # Optional tokens mirror asynchronously without blocking Collection save.
+    mirrored = []
+    alt_client = AlternateCatalog()
+    alt_client.edit_song_library_status = lambda tokens: (mirrored.append(tokens), {'feedbackResponses': [{'isProcessed': True}]})[1]
+    c_mirror = _client(store, lambda: {iid: alt_client})
+    tok_res = c_mirror.post("/track/collection", json={
+        "video_id": "altvid00002", "saved": True, "title": "Song A (Dub)", "artist": "Artist X", "add_token": "tok-add",
+    })
+    assert tok_res.status_code == 200 and tok_res.json()['owned'] is True
+    assert store.player_events.player_events_since(0, kind="alt_version") == []
 
 
 # --- Last.fm API key ---

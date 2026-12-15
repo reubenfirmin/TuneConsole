@@ -90,7 +90,7 @@ def validate(surface, value):
             if value.get(field) is not None and (type(value[field]) is not int or value[field] < 0):
                 raise ValueError('Invalid TV pool version or cursor')
         _text(value.get('key'), nullable=True)
-        if value.get('state') is not None and value['state'] not in ('searching', 'exhausted', 'no_sources'):
+        if value.get('state') is not None and value['state'] not in ('searching', 'ready', 'exhausted', 'no_sources'):
             raise ValueError('Invalid TV preparation state')
         _items(value.get('items', []))
         attempts = _list(value.get('attempted', []), 60)
@@ -165,6 +165,14 @@ def save_pool(conn, pool):
         TV.clear(conn, 'pool')
     else:
         TV.write(conn, 'pool', pool)
+
+
+def clear_disposable(conn):
+    """Keep demand and retry receipts when catalog identity invalidates output."""
+    if not conn.in_transaction:
+        raise ValueError('TV invalidation requires its outer transaction')
+    tv_artwork_state.clear_results(conn)
+    save_pool(conn, None)
 
 
 def _write_pool(conn, value, at):

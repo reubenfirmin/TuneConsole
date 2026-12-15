@@ -9,7 +9,7 @@ import pytest
 from yt_playlist.composition.store import Store
 from yt_playlist.controllers.managed_file_retention import ManagedFileRetention
 from yt_playlist.core import fao
-from yt_playlist.core.document_paths import record_path
+from yt_playlist.core.file_paths import document_record_path as record_path
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.core.migrations import state_document_storage as upgrade
 from yt_playlist.core.migrations import retire_recommendation_counters

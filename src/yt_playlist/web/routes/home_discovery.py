@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.db_reads import READ_SECONDS
 from yt_playlist.rec import access, album_tuning, home_prepared, story_rules
+from yt_playlist.web import artist_links
 from yt_playlist.web.context import request_form
 from yt_playlist.web.commands import journal_endpoint
 from yt_playlist.web.routes.home_access import guard, state as growth_state
@@ -23,11 +24,19 @@ class ChoiceResponse(BaseModel):
     kind: str = Field(max_length=20)
 
 
+class ChoiceResponseBatch(BaseModel):
+    items: list[ChoiceResponse] = Field(max_length=64)
+
+
 def story_fragment(ctx, request):
     """Render the prepared story pool after the caller establishes access."""
     context = navigation(ctx).story_query(ctx.now_fn())
     cards, preparing = context['cards'], context['preparing']
     if cards or preparing:
+        artist_links.preload(
+            request, ctx.store.artists,
+            tracks=[song for card in cards for song in (card.get('songs') or ())],
+        )
         return ctx.templates.TemplateResponse(request, "_partials/into_recently.html", context)
     return Response(status_code=200)
 
@@ -58,8 +67,9 @@ def build(ctx, views):
 
     @router.get("/home/album-choices", dependencies=[Depends(guard(ctx, 'album-choices'))])
     def home_album_choices(request: Request):
-        return templates.TemplateResponse(request, "_partials/album_choices.html",
-                                          album_context(ctx, views, now_fn()))
+        data = album_context(ctx, views, now_fn())
+        artist_links.preload(request, store.artists, albums=data.get('albums') or ())
+        return templates.TemplateResponse(request, "_partials/album_choices.html", data)
 
     @router.post('/home/album-choices/tune', dependencies=[Depends(guard(ctx, 'album-choices'))])
     def tune_album_choices(request: Request, form=Depends(request_form)):
@@ -80,7 +90,12 @@ def build(ctx, views):
 
     @router.post("/home/listening-response", status_code=204)
     @journal_endpoint
-    def listening_response(event: ChoiceResponse):
+    def listening_response(event: ChoiceResponse | ChoiceResponseBatch):
+        if isinstance(event, ChoiceResponseBatch):
+            items = [(item.opportunity_id, item.option_id, item.kind) for item in event.items]
+            if not commands.response_batch(items, now_fn()):
+                return Response(status_code=400)
+            return Response(status_code=204)
         if not commands.response(event.opportunity_id, event.option_id, event.kind, now_fn()):
             return Response(status_code=400)
         return Response(status_code=204)
@@ -101,16 +116,23 @@ def build(ctx, views):
 
     @router.get("/home/discovery", dependencies=[Depends(guard(ctx, 'discover'))])
     def home_discovery(request: Request):
-        return templates.TemplateResponse(request, "_partials/home_discovery.html",
-                                          views.discovery_context(now_fn()))
+        data = views.discovery_context(now_fn())
+        artist_links.preload(
+            request, store.artists,
+            albums=data.get('discovery_albums') or (),
+            artist_ids=[a.get('artist_id') for a in data.get('discovery_artists') or ()],
+            tracks=data.get('discovery_tracks') or (),
+        )
+        return templates.TemplateResponse(request, "_partials/home_discovery.html", data)
 
     @router.get("/home/discover", dependencies=[Depends(guard(ctx, 'discover'))])
     def home_discover(request: Request):
         # From the accumulating discovery pool: recency-biased, repeat-aware, filled in by the
         # background scan of every artist you're interested in (not a top-10 overwrite).
         now = now_fn()
-        selection = views.discovery_context(now)
+        selection = views.discovery_context(now, request, sections=('albums',))
         albums = selection["discovery_albums"]
+        artist_links.preload(request, store.artists, albums=albums)
         return templates.TemplateResponse(request, "_partials/discover.html",
                                           {"albums": albums, "discovery_offer_id": selection['discovery_offer_id'],
                                            "building": not albums and views.busy(),
@@ -120,8 +142,12 @@ def build(ctx, views):
     def home_new_artists(request: Request):
         # From the accumulating new-artist pool: best taste-fit first, de-prioritizing recently-shown.
         now = now_fn()
-        selection = views.discovery_context(now)
+        selection = views.discovery_context(now, request, sections=('artists',))
         artists = selection["discovery_artists"]
+        artist_links.preload(
+            request, store.artists,
+            artist_ids=[a.get('artist_id') for a in artists],
+        )
         return templates.TemplateResponse(request, "_partials/new_artists.html",
                                           {"artists": artists, "discovery_offer_id": selection['discovery_offer_id'],
                                            "building": not artists and views.busy(),

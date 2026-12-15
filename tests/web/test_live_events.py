@@ -174,3 +174,26 @@ def test_live_ws_closes_cleanly_on_app_shutdown_and_reopens(store):
         playback(ws)
         bridge.observe_player({'video_id': 'reopened', 'paused': False})
         assert playback(ws)['now_playing']['video_id'] == 'reopened'
+
+
+def test_2638_paused_connected_snapshot_uses_longer_expiry_while_playing_expires_at_8s():
+    now = [100.0]
+    bridge = Bridge()
+    live = LiveEvents(bridge=bridge, monotonic=lambda: now[0])
+
+    # Connected & paused keeps its snapshot past 8s (up to 30s).
+    bridge.connect(lambda _frame: None, object())
+    bridge.observe_player({'video_id': 'paused-v', 'paused': True, 'position': 10.0}, seen_at=now[0])
+    now[0] += 18.0
+    expired, wait = live.check_expiry()
+    assert expired is False and wait > 0 and bridge.now_playing is not None
+
+    now[0] += 13.0
+    expired, _wait = live.check_expiry()
+    assert expired is True and bridge.now_playing is None
+
+    # Active playback still expires at 8s.
+    bridge.observe_player({'video_id': 'playing-v', 'paused': False, 'position': 10.0}, seen_at=now[0])
+    now[0] += 9.0
+    expired, _wait = live.check_expiry()
+    assert expired is True and bridge.now_playing is None

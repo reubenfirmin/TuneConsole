@@ -439,10 +439,12 @@ def test_existing_membership_and_sticky_source_tabs(music_app, store, page, widt
     expect(album).to_be_disabled()
     expect(dialog.get_by_role('button', name='Add to library: Cached favorite album', exact=True)).to_have_attribute(
         'aria-pressed', 'false')
-    dialog.evaluate('el => { el.scrollTop = el.scrollHeight; }')
+    results = dialog.locator('[data-music-results]')
+    results.evaluate('el => { el.scrollTop = el.scrollHeight; }')
     tabs = dialog.get_by_role('tablist', name='Search source')
     expect(tabs).to_be_in_viewport()
-    assert dialog.evaluate('el => el.scrollTop > 1000')
+    assert dialog.evaluate('el => el.scrollTop === 0')
+    assert results.evaluate('el => el.scrollTop > 1000')
     assert tabs.evaluate('el => el.getBoundingClientRect().top') >= dialog.evaluate('el => el.getBoundingClientRect().top')
     dialog.get_by_role('tab', name='My library', exact=True).click()
     expect(dialog.locator('#music-library-results')).to_be_visible()
@@ -652,4 +654,46 @@ def test_artist_song_and_playlist_queries_keep_the_same_section_order_in_both_ta
             expect(native.locator('[data-catalog-kind="playlist"]')).to_have_count(1)
         assert native.locator('.music-search-entity, .music-search-song').evaluate_all(
             'rows => rows.map(row => row.dataset.catalogKind || "song")') == expected
+    assert not errors
+
+
+def test_long_results_scroll_inside_rounded_dialog(music_app, page):
+    base, catalog = music_app
+    rows = [dict(videoId=f'long-song-{i:02d}', title=f'Favorite song {i}',
+                 artists=[{'name': 'Favorite artist', 'id': 'UCfav'}])
+            for i in range(25)]
+    catalog.search = lambda query, filter='songs', **kwargs: rows if filter == 'songs' else []
+    errors = prepare_page(page, 1440)
+    page.goto(base + '/playlists')
+    page.keyboard.press('Control+k')
+    dialog = page.locator('#music-search')
+    page.get_by_role('searchbox', name='Search music').fill('favorite')
+    dialog.get_by_role('tab', name='YouTube Music', exact=True).click()
+    results = dialog.locator('[data-music-results]')
+    expect(results.locator('[data-video-id="long-song-19"]')).to_be_attached()
+    metrics = dialog.evaluate('''el => {
+      const results = el.querySelector('[data-music-results]');
+      const header = el.querySelector('.music-search-header');
+      const tabs = el.querySelector('.music-search-sources');
+      const before = tabs.getBoundingClientRect().top;
+      results.scrollTop = 240;
+      return {
+        dialogOverflow: getComputedStyle(el).overflowY,
+        dialogScroll: el.scrollHeight <= el.clientHeight + 1,
+        resultsOverflow: getComputedStyle(results).overflowY,
+        resultsScrolls: results.scrollHeight > results.clientHeight,
+        scrolled: results.scrollTop > 0,
+        headerVisible: header.getBoundingClientRect().top >= el.getBoundingClientRect().top,
+        tabsPinned: Math.abs(tabs.getBoundingClientRect().top - before) < 1,
+      };
+    }''')
+    assert metrics == {
+        'dialogOverflow': 'hidden',
+        'dialogScroll': True,
+        'resultsOverflow': 'auto',
+        'resultsScrolls': True,
+        'scrolled': True,
+        'headerVisible': True,
+        'tabsPinned': True,
+    }
     assert not errors

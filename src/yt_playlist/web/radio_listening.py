@@ -36,6 +36,10 @@ def _track_group_evidence(context, group_key):
     return {'mode_id': group_key} if group_key and group_key != 'local' else {}
 
 
+def _evidence_track(track):
+    return {key: track[key] for key in ('key', 'video_id', 'recording_id', 'genre') if track.get(key) is not None}
+
+
 class RadioListening:
     def __init__(self, store, policy, lock, now_fn):
         self.store, self.policy = store, policy
@@ -319,7 +323,7 @@ class RadioListening:
             self.now_fn(), request_id=menu_id, ranker='radio-seed',
             provenance={'menu_id': menu_id, 'choice_unit': 'radio_session'})
         choice_evidence.safe_issue(self.store, "radio", [{"id": t.get("video_id") or t["key"], "position": i + 1,
-            "tracks": [t], **_track_group_evidence(context, t.get('_radio_mode')), "intent": "seed",
+            "tracks": [_evidence_track(t)], **_track_group_evidence(context, t.get('_radio_mode')), "intent": "seed",
             "score": score(t)}
             for i, t in enumerate(tracks)], self.now_fn(), opportunity_id=menu_id, recurring=recurring,
             context={**context, "radio": {"tuning": tuning, 'musical_policy': musical_character.VERSION}})
@@ -356,7 +360,8 @@ class RadioListening:
             recurring = recurring_choices.snapshot('radio_switch', captured, options, applied)
             recurring['source'] = next((branch['id'] for branch in branches if branch['active']), None)
         options_payload = [{"id": branch["id"],
-            "position": branch["slot"] + 1, "active": branch["active"], "tracks": deepcopy(branch["tracks"]),
+            "position": branch["slot"] + 1, "active": branch["active"],
+            "tracks": [_evidence_track(track) for track in branch["tracks"]],
             **_track_group_evidence(context, branch.get('cluster_id') or (branch['tracks'] or [{}])[0].get('_radio_mode')),
             "intent": "direction"}
             for branch in branches]
@@ -401,7 +406,7 @@ class RadioListening:
                 for branch in branches for index, track in enumerate(branch["tracks"])]
             provenance = {"episode_id": s.episode_id, "menu_id": menu_id,
                 "tuning": dict(s.candidates.tuning), "revision": s.directions.revision,
-                "history": [t["key"] for t in s.heard], "choice_unit": "radio_session"}
+                "history_len": len(s.heard), "choice_unit": "radio_session"}
             candidate_view = s.candidate_view()
             history_view = s.history_view()
             slot = selected_slot(s)

@@ -171,10 +171,13 @@ def test_complete_home_query_captures_page_then_presenter_renders_supplied_model
     assert model['spotify_library_job'] is None and model['muted_count'] == 1
     for hidden_query in (radio, radio_tracks, albums, stories, revisit):
         hidden_query.assert_not_called()
-    growth.assert_called_once_with(1000)
+    growth.assert_not_called()
     visit.assert_called_once_with('directions')
     board.feed.assert_called_once_with({'generation': 'committed'}, 1000,
         lazy_tuning=True, record=True, path='/', attempt=0, complete_only=True)
+    unlocks = command.page(1000, requested='unlocks', fragment=True)
+    assert unlocks['home_panel_deferred'] is False
+    growth.assert_called_once_with(1000)
     # Rendering has only detached values. Any accidental query after acquisition fails.
     for repository in (store.settings, store.accounts, store.model, board):
         for operation in repository._mock_children.values():
@@ -203,3 +206,53 @@ def test_clicked_pool_plan_releases_capture_before_publishing():
     assert events == ['release', 'publish']
     recommendations.save_clicked_pool.assert_called_once_with(
         'home_pool:comfort', {'parameters': parameters, 'tracks': [{'key': 'exact'}]}, 1000)
+
+
+def test_active_radio_renders_inline_and_radio_fragment_skips_home_shell_queries():
+    from yt_playlist.controllers.home_query import HomeQuery
+
+    store = repository_store(settings={'get_setting': '1'}, accounts={'get_accounts': [1]},
+                             model={'muted_artists': set()})
+    board = Mock(spec_set=['load', 'artist_images', 'feed', 'busy'])
+    update = Mock(return_value=None)
+    spotify = Mock(return_value={'dismissed': True})
+    spotify_history = Mock(return_value={'dismissed': True})
+    sync = Mock(return_value={})
+    reminders = Mock(return_value={})
+    growth = Mock(return_value={'nodes': []})
+    vibes_access = Mock(return_value=True)
+    radio_tracks = Mock(return_value=[{'key': 'k1', 'title': 'Song'}])
+    radio = Mock(return_value={'state': {'active': True, 'playlist_id': 7}})
+    active = False
+    command = HomeQuery(store.settings, store.accounts, store.model, board,
+        artists_required=lambda: False, setup_completed=lambda: True, update=update,
+        recap=lambda now: None, spotify=spotify, spotify_history=spotify_history,
+        radio=radio, radio_tracks=radio_tracks, radio_active=lambda: active,
+        revisit=Mock(), access=lambda panel: False, earned=lambda: {'directions', 'radio'},
+        visit=Mock(), growth=growth, reminders=reminders, albums=Mock(), stories=Mock(),
+        preferred=lambda: 'directions', tv_minutes=lambda: 60, actions=Mock(),
+        sync=sync, writable=lambda: True, vibes_access=vibes_access)
+
+    inactive = command.page(1000, requested='radio')
+    assert inactive['home_panel_deferred'] is True
+    radio.assert_not_called()
+
+    active = True
+    inline = command.page(1000, requested='radio')
+    assert inline['home_panel_deferred'] is False
+    assert inline['radio_tracks'] == [{'key': 'k1', 'title': 'Song'}]
+    radio.assert_called_once_with(None)
+    radio_tracks.assert_called_once_with({'active': True, 'playlist_id': 7})
+
+    for fn in (update, spotify, spotify_history, sync, reminders, growth, radio, radio_tracks, vibes_access):
+        fn.reset_mock()
+    store.accounts.get_accounts.reset_mock()
+
+    frag = command.page(1000, requested='radio', fragment=True)
+    assert frag['home_panel_deferred'] is False
+    assert frag['growth'] == {'vibes_access': True, 'open_areas': ['directions', 'notices', 'radio', 'unlocks']}
+    for skipped in (update, spotify, spotify_history, sync, reminders, growth, store.accounts.get_accounts):
+        skipped.assert_not_called()
+    vibes_access.assert_called_once_with()
+    radio.assert_called_once_with(None)
+    radio_tracks.assert_called_once_with({'active': True, 'playlist_id': 7})

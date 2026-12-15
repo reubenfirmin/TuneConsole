@@ -71,8 +71,7 @@ def record_id(path):
 def encode(kind, owner, revision, data):
     owner_key(kind, owner)
     revision_key(revision)
-    body = {'format': 1, 'kind': kind, 'owner': list(owner), 'revision': revision, 'data': data}
-    encoded = canonical({'body': body, 'sha256': hashlib.sha256(canonical(body)).hexdigest()})
+    encoded = canonical({'format': 2, 'kind': kind, 'owner': list(owner), 'revision': revision, 'data': data})
     if len(encoded) > MAX_BYTES:
         raise ValueError('Runtime metadata document exceeds its byte budget')
     return encoded

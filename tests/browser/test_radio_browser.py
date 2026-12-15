@@ -252,15 +252,20 @@ def test_radio_seed_exposure_requires_positive_visible_area(page, radio_ui_route
     });''')
     reported = []
 
+    def _choice_items(request):
+        data = request.post_data_json or {}
+        return data.get('items', [data])
+
     def report(request):
         if request.url.endswith('/home/listening-response'):
-            data = request.post_data_json
-            if data['opportunity_id'] == menu and data['kind'] == 'visible':
-                reported.append(data['option_id'])
+            for data in _choice_items(request):
+                if data.get('opportunity_id') == menu and data.get('kind') == 'visible':
+                    reported.append(data['option_id'])
 
     page.on('request', report)
     with page.expect_response(lambda response: response.url.endswith('/home/listening-response')
-                              and response.request.post_data_json['option_id'] == 'radio1') as exposure:
+                              and any(item.get('option_id') == 'radio1'
+                                      for item in _choice_items(response.request))) as exposure:
         page.goto(f'{live_app}/?panel=directions')
         page.get_by_role('tab', name='On air', exact=True).click()
     assert exposure.value.status == 204
@@ -281,14 +286,18 @@ def test_radio_stream_exposure_reports_only_visible_options(page, radio_ui):
     reported = []
     page.add_style_tag(content='.radio-direction[data-slot="2"] .radio-direction-heading { display: none !important; }')
 
+    def _choice_items(request):
+        data = request.post_data_json or {}
+        return data.get('items', [data])
+
     def report(request):
-        body = request.post_data_json
-        if body['opportunity_id'] == menu and body['kind'] == 'visible':
-            reported.append(body['option_id'])
+        for body in _choice_items(request):
+            if body.get('opportunity_id') == menu and body.get('kind') == 'visible':
+                reported.append(body['option_id'])
 
     page.on('request', lambda request: report(request) if request.url.endswith('/home/listening-response') else None)
     with page.expect_request(lambda request: request.url.endswith('/home/listening-response')
-                             and request.post_data_json['option_id'] == 'direction1'):
+                             and any(item.get('option_id') == 'direction1' for item in _choice_items(request))):
         radio_ui.state = {**radio_ui.ready, 'menu_id': menu}
     hidden = page.locator('.radio-direction[data-slot="2"] .radio-direction-heading')
     expect(hidden).to_have_attribute('data-choice-opportunity', menu)

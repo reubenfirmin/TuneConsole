@@ -8,61 +8,6 @@
 <script defer src="/static/model-admin.js?v={{ asset_v }}"></script>
 {% endblock %}
 
-{% macro node_detail(node) %}
-  <div class="mm-detail-heading">
-    <p class="mm-category">{{ node.app_area ~ ' · ' ~ ('Backend process' if node.feature_type == 'backend' else 'User-facing feature') if node.area == 'feature' else node.group ~ ' · ' ~ node.kind }}</p>
-    <h2 id="mm-detail-title">{{ node.title }}</h2>
-    <p class="mm-detail-summary">{{ node.summary }}</p>
-    {% if node.area == 'feature' %}
-    <dl class="mm-location">
-      <dt>Where to find it</dt><dd>{{ node.ui_location }}</dd>
-    </dl>
-    {% endif %}
-    <div class="mm-detail-periods">
-      {% for period in graph.periods if period.id in node.layers %}<span class="mm-period" data-period="{{ period.id }}">{{ period.title }}</span>{% endfor %}
-    </div>
-  </div>
-  {% if node.example %}
-  <figure class="mm-example" aria-label="Example of how this model works">
-    <figcaption>Illustration</figcaption>
-    <ol>
-      {% for title, description in node.example %}
-      <li><strong>{{ title }}</strong><p>{{ description }}</p>
-        {% if not loop.last %}<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>{% endif %}
-      </li>
-      {% endfor %}
-    </ol>
-  </figure>
-  {% endif %}
-  {% if node.area != 'feature' %}
-  <dl class="mm-definition{{ ' mm-definition-columns' if node.example else '' }}">
-    <div><dt>Predicts or represents</dt><dd>{{ node.output }}</dd></div>
-    <div><dt>Data & evidence</dt><dd>{{ node.inputs }}</dd></div>
-    <div><dt>Maintenance & grooming</dt><dd class="mm-maintenance">{% for step in node.maintenance.split('\n') %}<p>{{ step }}</p>{% endfor %}</dd></div>
-    <div><dt>Time horizon</dt><dd>{{ node.temporal }}</dd></div>
-  </dl>
-  {% endif %}
-  {% if node.caution %}<p class="mm-caveat">{{ node.caution }}</p>{% endif %}
-  {% for direction, label in [('incoming', 'Inputs from'), ('outgoing', 'Used by')] %}
-    {% if node[direction] %}
-    <section class="mm-connections" aria-label="{{ label }}">
-      <h3>{{ label }} <span>{{ node[direction]|length }}</span></h3>
-      {% for connection in node[direction] %}
-      <button type="button" class="mm-connection" data-inspect="{{ connection.id }}">
-        <strong>{{ connection.title }}</strong>
-        <span>{{ connection.detail }}</span>
-        {% if connection.condition %}<em>{{ connection.condition }}</em>{% endif %}
-      </button>
-      {% endfor %}
-    </section>
-    {% endif %}
-  {% endfor %}
-  <details class="mm-sources"><summary>Implementation references</summary>
-    {% if node.technical_notes %}<p>{{ node.technical_notes }}</p>{% endif %}
-    <ul>{% for source in node.sources %}<li><code>{{ source }}</code></li>{% endfor %}</ul>
-  </details>
-{% endmacro %}
-
 {% block body %}
 {% include "_audit_tabs.html" %}
 <div id="model-map">
@@ -110,8 +55,8 @@
     <div class="mm-dialog-controls"><button type="button" id="mm-focus">Focus this flow</button><button type="button" id="mm-close" autofocus aria-label="Close model details">×</button></div>
     <div class="mm-dialog-body" id="mm-detail"></div>
   </dialog>
-  {% for node in graph.nodes %}<template id="mm-detail-{{ node.id }}">{{ node_detail(node) }}</template>{% endfor %}
+  <template id="mm-definition-schema"><dl class="mm-definition"><div><dt>Predicts or represents</dt><dd></dd></div><div><dt>Data & evidence</dt><dd></dd></div><div><dt>Maintenance & grooming</dt><dd class="mm-maintenance"></dd></div><div><dt>Time horizon</dt><dd></dd></div></dl></template>
   <script type="application/json" id="mm-data">{{ graph|tojson }}</script>
-  <noscript><p>Enable JavaScript to trace graph connections. The complete definitions are available below.</p>{% for node in graph.nodes %}<details><summary>{{ node.title }}</summary>{{ node_detail(node) }}</details>{% endfor %}</noscript>
+  <noscript><p>Enable JavaScript to trace graph connections.</p></noscript>
 </div>
 {% endblock %}

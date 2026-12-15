@@ -135,7 +135,7 @@ def test_track_plays_share_counts_between_verified_videos(store):
 
 
 def test_video_details_keep_playback_order_and_metadata_without_playlist_membership(store):
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
 
     _, playlist = _seed(store)
     expected = store.charts.playlist_tracks_detail(playlist)
@@ -202,7 +202,7 @@ def test_playlist_detail_flags_edited_title_artist(store):
 
 
 def test_story_songs_favor_recent_listens_including_spotify_and_collapse_videos(store):
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
 
     now = 1_800_000_000
     day = 86400

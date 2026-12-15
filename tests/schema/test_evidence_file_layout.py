@@ -3,12 +3,13 @@ import hashlib
 
 import pytest
 
-from yt_playlist.core import fao
+from yt_playlist.core import evidence_ledger, fao
 from yt_playlist.core.evidence_contract import canonical
+from yt_playlist.core.evidence_paths import record_path
 from yt_playlist.core.evidence_retirement import Retirements
 from yt_playlist.core.migrations import evidence_file_layout as migration
 from yt_playlist.core.schema_contract import MigrationError
-from yt_playlist.repos import choice_evidence_files
+from yt_playlist.repos import evidence_file_writes
 
 
 def _installed(ledger, kind, identity, value):
@@ -56,7 +57,10 @@ def test_migrate_evidence_after_rollback_and_retire_only_after_commit(file_backe
     migration.cleanup(store.conn)
     migration.cleanup(store.conn)
     assert not journal.exists()
-    assert set(choice_evidence_files.references(store.conn)) == {address, *(ledger._path(*key) for key in records)}
+    root = evidence_ledger.directory(store.conn)
+    references = {record_path(root, kind, identity)
+                  for (kind, _), (identity, _, _) in evidence_file_writes.references(store.conn).items()}
+    assert references == {address, *(ledger._path(*key) for key in records)}
     for key, value in records.items():
         assert not old[key].exists()
         assert ledger._path(*key).stem.isdecimal()

@@ -1,4 +1,5 @@
 """Enrichment subject and coverage projections; no scheduling policy."""
+from yt_playlist.core.metadata_contract import SUSTAINED_OUTAGE_FAILURES
 from yt_playlist.repos.catalog_query import enrichment_tracks_sql
 from yt_playlist.repos.recording_library import ENRICHMENT_SQL
 
@@ -17,6 +18,34 @@ WIKIDATA_READY = f"length({_MBID_HEX})=32 AND lower({_MBID_HEX}) NOT GLOB '*[^0-
 def pending_coverage(recording="t.recording_id"):
     return ("EXISTS (SELECT 1 FROM enrichment_provider_state s JOIN enrichment_provider_config c "
             "ON c.provider=s.provider WHERE s.recording_id=" + recording + " AND s.queued=1 AND c.status='available')")
+
+
+def degraded_provider_sql(provider_expr='p.value', *, config='c', auth='ca', mb='cm',
+                          recording='t.recording_id', mb_cycle=None):
+    mb_cycle_sql = mb_cycle or "mb.cycle=COALESCE(t.last_enriched_at,-1)"
+    return (
+        f"(COALESCE({auth}.cooldown_retry_at,0)>:now"
+        f" OR (COALESCE({config}.cooldown_retry_at,0)>:now AND COALESCE({config}.cooldown_failures,0)>={SUSTAINED_OUTAGE_FAILURES})"
+        f" OR (COALESCE({mb}.cooldown_retry_at,0)>:now AND COALESCE({mb}.cooldown_failures,0)>={SUSTAINED_OUTAGE_FAILURES}"
+        f" AND (({provider_expr}='wikidata' AND ({WIKIDATA_READY})) OR ({provider_expr}='acousticbrainz'"
+        f" AND trim(COALESCE(t.mb_recording_id,''))=''"
+        f" AND NOT EXISTS (SELECT 1 FROM enrichment_provider_state mb WHERE mb.recording_id={recording}"
+        f" AND mb.provider='musicbrainz' AND mb.status IN ('found','no_match') AND mb.queued=0 AND {mb_cycle_sql})))))"
+    )
+
+
+def actionable_pending_coverage(recording="t.recording_id"):
+    mb_cycle = "(mb.cycle=COALESCE(t.last_enriched_at,-1) OR t.first_enriched_at IS NOT NULL)"
+    return (
+        "EXISTS (SELECT 1 FROM enrichment_provider_state s "
+        "JOIN enrichment_provider_config c ON c.provider=s.provider "
+        "LEFT JOIN enrichment_provider_config ca ON ca.provider=s.provider || ':auth' "
+        "LEFT JOIN enrichment_provider_config cm ON cm.provider='musicbrainz' "
+        f"WHERE s.recording_id={recording} AND s.queued=1 AND c.status='available' "
+        f"AND (s.provider<>'lastfm' OR ({LASTFM_READY})) "
+        f"AND (s.provider<>'wikidata' OR ({WIKIDATA_READY})) "
+        f"AND NOT {degraded_provider_sql('s.provider', recording=recording, mb_cycle=mb_cycle)})"
+    )
 
 
 QUEUE_PROVIDER = ("INSERT INTO enrichment_provider_state(recording_id,provider,cycle,at,status,failures,retry_at,error,queued) ")

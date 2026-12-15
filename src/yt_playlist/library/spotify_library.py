@@ -25,7 +25,7 @@ from yt_playlist.controllers.spotify_library_parse import (
 from yt_playlist.controllers import spotify_library as acquisition
 from yt_playlist.controllers import spotify_library_albums as album_acquisition
 from yt_playlist.library import album_writes
-from yt_playlist.providers import spotify
+from yt_playlist.providers import musicbrainz, spotify
 
 
 def commands(store):
@@ -41,19 +41,44 @@ def commands(store):
 
 
 def prepare_spotify_library(parsed, client, *, store=None, account_id=None):
-    if store is None:
-        return acquisition.prepare_spotify_library(parsed, client)
-    return commands(store).prepare(parsed, client, account_id)
+    with musicbrainz.access(store, foreground=True):
+        if store is None:
+            return acquisition.prepare_spotify_library(parsed, client)
+        return commands(store).prepare(parsed, client, account_id)
 
 
 def import_spotify_library(store, raw, client, account_id, now, *, prepared=None):
-    return commands(store).run(raw, client, account_id, now, prepared=prepared)
+    with musicbrainz.access(store, foreground=True):
+        return commands(store).run(raw, client, account_id, now, prepared=prepared)
 
 
 def import_selected(store, selected, client, account_id, now):
-    owner = commands(store)
-    prepared = owner.prepare(selected, client, account_id)
-    return owner.run(None, client, account_id, now, prepared=prepared)
+    with musicbrainz.access(store, foreground=True):
+        owner = commands(store)
+        prepared = owner.prepare(selected, client, account_id)
+        return owner.run(None, client, account_id, now, prepared=prepared)
+
+
+def _expected_transfer_videos(item, receipt):
+    if item.get('expected_video_ids'):
+        return [video for video in item['expected_video_ids'] if video]
+    slots = receipt.get('source_video_ids') or ()
+    decisions = receipt.get('decisions') or ()
+    expected = []
+    for index in range(max(len(slots), len(decisions))):
+        video = slots[index] if index < len(slots) and slots[index] else (
+            decisions[index].get('video_id') if index < len(decisions) and isinstance(decisions[index], dict) else None
+        )
+        if video:
+            expected.append(video)
+    return expected
+
+
+def _contains_in_order(baseline_videos, expected):
+    if not expected:
+        return False
+    it = iter(baseline_videos)
+    return all(any(candidate == target for candidate in it) for target in expected)
 
 
 def current_report(store, job):
@@ -74,15 +99,15 @@ def current_report(store, job):
         if item is None:
             continue
         receipt = transfers.get(playlist_fingerprint(source)) or {}
-        selected = [video for video in receipt.get('source_video_ids', ()) if video]
+        expected = _expected_transfer_videos(item, receipt)
         local_id = receipt.get('local_playlist_id')
         state = store.youtube.mirror_state(local_id) if local_id else None
-        if (not selected or not state or state['account_id'] != job['account_id']
+        if (not expected or not state or state['account_id'] != job['account_id']
                 or not state['provider_playlist_id'] or state['mirror_attempt'] or not state['mirror_baseline']):
             continue
         baseline = state['mirror_baseline']
         if (baseline.get('local_revision') != state['local_revision']
-                or [row['video_id'] for row in baseline['items']] != selected):
+                or not _contains_in_order([row['video_id'] for row in baseline['items']], expected)):
             continue
         removed = [row for row in details['unmatched_tracks'] if row['playlist'] == source['name']
                    and row['reason'] == 'transfer_failed']

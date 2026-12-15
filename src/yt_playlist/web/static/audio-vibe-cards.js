@@ -10,8 +10,8 @@ const CHECKS = [['thirty', '30 seconds'], ['middle', 'Halfway'], ['two_thirds', 
 const DISMISSED_LIMIT = 64;
 
 export class AudioVibeCards {
-  constructor({root, request, read, write, compatible, taxonomy, renderInspector, renderSpecialists, diagnose = () => {}}) {
-    Object.assign(this, {root, request, read, write, compatible, taxonomy, renderInspector, renderSpecialists, diagnose});
+  constructor({root, request, read, write, compatible, taxonomy, renderInspector, renderSpecialists, diagnose = () => {}, onChange = () => {}}) {
+    Object.assign(this, {root, request, read, write, compatible, taxonomy, renderInspector, renderSpecialists, diagnose, onChange});
     this.cards = new Map();
     this.restored = new Set();
     this.loads = new Map();
@@ -28,7 +28,13 @@ export class AudioVibeCards {
       if (event.key === KEY) { this.restore(); this.render(); }
     });
     this.restoring = false;
-    this.tick();
+    this.compactHistory();
+    if (this.hasPendingWork()) this.tick();
+  }
+
+  hasPendingWork() {
+    return Boolean(this.edits.size || this.records().some(row =>
+      (!row.dismissed && !this.restored.has(row.id)) || (row.dirty && !row.sync_error?.rejected)));
   }
 
   records() { return this.read(KEY, []); }
@@ -45,11 +51,14 @@ export class AudioVibeCards {
 
   async compactHistory() {
     if (!navigator.locks) return;
+    let changed = false;
     await navigator.locks.request(CARDS_LOCK, () => {
       const records = this.records(), compacted = this.compact(records);
-      if (JSON.stringify(records) !== JSON.stringify(compacted)) this.write(KEY, compacted);
+      if (JSON.stringify(records) !== JSON.stringify(compacted)) {
+        changed = this.write(KEY, compacted);
+      }
     });
-    this.render();
+    if (changed) this.render();
   }
 
   available(record) {
@@ -69,7 +78,9 @@ export class AudioVibeCards {
       if (!patch) return true;
       if (index < 0) records.push({id, ...patch});
       else records[index] = {...records[index], ...patch};
-      return this.write(KEY, this.compact(records));
+      const saved = this.write(KEY, this.compact(records));
+      if (saved) this.onChange();
+      return saved;
     });
   }
 
@@ -311,6 +322,7 @@ export class AudioVibeCards {
       const edits = this.edits.get(id) || [];
       edits.push(edit);
       this.edits.set(id, edits);
+      this.onChange();
       this.render();
       // Persist the intent before sending; rapid clicks, navigation, dismissal
       // and a failed request cannot silently erase a label or its removal.
@@ -320,7 +332,7 @@ export class AudioVibeCards {
       else {
         await this.update(id, record => record?.sync_error
           ? {sync_error: null, retry_at: 0, retry_attempts: 0} : null);
-        this.render(); this.flush();
+        this.render(); this.flush(); this.onChange();
       }
     } else if (event.target.closest('[data-vibe-dismiss-all]') && card) {
       if (!navigator.locks) return;
@@ -439,7 +451,7 @@ export class AudioVibeCards {
           }
         }
       });
-    } finally { this.saving = false; this.render(); }
+    } finally { this.saving = false; this.render(); this.onChange(); }
   }
 
   interacting() {
@@ -450,9 +462,11 @@ export class AudioVibeCards {
   }
 
   tick() {
-    this.compactHistory();
-    this.flush();
-    if (!this.restoring && this.records().some(row => !row.dismissed && !this.restored.has(row.id)
+    const records = this.records();
+    if (records.some(row => row.dirty && !row.sync_error?.rejected && Date.now() >= (row.retry_at || 0))) {
+      this.flush();
+    }
+    if (!this.restoring && records.some(row => !row.dismissed && !this.restored.has(row.id)
         && Date.now() >= (this.loads.get(row.id)?.retryAt || 0))) this.restore();
   }
 }

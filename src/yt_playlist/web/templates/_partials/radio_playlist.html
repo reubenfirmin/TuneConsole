@@ -31,7 +31,7 @@
         <td class="num mono"><div class="track-cell"><span class="ydisplay">{{ t.year or '—' }}</span></div></td>
         <td class="t-wrap mb-genre" title="{{ t.genre or '' }}"><div class="track-cell track-cell--text"><span class="genre-display-wrap">{% if t.genre %}<span class="gtag" title="{{ t.genre }}"><span class="gtag-label">{{ t.genre }}</span></span>{% else %}<span class="muted">—</span>{% endif %}</span></div></td>
         <td class="num mono"><div class="track-cell">{% if t.duration %}{{ '%d:%02d'|format(t.duration // 60, t.duration % 60) }}{% else %}<span class="muted" aria-label="Duration unavailable">—</span>{% endif %}</div></td>
-        <td class="rowmenu"><div class="track-cell">{{ song_menu(t, {"play_url": play_url}) }}</div></td>
+        <td class="rowmenu"><div class="track-cell">{{ song_menu(t, {"play_url": play_url, "radio": true}) }}</div></td>
       </tr>
     {% endfor %}
     </tbody>

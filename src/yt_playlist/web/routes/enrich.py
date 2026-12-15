@@ -5,10 +5,9 @@ import math
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
+from yt_playlist.core.activity import activity_for
 from yt_playlist.providers import enrichment, genres as genre_lib
 from yt_playlist.web.routes.genres import genre_list_context
-from yt_playlist.controllers.enrichment import EnrichmentCommands
-from yt_playlist.core.activity import activity_for
 from yt_playlist.web.context import is_htmx
 from yt_playlist.web.enrichment_chart import ALL_COLOR, COLORS, history_chart, run_colors
 
@@ -36,11 +35,7 @@ class EnrichHandlers:
         self.ctx = ctx
         self.store = ctx.store
         self.templates = ctx.templates
-        self.commands = EnrichmentCommands(
-            self.store.enrichment_reports, self.store.enrichment_queue, self.store.enrichment_state,
-            self.store.enrichment, self.store.tracks, self.store.settings, now=ctx.now_fn,
-            worker=ctx.enrich_worker, refresh=lambda **kwargs: self.store.rec_refresh.enqueue(),
-            jobs=ctx.jobs, logger=ctx.logger, start_worker=activity_for(ctx).start_worker)
+        self.commands = ctx.enrichment_commands()
         self.provider_labels = {
             **{p["name"]: p["label"] for p in enrichment.PROVIDERS},
             'youtube': 'YouTube Music',
@@ -97,8 +92,14 @@ class EnrichHandlers:
         }
 
     def enrich_page(self, request: Request):
-        return self.templates.TemplateResponse(request, "enrich.html", {
-            **self._ctx(),
+        ctx = self._ctx()
+        if request.query_params.get('advanced') == 'genres':
+            ctx.update(genre_list_context(self.store))
+            ctx['builtin_count'] = len(genre_lib.builtin_names())
+        return self.templates.TemplateResponse(request, "enrich.html", ctx)
+
+    def enrich_advanced_genres(self, request: Request):
+        return self.templates.TemplateResponse(request, "_partials/genre_editor.html", {
             **genre_list_context(self.store),
             "builtin_count": len(genre_lib.builtin_names()),
         })
@@ -132,7 +133,8 @@ class EnrichHandlers:
                     lambda: self.store.enrichment_reports.save_missing_provider_outcomes(rows),
                 )
 
-        ledger = self.store.enrichment_reports.provider_outcomes(persist=False, on_missing=persist_missing)
+        ledger = self.store.enrichment_reports.provider_outcomes(
+            persist=False, on_missing=persist_missing)
         outcomes = {row['provider']: row for row in ledger['providers']}
         providers = [dict(provider=row['name'], label=row['label']) for row in enrichment.PROVIDERS]
         rows = []
@@ -157,7 +159,15 @@ class EnrichHandlers:
                         'count': result[prefix + ('offered' if metric == 'offer' else 'used')],
                         'total': result[prefix + 'checked'] if metric == 'offer' else ledger['run_wins' if current else 'wins']})
             rows.append(result)
-        runs = self.store.enrichment_reports.run_timelines()
+        from yt_playlist.controllers.enrichment_reports import EnrichmentReports as _EnrichmentReports
+
+        reports = self.store.enrichment_reports
+        use_lightweight = (
+            type(reports).run_timelines is _EnrichmentReports.run_timelines
+            and 'run_timelines' not in getattr(reports, '__dict__', {})
+            and hasattr(reports, 'run_ids')
+        )
+        runs = reports.run_ids() if use_lightweight else reports.run_timelines()
         return self.templates.TemplateResponse(request, '_partials/enrich_providers.html',
             {'providers': rows, 'comparison': bool(ledger['run_id'] and ledger['has_prior']),
              'all_color': ALL_COLOR, 'current_color': run_colors(runs).get(ledger['run_id'], COLORS[len(runs) % len(COLORS)])})
@@ -216,6 +226,7 @@ def build(ctx) -> APIRouter:
     router = APIRouter()
     handlers = EnrichHandlers(ctx)
     router.get("/enrich")(handlers.enrich_page)
+    router.get("/enrich/advanced/genres")(handlers.enrich_advanced_genres)
     router.get("/enrich/stats")(handlers.enrich_stats)
     router.get("/enrich/conflict-breakdown")(handlers.conflict_breakdown)
     router.get('/enrich/providers')(handlers.provider_outcomes)

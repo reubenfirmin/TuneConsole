@@ -140,7 +140,12 @@ def metadata_conflicts(row, candidate, *, named=None):
     local_credit = named.get('performer_ids') if named else None
     candidate_credit = candidate.get('performer_ids')
     complete_credit = local_credit and candidate_credit
-    if complete_credit and set(local_credit) != set(candidate_credit):
+    if complete_credit and not recording_matching.performer_ids_equivalent(
+        local_credit,
+        candidate_credit,
+        named.get('performer_profiles') if named else None,
+        candidate.get('performer_profiles'),
+    ):
         return True
     if not complete_credit and artist and not any(normalize(credit['name']) == artist or
                           (' ' + normalize(credit['name']) + ' ') in (' ' + artist + ' ')
@@ -164,6 +169,7 @@ def valid_saved_association(row, association):
             current.pop('version', None)
         if 'artist' in row.get('metadata', {}):
             current.pop('performer_ids', None)
+            current.pop('performer_profiles', None)
         return (association.get('revision') == row['revision'] and association.get('confirmed') is True
                 and equivalent_recording_metadata(local, provider)
                 and equivalent_recording_metadata(current, provider)

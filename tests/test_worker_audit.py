@@ -92,7 +92,7 @@ def test_worker_audit_route_is_dev_only(store, monkeypatch):
 
 
 def test_phase_chart_duration_rounding_carries_into_minutes():
-    phases = [dict(id='idle', started_at=0, finished_at=779.99, phases=[])]
+    phases = [dict(id='idle', started_at=0, finished_at=779.99, read=0.0, finalize=0.0, jobs={})]
     idle, _, _ = page([], phases, now=779.99)['phase_chart']
     assert idle['duration'] == '13 min 0.0 s'
     assert idle['seconds'] == 779.99

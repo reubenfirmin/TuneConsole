@@ -105,8 +105,8 @@ def test_live_fresh_uses_published_genre_and_era_summary(store, monkeypatch, rou
 
 
 def test_home_visit_ticks_card_rotation_but_previews_dont(store):
-    """A Home visit advances the visible cards once; steer/breadth previews and the
-    feed fragment re-render the same epoch without ticking, so tuning your taste never churns cards."""
+    """A Home visit advances the visible cards once; steer/breadth previews and lazy
+    card re-fetches re-render without ticking, so tuning your taste never churns cards."""
     returning_listener(store, 'mixes', now=1000)
     c = _client(store)
     dao = store.rec_ledger
@@ -116,7 +116,6 @@ def test_home_visit_ticks_card_rotation_but_previews_dont(store):
     assert dao.card_views("wheelhouse") == 2 and dao.card_views("new_artists") == 0
     c.post("/home/breadth", data={"breadth_bias": "0.5"})  # previews must not advance rotation
     c.post("/home/steer", data={"axis": "genre:Rock", "weight": "1.5"})
-    c.get("/home/feed")
     c.get("/home/fresh")                                   # lazy re-fetch (e.g. from a steer), read-only
     assert dao.card_views("wheelhouse") == 2 and dao.card_views("fresh") == 2
 
@@ -194,7 +193,7 @@ def test_home_is_default_route(store):
     assert "homeStatus()" in r.text
     assert "Sync now" not in r.text and "Full sync" not in r.text
     assert "Sync plays" not in r.text and "sync-toggle" not in r.text
-    feed = c.get("/home/feed")
+    feed = c.get("/home/cards")
     assert feed.status_code == 409
     assert 'id="home-feed"' not in feed.text
 
@@ -312,7 +311,7 @@ def test_steering_panel_hidden_until_genres_exist(store):
     iid = store.accounts.upsert_account("main", None, True)
     returning_listener(store, 'mixes', now=1000)
     c = _client(store, prepare=False)
-    response = c.get("/home/feed")
+    response = c.get("/?panel=directions&fragment=1")
     assert response.status_code == 200 and 'id="home-feed"' in response.text
     assert 'id="fingerprint"' not in response.text
 
@@ -320,7 +319,7 @@ def test_steering_panel_hidden_until_genres_exist(store):
     store.tracks.set_track_genre(t, "Techno")
     store.history.record_history_plays(iid, 1.0, ["song|band"], source_timezone="UTC")
     taste_analysis.prepare_library_summary(store, 1000)
-    response = c.get("/home/feed")
+    response = c.get("/?panel=directions&fragment=1")
     assert response.status_code == 200
     assert 'id="fingerprint"' in response.text
     assert 'id="home-feed"' in response.text
@@ -566,3 +565,40 @@ def test_home_genres_taxonomy(store):
     assert "minimal techno" in names           # a known subgenre is searchable
     assert kinds == {"family", "genre"}         # both kinds are tagged for the dropdown
     assert {'name': 'electro-synth', 'label': 'Electronic & Synth', 'kind': 'family'} in opts
+
+
+def test_home_fragment_non_unlocks_skips_growth_and_preloads_artist_links(store, monkeypatch):
+    from yt_playlist.rec import account_growth
+    from yt_playlist.web import artist_links
+
+    iid = store.accounts.upsert_account("main", None, True)
+    t = store.tracks.upsert_track("v1", "Song", "Band", None, None, True)
+    store.tracks.set_track_genre(t, "Techno")
+    store.history.record_history_plays(iid, 1.0, ["song|band"], source_timezone="UTC")
+    _publish_existing_listener_mix(store)
+    store.settings.set_setting("last_sync_at", "1000")
+
+    growth_calls = []
+    orig_growth = account_growth.view
+
+    def counted_growth(reader, now):
+        growth_calls.append(now)
+        return orig_growth(reader, now)
+
+    preload_calls = []
+    orig_preload = artist_links.preload
+
+    def counted_preload(request, artists, *, tracks=(), albums=(), artist_ids=()):
+        preload_calls.append((request.url.path, len(tracks)))
+        return orig_preload(request, artists, tracks=tracks, albums=albums, artist_ids=artist_ids)
+
+    monkeypatch.setattr(account_growth, 'view', counted_growth)
+    monkeypatch.setattr(artist_links, 'preload', counted_preload)
+
+    c = _client(store, prepare=False)
+    assert c.get("/?panel=directions&fragment=1").status_code == 200
+    assert growth_calls == []
+    assert any(path == '/' and count > 0 for path, count in preload_calls)
+
+    assert c.get("/?panel=unlocks&fragment=1").status_code == 200
+    assert len(growth_calls) == 1

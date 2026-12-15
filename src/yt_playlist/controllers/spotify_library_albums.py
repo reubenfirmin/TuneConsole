@@ -16,28 +16,9 @@ from yt_playlist.util.matching import fuzzy_ratio, normalize, track_artist
 from yt_playlist.util.retry import with_retry
 from yt_playlist.util.thumbnails import best_thumb
 
-_ALBUM_EDITION_RE = re.compile(
-    r"\s+(?:(?:\d+(?:st|nd|rd|th)\s+)?anniversary(?:\s+edition)?|"
-    r"expanded(?:\s+edition)?|deluxe(?:\s+edition)?|special(?:\s+edition)?|"
-    r"complete(?:\s+edition)?|(?:\d{4}\s+)?(?:(?:\d+(?:st|nd|rd|th)\s+)?anniversary\s+)?"
-    r"remaster(?:ed)?(?:\s+\d{4})?|bonus(?:\s+edition)?)$",
-    re.I,
-)
-
-
 def _album_title(title, artist=''):
     """Edition-insensitive title for catalog matching; the displayed title remains untouched."""
-    parts = re.split(r'\s+[-–—]\s+', title, maxsplit=1)
-    if len(parts) == 2 and recording_matching.text_key(parts[0]) in {
-            recording_matching.text_key(artist), *_album_artist(artist)}:
-        title = parts[1]
-    value = recording_matching.text_key(re.sub(
-        r'\s*[\[(](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]', '', title, flags=re.I))
-    while True:
-        shorter = _ALBUM_EDITION_RE.sub("", value).strip()
-        if shorter == value:
-            return value
-        value = shorter
+    return recording_matching.album_key(title, artist)
 
 
 def _album_artist(artist):
@@ -114,13 +95,65 @@ def album_candidates(results, row, limit=5):
     return sorted(ranked.values(), key=lambda candidate: -candidate["score"])[:limit]
 
 
+def _artist_discography_albums(client, row, *, retry):
+    if not hasattr(client, 'get_artist'):
+        return []
+    try:
+        artists = retry(lambda: client.search(row['artist'], filter='artists')) or []
+    except Exception:
+        return []
+    matched_ids = [
+        item['browseId'] for item in artists
+        if isinstance(item, dict) and item.get('browseId')
+        and recording_matching.performer_comparison(
+            row, {'artist': item.get('artist') or item.get('title') or ''}, supported=True) == 'matched'
+    ]
+    found = []
+    for browse_id in matched_ids[:2]:
+        try:
+            profile = retry(lambda: client.get_artist(browse_id)) or {}
+        except Exception:
+            continue
+        albums_section = profile.get('albums') or {}
+        found.extend(item for item in (albums_section.get('results') or []) if isinstance(item, dict))
+        if albums_section.get('browseId') and albums_section.get('params') and hasattr(client, 'get_artist_albums'):
+            try:
+                extra = retry(lambda: client.get_artist_albums(
+                    albums_section['browseId'], albums_section['params'])) or []
+                found.extend(item for item in extra if isinstance(item, dict))
+            except Exception:
+                pass
+    return found
+
+
 def find_album_candidates(client, row, limit=5, *, retry=with_retry):
-    """Try the supplied description, then quoted/credit alternatives as needed."""
+    """Try the supplied description, artist discography, then title fallback."""
     scored, failures = {}, []
-    names = dict.fromkeys((row['artist'], *sorted(_album_artist(row['artist']))))
+    wanted_artists = _album_artist(row['artist'])
+    names = dict.fromkeys((row['artist'], *sorted(wanted_artists)))
     queries = dict.fromkeys(query for artist in names for query in
                             (f"{row['title']} {artist}", f'"{row["title"]}" {artist}'))
-    queries[f'"{row["title"]}"'] = None
+    base = _album_title(row['title'], row['artist'])
+    if base and base != recording_matching.text_key(row['title']):
+        for artist in names:
+            queries.setdefault(f'{base} {artist}', None)
+
+    def sort_candidates(items):
+        return sorted(items, key=lambda c: (
+            not c['confident'],
+            not bool(wanted_artists & _album_artist(c['artist'])),
+            -c['score'],
+        ))
+
+    def record_batch(batch):
+        if not batch:
+            return False
+        batch_ranked = album_candidates(batch, row, limit=None)
+        for candidate in batch_ranked:
+            if candidate['browse_id'] not in scored or candidate['score'] > scored[candidate['browse_id']]['score']:
+                scored[candidate['browse_id']] = candidate
+        return any(candidate['confident'] for candidate in batch_ranked)
+
     for query in queries:
         try:
             options = {'ignore_spelling': True} if query.startswith('"') else {}
@@ -129,16 +162,20 @@ def find_album_candidates(client, row, limit=5, *, retry=with_retry):
             failures.append(exc)
             continue
         batch = [item for item in found if isinstance(item, dict) and item.get('browseId')]
-        if not batch:
-            continue
-        batch_ranked = album_candidates(batch, row, limit=None)
-        for candidate in batch_ranked:
-            scored[candidate['browse_id']] = candidate
-        if any(candidate['confident'] for candidate in batch_ranked):
-            return sorted(scored.values(), key=lambda candidate: -candidate['score'])[:limit]
-    if failures:
+        if record_batch(batch):
+            return sort_candidates(scored.values())[:limit]
+    discography = [item for item in _artist_discography_albums(client, row, retry=retry) if item.get('browseId')]
+    if record_batch(discography):
+        return sort_candidates(scored.values())[:limit]
+    try:
+        found = retry(lambda: client.search(f'"{row["title"]}"', filter='albums', ignore_spelling=True)) or []
+    except Exception as exc:
+        failures.append(exc)
+    else:
+        record_batch([item for item in found if isinstance(item, dict) and item.get('browseId')])
+    if failures and not scored:
         raise failures[-1]
-    return sorted(scored.values(), key=lambda candidate: -candidate['score'])[:limit]
+    return sort_candidates(scored.values())[:limit]
 
 
 def resolve_album_evidence(client, source, candidates, evidence, *, albums=None, retry=with_retry):
@@ -150,7 +187,11 @@ def resolve_album_evidence(client, source, candidates, evidence, *, albums=None,
     or guessing which edition the listener saved.
     """
     url = _spotify_url(source.get('uri'), 'album')
-    plausible = [candidate for candidate in candidates if candidate['artist_score'] >= .9
+    plausible = [candidate for candidate in candidates
+                 if (candidate.get('confident')
+                     or candidate['artist_score'] >= .9
+                     or recording_matching.performer_comparison(
+                         source, {'artist': candidate.get('artist', '')}, supported=True) == 'matched')
                  and (not source.get('year') or not candidate.get('year')
                       or str(source['year']) == str(candidate['year']))
                  and set(recording_matching.text_key(source['title']).split()) &
@@ -191,12 +232,14 @@ def resolve_album_evidence(client, source, candidates, evidence, *, albums=None,
     return None
 
 
-def _resolve_album(client, row, *, evidence=None, albums=None, retry=with_retry):
+def _resolve_album(client, row, *, evidence=None, albums=None, retry=with_retry, on_candidates=None):
     albums = {} if albums is None else albums
     # Count all qualifying releases before limiting the displayed near misses.
     candidates = find_album_candidates(client, row, limit=None, retry=retry)
     confident = [candidate for candidate in candidates if candidate["confident"]]
     shown = [candidate for index, candidate in enumerate(candidates) if index < 5 or candidate["confident"]]
+    if on_candidates is not None:
+        on_candidates(shown)
     if len(confident) > 1:
         # Regional releases can have different browse IDs for the same album.
         # Compare their complete tracklists before calling that a real tie.
@@ -208,8 +251,7 @@ def _resolve_album(client, row, *, evidence=None, albums=None, retry=with_retry)
             detail = albums[browse]
             tracks = detail.get('tracks') if isinstance(detail, dict) else None
             if (not tracks or detail.get('trackCount', len(tracks)) != len(tracks)
-                    or any(not isinstance(track, dict) or recording_matching.duration(track) is None
-                           for track in tracks)):
+                    or any(not isinstance(track, dict) for track in tracks)):
                 break
             contents.append([{**track, 'artists': track.get('artists') or detail.get('artists')}
                              for track in tracks])

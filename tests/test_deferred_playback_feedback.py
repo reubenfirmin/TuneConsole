@@ -629,7 +629,7 @@ def test_deferred_playback_freezes_neutral_or_missing_readout_at_original_start(
     assert playback_feedback.drain(store) == 1
     start, = store.player_events.player_events_since(0, 'listen_start')
     assert (start['account_id'], start['at']) == (main, 100)
-    assert json.loads(start['payload'])['rating'] == expected
+    assert json.loads(start['payload']).get('rating') == expected
     assert store.tracks.item_rating(main, 'known') is None
 
 
@@ -878,3 +878,26 @@ def test_sync_record_observations_lists_inbox_once_across_many_videos(library, m
     assert len(listings) == 1
     assert reads == []
     assert store.tracks.item_rating(main, 'v-99')['status'] == 'LIKE'
+
+
+def test_live_like_notifies_open_ui_even_after_deduplicated_play_and_resolves_brand_rating(library):
+    from yt_playlist.library import live_plays
+
+    store, main, other, _, _ = library
+    store.tracks.upsert_track('known', 'Known', 'Artist', '', None)
+    # Use `other` ('other') with an untracked video id to test both brand main_rating fallback
+    # and live rating_confirmed() notification when result is False (deduplicated play).
+    ctx = SimpleNamespace(store=store)
+    play_frame = dict(videoId='untracked-brand', title='Brand Song', artist='Brand Artist',
+                      brandId='other', brandKnown=True, metadataVerified=True, videoVerified=True)
+    assert live_plays.handle_play_event(ctx, {**play_frame, 'likeStatus': 'INDIFFERENT'}, 1000.)
+    assert playback_feedback.drain(store) == 1
+
+    notified = []
+    assert live_plays.handle_play_event(ctx, {**play_frame, 'likeStatus': 'LIKE'}, 1005.)
+    assert playback_feedback.drain(store, rating_confirmed=lambda: notified.append('playback')) == 1
+    assert notified == ['playback']
+    assert store.tracks.item_rating(other, 'untracked-brand')['status'] == 'LIKE'
+    store.tracks.record_item_ratings(other, {'untracked-only': 'LIKE'}, source='api', now=1010.)
+    assert ratings.main_rating(store, 'untracked-only', brand_id='other')['status'] == 'LIKE'
+    assert ratings.main_rating(store, 'untracked-only', brand_id='') is None

@@ -20,20 +20,9 @@ PREFIXES = {
 }
 INDEX = 'ix_prepared_display_key'
 RECEIPTS = 'collection_file_writes'
-MANIFESTS = 'prepared_display_manifests'
 PART_STRIDE = 8192
 _LISTENING_CURRENT = LISTENING + 'current'
 _LISTENING_PREVIOUS = LISTENING + 'previous'
-
-
-def _has_manifest_view(conn):
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='view' AND name=?",
-            (MANIFESTS,),
-        ).fetchone()
-        is not None
-    )
 
 
 def next_identity(conn, _prefix=None):
@@ -178,15 +167,6 @@ def listening_reference(conn, keys, surface, chunk_key):
     return None
 
 
-def installed_table(conn, table):
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)
-        ).fetchone()
-        is not None
-    )
-
-
 def installed_manifests(conn):
     return (
         conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (INDEX,)).fetchone()
@@ -195,29 +175,9 @@ def installed_manifests(conn):
 
 
 def references(conn, table):
-    if not installed_table(conn, table):
-        if _has_manifest_view(conn) or not PREPARATION.available(conn):
-            relation = MANIFESTS if _has_manifest_view(conn) else 'settings'
-            return _legacy_manifest_references(conn, PREFIXES[table], relation=relation)
-        return manifest_references(conn, PREFIXES[table])
-    return conn.execute(
-        'SELECT f.value->>0,f.value->>1,f.value->>2,f.value->>3,f.value->>4,f.value->>5 '
-        f'FROM {table} p,json_each(p.files) f ORDER BY f.value->>0'
-    )
-
-
-def _legacy_manifest_references(conn, prefix, *, relation=MANIFESTS):
-    if prefix == REPORT:
-        keys = "f.value->>0,p.value->>'surface',CAST(f.key AS TEXT),f.value->>1,f.value->>2,f.value->>3"
-        field = 'parts'
-    else:
-        keys = 'f.value->>0,f.value->>1,f.value->>2,f.value->>3,f.value->>4,f.value->>5'
-        field = 'files'
-    return conn.execute(
-        f"SELECT {keys} FROM {relation} p,json_each(p.value,'$.{field}') f "
-        "WHERE p.key GLOB ? AND f.type='array' ORDER BY f.value->>0",
-        (prefix + '*',),
-    )
+    if not PREPARATION.available(conn):
+        return ()
+    return manifest_references(conn, PREFIXES[table])
 
 
 def manifest_references(conn, prefix):
@@ -239,37 +199,10 @@ def manifest_references(conn, prefix):
 
 
 def protected(conn, table, names):
-    if not installed_table(conn, table):
-        if _has_manifest_view(conn) or not PREPARATION.available(conn):
-            relation = MANIFESTS if _has_manifest_view(conn) else 'settings'
-            return _legacy_protected_parts(conn, PREFIXES[table], names, relation=relation)
-        return protected_parts(conn, PREFIXES[table], names)
-    markers = in_placeholders(names)
-    return {
-        name
-        for name, in conn.execute(
-            f'SELECT DISTINCT f.value->>3 FROM {table} p,json_each(p.files) f '
-            f'WHERE f.value->>3 IN ({markers})',
-            names,
-        )
-    }
-
-
-def _legacy_protected_parts(conn, prefix, names, *, relation=MANIFESTS):
-    field, position = ('parts', 1) if prefix == REPORT else ('files', 3)
-    return {
-        name
-        for name, in conn.execute(
-            f"SELECT f.value->>{position} FROM {relation} p,json_each(p.value,'$.{field}') f "
-            f"WHERE p.key GLOB ? AND f.type='array' AND f.value->>{position} IN ({in_placeholders(names)})",
-            (prefix + '*', *names),
-        )
-    }
+    return protected_parts(conn, PREFIXES[table], names)
 
 
 def protected_parts(conn, prefix, names):
-    if _has_manifest_view(conn):
-        return _legacy_protected_parts(conn, prefix, names)
     field, position = ('parts', 1) if prefix == REPORT else ('files', 3)
     wanted = set(names)
     if not wanted or not PREPARATION.available(conn):
@@ -285,13 +218,6 @@ def protected_parts(conn, prefix, names):
 
 
 def relocate(conn, table, replacements):
-    if table == REPORT_TABLE and installed_table(conn, table):
-        for identity, filename in replacements.items():
-            conn.execute(
-                'UPDATE recommendation_report_parts SET filename=? WHERE id=?',
-                (filename, identity),
-            )
-        return
     if not PREPARATION.available(conn):
         return
     prefix = PREFIXES[table]

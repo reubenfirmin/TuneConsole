@@ -16,6 +16,18 @@ from yt_playlist.core.worker_coordinator import Again, BACKGROUND, INTERACTIVE
 logger = logging.getLogger(__name__)
 
 
+def _store_epoch(store):
+    if store is None:
+        return None
+    read_view = getattr(store, 'read_view', None)
+    if callable(read_view):
+        with read_view() as reader:
+            db_epoch = getattr(reader, 'db_epoch', None)
+            return db_epoch() if callable(db_epoch) else None
+    db_epoch = getattr(store, 'db_epoch', None)
+    return db_epoch() if callable(db_epoch) else None
+
+
 @dataclass(frozen=True)
 class PlaybackRequest:
     playlist: str
@@ -44,6 +56,7 @@ class QueueDelivery:
     retries: int = 0
     projection_number: int = 0
     observed_videos: Callable[[], dict[int, tuple[str, ...]]] | None = None
+    last_sync_key: object = None
     lock: RLock = field(default_factory=RLock, repr=False)
 
 
@@ -92,21 +105,34 @@ class YouTubePlayback:
 
     def send(self, delivery, mirror=None):
         if not self.current(delivery):
-            return
+            return False
         with delivery.lock:
             delivery.projection_number += 1
             number = delivery.projection_number
         observed = delivery.observed_videos() if delivery.observed_videos else None
+        observed_key = tuple(sorted(observed.items())) if observed else None
+        epoch = _store_epoch(getattr(self.youtube, '_store', None)) if mirror is not None else None
+        sync_key = ((mirror['provider_playlist_id'], mirror['local_revision'], mirror.get('account_id'),
+                     delivery.seed, delivery.require_seed, observed_key, epoch)
+                    if mirror is not None and epoch is not None else None)
+        if sync_key is not None and delivery.last_request is not None and delivery.last_sync_key == sync_key:
+            return False
         extra = {'observed_videos': observed} if observed else {}
         request = self.request(delivery.playlist_id, mirror=mirror, seed_playback=delivery.seed, **extra)
         if request is None or (delivery.require_seed and (
                 not delivery.seed or delivery.seed[0] not in request.video_ids)):
-            return
+            return False
         with delivery.lock:
-            if (number == delivery.projection_number and self.current(delivery)
-                    and delivery.last_request != request):
+            if number == delivery.projection_number and self.current(delivery):
+                if delivery.last_request == request:
+                    if sync_key is not None:
+                        delivery.last_sync_key = sync_key
+                    return False
                 if self.dispatch(request, intent=delivery.intent):
                     delivery.last_request = request
+                    delivery.last_sync_key = sync_key
+                    return True
+        return False
 
     def publish(self, delivery, mirror):
         """Coalesce overlapping edits without holding a lock over a provider call."""
@@ -115,11 +141,13 @@ class YouTubePlayback:
                 delivery.dirty = True
                 return
             delivery.publishing = True
+        first = True
         try:
             while delivery.active():
                 with delivery.lock:
                     delivery.dirty = False
-                mirror = self.youtube.mirror_state(delivery.playlist_id)
+                mirror = mirror if first else self.youtube.mirror_state(delivery.playlist_id)
+                first = False
                 if not mirror:
                     break
                 key = mirror['provider_playlist_id'], mirror['local_revision']
@@ -149,10 +177,11 @@ class YouTubePlayback:
 
     def sync(self, delivery):
         if not delivery.active():
-            return
+            return False
         mirror = self.youtube.mirror_state(delivery.playlist_id)
         if not mirror:
-            return
+            return False
+        prev_membership = delivery.membership
         try:
             latest = self.publish(delivery, mirror)
         except WorkClosing:
@@ -164,12 +193,13 @@ class YouTubePlayback:
                 return Again((0, .5, 1)[delivery.retries - 1])
             raise
         if latest is None:
-            return
-        self.send(delivery, latest)
+            return False
+        dispatched = bool(self.send(delivery, latest))
         if not latest['provider_playlist_id'] and delivery.retries < 3:
             delivery.retries += 1
             return Again(2)
         delivery.retries = 0
+        return (delivery.membership != prev_membership) or dispatched
 
     def ended(self, delivery, position, *, video_id, playlist='', playback_id=None,
               brand_id='', brand_known=False):
@@ -194,6 +224,7 @@ class YouTubePlayback:
         with delivery.lock:
             if self.current(delivery) and self.dispatch(enforced, intent=delivery.intent):
                 delivery.last_request = enforced
+                delivery.last_sync_key = None
                 return True
         return False
 

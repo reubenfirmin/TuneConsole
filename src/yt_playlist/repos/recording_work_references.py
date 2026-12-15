@@ -8,11 +8,25 @@ from yt_playlist.repos.recording_versions import CURRENT, RELATIONSHIP_REVISION
 from yt_playlist.repos.state_document_files import REDIRECTS
 
 
+def _compact_evidence(value):
+    if isinstance(value, dict):
+        compacted = {}
+        for key, item in value.items():
+            cleaned = _compact_evidence(item)
+            if cleaned is not None and (key == 'attributes' or (cleaned != [] and cleaned != {})):
+                compacted[key] = cleaned
+        return compacted
+    if isinstance(value, list):
+        return [cleaned for item in value
+                if (cleaned := _compact_evidence(item)) is not None and cleaned != [] and cleaned != {}]
+    return value
+
+
 def _normalize_evidence(evidence):
     normalized = json.loads(json.dumps(evidence or {}, sort_keys=True))
     if not isinstance(normalized, dict):
         raise ValueError('Relationship evidence must be an object')
-    return normalized
+    return _compact_evidence(normalized)
 
 
 def _work_reference_column(evidence):

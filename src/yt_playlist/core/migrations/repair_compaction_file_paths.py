@@ -1,4 +1,5 @@
 """Repair historical compaction staging paths and clear unrecoverable dangling references."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import shutil
 import tempfile
 
 from ..schema_contract import MigrationError
-from yt_playlist.core.sqlite_lifecycle import coordinate_updates, database_path
+from yt_playlist.core.sqlite_lifecycle import database_path
 
 NAME = 'repair_compaction_file_paths'
 
@@ -99,6 +100,26 @@ def _rewrite_nested(value, db_raw, state):
 
 def _has_compaction_like(value):
     return isinstance(value, str) and ('.compaction-' in value or 'tuneconsole-compact-' in value)
+
+
+@contextmanager
+def coordinate_updates(conn, owners):
+    """Relocate verified files while temporarily lifting historical UPDATE triggers."""
+    if not conn.in_transaction:
+        raise ValueError('Coordinate relocation requires a restore transaction')
+    guards = []
+    for owner in sorted(set(owners)):
+        for name, sql in conn.execute(
+                "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=?",
+                (owner,)).fetchall():
+            if 'UPDATE' in sql.upper().split(' ON ')[0]:
+                guards.append(sql)
+                conn.execute('DROP TRIGGER "' + name.replace('"', '""') + '"')
+    try:
+        yield
+    finally:
+        for sql in guards:
+            conn.execute(sql)
 
 
 def install(conn, _context):

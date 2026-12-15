@@ -8,7 +8,7 @@ from typing import NotRequired, TypedDict
 from yt_playlist.util.version_policy import VersionPolicy
 
 from yt_playlist.rec.road_trip_mix import (
-    AVG_TRACK_S, _apportion_percentages, _mix_source, _mix_weights, _quota_weights, _quotas, missed_balances,
+    AVG_TRACK_S, _apportion_percentages, _mix_source, _mix_weights,
 )
 
 MAX_OTHER_POOL = 44
@@ -43,6 +43,7 @@ class DraftState(TypedDict):
     phase: str | None
     pending: list[dict]
     done_inputs: list[str]
+    build_progress: NotRequired[dict | None]
     own_facts: dict[str, dict]
     own_facts_left: int
     other_limit: int
@@ -84,6 +85,4 @@ def restat(state: DraftState) -> None:
                       "yours_count": len(yours), "blend_count": len(blend),
                       "yours_minutes": mins(yours), "blend_minutes": mins(blend),
                       "overlap_count": len(blend),
-                      "balance_short": {party: missed_balances(rows, _quotas(_quota_weights(state, party), len(rows)))
-                                        for party, rows in (("mine", mine), ("theirs", theirs))},
                       "mix_targets": _apportion_percentages(_mix_weights(state), len(picked))}

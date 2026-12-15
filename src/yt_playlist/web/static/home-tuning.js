@@ -492,9 +492,13 @@ function fpPanel() {
 // Keeping the picker outside the swapped region makes every add reliable.
 function genrePicker() {
   return {
-    opts: [], query: '', open: false, sel: -1,
+    opts: [], query: '', open: false, sel: -1, loaded: false,
     load() {
-      window.tcGenres('/home/genres').then(d => { this.opts = d.options || []; }).catch(() => {});
+      if (this.loaded) return;
+      window.tcGenres('/home/genres').then(d => {
+        this.opts = d.options || [];
+        this.loaded = true;
+      }).catch(() => {});
     },
     suggest() {
       const q = this.query.trim().toLowerCase();

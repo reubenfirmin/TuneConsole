@@ -2,7 +2,7 @@
 import pytest
 
 from tests.test_audio_vibes import sample
-from yt_playlist.repos import sample_identity, content_work, catalog_keys, research_replay
+from yt_playlist.repos import sample_identity, content_work, catalog_keys
 
 
 def test_sample_reservation_completion_replay_remap_and_rollback(store, monkeypatch):
@@ -33,9 +33,7 @@ def test_sample_reservation_completion_replay_remap_and_rollback(store, monkeypa
         sample_identity.remap_files(store.conn, [('replacement', data['id'])])
     assert revision() == before+3
     with store.conn.atomic():
-        research_replay.remap_file_references(
-            store.conn, [('sample_attributes', 'filename')],
-            {'replacement': 'replayed'}, [('replayed', data['id'])])
+        sample_identity.remap_files(store.conn, [('replayed', data['id'])])
     assert revision() == before+4
     assert store.conn.execute('SELECT filename FROM sample_attributes WHERE id=?', (data['id'],)).fetchone()[0] == 'replayed'
 

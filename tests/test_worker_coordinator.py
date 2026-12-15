@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from yt_playlist.core.worker_coordinator import (
-    Again, EVIDENCE, INTERACTIVE, URGENT, WorkerCoordinator, dispatch_finalizer, finalize,
+    Again, EVIDENCE, INTERACTIVE, URGENT, WorkerCoordinator, WorkerPublication, dispatch_finalizer, finalize,
 )
 
 
@@ -522,7 +522,7 @@ def test_frontend_precedes_queued_finalizer_on_the_same_writer(coordinator, file
         calculate.set()
         with coordinator._condition:
             assert coordinator._condition.wait_for(
-                lambda: any(turn.publication for turn in coordinator._turns.values()), 5)
+                lambda: any(isinstance(turn, WorkerPublication) for turn in coordinator._turns.values()), 5)
         following = coordinator.submit(lambda: observed.append('frontend write'), priority=URGENT)
         release.set()
         current.result(5)
@@ -532,3 +532,51 @@ def test_frontend_precedes_queued_finalizer_on_the_same_writer(coordinator, file
     finally:
         calculate.set()
         release.set()
+
+
+def test_wake_brings_sleeping_and_running_repeating_jobs_forward_and_ignores_cancelled(coordinator):
+    ran = []
+    entered, release = threading.Event(), threading.Event()
+
+    def job():
+        ran.append(len(ran))
+        if len(ran) == 1:
+            entered.set()
+            assert release.wait(5)
+
+    try:
+        coordinator.submit(job, key='wake-target', interval=60.0)
+        assert entered.wait(5)
+        # Waking while running records a rerun at delay=0 after this turn completes.
+        assert coordinator.wake('wake-target') is True
+        release.set()
+        with coordinator._condition:
+            assert coordinator._condition.wait_for(lambda: len(ran) >= 2, 5)
+        # Now sleeping for 60s; waking brings turn.due forward immediately.
+        assert coordinator.wake('wake-target') is True
+        with coordinator._condition:
+            assert coordinator._condition.wait_for(lambda: len(ran) >= 3, 5)
+        coordinator.cancel('wake-target')
+        assert coordinator.wake('wake-target') is False
+        assert 'wake-target' not in coordinator._turns
+    finally:
+        release.set()
+
+
+def test_ui_driven_mutations_run_once_without_repeating_on_again(coordinator):
+    calls = []
+
+    def one_shot():
+        calls.append(True)
+        return Again(0)
+
+    assert coordinator.submit_mutation(one_shot, name='ui step').result(5) == Again(0)
+    assert coordinator.call(one_shot, name='ui call') == Again(0)
+    assert coordinator.submit(one_shot, priority=URGENT).result(5) == Again(0)
+    coordinator.submit(lambda: 'idle').result(5)
+    assert len(calls) == 3
+
+    with pytest.raises(ValueError, match='intervals or parallel'):
+        coordinator.submit(one_shot, priority=URGENT, interval=1.0)
+    with pytest.raises(ValueError, match='intervals or parallel'):
+        coordinator.submit(one_shot, priority=URGENT, parallel=True)

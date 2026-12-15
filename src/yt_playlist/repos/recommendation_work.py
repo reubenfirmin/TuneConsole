@@ -2,7 +2,6 @@
 import json
 import re
 
-from yt_playlist.repos import worker_settings
 from yt_playlist.repos.state_document_files import WORKERS
 from yt_playlist.core.recommendation_content import finite
 
@@ -44,7 +43,10 @@ def write(conn, surface, value, built_at):
         document = {'next_at': row[0], 'saved_at': row[1]} if row is not None else None
     else:
         document = {**value, 'saved_at': built_at} if row is not None else None
-    worker_settings.save(conn, surface, json.dumps(document) if document is not None else None)
+    if document is None:
+        WORKERS.clear(conn, surface)
+    else:
+        WORKERS.write(conn, surface, document)
 
 
 def present(conn, surface):
@@ -56,9 +58,9 @@ def present(conn, surface):
 def read(conn, surface):
     if surface not in SURFACES:
         raise ValueError('Unknown recommendation work owner')
-    raw = worker_settings.read(conn, surface)
-    if raw is None:
+    document = WORKERS.read(conn, surface)
+    if document is None:
         return None
-    document = json.loads(raw)
-    document.pop('saved_at')
-    return document
+    result = dict(document)
+    result.pop('saved_at')
+    return result

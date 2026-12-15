@@ -139,7 +139,7 @@ def test_plan_pins_query_sources_and_allows_revision_of_earlier_plans(tmp_path, 
     assert evaluation.verify(tmp_path) == plan
 
     changed = {**plan, 'query_sources': {**plan['query_sources'],
-               'src/yt_playlist/repos/research_replay.py': 'changed'}}
+               'experiments/audio_lab_tools/replay/research_replay.py': 'changed'}}
     plan_path.write_text(json.dumps(changed))
     with pytest.raises(ValueError, match='Pinned evaluation inputs changed'):
         evaluation.verify(tmp_path, check_script=False)

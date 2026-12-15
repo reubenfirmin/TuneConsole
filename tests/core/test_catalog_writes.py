@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from yt_playlist.repos import metadata_writes as metadata
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 
 
 def test_catalog_projections_are_read_only_and_owner_constraints_remain(store):

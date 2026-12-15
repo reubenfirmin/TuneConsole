@@ -14,7 +14,7 @@ from yt_playlist.core.evidence_record_files import EvidenceRecordFiles
 from yt_playlist.core.recurring_choice_contract import DECISIONS
 from yt_playlist.rec import choice_attribution, recurring_choice_fit
 from yt_playlist.rec.parameter_specs import SETTING_PREFIX, parameter_value
-from yt_playlist.repos import research_listening
+from . import research_listening
 from yt_playlist.repos.evidence_file_writes import references
 
 

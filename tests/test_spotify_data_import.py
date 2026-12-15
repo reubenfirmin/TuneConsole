@@ -53,12 +53,14 @@ def test_import_matches_library_is_idempotent_and_marks_event_source(store):
     store.tracks.upsert_track("yt-song", "Song", "Artist", None, 180)
     raw = json.dumps([_row(), _row("Unknown", "Elsewhere", "2024-01-02T10:00:00Z")])
     report = import_spotify_data(store, raw)
-    assert report["matched"] == 1 and report["unmatched"] == 1
-    assert report["plays_added"] == 1 and report["events_added"] == 1
+    assert report["matched"] == 2 and report["unmatched"] == 0 and report["pending_youtube"] == 1
+    assert report["plays_added"] == 2 and report["events_added"] == 2
     recording = store.tracks.track_detail('yt-song')['recording_id']
     ledger, _ = store.tracks.repository.track_play_ledger(recording)
     event, = (row for row in ledger if row['kind'] == 'play')
     assert (event['video_id'], event['source']) == (None, 'spotify_export')
+    unresolved = store.tracks.repository.entry_for_source(None, 'spotify:track:abc')
+    assert unresolved is not None and unresolved['source_type'] == 'unresolved'
     again = import_spotify_data(store, raw)
     assert again["plays_added"] == 0 and again["events_added"] == 0
 
@@ -162,7 +164,8 @@ def test_retained_names_repair_later_catalog_evidence_without_export_or_duplicat
     raw = json.dumps([dict(_row(), master_metadata_album_album_name='Album',
                            platform='PRIVATE', ip_addr='PRIVATE', reason_end='PRIVATE'),
                       _row('Another', 'Other', uri='spotify:track:two', ts='2024-01-02T10:00:00Z')])
-    assert import_spotify_data(store, raw)['unmatched'] == 2
+    initial = import_spotify_data(store, raw)
+    assert initial['matched'] == 2 and initial['unmatched'] == 0 and initial['pending_youtube'] == 2
     assert store.history.reconcile_spotify(store.tracks.recording_matcher) == 0
     document, = store.history.repository.spotify_source_documents()
     sources = store.history._spotify_sources(document)
@@ -173,10 +176,9 @@ def test_retained_names_repair_later_catalog_evidence_without_export_or_duplicat
     store.settings.delete_setting('spotify_library_import_job')
     store.tracks.observe_track('later', 'Song', 'Artist', album='Album', duration_s=180)
     assert store.history.reconcile_spotify(store.tracks.recording_matcher) == 1
-    event, = store.history.play_events_since(0)
-    assert event['played_at'] == 1704103200
+    assert [e for e in store.history.play_events_since(0) if e['identity_key'] == store.tracks.identity_key_for_video('later')][0]['played_at'] == 1704103200
     assert store.history.reconcile_spotify(store.tracks.recording_matcher) == 0
     again = import_spotify_data(store, raw)
     assert again['events_added'] == again['listens_added'] == 0
     assert store.history.repository.spotify_receipt_counts() == {account: 2}
-    assert len(store.history.play_events_since(0)) == 1
+    assert len(store.history.play_events_since(0)) == 2

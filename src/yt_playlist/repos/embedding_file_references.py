@@ -11,10 +11,9 @@ def available(conn):
 
 
 def selected_documents(conn):
-    if available(conn):
-        for kind in ('recording', 'artist'):
-            for publication, in conn.execute(f'SELECT DISTINCT publication FROM {kind}_embedding_files'):
-                yield kind, publication
+    for kind in ('recording', 'artist'):
+        for publication, in conn.execute(f'SELECT DISTINCT publication FROM {kind}_embedding_files'):
+            yield kind, publication
 
 
 def publish_prepared(conn, kind, space, version, rows):

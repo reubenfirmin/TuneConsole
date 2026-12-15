@@ -5,7 +5,7 @@ import pytest
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.repos import spotify_job_state
-from yt_playlist.web.spotify_import import load_job, save_job
+from tests.spotify_import_support import load_job, save_job
 
 
 def test_stale_import_completion_cannot_replace_report_or_change_account(store):
@@ -56,7 +56,7 @@ def test_explicit_null_recipe_fields_and_empty_canvas_remain_distinct(store):
 
 
 def test_recording_alias_rekeys_saved_documents_and_preserves_unknown_formats(store):
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
     first = store.tracks.upsert_track('one','One','Artist',None,100)
     second = store.tracks.upsert_track('two','Two','Artist',None,100)
     old = store.tracks.catalog_subject(first)['identity_key']

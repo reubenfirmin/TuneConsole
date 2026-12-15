@@ -43,6 +43,27 @@ class Actions:
     def get_actions(self):
         return self._many(self.repository.get_actions)
 
+    def get_actions_by_ids(self, action_ids):
+        if not action_ids:
+            return []
+        return self._many(self.repository.get_actions_by_ids, action_ids)
+
+    def get_actions_page(self, *, page=1, per_page=50):
+        page = max(1, int(page))
+        per_page = max(1, int(per_page))
+        with self.guard(), self.files.retained():
+            copy_headers = self.repository.copy_playlist_headers()
+            excluded = [row['id'] for row in copy_headers if self.documents.is_generated_copy(row)]
+            records, total = self.repository.get_actions_page(
+                limit=per_page, offset=(page - 1) * per_page, exclude_ids=excluded,
+            )
+            if not records and total > 0 and (page - 1) * per_page >= total:
+                last_page = max(1, (total + per_page - 1) // per_page)
+                records, total = self.repository.get_actions_page(
+                    limit=per_page, offset=(last_page - 1) * per_page, exclude_ids=excluded,
+                )
+            return [self.documents.action(facts) for facts in records], total
+
     def versions(self, kind):
         return self.repository.versions(kind)
 

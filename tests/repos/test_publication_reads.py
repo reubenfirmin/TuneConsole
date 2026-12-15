@@ -11,7 +11,7 @@ from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdat
 from yt_playlist.core import json_cache
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.rec import content_model, embedding_vectors, radio_candidate_inputs
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 from tests.recommendation_support import publish_bundles
 
 

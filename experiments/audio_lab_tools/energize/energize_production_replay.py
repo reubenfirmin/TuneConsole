@@ -12,7 +12,7 @@ from threadpoolctl import threadpool_limits
 from yt_playlist.core import features
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS, INTENSITY_RELEASE
 from yt_playlist.composition.store import Store
-from yt_playlist.repos import research_audio
+from ..replay import research_audio
 from yt_playlist.rec import audio_vibe_cruise as cruise, audio_vibe_release as release, audio_vibe_relax as relax
 from yt_playlist.rec import audio_vibe_uplift as uplift, audio_vibe_energize as energize
 from experiments.audio_lab_tools.legacy import audio_vibe_model as shared, audio_vibe_prediction as predictor

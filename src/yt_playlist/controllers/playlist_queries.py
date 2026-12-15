@@ -44,11 +44,17 @@ class PlaylistQueries:
         self.measure, self.facets, self.mood, self.moods = measure, facets, mood, moods
         self.pending, self.initial_setup, self.gc_days = pending, initial_setup, gc_days
 
-    def listing(self, result_id='', *, playlist_ids=None):
-        with self.read_view() as reader:
-            result = playlist_rows(reader.playlists.listing_rows(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS,
+    def listing(self, result_id='', *, playlist_ids=None, reader=None):
+        def _read(r):
+            result = playlist_rows(r.playlists.listing_rows(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS,
                 playlist_ids=playlist_ids), now=self.now())
-            result['gc_days'] = self.gc_days(reader)
+            result['gc_days'] = self.gc_days(r)
+            return result
+        if reader is not None:
+            result = _read(reader)
+        else:
+            with self.read_view() as owned:
+                result = _read(owned)
         job = self.jobs.get(int(result_id)) if str(result_id).isdigit() else None
         result['action_result'] = job.result if job and job.kind == 'playlist_action_result' else None
         return result
@@ -63,7 +69,6 @@ class PlaylistQueries:
             generated = reader.playlists.is_quarantined_playlist(pl.playlist_scope_id)
             recipe = reader.playlist_recipes.get_recipe(pl.playlist_scope_id)
             result = dict(pl=pl, tracks=tracks, edit_revision=editable['content_hash'] if editable else None,
-                source_editable=editable is not None,
                 is_generated=generated, build_recipe=recipe,
                 recipe=recipe if generated else None,
                 show_playlist_radio=not generated or not self.initial_setup(reader, self.now()),
@@ -75,7 +80,8 @@ class PlaylistQueries:
                 has_cluster_canvas=bool(reader.playlist_recipes.get_cluster_canvas(pl.playlist_scope_id)) if generated else False,
                 kind=reader.playlists.playlist_kind(pid), total_plays=sum(t['plays'] for t in tracks),
                 conflict_count=reader.enrichment_reports.conflict_count_for_playlist(pid),
-                position_pending=len(self.pending(reader, pid)), active_job=self.jobs.find_active(pid))
+                position_pending=len(self.pending(reader, pid)), active_job=self.jobs.find_active(pid),
+                playback_plan=reader.youtube.playback_plan(pid))
         self.measure('open', self.now(), playlist_id=pid)
         return result
 
@@ -83,7 +89,8 @@ class PlaylistQueries:
         with self.read_view() as reader:
             if reader.playlists.get_playlist(pid) is None:
                 return None
-            tracks = reader.charts.playlist_tracks_detail(pid)
+            cells_fn = getattr(reader.charts, 'playlist_track_cells', None)
+            tracks = cells_fn(pid) if callable(cells_fn) else reader.charts.playlist_tracks_detail(pid)
         return dict(cells=[dict(video_id=t['video_id'], genre=t.get('genre') or '', year=t.get('year') or '') for t in tracks],
             pending=sum(not (t.get('genre') and t.get('year')) for t in tracks), feedback_version=feedback_version(tracks))
 
@@ -122,13 +129,11 @@ class PlaylistQueries:
                     return None
                 index, track = found
                 return dict(t=track, idx=index, pl=pl, is_generated=generated,
-                    source_editable=reader.playlists.device_playlist(pid) is not None,
                     mood_states=self.moods(reader, self.now()) if generated else {})
             tracks = reader.charts.album_tracks_detail(album) if album is not None else reader.charts.playlist_tracks_detail(pid)
             for index, track in enumerate(tracks, 1):
                 if track['video_id'] == video:
                     return dict(t=track, idx=index, pl=pl, is_generated=generated,
-                        source_editable=reader.playlists.device_playlist(pid) is not None,
                         mood_states=self.moods(reader, self.now()) if generated else {})
 
     def feedback(self, pid):
@@ -136,22 +141,30 @@ class PlaylistQueries:
             pl = reader.playlists.get_playlist(pid)
             if not pl or not reader.playlists.is_quarantined_playlist(pl.playlist_scope_id):
                 return None
+            cells_fn = getattr(reader.charts, 'playlist_track_cells', None)
+            tracks = cells_fn(pid) if callable(cells_fn) else reader.charts.playlist_tracks_detail(pid)
             return dict(pid=pid, facets=self.facets(reader, pid),
-                        feedback_version=feedback_version(reader.charts.playlist_tracks_detail(pid)))
+                        feedback_version=feedback_version(tracks))
 
     def share(self, pid):
         with self.read_view() as reader:
             pl = reader.playlists.get_playlist(pid)
-            return (pl, reader.charts.playlist_tracks_detail(pid)) if pl else (None, [])
+            if not pl:
+                return None, []
+            headers_fn = getattr(reader.charts, 'playlist_track_headers', None)
+            tracks = headers_fn(pid) if callable(headers_fn) else reader.charts.playlist_tracks_detail(pid)
+            return pl, tracks
 
     def heading(self, pid):
         with self.read_view() as reader:
             pl = reader.playlists.get_playlist(pid)
             if pl is None:
                 return None
+            headers_fn = getattr(reader.charts, 'playlist_track_headers', None)
+            tracks = headers_fn(pid) if callable(headers_fn) else reader.charts.playlist_tracks_detail(pid)
             return dict(pl=pl, is_generated=reader.playlists.is_quarantined_playlist(pl.playlist_scope_id),
                         recipe=reader.playlist_recipes.get_recipe(pl.playlist_scope_id),
-                        tracks=reader.charts.playlist_tracks_detail(pid))
+                        tracks=tracks)
 
     def snapshot(self, *, pid=None, account=None):
         if pid is not None:

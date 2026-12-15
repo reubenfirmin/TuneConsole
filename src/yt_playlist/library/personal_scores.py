@@ -72,6 +72,19 @@ DEPENDENCIES = frozenset({
     *(('settings', 'key:' + key) for key in _SETTING_KEYS),
 })
 
+_VOLATILE_KEYS = frozenset({
+    ('player_events', ''),
+    ('player_event_seeds', ''),
+})
+
+_BACKGROUND_STABLE_KEYS = frozenset({
+    ('recording_embedding_files', ''),
+    ('rec_feedback', ''),
+    ('item_ratings', ''),
+    ('taste_axes', ''),
+    *(('settings', 'key:' + key) for key in _SETTING_KEYS),
+})
+
 
 @dataclass(frozen=True)
 class PersonalScores:
@@ -166,6 +179,22 @@ def _valid(entry, stamp, now):
     return (entry is not None and stamp is not None
             and entry.stamp == stamp
             and entry.prepared_at <= now < entry.expires_at)
+
+
+def _stale_reusable(entry, stamp):
+    if entry is None or (entry.collaborative is None and entry.content_scores is None):
+        return False
+    if stamp is None:
+        return True
+    if entry.stamp[1] != stamp[1]:
+        return False
+    entry_map = dict(entry.stamp[0])
+    stamp_map = dict(stamp[0])
+    if all(entry_map.get(key) == stamp_map.get(key) for key in entry_map if key not in _VOLATILE_KEYS):
+        return True
+    if entry.collaborative is None and not entry.content_scores:
+        return False
+    return all(entry_map.get(key) == stamp_map.get(key) for key in _BACKGROUND_STABLE_KEYS)
 
 
 def _compute_collaborative(reader, now):
@@ -289,7 +318,7 @@ def _compute_collaborative_driver_fallback(reader, now):
     return weighted, index
 
 
-def driver_scores(reader, now, candidate_keys, *, stamp=None):
+def driver_scores(reader, now, candidate_keys, *, stamp=None, allow_stale=False):
     """Return exact personal driver scores for `candidate_keys`, reusing worker-prepared scores."""
     candidate_keys = set(candidate_keys)
     if not candidate_keys:
@@ -299,7 +328,7 @@ def driver_scores(reader, now, candidate_keys, *, stamp=None):
     if stamp is None and cacheable and not borrowed:
         stamp = _capture_stamp(reader)
     entry = _get_cached(reader) if cacheable else None
-    if _valid(entry, stamp, now):
+    if _valid(entry, stamp, now) or (allow_stale and _stale_reusable(entry, stamp)):
         collab = entry.collaborative
         if collab is not None:
             collab_scores, collab_index = collab.scores, collab.index
@@ -316,7 +345,7 @@ def driver_scores(reader, now, candidate_keys, *, stamp=None):
             return scores
         # Collaborative was already prepared, only content scores need one-time fill.
         content_scores, content_gen = _compute_content_scores(reader, now)
-        if not borrowed and stamp is not None and _capture_stamp(reader) == stamp:
+        if not borrowed and stamp is not None and _valid(entry, stamp, now) and _capture_stamp(reader) == stamp:
             _store_cached(reader, PersonalScores(
                 stamp=stamp,
                 prepared_at=entry.prepared_at,

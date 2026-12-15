@@ -5,7 +5,7 @@ from yt_playlist.repos import listening_writes as listening
 from yt_playlist.repos import rating_actions
 from yt_playlist.repos import catalog_keys, listening_repair, worker_settings
 from yt_playlist.repos import listening_views, recommendation_invalidation
-from yt_playlist.repos import recording_library
+from yt_playlist.repos import recording_library, track_sources
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.core.sql import in_placeholders
 
@@ -621,7 +621,13 @@ class HistoryRepo(Repo):
     def spotify_unmatched_artists(self, account_id):
         return {r['name']: r['plays'] for r in self.conn.execute(
             'SELECT a.name,COUNT(*) plays FROM spotify_history_listens s JOIN artists a ON a.id=s.artist_id '
-            'WHERE s.account_id=? AND s.event_id IS NULL GROUP BY a.id', (account_id,))}
+            'LEFT JOIN play_events pe ON pe.id=s.event_id '
+            'WHERE s.account_id=? AND ('
+            '  s.event_id IS NULL '
+            '  OR (pe.recording_id IS NOT NULL AND NOT EXISTS ('
+            '    SELECT 1 FROM track_sources ts WHERE ts.recording_id=pe.recording_id '
+            "      AND ts.source_type IN ('youtube','local')))"
+            ') GROUP BY a.id', (account_id,))}
 
     @snapshot_read
     def spotify_history_stats(self):
@@ -684,3 +690,15 @@ class HistoryRepo(Repo):
     def delete_observations(self, ids):
         with self.conn.atomic():
             listening_repair.delete_observations(self.conn, ids)
+
+    @snapshot_read
+    def unresolved_spotify_subjects(self, limit=200, *, after_id=0):
+        return track_sources.unresolved_spotify_subjects(self.conn, limit, after_id=after_id)
+
+    @synchronized
+    def merge_unresolved_recording(self, previous_recording_id, target_recording_id, *, source, evidence_json):
+        with self.conn.atomic(join=True):
+            return track_sources.merge_unresolved_recording(
+                self.conn, previous_recording_id, target_recording_id,
+                source=source, evidence_json=evidence_json,
+            )

@@ -1,7 +1,6 @@
 """Local account-growth projection and the deferred, explicit Home choice."""
 from fastapi import APIRouter, Depends, Response
 
-from yt_playlist.composition import vibes_access_composition
 from yt_playlist.composition.home_query_composition import action_notices
 from yt_playlist.rec import account_growth, home_preferences, home_prepared
 from yt_playlist.web.context import request_form
@@ -12,7 +11,7 @@ def build(ctx):
 
     @router.get('/home/vibes-access')
     def vibes_access():
-        return {'allowed': vibes_access_composition.allowed(ctx.store, ctx.now_fn())}
+        return {'allowed': account_growth.vibes_allowed(ctx.store, ctx.now_fn())}
 
     @router.get('/home/growth')
     def growth(navigation: bool = False):

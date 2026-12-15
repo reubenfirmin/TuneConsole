@@ -323,15 +323,26 @@ def test_previously_silent_exception_handlers_log_failures(store, monkeypatch, c
 def test_setup_import_routes_log_unexpected_exceptions(store, monkeypatch, caplog):
     from yt_playlist.controllers.history_imports import HistoryImports
 
+    store.accounts.upsert_account("Main", None, True)
     app = create_app(store, lambda: {}, now_fn=lambda: 1000.0)
 
-    async def boom(self, source, raw):
+    def boom_start(self, source, raw):
         raise RuntimeError(f"unexpected-{source}-boom")
 
-    monkeypatch.setattr(HistoryImports, "run", boom)
+    async def boom_run(self, source, raw):
+        raise RuntimeError(f"unexpected-{source}-boom")
+
+    monkeypatch.setattr(HistoryImports, "start", boom_start)
+    monkeypatch.setattr(HistoryImports, "run", boom_run)
+    spotify_payload = (
+        b'[{"ts":"2026-01-01T00:00:00Z","ms_played":60000,'
+        b'"master_metadata_track_name":"Song",'
+        b'"master_metadata_album_artist_name":"Artist",'
+        b'"spotify_track_uri":"spotify:track:1"}]'
+    )
     caplog.set_level(logging.ERROR)
     with TestClient(app) as client:
-        r1 = client.post("/import/spotify", files={"file": ("h.json", b"[]")})
+        r1 = client.post("/import/spotify", files={"file": ("h.json", spotify_payload)})
         r2 = client.post("/import/takeout", files={"file": ("h.json", b"[]")})
         assert r1.status_code == 200 and "History import failed" in r1.text
         assert r2.status_code == 200 and "History import failed" in r2.text

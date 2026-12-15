@@ -166,13 +166,26 @@ def test_setup_offers_local_export_import_without_oauth(store, spotify_clients):
     assert "Client ID" not in body and "/spotify/connect" not in body
 
 
+def _finish_spotify_history(client, files):
+    response = client.post("/import/spotify", files=files)
+    assert response.status_code == 200
+    assert response.headers.get("HX-Retarget") == "#spotify-import-block"
+    if "Spotify history import is running" not in response.text:
+        return response
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        polled = client.get("/import/spotify/status")
+        if polled.status_code == 200 and "Spotify history import is running" not in polled.text:
+            return polled
+        time.sleep(0.01)
+    raise AssertionError("Spotify history import did not finish in time")
+
+
 def test_file_import_adds_history_and_replaces_form_with_report(store, spotify_clients):
     client = _client(store, spotify_clients)
-    response = client.post("/import/spotify", files={
+    response = _finish_spotify_history(client, {
         "file": ("my_spotify_data.zip", _payload(), "application/zip")})
-    assert response.status_code == 200
     assert "Spotify import complete" in response.text
-    assert response.headers["HX-Retarget"] == "#spotify-import-block"
     assert store.settings.get_setting("spotify_imported_at") == "1000.0"
     summary = client.get('/setup/import-summary')
     assert summary.status_code == 200
@@ -240,7 +253,7 @@ def test_history_import_updates_recent_taste_and_preserves_saved_preferences(sto
     client = spotify_clients(app, base_url='http://127.0.0.1:8123')
 
     # Choosing a file alone is sufficient; no additional permission or certification fields.
-    response = client.post('/import/spotify', files={
+    response = _finish_spotify_history(client, {
         'file': ('history.zip', _payload(), 'application/zip')})
     assert response.status_code == 200 and 'Spotify import complete' in response.text
     assert refreshes == []
@@ -253,7 +266,7 @@ def test_history_import_updates_recent_taste_and_preserves_saved_preferences(sto
     weights = store.rec_model.get_weights(now=now)
     assert weights['genre:techno'] == 1.5
 
-    client.post('/import/spotify', files={'file': ('history.zip', _payload(), 'application/zip')})
+    _finish_spotify_history(client, {'file': ('history.zip', _payload(), 'application/zip')})
     assert client.get('/').status_code == 200
     assert store.history.spotify_history_stats()['events'] == 1
     assert transient.play_facet_leans(store, now) == recent_leans
@@ -276,7 +289,7 @@ def test_unreadable_file_keeps_form_for_retry(store, spotify_clients):
 
 def test_history_removal_is_unavailable_after_import_and_on_reload(store, spotify_clients):
     client = _client(store, spotify_clients)
-    response = client.post('/import/spotify', files={'file':('history.zip',_payload(),'application/zip')})
+    response = _finish_spotify_history(client, {'file':('history.zip',_payload(),'application/zip')})
     assert 'Remove Spotify history' not in response.text
     assert 'Remove Spotify history' not in client.get('/setup?tab=import').text
     assert client.post('/import/spotify/remove').status_code == 404
@@ -291,7 +304,7 @@ def test_report_explains_quality_filters_without_exposing_private_fields(store, 
     rows.extend([{**rows[0], 'ms_played':0},
                  {**rows[0], 'spotify_track_uri':'spotify:track:short','ms_played':1000},
                  {**rows[0], 'spotify_track_uri':'spotify:track:private','incognito_mode':True}])
-    response = client.post('/import/spotify',files={'file':('audio.json',json.dumps(rows),'application/json')})
+    response = _finish_spotify_history(client, {'file':('audio.json',json.dumps(rows),'application/json')})
     assert '1 duplicate entries' in response.text
     assert '1 listens under 30 seconds' in response.text
     assert '1 private-session listens' in response.text

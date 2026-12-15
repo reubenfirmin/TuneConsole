@@ -11,7 +11,7 @@ from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.composition.store import Store
 from yt_playlist.core.migrations import migrate, regular
 from yt_playlist.core.migrations import remove_vibe_accuracy_triggers as upgrade
-from yt_playlist.core.vibe_history import RETAIN_SECONDS
+from yt_playlist.repos.vibe_predictions import RETAIN_SECONDS
 from yt_playlist.core.vibe_publication import PreparedVibes
 from yt_playlist.rec import vibe_accuracy
 from yt_playlist.rec.vibe_presets import PRESETS

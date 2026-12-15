@@ -371,11 +371,12 @@ def test_2226_dead_receipt_queries_use_index_order_without_temp_btree(store):
         assert 'TEMP B-TREE' not in joined.upper(), f'{name} triggered temp B-tree sort: {joined}'
 
     captured = []
-    store.conn.set_trace_callback(captured.append)
-    try:
-        assert enrichment_repo.unselected_metadata_receipts(limit=256) == []
-    finally:
-        store.conn.set_trace_callback(None)
+    with store.read_view() as view:
+        view.conn.set_trace_callback(captured.append)
+        try:
+            assert view.enrichment_state.repository.unselected_metadata_receipts(limit=256) == []
+        finally:
+            view.conn.set_trace_callback(None)
     selects = [sql for sql in captured if sql.lstrip().upper().startswith('SELECT ')]
     assert len(selects) == 1, f'unselected_metadata_receipts emitted unexpected queries: {captured}'
     plan = [row['detail'] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + selects[0]).fetchall()]

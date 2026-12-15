@@ -24,7 +24,7 @@ def test_music_groups_header_pins_below_navigation_while_scrolling(store, monkey
     monkeypatch.setattr(group_serving, 'view', lambda _store: grouping)
     live_app = request.getfixturevalue('live_app')
     page.set_viewport_size({'width': width, 'height': 900})
-    with page.expect_response('**/taste/grouping-preview'):
+    with page.expect_response('**/taste/panels/groups'):
         page.goto(live_app + '/taste#groups')
     table = page.get_by_role('table', name='Music groups')
     expect(table.locator('tbody tr')).to_have_count(60)

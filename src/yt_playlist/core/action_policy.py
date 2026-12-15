@@ -136,7 +136,7 @@ def recovery_entry(undo, step):
 
 
 def relocate_backup(backups, filename):
-    from .action_backup_paths import record_id
+    from .file_paths import action_backup_record_id as record_id
     identity = record_id(filename)
     for row in backups:
         if (row['retained_filename'] is not None and (

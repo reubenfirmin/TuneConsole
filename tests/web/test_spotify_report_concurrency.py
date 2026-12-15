@@ -19,8 +19,8 @@ from tests.web.test_spotify_data_route import (
 from yt_playlist.composition.spotify_transfer_composition import commands
 from yt_playlist.library.spotify_library import import_spotify_library, load_spotify_library, SPOTIFY_REPORT_SCHEMA
 from yt_playlist.web.app import create_app
-from yt_playlist.web import spotify_import
-from yt_playlist.web.spotify_import import JOB_KEY, save_job
+from tests import spotify_import_support as spotify_import
+from tests.spotify_import_support import JOB_KEY, save_job
 from yt_playlist.core.worker_coordinator import BACKGROUND, checkpoint
 
 

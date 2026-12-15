@@ -922,3 +922,47 @@ def test_carded_orders_by_recipe_journey(store, monkeypatch):
     thirds = [sum(e[:4]) / 4, sum(e[4:8]) / 4, sum(e[8:]) / 4]
     assert thirds[0] < thirds[1] < thirds[2]               # warm_up rises across ALL thirds (shuffle ~17%)
     assert all(getattr(t, "genre", "") for t in out)        # genres still attached
+
+
+def test_generated_mix_saves_complete_genre_and_era_title_everywhere(store):
+    from datetime import datetime
+    from html import unescape
+    import re
+    from yt_playlist.rec import home_cards
+    from tests.test_playlists_web import playlist_rows
+
+    iid = store.accounts.upsert_account("main", None, True)
+    tracks = []
+    for i in range(4):
+        tid = store.tracks.upsert_track(f"m{i}", f"Track {i}", f"Artist {i}", "", 180, 1)
+        store.tracks.set_track_genre(tid, "Space Rock")
+        store.tracks.set_track_year(tid, "1994")
+        tracks.append({"video_id": f"m{i}", "title": f"Track {i}", "artist": f"Artist {i}",
+                       "album": "", "thumbnail": "", "genre": "Space Rock", "year": 1994})
+    when = datetime(2026, 12, 4, 12, 0).timestamp()
+    proto = home_cards._proto(store, "comfort", "Comfort listening", tracks, now=when, vibe="relax")
+    assert proto["name"] == "Comfort listening with mostly space rock from the 1990s - Relax - December 4 2026"
+
+    fc = FakeClient()
+    fc._catalog.update(remote_catalog(tracks))
+    c = _client(store, lambda: {iid: fc})
+    payload = [{"video_id": t["video_id"], "title": t["title"], "artist": t["artist"],
+                "album": "", "thumbnail": ""} for t in tracks]
+    r = c.post("/home/generate", data={"name": proto["name"], "tracks": json.dumps(payload),
+                                       "recipe": json.dumps({"model": "mode", "lane": "comfort", "vibe": "relax"})})
+    assert r.status_code == 200
+    expected_title = proto["name"] + " #1"
+    saved, = store.playlists.get_playlists()
+    assert saved.title == expected_title
+    _mirror_on_worker(c, store, saved.id, {iid: fc})
+    assert fc.created[0][1] == expected_title
+
+    rows = playlist_rows(c.get("/playlists").text)
+    assert any(row["id"] == saved.id and row["title"] == expected_title for row in rows)
+
+    detail = c.get(f"/playlist/{saved.id}").text
+    heading = re.search(r'<h1\b[^>]*>(.*?)</h1>', detail, re.S)
+    assert heading is not None
+    assert unescape(heading[1].strip()) == "Mostly space rock from the 1990s"
+    assert "pl-type-badge" in detail and "Comfort listening" in detail
+    assert "pl-vibe-badge" in detail and "Relax" in detail

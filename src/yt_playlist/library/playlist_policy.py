@@ -87,22 +87,6 @@ def permission_fallback(status, action_status):
     return status == 403 and action_status == 'delete_failed'
 
 
-def unique_reconciliation(tracks, desired):
-    desired = list(dict.fromkeys(v for v in desired if v))
-    wanted, current = set(desired), {t['videoId'] for t in tracks}
-    additions = [v for v in desired if v not in current]
-    removals, kept = [], set()
-    for track in tracks:
-        video = track['videoId']
-        if video not in wanted or video in kept:
-            if video in wanted and video in kept and not track.get('setVideoId'):
-                raise ValueError("YouTube has not exposed the repeated item's removal handle.")
-            removals.append(track)
-        kept.add(video)
-    retained = list(dict.fromkeys(t['videoId'] for t in tracks if t['videoId'] in wanted))
-    return additions, removals, retained
-
-
 def missing_occurrences(tracks, desired):
     wanted, present = Counter(desired), Counter(t['videoId'] for t in tracks)
     remaining = wanted - present

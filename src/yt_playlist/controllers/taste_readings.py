@@ -213,7 +213,8 @@ class TasteReadings:
                      'transient': self.a.transient_tilt(now, matrix, index, sources, feedback)}
         activity_keys = set().union(*(tracks for period in activity.values() for tracks in period.values()))
         if activity_keys:
-            genres = self.q.query.track_genres(list(dict.fromkeys([*keys, *activity_keys])))
+            lookup_keys = [*keys, *activity_keys] if matrix is not None else list(activity_keys)
+            genres = self.q.query.track_genres(list(dict.fromkeys(lookup_keys)))
             axes = self.a.axes(genres.values())
         return display.centroid_tilt_panel(matrix, index, tilts=tilts, genres=genres, genre_axes=axes,
             family_labels=self.a.family_labels() if genres else {}, activity=activity,

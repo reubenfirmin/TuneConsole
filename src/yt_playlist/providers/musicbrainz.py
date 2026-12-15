@@ -1,4 +1,5 @@
 """Map MusicBrainz evidence to enrichment fields; vendor access belongs to its IAO."""
+from contextlib import contextmanager
 import logging
 import re
 import urllib.error
@@ -26,7 +27,15 @@ ENRICHMENT_INCLUDES = 'artist-credits+genres+tags+releases+isrcs+work-rels'
 
 
 _provider = IAOProvider(lambda: _iao)
-access, available, tripped = _provider.access, _provider.available, _provider.tripped
+available, tripped = _provider.available, _provider.tripped
+
+
+@contextmanager
+def access(store=None, *, foreground=None):
+    target = _iao._foreground.get() if foreground is None else bool(foreground)
+    with _provider.access(store):
+        with _iao.foreground(target):
+            yield
 
 
 def probe(track, store=None) -> EnrichmentResult:

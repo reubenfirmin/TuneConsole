@@ -156,17 +156,26 @@ def _page_track_ctes(requested):
             f'{rating_cte(selected=True)}, {_display_play_counts_cte(selected=True)}')
 
 
-def _playlist_playback_ctes(*, observations_filter='', playlist_filter=''):
+def _playlist_playback_ctes(*, observations_filter='', playlist_filter='', obs_since=False, obs_until=False):
+    play_where = []
+    player_where = [
+        "video_id IS NOT NULL",
+        "COALESCE(muted,0)=0 AND COALESCE(tab_muted,0)=0 AND COALESCE(paused,0)=0 AND COALESCE(volume,1)>0",
+        "((kind='tick' AND position>0) OR (kind='state' AND playback_state='playing'))",
+    ]
+    if obs_since:
+        play_where.append('played_at>=:obs_since')
+        player_where.append('at>=:obs_since')
+    if obs_until:
+        play_where.append('played_at<:obs_until')
+        player_where.append('at<:obs_until')
+    play_filter = f" WHERE {' AND '.join(play_where)}" if play_where else ''
+    player_filter = ' WHERE ' + ' AND '.join(player_where)
     return f"""
         WITH observations AS (
-            SELECT account_id,played_at at,playlist_ytm_id context,membership_ref_id FROM play_events
+            SELECT account_id,played_at at,playlist_ytm_id context,membership_ref_id FROM play_events{play_filter}
             UNION ALL
-            SELECT account_id,at,playlist_ytm_id,NULL FROM player_events INDEXED BY ix_player_event_audible_playback
-            WHERE video_id IS NOT NULL
-            AND COALESCE(muted,0)=0 AND COALESCE(tab_muted,0)=0
-                AND COALESCE(paused,0)=0 AND COALESCE(volume,1)>0
-            AND ((kind='tick' AND position>0) OR
-                 (kind='state' AND playback_state='playing'))
+            SELECT account_id,at,playlist_ytm_id,NULL FROM player_events INDEXED BY ix_player_event_audible_playback{player_filter}
         ), normalized_contexts AS (
             SELECT account_id,at,membership_ref_id,CASE
                 WHEN context LIKE 'RDAMPL%' THEN substr(context,7)
@@ -205,10 +214,11 @@ _PLAYLIST_PLAYBACK_MATCH = """
 """
 
 
-def _playlist_session_ctes():
+def _playlist_session_ctes(*, playlist_filter='', observations_filter='', obs_since=False, obs_until=False):
     """Use the same attributed session boundaries for listing and chart counts."""
     return f"""
-        {_playlist_playback_ctes()}, attributed AS (
+        {_playlist_playback_ctes(playlist_filter=playlist_filter, observations_filter=observations_filter,
+                                 obs_since=obs_since, obs_until=obs_until)}, attributed AS (
             SELECT o.account_id,o.at,p.id pid FROM normalized o
             LEFT JOIN playlist_contexts p ON {_PLAYLIST_PLAYBACK_MATCH}
         ), ordered AS (
@@ -648,13 +658,25 @@ class ChartsRepo(Repo):
         return {r['pid']: (r['last'], r['sessions']) for r in rows}
 
     @snapshot_read
-    def playlist_session_starts(self, *, gap_seconds):
+    def playlist_session_starts(self, *, gap_seconds, since=None, until=None):
         """One account-scoped, audible playlist start per listening session."""
+
+        params = {'gap_seconds': gap_seconds}
+        outer = []
+        if since is not None:
+            params['obs_since'] = since - gap_seconds - 1
+            params['since'] = since
+            outer.append('at>=:since')
+        if until is not None:
+            params['obs_until'] = until
+            params['until'] = until
+            outer.append('at<:until')
+        outer_sql = ' AND ' + ' AND '.join(outer) if outer else ''
         rows = self.conn.execute(f"""
-            {_playlist_session_ctes()}
-            SELECT pid,at FROM marked WHERE pid IS NOT NULL AND session_start=1
+            {_playlist_session_ctes(obs_since=since is not None, obs_until=until is not None)}
+            SELECT pid,at FROM marked WHERE pid IS NOT NULL AND session_start=1{outer_sql}
             ORDER BY at,pid
-        """, {'gap_seconds': gap_seconds}).fetchall()
+        """, params).fetchall()
         return [(r['pid'], r['at']) for r in rows]
 
     @snapshot_read
@@ -898,6 +920,100 @@ class ChartsRepo(Repo):
                 WHERE pt.playlist_id=? ORDER BY pt.position""",
             (playlist_id, playlist_id), occurrence="pt.id", availability="COALESCE(playable.available,0)",
             ctes=ctes))
+
+    @snapshot_read
+    def playlist_track_cells(self, playlist_id) -> list[dict]:
+        """Minimal track fields for playlist cell polling and feedback version checks."""
+        rows = self.conn.execute(
+            """SELECT t.video_id, t.identity_key, t.genre, t.mb_year
+               FROM playlist_items pt
+               JOIN catalog_tracks t ON t.id=pt.track_source_id
+               WHERE pt.playlist_id=?
+               ORDER BY pt.position""",
+            (playlist_id,),
+        ).fetchall()
+        return [{
+            'video_id': r['video_id'],
+            'identity_key': r['identity_key'],
+            'genre': r['genre'] or '',
+            'year': r['mb_year'] or '',
+        } for r in rows]
+
+    @snapshot_read
+    def playlist_track_headers(self, playlist_id) -> list[dict]:
+        """Lightweight track fields for playlist sharing and generated title headings."""
+        rows = self.conn.execute(
+            """SELECT t.video_id, t.identity_key, t.title, t.artist, t.duration_s, t.genre, t.mb_year
+               FROM playlist_items pt
+               JOIN catalog_tracks t ON t.id=pt.track_source_id
+               WHERE pt.playlist_id=?
+               ORDER BY pt.position""",
+            (playlist_id,),
+        ).fetchall()
+        return [{
+            'video_id': r['video_id'],
+            'identity_key': r['identity_key'],
+            'title': r['title'],
+            'artist': r['artist'],
+            'duration': r['duration_s'],
+            'genre': r['genre'] or '',
+            'year': r['mb_year'] or '',
+        } for r in rows]
+
+    @snapshot_read
+    def playlist_track_basic(self, playlist_id, video_id):
+        """Single playable track lookup for TV playback telemetry events."""
+        available = playable_source_sql('source')
+        row = self.conn.execute(
+            f"""SELECT t.video_id, t.title, t.artist, t.duration_s AS duration,
+                       EXISTS(SELECT 1 FROM track_sources source
+                              WHERE source.recording_id=t.recording_id AND ({available})) AS available
+                FROM playlist_items pt
+                JOIN catalog_tracks t ON t.id=pt.track_source_id
+                WHERE pt.playlist_id=? AND t.video_id=?
+                ORDER BY pt.position, pt.id
+                LIMIT 1""",
+            (playlist_id, video_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    @snapshot_read
+    def tv_playlist_tracks(self, playlist_id) -> list[dict]:
+        """Lightweight playlist track listing for TV playlist views."""
+        available = playable_source_sql('source')
+        requested = '''SELECT DISTINCT source.recording_id FROM playlist_items item
+            JOIN track_sources source ON source.id=item.track_source_id WHERE item.playlist_id=?'''
+        rows = self.conn.execute(
+            f"""WITH requested_recordings AS MATERIALIZED ({requested}),
+            {rating_cte(selected=True)},
+            playable AS MATERIALIZED (
+                SELECT source.recording_id, MAX({available}) available
+                FROM requested_recordings requested
+                CROSS JOIN track_sources source ON source.recording_id=requested.recording_id
+                GROUP BY source.recording_id
+            )
+            SELECT t.id track_id, t.video_id, t.recording_id, t.identity_key, t.title, t.artist,
+                   t.duration_s AS duration, COALESCE(playable.available,0) AS available,
+                   t.thumbnail, {LIKED} liked
+            FROM catalog_tracks t {RATING_JOIN}
+            JOIN playlist_items pt ON pt.track_source_id=t.id
+            LEFT JOIN playable ON playable.recording_id=t.recording_id
+            WHERE pt.playlist_id=?
+            ORDER BY pt.position""",
+            (playlist_id, playlist_id),
+        ).fetchall()
+        return [{
+            'track_id': r['track_id'],
+            'video_id': r['video_id'],
+            'recording_id': r['recording_id'],
+            'identity_key': r['identity_key'],
+            'title': r['title'],
+            'artist': r['artist'],
+            'duration': r['duration'],
+            'available': r['available'],
+            'thumbnail': r['thumbnail'],
+            'liked': bool(r['liked']),
+        } for r in rows]
 
     @snapshot_read
     def playlist_track_detail(self, playlist_id, video_id):

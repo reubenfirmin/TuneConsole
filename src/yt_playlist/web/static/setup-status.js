@@ -5,7 +5,7 @@
   window.setupStatus = {snapshot: null, start() {
     if (!stopped) return;
     stopped = false;
-    refresh();
+    if (!document.hidden) refresh();
   }};
   async function detailed(final = false) {
     if (controller || !final && Date.now() - detailedAt < 5000) return false;
@@ -23,7 +23,8 @@
     } catch (_) { return false; } finally { clearTimeout(timeout); controller = null; }
   }
   async function refresh() {
-    if (progressController) return;
+    if (progressController || document.hidden || stopped) return;
+    clearTimeout(timer); timer = null;
     progressController = new AbortController();
     const timeout = setTimeout(() => progressController.abort(), 5000);
     try {
@@ -39,12 +40,16 @@
     } finally {
       clearTimeout(timeout);
       progressController = null;
-      if (!stopped) timer = setTimeout(refresh, document.hidden ? 15000 : 3000);
+      if (!stopped && !document.hidden) timer = setTimeout(refresh, 3000);
     }
   }
   const mount = () => {
     if (document.querySelector('.setup-status')?.dataset.setupPending === 'true') window.setupStatus.start();
   };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { clearTimeout(timer); timer = null; return; }
+    if (!stopped) refresh();
+  });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once: true});
   else mount();
   window.addEventListener('pagehide', () => { stopped = true; clearTimeout(timer); controller?.abort(); progressController?.abort(); });

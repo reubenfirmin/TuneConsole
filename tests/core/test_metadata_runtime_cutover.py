@@ -96,7 +96,7 @@ def test_cutover_retains_provider_conflict_choice_and_native_provenance(predeces
     store = predecessor_store
     predecessor(store)
     track, recording = installed_metadata_entry(store)
-    assert not metadata_runtime.active(store.conn)
+    assert not metadata_runtime_cutover.runtime_active(store.conn)
     old_write(store, metadata_attempts.record, track, 'provider-a', {'genre': 'Rock'},
         cycle=0, now=100, run_id='first')
     old_write(store, metadata_attempts.record, track, 'provider-b', {'genre': 'Pop'},
@@ -116,7 +116,7 @@ def test_cutover_retains_provider_conflict_choice_and_native_provenance(predeces
     with store.conn:
         store.conn.execute('BEGIN IMMEDIATE')
         metadata_runtime_cutover.convert(store.conn)
-    assert metadata_runtime.active(store.conn)
+    assert metadata_runtime_cutover.runtime_active(store.conn)
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
     conflicts = store.conn.execute('SELECT runtime_id,runtime_revision,status FROM metadata_conflicts').fetchall()
     assert len(conflicts) == 1 and conflicts[0]['status'] == 'unresolved'

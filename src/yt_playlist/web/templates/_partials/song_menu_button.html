@@ -2,14 +2,14 @@
    Context enables playlist-specific actions; it never supplies another menu. #}
 {% macro song_menu(song, context={}, dynamic='') -%}
 {% if dynamic or song.recording_id|default(none) or song.video_id|default('') or song.local_id|default('') %}
-<button type="button" class="dots song-menu-trigger{{ ' song-menu-trigger--mood' if context.mood_key|default('') else '' }}" title="More actions"
+{% set _mood_key = context.mood_key|default('') %}
+{% set _mood = context.mood|default(0) %}
+<button type="button" class="dots song-menu-trigger{{ ' song-menu-trigger--mood' if _mood_key else '' }}{{ ' has-mood-more' if _mood_key and _mood > 0 else (' has-mood-less' if _mood_key and _mood < 0 else '') }}"
+        title="{{ 'More actions · More like this is active' if _mood_key and _mood > 0 else ('More actions · Less like this is active' if _mood_key and _mood < 0 else 'More actions') }}"
         aria-haspopup="menu"
         popovertarget="song-action-menu"
         aria-controls="song-action-menu" aria-expanded="false"
-        {% if context.mood_key|default('') %}
-        :title="mood > 0 ? 'More actions · More like this is active' : mood < 0 ? 'More actions · Less like this is active' : 'More actions'"
-        :class="{ 'has-mood-more': mood > 0, 'has-mood-less': mood < 0 }"
-        {% endif %}
+        {% if _mood_key %}data-mood="{{ _mood }}"{% endif %}
         {% if dynamic %}
         x-show="{{ dynamic }}.recording_id || {{ dynamic }}.video_id"
         :aria-label="'More actions for ' + {{ dynamic }}.title"
@@ -24,11 +24,11 @@
                       "album_browse": song.album_browse|default(none)}|tojson }}'
         {% endif %}
         data-song-context='{{ context|tojson }}'>
-  {% if context.mood_key|default('') %}
+  {% if _mood_key %}
   <span class="song-menu-dots" aria-hidden="true">⋯</span>
-  <span class="mood-flag" x-show="mood !== 0" x-cloak aria-hidden="true">
-    <span class="mood-flag-flame" x-show="mood > 0">🔥</span>
-    <span class="mood-flag-less" x-show="mood < 0">🙅</span>
+  <span class="mood-flag"{% if not _mood %} hidden{% endif %} aria-hidden="true">
+    <span class="mood-flag-flame"{% if _mood <= 0 %} hidden{% endif %}>🔥</span>
+    <span class="mood-flag-less"{% if _mood >= 0 %} hidden{% endif %}>🙅</span>
   </span>
   {% else %}⋯{% endif %}
 </button>

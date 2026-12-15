@@ -267,7 +267,7 @@ def test_reconcile_spotify_skips_unchanged_catalog_and_wakes_on_catalog_change(s
         'master_metadata_album_album_name': 'Pending Album',
         'spotify_track_uri': 'spotify:track:pending2386',
     }])
-    assert import_spotify_data(store, payload)['unmatched'] == 1
+    assert import_spotify_data(store, payload)['pending_youtube'] == 1
 
     calls = 0
     real_factory = store.tracks.recording_matcher
@@ -299,7 +299,7 @@ def test_reconcile_spotify_retries_after_transient_lookup_failed(store):
         'master_metadata_album_artist_name': 'Deferred Artist',
         'spotify_track_uri': 'spotify:track:deferred2386',
     }])
-    assert import_spotify_data(store, payload)['unmatched'] == 1
+    assert import_spotify_data(store, payload)['pending_youtube'] == 1
 
     calls = 0
 
@@ -330,7 +330,7 @@ def test_reconcile_spotify_runs_inside_worker_coordinator_background_turn(store)
         'master_metadata_album_album_name': 'Coordinator Album',
         'spotify_track_uri': 'spotify:track:coord2386',
     }])
-    assert import_spotify_data(store, payload)['unmatched'] == 1
+    assert import_spotify_data(store, payload)['pending_youtube'] == 1
 
     calls = 0
     real_factory = store.tracks.recording_matcher
@@ -364,7 +364,7 @@ def test_reconcile_spotify_runs_inside_worker_coordinator_background_turn(store)
             'master_metadata_album_artist_name': 'Transient Coordinator Artist',
             'spotify_track_uri': 'spotify:track:coord_transient_2386',
         }])
-        assert import_spotify_data(store, second_payload)['unmatched'] == 1
+        assert import_spotify_data(store, second_payload)['pending_youtube'] == 1
 
         transient_calls = 0
 

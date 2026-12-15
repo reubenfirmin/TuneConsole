@@ -165,7 +165,7 @@ def test_rankings_capture_bounded_windows_then_present_without_queries():
     chart.reset_mock()
 
     playlist_facts = owner.rankings('playlist', 30)
-    chart.playlist_session_starts.assert_called_once_with()
+    chart.playlist_session_starts.assert_called_once_with(since=NOW - 4 * 30 * 86400)
     chart.corpus_distribution.assert_called_once_with('playlist')
     chart.playlist_labels.assert_called_once_with(ids=[1])
     chart.ticker_thumbnails.assert_called_once_with('playlist', ids=[1])

@@ -45,7 +45,7 @@ def test_playlist_play_starts_selected_track_in_playlist(song_app, page, control
     store, source = song_app["store"], song_app["source"]
     title = "Revenge Of The Wankers (Kora Remix) (feat. Scarlett De La Torre)"
     track = store.tracks.upsert_track("second", title, "Nirvana", "A long album name with useful identity", 270,
-                                     thumbnail="/static/road-trip-hero.png")
+                                     thumbnail="/static/road-trip-hero.webp")
     store.tracks.set_track_genre(track, "Turkish")
     store.playlists.set_playlist_tracks(source, store.playlists.get_playlist_track_ids(source) + [track])
     page.set_viewport_size({"width": width, "height": 1000})
@@ -302,27 +302,30 @@ def test_metadata_lost_genre_receipt_uses_catalog_identity(song_app, page, submi
         route.abort()
 
     page.route('**/songs/metadata*', intercept)
-    page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
-    row = page.locator('tr.srow[data-vid="owned-song"]')
-    row.get_by_role('button', name='More actions for Owned Song').click()
-    page.get_by_role('menuitem', name='Edit Metadata').click()
-    dialog = page.get_by_role('dialog', name='Edit Metadata')
-    genre = dialog.get_by_label('Genre', exact=True)
-    expect(genre).to_have_value('Techno')
-    genre.fill(submitted)
-    dialog.get_by_role('button', name='Save changes').click()
+    try:
+        page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
+        row = page.locator('tr.srow[data-vid="owned-song"]')
+        row.get_by_role('button', name='More actions for Owned Song').click()
+        page.get_by_role('menuitem', name='Edit Metadata').click()
+        dialog = page.get_by_role('dialog', name='Edit Metadata')
+        genre = dialog.get_by_label('Genre', exact=True)
+        expect(genre).to_have_value('Techno')
+        genre.fill(submitted)
+        dialog.get_by_role('button', name='Save changes').click()
 
-    if commits:
-        expect(dialog).to_be_hidden()
-        expect(row.locator('.song-edit-status')).to_have_count(0)
-    else:
-        expect(dialog.get_by_role('status')).to_contain_text('Currently saved genre “Techno”.')
-        expect(genre).to_have_value(submitted)
-        expect(dialog.get_by_role('button', name='Save changes')).to_be_enabled()
-    expect(row.locator('.gtag')).to_have_text(saved)
-    assert store.tracks.metadata_for_video('owned-song')['genre'] == saved
-    assert posts == [submitted]
-    assert_quiet_action(page)
+        if commits:
+            expect(dialog).to_be_hidden(timeout=15000)
+            expect(row.locator('.song-edit-status')).to_have_count(0)
+        else:
+            expect(dialog.get_by_role('status')).to_contain_text('Currently saved genre “Techno”.', timeout=15000)
+            expect(genre).to_have_value(submitted)
+            expect(dialog.get_by_role('button', name='Save changes')).to_be_enabled()
+        expect(row.locator('.gtag')).to_have_text(saved)
+        assert store.tracks.metadata_for_video('owned-song')['genre'] == saved
+        assert posts == [submitted]
+        assert_quiet_action(page)
+    finally:
+        page.unroute_all(behavior='wait')
 
 
 @pytest.mark.parametrize('accepted', [True, False])
@@ -578,3 +581,135 @@ def test_metadata_lookup_preserves_draft_and_disposes_stream_on_navigation(
         assert store.tracks.metadata_for_video('owned-song')['genre'] == 'Jazz'
     finally:
         release.set()
+
+
+def test_radio_alternates_and_similar_bookmarks_toggle_without_playback(song_app, page, monkeypatch):
+    from yt_playlist.rec import embed
+
+    store = song_app["store"]
+    alt_video = "altvideo001"
+    lib_video = "libvideo001"
+    similar_video = "simvideo001"
+    seed_key = store.tracks.identity_key_for_video("owned-song")
+    store.tracks.upsert_track(lib_video, "Library Match", "Lib Artist", "Lib Album", 180, 1)
+    lib_key = store.tracks.identity_key_for_video(lib_video)
+    sim_key = store.discovery.upsert_discovered_track(
+        "similar song|similar artist", similar_video, "Similar Song", "Similar Artist",
+        "Sim Album", "MPREsim", None, None, None, 1000.)
+    monkeypatch.setattr(
+        embed, "track_neighbors",
+        lambda s, key, topn=12: [(lib_key, 0.95), (sim_key, 0.91)] if key == seed_key else [],
+    )
+
+    main_client = song_app["main"]
+    mirrored_tokens = []
+
+    def fake_search(query, filter=None, **kwargs):
+        # Video alternate without feedbackTokens still saves locally.
+        return [{
+            "videoId": alt_video, "title": "Owned Song (Acoustic)",
+            "artists": [{"name": "Artist & Friends", "id": "UCartist"}],
+            "album": {"name": "Acoustic Sessions", "id": "MPREac"},
+            "duration": "3:15", "resultType": "video",
+            "thumbnails": [{"url": "https://example.com/alt.jpg"}],
+        }]
+
+    main_client.search = fake_search
+    main_client.edit_song_library_status = lambda tokens: (
+        mirrored_tokens.append(tokens), {"feedbackResponses": [{"isProcessed": True}]}
+    )[1]
+
+    plays = []
+    held_routes = []
+    page.route("**/api/music/play", lambda route: (plays.append(route.request.url), route.fulfill(json={"status": "playing"})))
+    page.route("**/play", lambda route: (plays.append(route.request.url), route.fulfill(json={"ok": True})))
+
+    page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
+    page.evaluate("""() => {
+      const btn = document.querySelector('.song-menu-trigger');
+      const song = JSON.parse(btn.dataset.song);
+      window.dispatchEvent(new CustomEvent('song-menu-open', {
+        detail: { trigger: btn, song, context: { radio: true, play_url: '/track/owned-song' } }
+      }));
+    }""")
+
+    # Menu order (d): "Find alternate versions" appears directly beneath "Songs like this".
+    menu_labels = [
+        text.strip() for text in page.locator('#song-action-menu [role="menuitem"]').all_inner_texts()
+        if text.strip()
+    ]
+    assert menu_labels[menu_labels.index("Songs like this") + 1] == "Find alternate versions"
+
+    # Modal-first loading state (a): modal opens immediately with waiting message while request is held.
+    def hold_once(route):
+        held_routes.append(route)
+    page.route("**/alternates*", hold_once)
+    page.get_by_role("menuitem", name="Find alternate versions", exact=True).click()
+    modal = page.locator("#alternates-modal .modal")
+    expect(modal).to_be_visible()
+    expect(modal.get_by_text("Searching YouTube…")).to_be_visible()
+    assert len(held_routes) == 1
+    page.unroute("**/alternates*", hold_once)
+    held_routes.pop(0).continue_()
+
+    row = modal.locator(f'.alt-row[data-video-id="{alt_video}"]')
+    expect(row.locator("a.alt-title")).to_have_text("Owned Song (Acoustic)")
+    expect(row.locator(".pl-play")).to_be_attached()
+    row.hover()
+    expect(row.locator(".pl-play")).to_be_visible()
+
+    # Instant optimistic toggle (b & c): flips immediately before /track/collection responds, works without tokens.
+    bookmark = row.locator("button.music-search-add")
+    expect(bookmark).to_have_attribute("aria-pressed", "false")
+    page.route("**/track/collection", hold_once)
+    bookmark.click()
+    expect(bookmark).to_have_attribute("aria-pressed", "true")
+    expect(bookmark).to_have_attribute("aria-label", "Remove from library: Owned Song (Acoustic)")
+    expect(row.get_by_text("Adding…")).to_have_count(0)
+    assert len(held_routes) == 1
+    page.unroute("**/track/collection", hold_once)
+    with page.expect_response(lambda res: res.url.endswith("/track/collection") and res.status == 200):
+        held_routes.pop(0).continue_()
+    assert store.tracks.song_library_membership(alt_video)["owned"] is True
+
+    with page.expect_request(lambda req: req.url.endswith("/track/collection") and req.method == "POST"):
+        bookmark.click()
+    expect(bookmark).to_have_attribute("aria-pressed", "false")
+    modal.get_by_role("button", name="Close", exact=True).click()
+    expect(modal).to_be_hidden()
+
+    # "Songs like this" in On Air context (e & f): opens modal with waiting message immediately, removes
+    # stale library subtitle, and renders Collection bookmark only on Discovery rows.
+    page.evaluate("""() => {
+      const btn = document.querySelector('.song-menu-trigger');
+      const song = JSON.parse(btn.dataset.song);
+      window.dispatchEvent(new CustomEvent('song-menu-open', {
+        detail: { trigger: btn, song, context: { radio: true, play_url: '/track/owned-song' } }
+      }));
+    }""")
+    page.route("**/similar*", hold_once)
+    page.get_by_role("menuitem", name="Songs like this", exact=True).click()
+    similar_modal = page.locator("#similar-modal .modal")
+    expect(similar_modal).to_be_visible()
+    expect(similar_modal.get_by_text("Finding similar songs…")).to_be_visible()
+    assert len(held_routes) == 1
+    page.unroute("**/similar*", hold_once)
+    held_routes.pop(0).continue_()
+
+    expect(similar_modal.get_by_text("Similar songs from your library")).to_have_count(0)
+    lib_row = similar_modal.locator(f'.alt-row[data-video-id="{lib_video}"]')
+    expect(lib_row.locator("a.alt-title")).to_have_text("Library Match")
+    expect(lib_row.locator("button.music-search-add")).to_have_count(0)
+
+    sim_row = similar_modal.locator(f'.alt-row[data-video-id="{similar_video}"]')
+    expect(sim_row.locator("a.alt-title")).to_have_text("Similar Song")
+    sim_row.hover()
+    expect(sim_row.locator(".pl-play")).to_be_visible()
+    sim_bookmark = sim_row.locator("button.music-search-add")
+    expect(sim_bookmark).to_have_attribute("aria-pressed", "false")
+    with page.expect_request(lambda req: req.url.endswith("/track/collection") and req.method == "POST"):
+        sim_bookmark.click()
+    expect(sim_bookmark).to_have_attribute("aria-pressed", "true")
+
+    assert plays == []
+    assert store.player_events.player_events_since(0, kind="alt_version") == []

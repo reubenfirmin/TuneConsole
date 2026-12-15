@@ -1,6 +1,6 @@
 from dataclasses import replace
 
-from yt_playlist.composition import mode_composition as ms
+from yt_playlist.composition import pool_composition as ms
 import pytest
 from yt_playlist.rec import group_ranking, ppr
 from tests.conftest import seed_catalog_track

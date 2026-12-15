@@ -64,12 +64,20 @@ def test_output_collection_combines_sql_facts_inside_the_file_protection(evidenc
 
     @contextmanager
     def candidates():
-        assert active
+        assert not active
         yield None if blocked else paths
 
+    def protected(names, owners):
+        assert active
+        return {'kept.json'}
+
+    def remove(owned):
+        assert active
+        return CollectionProgress(files=1)
+
     collector = SimpleNamespace(candidates=candidates, owners=[('group_versions', 'definition_filename')],
-                                remove_unowned=Mock(return_value=CollectionProgress(files=1)))
-    service.repository.protected_output_files.return_value = {'kept.json'}
+                                remove_unowned=Mock(side_effect=remove))
+    service.repository.protected_output_files.side_effect = protected
     result = service.collect_output_files(collector)
     assert not active
     if blocked:

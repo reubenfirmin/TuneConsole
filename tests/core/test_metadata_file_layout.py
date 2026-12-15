@@ -13,7 +13,8 @@ from yt_playlist.core.migrations import (
 )
 from yt_playlist.core.native_metadata_policy import source_key as native_source_key
 from yt_playlist.core.schema_contract import MigrationError
-from yt_playlist.repos import catalog_writes, metadata_runtime_files, profile_files
+from tests import catalog_write_support as catalog_writes
+from yt_playlist.repos import metadata_runtime_files, profile_files
 
 
 def _installed_profile(conn, kind, table, owner, text):
@@ -114,7 +115,9 @@ def test_profiles_history_and_mixed_decision_revisions_survive_rollback_and_retr
     assert metadata_runtime_files.read(conn, 'history', (1,), 1) == {'rows': [[1]]}
     archived = metadata_runtime_files.reference_path(conn, 'history', (1,), 1)
     assert (archived, True) in layout.installed_metadata_paths(conn, metadata_runtime_files.references(conn))
-    assert metadata_runtime_files.read(conn, 'choices', (identity,), 1) == json.loads(original)['body']['data']
+    raw_choice = json.loads(original)
+    expected_choice = raw_choice['body']['data'] if 'body' in raw_choice else raw_choice['data']
+    assert metadata_runtime_files.read(conn, 'choices', (identity,), 1) == expected_choice
     assert metadata_runtime_files.reference_path(conn, 'choices', (identity,), 2) == second
     assert not conn.execute('PRAGMA foreign_key_check').fetchone()
 

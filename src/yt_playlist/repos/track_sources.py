@@ -145,6 +145,24 @@ def refresh_projection(conn, recordings):
     recording_selection.refresh(conn, recordings)
 
 
+def promote_unresolved(conn, entry_id, video_id, title, artist, *, checked_at):
+    row = conn.execute(
+        'SELECT recording_id FROM track_sources WHERE id=? AND source_type=?',
+        (entry_id, 'unresolved'),
+    ).fetchone()
+    if row is None:
+        return False
+    conn.execute(
+        "UPDATE track_sources SET source_type='youtube', video_id=?, source_ref=NULL, "
+        "title=?, artist=?, orig_title=?, orig_artist=?, metadata_checked_at=? "
+        "WHERE id=? AND source_type='unresolved'",
+        (video_id, title, artist, title, artist, checked_at, entry_id),
+    )
+    source_metadata.refresh_entries(conn, (entry_id,))
+    recommendation_invalidation.recordings_changed(conn, (row[0],))
+    return True
+
+
 def delete(conn, entry):
     """Retire an exact source and publish changes for its surviving recording."""
     import sqlite3
@@ -157,6 +175,13 @@ def delete(conn, entry):
         raise sqlite3.IntegrityError('A saved Radio seed retains this entry')
     before = vibe_model_queries.recording_artists(conn, (row[0],))
     metadata_runtime_state.retire_conflicts(conn, entry=entry)
+    conn.execute('DELETE FROM metadata_conflicts WHERE entry_id=?', (entry,))
+    conn.execute('DELETE FROM entry_artists WHERE entry_id=?', (entry,))
+    conn.execute('DELETE FROM artist_credit_observations WHERE entry_id=?', (entry,))
+    conn.execute('DELETE FROM album_item_observations WHERE entry_id=?', (entry,))
+    conn.execute('DELETE FROM album_occurrence_sources WHERE entry_id=?', (entry,))
+    conn.execute('UPDATE radio_queue_items SET entry_id=NULL WHERE entry_id=?', (entry,))
+    conn.execute('UPDATE recordings SET discovery_entry_id=NULL WHERE discovery_entry_id=?', (entry,))
     conn.execute('DELETE FROM track_sources WHERE id=?', (entry,))
     recording_metadata.refresh_recordings(conn, (row[0],))
     recording_metadata.refresh_credits(conn, (row[0],))
@@ -167,6 +192,79 @@ def delete(conn, entry):
     refresh_projection(conn, (row[0],))
     recording_library.refresh(conn, (row[0],))
     recommendation_invalidation.recordings_changed(conn, (row[0],), content=False)
+    return True
+
+
+def unresolved_spotify_subjects(conn, limit=200, *, after_id=0):
+    rows = [dict(row) for row in conn.execute(
+        "SELECT s.id, s.recording_id, s.source_ref, r.effective_title AS title, "
+        "r.effective_artist AS artist, s.effective_album AS album, "
+        "s.effective_duration_s AS duration_s "
+        "FROM track_sources s JOIN recordings r ON r.id=s.recording_id "
+        "WHERE s.source_type='unresolved' AND s.source_ref LIKE 'spotify:track:%' "
+        "AND r.redirect_recording_id IS NULL AND s.id>? ORDER BY s.id LIMIT ?",
+        (after_id, limit),
+    )]
+    if not rows:
+        return []
+    marks = in_placeholders([row['id'] for row in rows])
+    credits = {}
+    for row in conn.execute(
+        f'SELECT entry_id, credit FROM entry_artists WHERE entry_id IN ({marks}) ORDER BY entry_id, position',
+        [row['id'] for row in rows],
+    ):
+        credits.setdefault(row['entry_id'], []).append({'name': row['credit']})
+    for row in rows:
+        if row['id'] in credits:
+            row['credits'] = credits[row['id']]
+    return rows
+
+
+def merge_unresolved_recording(conn, previous_recording_id, target_recording_id, *, source, evidence_json):
+    from yt_playlist.repos import (
+        catalog_keys as catalog,
+        listening_calendar_storage,
+        prepared_inputs,
+    )
+    previous = catalog.resolve_recording(conn, previous_recording_id)
+    target = catalog.resolve_recording(conn, target_recording_id)
+    if previous == target:
+        return False
+    if conn.execute(
+        "SELECT 1 FROM track_sources WHERE recording_id=? AND source_type<>'unresolved' LIMIT 1",
+        (previous,),
+    ).fetchone():
+        return False
+    entries = [row[0] for row in conn.execute(
+        "SELECT id FROM track_sources WHERE recording_id=? AND source_type='unresolved'",
+        (previous,),
+    )]
+    if any(conn.execute(
+        'SELECT 1 FROM playlist_items WHERE track_source_id=? LIMIT 1', (eid,)
+    ).fetchone() for eid in entries):
+        return False
+    conn.execute('DELETE FROM recording_embedding_files WHERE recording_id IN (?,?)', (previous, target))
+    group, evidence = prepared_inputs.retire(conn, (previous, target), notify=False)
+    conn.execute(
+        'UPDATE main.play_events SET recording_id=?, unresolved_subject_key=NULL WHERE recording_id=?',
+        (target, previous),
+    )
+    conn.execute(
+        'UPDATE main.listening_observations SET recording_id=?, unresolved_subject_key=NULL WHERE recording_id=?',
+        (target, previous),
+    )
+    aliases = [dict(row) for row in conn.execute(
+        'SELECT alias, source FROM recording_aliases WHERE recording_id=?', (previous,))]
+    conn.executemany('INSERT OR IGNORE INTO recording_aliases VALUES (?,?,?)',
+                     [(row['alias'], target, row['source']) for row in aliases])
+    conn.execute('DELETE FROM recording_aliases WHERE recording_id=?', (previous,))
+    for eid in entries:
+        delete(conn, eid)
+    catalog.redirect(conn, previous, target, source, evidence_json)
+    listening_calendar_storage.reconcile_recordings(conn, {previous, target}, notify=False)
+    recording_library.refresh(conn, {previous, target})
+    recommendation_invalidation.queue_refresh(conn)
+    prepared_inputs.publish_changes(conn, group=group, evidence=evidence)
     return True
 
 

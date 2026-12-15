@@ -144,7 +144,7 @@ def _add(conn, recording, kind, target, value, status, evidence, change, now, *,
     previous = _head(conn, recording, kind, target, value)
     normalized_evidence = _normalize_evidence(evidence)
     work_ref = _work_reference_column(normalized_evidence)
-    inf_group, inf_recorded = _inference_group_columns(normalized_evidence)
+    inf_group, inf_recorded = _inference_group_columns(evidence if isinstance(evidence, dict) else normalized_evidence)
     old_evidence = relationship_evidence(conn, recording, previous['id']) if previous else {}
     is_work = target == 'work_id'
     old_refs = _reference_values(old_evidence) if is_work and previous and previous['status'] == 'accepted' else set()
@@ -437,11 +437,12 @@ def sync_supported_work(conn, recording, candidate, now):
     ''', (recording, *SUPPORTED_WORK_MATCHERS)).fetchall()
     changed = False
     ev_doc = recording_evidence(conn, recording) if current else {}
+    normalized_candidate = _normalize_evidence(candidate) if candidate else candidate
     for row in current:
         evidence = dict(ev_doc.get(str(row['id'])) or {})
         proof = {key: value for key, value in evidence.items()
                  if key not in ('binding', 'exact_recording')}
-        if candidate and proof == candidate:
+        if normalized_candidate and proof == normalized_candidate:
             continue
         reason = {**evidence, 'withdrawal': 'Provider or catalog evidence changed'}
         change = uuid4().hex

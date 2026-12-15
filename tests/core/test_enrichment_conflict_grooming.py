@@ -62,11 +62,19 @@ def document(store, track):
 
 
 def remove_answer(store, track, provider):
+    from yt_playlist.repos import metadata_file_writes
     state = store.conn.execute('SELECT s.at,c.metadata_provider_id FROM enrichment_provider_state s '
         'JOIN enrichment_provider_config c USING(provider) WHERE recording_id=? AND provider=?',
         (track['recording_id'], provider)).fetchone()
-    files.reference_path(store.conn, 'alternatives',
-        (track['recording_id'], state['metadata_provider_id']), float(state['at'])).unlink()
+    owner = (track['recording_id'], state['metadata_provider_id'])
+    revision = float(state['at'])
+    if metadata_file_writes.reference(store.conn, 'alternatives', owner, revision) is None:
+        # Empty misses no longer write new files (#2628); publish a legacy receipt first
+        # so the test still verifies recovery when an on-disk no_match file goes missing.
+        with store.conn:
+            store.conn.execute('BEGIN IMMEDIATE')
+            files.publish(store.conn, 'alternatives', owner, revision, {'fields': {}})
+    files.reference_path(store.conn, 'alternatives', owner, revision).unlink()
 
 
 def test_worker_rebuilds_sparse_conflict_from_saved_answers_and_keeps_confirmed_miss(file_backed_store):

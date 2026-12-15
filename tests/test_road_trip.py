@@ -13,7 +13,7 @@ def test_road_trip_recipe_crud(store):
     assert len(recipes) == 1
     r = recipes[0]
     assert r == {"id": rid, "name": "Beach Run", "own_pct": 60, "artists": ["Tame Impala"],
-                "genres": ["Synth-Pop"], "target_minutes": 240,
+                "genres": ["Synth-Pop"], "broad_genres": [], "target_minutes": 240,
                 "blacklist_genres": [],
                 "familiarity_pct": 80, "last_playlist_id": None, "created_at": 1000.0,
                 "updated_at": 1000.0}

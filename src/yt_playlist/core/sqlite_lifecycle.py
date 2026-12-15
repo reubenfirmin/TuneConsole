@@ -1,5 +1,5 @@
 """SQLite operations used to configure, pin and inspect database connections."""
-from contextlib import closing, contextmanager
+from contextlib import closing
 import logging
 from pathlib import Path
 import sqlite3
@@ -77,6 +77,55 @@ def incremental_vacuum(conn, *, pages=256):
     return {'reclaimed': reclaimed, 'remaining': after, 'pending': reclaimed > 0 and after > 0}
 
 
+def sparse_page_stats(conn):
+    """Inspect freelist and interior unused bytes when supported by SQLite."""
+    page_size = conn.execute('PRAGMA page_size').fetchone()[0] or 4096
+    page_count = conn.execute('PRAGMA page_count').fetchone()[0] or 0
+    freelist = conn.execute('PRAGMA freelist_count').fetchone()[0] or 0
+    total_bytes = page_count * page_size
+    unused_bytes = freelist * page_size
+    try:
+        row = conn.execute('SELECT COALESCE(SUM(unused),0), COALESCE(SUM(pgsize),0) FROM dbstat').fetchone()
+        if row and row[1] > 0:
+            unused_bytes = max(unused_bytes, int(row[0]) + freelist * page_size)
+            total_bytes = int(row[1])
+    except sqlite3.OperationalError:
+        pass
+    ratio = (unused_bytes / total_bytes) if total_bytes > 0 else 0.0
+    return {'total_bytes': total_bytes, 'unused_bytes': unused_bytes,
+            'freelist_pages': freelist, 'unused_ratio': ratio}
+
+
+def compact_sparse_database(conn, *, min_reclaim_bytes=16 * 1024 * 1024, min_unused_ratio=0.18, busy_timeout_ms=50):
+    """Run VACUUM when sparse B-tree pages exceed reclaim thresholds."""
+    if conn.in_transaction or conn.execute('PRAGMA query_only').fetchone()[0]:
+        return {'vacuumed': False, 'before_bytes': 0, 'after_bytes': 0}
+    db_path = database_path(conn)
+    if not db_path:
+        return {'vacuumed': False, 'before_bytes': 0, 'after_bytes': 0}
+    stats = sparse_page_stats(conn)
+    before_bytes = stats['total_bytes']
+    if stats['unused_bytes'] < min_reclaim_bytes and not (
+            before_bytes >= min_reclaim_bytes and stats['unused_ratio'] >= min_unused_ratio):
+        return {'vacuumed': False, 'before_bytes': before_bytes, 'after_bytes': before_bytes}
+    prior_timeout = busy_timeout(conn)
+    try:
+        set_busy_timeout(conn, busy_timeout_ms)
+        conn.execute('VACUUM')
+    except sqlite3.OperationalError:
+        logger.debug('Skipped sparse database VACUUM while busy', exc_info=True)
+        return {'vacuumed': False, 'before_bytes': before_bytes, 'after_bytes': before_bytes}
+    finally:
+        set_busy_timeout(conn, prior_timeout)
+    truncate_wal_checkpoint(conn, threshold_bytes=0, busy_timeout_ms=busy_timeout_ms)
+    after_stats = sparse_page_stats(conn)
+    after_bytes = after_stats['total_bytes']
+    logger.info('Compacted sparse database pages: before=%.1f MiB after=%.1f MiB unused=%.1f MiB',
+                before_bytes / (1024 * 1024), after_bytes / (1024 * 1024),
+                stats['unused_bytes'] / (1024 * 1024))
+    return {'vacuumed': True, 'before_bytes': before_bytes, 'after_bytes': after_bytes}
+
+
 def enable_query_only(conn):
     conn.execute('PRAGMA query_only=ON')
 
@@ -128,31 +177,6 @@ def begin_write(conn):
 def reserve_joined_writer(conn):
     # A harmless write acquires SQLite's reservation in a deferred transaction.
     conn.execute('UPDATE main.settings SET value=value WHERE 0')
-
-
-@contextmanager
-def coordinate_updates(conn, owners):
-    """Relocate verified files without treating their coordinates as new input.
-
-    The caller owns the restore transaction and changes only file coordinates.
-    Restoring the exact trigger definitions in that transaction preserves both
-    publication guards and dependency capture, including after rollback.
-    """
-    if not conn.in_transaction:
-        raise ValueError('Coordinate relocation requires a restore transaction')
-    guards = []
-    for owner in sorted(set(owners)):
-        for name, sql in conn.execute(
-                "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=?",
-                (owner,)).fetchall():
-            if 'UPDATE' in sql.upper().split(' ON ')[0]:
-                guards.append(sql)
-                conn.execute('DROP TRIGGER "' + name.replace('"', '""') + '"')
-    try:
-        yield
-    finally:
-        for sql in guards:
-            conn.execute(sql)
 
 
 def begin_atomic_savepoint(conn):

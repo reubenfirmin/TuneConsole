@@ -40,7 +40,7 @@ def test_fresh_renders_as_saveable_proto(store):
     with prepared_client(store, now=1, background_work=False) as client:
         html = client.get("/home/cards").text
     assert 'id="gen-fresh"' in html                 # rendered as a proto-playlist card
-    assert "Fresh songs -" in html                  # dated name
+    assert "Fresh songs with mostly house -" in html  # dated name includes genres
     assert "Play this mix" in html                   # same save flow as the other lanes
     assert "New One" in html
 

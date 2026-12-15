@@ -73,22 +73,33 @@ def prepare_spotify_library(parsed, client, *, store=None, account_id=None):
                 rows.append(retained)
                 continue
             uri = source.get('uri')
+            metadata_failed = False
             if store is not None and uri and not recording_matching.duration(source):
                 if uri not in source_facts:
                     try:
-                        source_facts[uri] = store.source_metadata(uri)
+                        facts = store.source_metadata(uri)
+                        source_facts[uri] = facts
                     except Exception:
                         logger.info('Spotify source description is temporarily unavailable')
-                        source_facts[uri] = None
-                source = source_description(source, source_facts[uri])
-            key = recording_matching.description_key(source)
+                        metadata_failed = True
+                        facts = None
+                else:
+                    facts = source_facts[uri]
+                source = source_description(source, facts)
+            key = (recording_matching.description_key(source), metadata_failed)
             if key not in cache:
                 try:
-                    cache[key] = matcher.youtube(source, client, enrich=False)
+                    result = matcher.youtube(source, client, enrich=False)
                 except Exception:  # one unavailable lookup must not hide the other songs
                     logger.exception("Spotify playlist track lookup failed")
-                    cache[key] = {"status": "lookup_failed", "match": None}
-            rows.append({"source": source, **cache[key]})
+                    result = {"status": "lookup_failed", "match": None}
+                if metadata_failed and not result.get('match') and result.get('status') in ('unmatched', 'unavailable'):
+                    result = {**result, 'status': 'lookup_failed'}
+                cache[key] = result
+            row = {"source": source, **cache[key]}
+            if metadata_failed and not row.get('match'):
+                row['metadata_failed'] = True
+            rows.append(row)
         playlists.append({**playlist, 'tracks': [row['source'] for row in rows], "resolution": rows})
     enrich_playlist_matches(playlists, matcher, client)
     if store is not None and account_id is not None:
@@ -100,15 +111,18 @@ def prepare_spotify_library(parsed, client, *, store=None, account_id=None):
         reason = _album_skip_reason(source, *state)
         resolution = {"status": "skipped", "reason": reason, "match": None, "candidates": []}
         if reason is None:
+            captured_candidates = []
             try:
                 match, candidates = _resolve_album(client, source, evidence=matcher.evidence,
-                                                    albums=matcher.albums, retry=with_retry)
+                                                    albums=matcher.albums, retry=with_retry,
+                                                    on_candidates=captured_candidates.append)
                 ambiguous = sum(candidate["confident"] for candidate in candidates) > 1
                 resolution = {"status": "matched" if match else "ambiguous" if ambiguous else "unmatched",
                               "match": match, "candidates": candidates}
             except Exception:
                 logger.exception("Spotify saved-album lookup failed")
-                resolution = {"status": "lookup_failed", "match": None, "candidates": []}
+                resolution = {"status": "lookup_failed", "match": None,
+                              "candidates": captured_candidates[-1] if captured_candidates else []}
         albums.append({**source, "resolution": resolution})
     return {"playlists": playlists, "albums": albums}
 
@@ -130,7 +144,10 @@ def enrich_playlist_matches(playlists, matcher, client):
         for row in playlist['resolution']:
             key = recording_matching.description_key(row['source'])
             if not row['match'] and key in decisions:
-                row.update(decisions[key])
+                decision = decisions[key]
+                if row.get('metadata_failed') and not decision.get('match') and decision.get('status') in ('unmatched', 'unavailable'):
+                    decision = {**decision, 'status': 'lookup_failed'}
+                row.update(decision)
 
 
 def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, prior_count):
@@ -171,17 +188,30 @@ def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, pr
     if not selected:
         raise ValueError('Spotify playlist has no verified YouTube songs')
     creation_key = f'spotify:{account_id}:{fingerprint}'
+    existing_local = transfer.get('local_playlist_id')
+    if existing_local and store.playlists.device_playlist(existing_local) is None:
+        # The previously imported local playlist was deleted. Clear the local
+        # reference and source slots so a fresh local playlist can be linked.
+        for field in ('local_playlist_id', 'source_video_ids'):
+            transfer.pop(field, None)
+        transfer.update(complete=False, order_verified=False)
+        existing_local = None
+        positions = [row['match']['videoId'] if row.get('match') else None for row in playlist['resolution']]
+        selected = [(index, row['match']) for index, row in enumerate(playlist['resolution']) if row.get('match')]
+        newly_resolved = {slot for slot, _ in selected}
+        if not selected:
+            raise ValueError('Spotify playlist has no verified YouTube songs')
     prior_remote = transfer.get('ytm_playlist_id')
-    if not transfer.get('local_playlist_id') and not prior_remote and transfer.get('marker'):
+    if not existing_local and not prior_remote and transfer.get('marker'):
         prior_remote = _find_import_creation(client, transfer['marker'])
     existing_id = None
-    if not transfer.get('local_playlist_id') and prior_remote:
+    if not existing_local and prior_remote:
         existing_id = store.youtube.recover_provider_first_playlist(
             client, account_id, prior_remote, playlist['name'], now)
         # The old provider-first path published only confirmed songs. The
         # current source slots must all be considered for local completion.
         newly_resolved.update(slot for slot, _ in selected)
-    existing_local = transfer.get('local_playlist_id') or existing_id
+        existing_local = existing_id
     prior_local_count = 0
     if existing_local:
         # Bring in destination edits before adding newly resolved source slots.
@@ -193,7 +223,7 @@ def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, pr
             prior_local_count = len(store.youtube.projection(prior_state))
     local_id = store.playlists.save_import_selection(
         playlist['name'], selected, new_slots=newly_resolved,
-        account_id=account_id, creation_key=creation_key, now=now, existing_id=existing_id,
+        account_id=account_id, creation_key=creation_key, now=now, existing_id=existing_local,
         library_origin='spotify_import')
     had_remote = bool(transfer.get('ytm_playlist_id') or prior_remote)
     transfer.update(local_playlist_id=local_id, source_video_ids=positions,
@@ -288,6 +318,8 @@ def _collect_playlist_resolution(playlist, report):
 def _prior_playlist_count(store, client, previous):
     remote = previous.get('ytm_playlist_id')
     if previous.get('local_playlist_id'):
+        if store.playlists.device_playlist(previous['local_playlist_id']) is None:
+            return 0
         mirror = store.youtube.mirror_state(previous['local_playlist_id'])
         remote = mirror['provider_playlist_id'] if mirror else remote
     if not remote:
@@ -308,8 +340,10 @@ def _record_failed_transfer(store, client, account_id, playlist, fingerprint, pr
     receipt = current.get(fingerprint) or {}
     confirmed = Counter()
     if receipt:
-        remote = receipt.get('ytm_playlist_id')
-        if receipt.get('local_playlist_id'):
+        active_local = (receipt.get('local_playlist_id')
+                        and store.playlists.device_playlist(receipt['local_playlist_id']) is not None)
+        remote = None if (receipt.get('local_playlist_id') and not active_local) else receipt.get('ytm_playlist_id')
+        if active_local:
             mirror = store.youtube.mirror_state(receipt['local_playlist_id'])
             remote = mirror['provider_playlist_id'] if mirror else remote
         if remote:
@@ -324,11 +358,14 @@ def _record_failed_transfer(store, client, account_id, playlist, fingerprint, pr
     # A confirmed partial write is useful work. Exclude its occurrences
     # from the failure download; unknown writes remain unfinished.
     slots = receipt.get('source_video_ids') or []
+    expected = []
     for index, row in enumerate(playlist['resolution']):
         source, match = row['source'], row['match']
+        video = slots[index] if index < len(slots) and slots[index] else (match['videoId'] if match else None)
+        if video:
+            expected.append(video)
         if not match:
             continue
-        video = slots[index] if index < len(slots) and slots[index] else match['videoId']
         if confirmed[video]:
             confirmed[video] -= 1
             continue
@@ -338,6 +375,8 @@ def _record_failed_transfer(store, client, account_id, playlist, fingerprint, pr
             'title': source['title'], 'artist': source['artist'], 'album': source.get('album', ''),
             'playlist': playlist['name'], 'spotify_url': _spotify_url(source.get('uri'), 'track'),
             'reason': 'transfer_failed'})
+    if expected:
+        failed['expected_video_ids'] = expected
     report["details"]["playlists"].append(failed)
     report["playlists_failed"] += 1
 
@@ -355,7 +394,12 @@ def _import_playlists(store, client, account_id, playlists, now, report):
         source_name = normalize(playlist['name'])
         transfer = playlist_state.get(fingerprint)
         track_count = len(playlist["tracks"])
-        if (transfer and transfer["complete"] and transfer.get("order_verified")
+        deleted_local = (
+            transfer is not None
+            and transfer.get('local_playlist_id') is not None
+            and store.playlists.device_playlist(transfer['local_playlist_id']) is None
+        )
+        if (transfer and not deleted_local and transfer["complete"] and transfer.get("order_verified")
                 and len(transfer.get('source_video_ids') or ()) == track_count
                 and all(transfer.get('source_video_ids') or ())):
             report["playlists_skipped"] += 1
@@ -363,7 +407,7 @@ def _import_playlists(store, client, account_id, playlists, now, report):
                 _playlist_outcome(playlist["name"], "skipped", "previously_imported", track_count))
             continue
         try:
-            identical = transfer is None and any(title == source_name
+            identical = (transfer is None or deleted_local) and any(title == source_name
                 and matcher.same_playlist(playlist['tracks'], songs)
                 for title, songs in comparisons.values())
         except Exception:

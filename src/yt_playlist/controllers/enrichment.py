@@ -1,4 +1,6 @@
 """Transport-neutral enrichment queries and commands shared by resources."""
+import time
+
 from yt_playlist.providers import enrichment, waterfall
 from yt_playlist.core import enrichment_conflict_policy as policy
 from yt_playlist.core import enrichment_selection_policy as selections
@@ -122,23 +124,71 @@ class EnrichmentCommands:
 
     def query(self):
         now = self.now()
-        scopes = self.reports.scope_coverage()
-        coverage = scopes['all']
-        queue = self.reports.queue_stats()
-        timeline = self.reports.processed_timeline()
-        activity = self.worker.activity if self.worker else {}
-        retry = self.state.enrichment_retry_status()
-        enabled = self.settings.get_setting('enrich_worker_enabled', '1') == '1'
-        active_run_id = self.settings.get_setting('enrich_active_run_id')
-        return dict(cov=coverage, library_cov=scopes['library'], discovery_cov=scopes['discovery'],
-                    queue=queue, enabled=enabled,
-                    state=worker_state(enabled=enabled, activity=activity,
-                        busy=bool(self.worker and self.worker.busy), retries=retry['count'], remaining=queue['total']),
-                    timeline=timeline, runs=self.reports.run_timelines(),
-                    active_run_id=active_run_id,
-                    run_coverage=self.reports.current_run_coverage(active_run_id) if active_run_id else None,
-                    recent_enriched=self.reports.recent_enrichment_count(now),
-                    conflicts=self.reports.outstanding_conflicts())
+        activity = dict(self.worker.activity) if self.worker and self.worker.activity else {}
+        busy = bool(self.worker and self.worker.busy)
+        store = (
+            getattr(self.reports, '_store', None)
+            or getattr(getattr(self.reports, 'repository', None), '_store', None)
+            or getattr(self.settings, '_store', None)
+            or getattr(getattr(self.settings, 'repository', None), '_store', None)
+        )
+        read_view = getattr(store, 'read_view', None)
+
+        def _load_aggregates():
+            active_run_id = self.settings.get_setting('enrich_active_run_id')
+            if hasattr(self.reports, 'stats_snapshot'):
+                snap = self.reports.stats_snapshot(now - 60, now, active_run_id)
+                scopes = snap['scopes']
+                queue = snap['queue']
+                run_coverage = snap['run_coverage']
+                recent_enriched = snap['recent_enriched']
+                conflicts = snap['conflicts']
+            else:
+                scopes = self.reports.scope_coverage()
+                queue = self.reports.queue_stats()
+                run_coverage = self.reports.current_run_coverage(active_run_id) if active_run_id else None
+                recent_enriched = self.reports.recent_enrichment_count(now)
+                conflicts = self.reports.outstanding_conflicts()
+            return dict(
+                cov=scopes['all'], library_cov=scopes['library'], discovery_cov=scopes['discovery'],
+                queue=queue, timeline=self.reports.processed_timeline(),
+                runs=self.reports.run_timelines(), active_run_id=active_run_id,
+                run_coverage=run_coverage, recent_enriched=recent_enriched, conflicts=conflicts,
+            )
+
+        def _with_live(aggregates):
+            retry = self.state.enrichment_retry_status()
+            enabled = self.settings.get_setting('enrich_worker_enabled', '1') == '1'
+            return {
+                **aggregates,
+                'enabled': enabled,
+                'state': worker_state(
+                    enabled=enabled, activity=activity, busy=busy,
+                    retries=retry['count'], remaining=aggregates['queue']['total'],
+                ),
+            }
+
+        if callable(read_view):
+            with read_view() as reader:
+                epoch = reader.db_epoch() if hasattr(reader, 'db_epoch') else None
+                mono = time.monotonic()
+                if busy:
+                    cached = getattr(self, '_active_stats_cache', None)
+                    if cached is not None and cached[0] == id(store) and mono - cached[1] < 5.0:
+                        return _with_live(cached[2])
+                    aggregates = _load_aggregates()
+                    self._active_stats_cache = (id(store), mono, aggregates)
+                    return _with_live(aggregates)
+                cache_key = (id(store), epoch, int(now // 15)) if epoch is not None else None
+                cached = getattr(self, '_query_cache', None)
+                if cache_key is not None and cached is not None and cached[0] == cache_key:
+                    return _with_live(cached[1])
+                aggregates = _load_aggregates()
+                if cache_key is not None:
+                    self._query_cache = (cache_key, aggregates)
+                return _with_live(aggregates)
+
+        return _with_live(_load_aggregates())
 
     def detail(self, view, page):
         total = (self.reports.queue_remaining() if view == 'queue' else
@@ -251,18 +301,6 @@ class Enrichment:
         if select:
             self.apply_provider_fields(facts['entry_id'], provider, fields, providers=providers, now=at)
         return None
-
-    @finalizer
-    def replace_catalog_hints(self, track_id, fields):
-        facts = self.repository.hint_inputs(track_id, fields)
-        if facts is None:
-            return
-        for field, value in fields.items():
-            if field not in facts['fields'] or value is None:
-                continue
-            previous = facts['fields'][field]
-            if selections.replaces_hint(facts['layout'], previous['source'], previous['current'], previous['hints']):
-                self.choices.select(facts['entry_id'], field, value, 'catalog_hint_replacement')
 
     @finalizer
     def upsert_conflict(self, track_id, field, candidates, now=None, *, refreshed_providers=None):

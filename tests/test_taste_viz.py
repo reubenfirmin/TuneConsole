@@ -41,7 +41,7 @@ def transparency_store(no_database):
         rec_signals={'theme_rows': []},
         rec_model={'weight_records': {}, 'get_rec_vectors': []},
         rec_query={'genre_play_distribution': {}, 'era_play_distribution': {}},
-        rec_proposals={'group_checkpoint': None},
+        rec_proposals={'group_checkpoint': None, 'library_taste_summary': None},
         charts={'top_artist_shares': []},
         values={'conn': conn},
     )

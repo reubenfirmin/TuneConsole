@@ -13,7 +13,7 @@ import pytest
 
 from experiments.audio_lab_tools.training import train_vibes as trainer
 from tests.test_audio_vibes import legacy_sample, sample
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.core import features
 from yt_playlist.core import file_paths
 from yt_playlist.providers.base import MetadataObservation

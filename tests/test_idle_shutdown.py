@@ -225,7 +225,7 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
             job = ctx.jobs.get(response.json()["job_id"])
             assert job.album_browse == "BID" and job.playlist_id is None
     elif kind == "fresh_pool":
-        from yt_playlist.composition import mode_composition, pool_composition
+        from yt_playlist.composition import pool_composition
 
         def prepare(store, now):
             assert store is ctx.store and now == 1000
@@ -236,7 +236,7 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
 
         monkeypatch.setattr(pool_composition, "fresh", lambda owner:
             SimpleNamespace(populate=blocking))
-        monkeypatch.setattr(mode_composition, "scheduled", prepare)
+        monkeypatch.setattr(pool_composition, "scheduled", prepare)
         ctx.now_fn = lambda: 1000
         job = jobs.start_fresh_pool(ctx, {})
     else:

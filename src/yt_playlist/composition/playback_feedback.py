@@ -61,12 +61,18 @@ def _attribute(store, row, result, *, rating_confirmed):
     if row['kind'] == 'rating' and body['status'] == 'LIKE':
         acquisition = body.get('acquisition')
         _record_save(store, row, acquisition)
+    if row['kind'] == 'rating' and rating_confirmed is not None:
+        rating_confirmed()
     if row['kind'] == 'rating' and body['status'] == 'LIKE' and (context := body.get('playback')) is not None:
         playback(store, synchronous=True).save_rating(account, context['playlist'], body['video_id'],
                                                       row['capture_id'], context['at'], now)
-    elif row['kind'] == 'live' and result:
-        store.history.publish_listen_progress(now, now, live=True)
-        playback(store, synchronous=True).record(body, now, account_id=account)
+    elif row['kind'] == 'live':
+        if result:
+            store.history.publish_listen_progress(now, now, live=True)
+            playback(store, synchronous=True).record(body, now, account_id=account)
+        if (rating_confirmed is not None and body.get('metadataVerified') is not False
+                and body.get('videoId') and (body.get('likeStatus') or '').strip() in {'LIKE', 'DISLIKE'}):
+            rating_confirmed()
     elif row['kind'] == 'player':
         event = player_projection(body)
         # The player can announce a change before its rating transaction commits.

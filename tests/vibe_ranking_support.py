@@ -1,7 +1,7 @@
 """Build controlled Vibe fixtures with known artists, genres and scores."""
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.rec import home_vibe, musical_character, musical_profiles, radio_intensity
-from yt_playlist.rec.vibe_pool_contract import GENRE_RESERVE, POOL_LIMIT
+from yt_playlist.rec.vibe_readiness_index import GENRE_RESERVE, POOL_LIMIT
 from yt_playlist.rec.vibe_pools import attach_readiness, _LABELS
 
 

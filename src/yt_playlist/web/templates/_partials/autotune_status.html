@@ -18,7 +18,7 @@
 </div>
 {% endmacro %}
 {% macro score(value) %}{{ '%.1f'|format(value * 100) }}%{% endmacro %}
-<div id="autotune-status" hx-get="/taste/autotune-status?version={{ s.version }}" hx-trigger="every {{ '3' if busy else '30' }}s[document.getElementById('taste-health-panel').offsetParent !== null]" hx-swap="outerHTML">
+<div id="autotune-status" hx-get="/taste/autotune-status?version={{ s.version }}" hx-trigger="every {{ '3' if busy else '30' }}s[document.visibilityState === 'visible' && document.getElementById('taste-health-panel')?.offsetParent !== null]" hx-swap="outerHTML">
   <header class="selection-header">
     <div class="selection-status" role="status">
       <span class="selection-dot {{ 'ready' if measured and not evidence and s.state == 'waiting' else s.state }}" aria-hidden="true"></span>

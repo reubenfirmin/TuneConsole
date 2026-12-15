@@ -7,6 +7,7 @@ import time
 
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.bridge import BridgeError
+from yt_playlist.core import worker_phases
 from yt_playlist.core.worker_coordinator import Again, BACKGROUND, EVIDENCE
 from yt_playlist.controllers.youtube.playback import QueueDelivery
 from yt_playlist.web.native_queue import playback_for
@@ -18,7 +19,14 @@ from yt_playlist.controllers.youtube.playlist_deletion import (queued_playlist_d
 from yt_playlist.composition.sync_composition import commands as sync_commands
 
 logger = logging.getLogger(__name__)
-CLEAN_MIRROR_SCAN_INTERVAL_S = 1800.0
+CLEAN_MIRROR_SCAN_INTERVAL_S = 21600.0
+JOURNAL_POLL_INTERVAL_S = 30.0
+MIRROR_RETRY_COOLDOWN_S = 120.0
+MAX_MIRROR_CHANGED_RETRIES = 5
+_NON_PROGRESSING_MIRROR_OUTCOMES = frozenset({
+    'local_only', 'conflict', 'waiting_for_account', 'pending_recovery',
+    'pending_update', 'pending_create', 'pending_handles', 'pending_transfer',
+})
 
 
 @dataclass(frozen=True)
@@ -39,6 +47,8 @@ class BackgroundJobs:
         self._dirty_mirror_cursor = 0
         self._last_clean_mirror_scan = 0.0
         self._mirror_priority = deque()
+        self._mirror_retry_at: dict[int, float] = {}
+        self._mirror_changed_runs: dict[int, int] = {}
         self._mirror_lock = RLock()
         self._deletions = None
         self._rechecks = None
@@ -55,9 +65,13 @@ class BackgroundJobs:
         if name == 'playlist mirror':
             with self._mirror_lock:
                 if playlist_id is not None:
+                    self._mirror_retry_at.pop(playlist_id, None)
+                    self._mirror_changed_runs.pop(playlist_id, None)
                     if playlist_id not in self._mirror_priority:
                         self._mirror_priority.append(playlist_id)
                 else:
+                    self._mirror_retry_at.clear()
+                    self._mirror_changed_runs.clear()
                     self._dirty_mirror_cursor = 0
                     self._mirror_cursor = 0
         elif name == 'rating delivery':
@@ -68,22 +82,33 @@ class BackgroundJobs:
 
     def start(self, *, full):
         from yt_playlist.composition.spotify_transfer_composition import commands as spotify_commands
-        self.register('frontend journal', lambda: self.ctx._apply_frontend(), 0.5, priority=EVIDENCE)
-        self.register('observation journal', lambda: self.ctx._apply_observations(), 0.5, priority=EVIDENCE)
-        self.register('rating delivery', lambda: self.ctx._deliver_ratings(), 0.5, priority=EVIDENCE)
+        self.register('frontend journal', lambda: self.ctx._apply_frontend(), JOURNAL_POLL_INTERVAL_S, priority=EVIDENCE)
+        self.register('observation journal', lambda: self.ctx._apply_observations(), JOURNAL_POLL_INTERVAL_S, priority=EVIDENCE)
+        self.register('rating delivery', lambda: self.ctx._deliver_ratings(), JOURNAL_POLL_INTERVAL_S, priority=EVIDENCE)
         self.ctx.work.schedule('Spotify import recovery', spotify_commands(self.ctx).reports.recover)
-        self.register('playlist deletion', self._delete, 30)
-        self.register('playlist deletion recheck', self._recheck, 30)
+        self.register('playlist deletion', self._delete, 300)
+        self.register('playlist deletion recheck', self._recheck, 300)
         if full:
-            self.register('library sync', self._sync, 30)
-            self.register('playlist mirror', self._mirror, 30)
-            self.register('release check', self._update, 30, delay=30)
+            with self._mirror_lock:
+                self._last_clean_mirror_scan = time.monotonic()
+            self.register('library sync', self._sync, 300)
+            self.register('playlist mirror', self._mirror, 60, delay=15)
+            self.register('release check', self._update, 3600, delay=60)
             self.register('local folders', self._folders, FOLDER_CHECK_SECONDS)
 
     def _sync(self):
         ctx = self.ctx
         return sync_commands(ctx).tick(configured=ctx.setup is None or ctx.setup.configured,
             connected=ctx.bridge.connected, connection=ctx.bridge.connection_id, max_age_s=86400)
+
+    def _mirror_cooling(self, playlist_id, now_mono):
+        retry_at = self._mirror_retry_at.get(playlist_id)
+        if retry_at is None:
+            return False
+        if now_mono < retry_at:
+            return True
+        self._mirror_retry_at.pop(playlist_id, None)
+        return False
 
     def _mirror(self):
         ctx = self.ctx
@@ -96,24 +121,54 @@ class BackgroundJobs:
                 dirty_cursor = self._dirty_mirror_cursor
                 scan_cursor = self._mirror_cursor
         if playlist_id is None:
-            dirty_ids = ctx.store.youtube.mirror_batch(dirty_cursor, 1, dirty_only=True)
-            if dirty_ids:
-                playlist_id = dirty_ids[0]
-                source = 'dirty'
-            else:
+            now_mono = time.monotonic()
+            seen_dirty = set()
+            while True:
+                dirty_ids = ctx.store.youtube.mirror_batch(dirty_cursor, 1, dirty_only=True)
+                if not dirty_ids:
+                    break
+                candidate = dirty_ids[0]
+                if candidate in seen_dirty:
+                    break
+                seen_dirty.add(candidate)
                 with self._mirror_lock:
-                    self._dirty_mirror_cursor = 0
-                    now = time.monotonic()
+                    cooling = self._mirror_cooling(candidate, now_mono)
+                if not cooling:
+                    playlist_id = candidate
+                    source = 'dirty'
+                    break
+                dirty_cursor = candidate
+                with self._mirror_lock:
+                    self._dirty_mirror_cursor = candidate
+            if playlist_id is None:
+                with self._mirror_lock:
                     if scan_cursor == 0 and self._last_clean_mirror_scan and (
-                            now - self._last_clean_mirror_scan < CLEAN_MIRROR_SCAN_INTERVAL_S):
+                            now_mono - self._last_clean_mirror_scan < CLEAN_MIRROR_SCAN_INTERVAL_S):
+                        self._dirty_mirror_cursor = 0
                         return
-                ids = ctx.store.youtube.mirror_batch(scan_cursor, 1)
-                if not ids:
+                seen_scan = set()
+                while True:
+                    ids = ctx.store.youtube.mirror_batch(scan_cursor, 1)
+                    if not ids:
+                        with self._mirror_lock:
+                            self._dirty_mirror_cursor = 0
+                            self._mirror_cursor = 0
+                            self._last_clean_mirror_scan = time.monotonic()
+                        return
+                    candidate = ids[0]
+                    if candidate in seen_scan:
+                        with self._mirror_lock:
+                            self._dirty_mirror_cursor = 0
+                        return
+                    seen_scan.add(candidate)
                     with self._mirror_lock:
-                        self._mirror_cursor = 0
-                        self._last_clean_mirror_scan = time.monotonic()
-                    return
-                playlist_id = ids[0]
+                        cooling = self._mirror_cooling(candidate, now_mono)
+                    if not cooling:
+                        playlist_id = candidate
+                        break
+                    scan_cursor = candidate
+                    with self._mirror_lock:
+                        self._mirror_cursor = candidate
         deferred = [None]
         outcome = [None]
 
@@ -121,6 +176,9 @@ class BackgroundJobs:
             try:
                 outcome[0] = ctx.store.youtube.reconcile_mirror(
                     playlist_id, ctx.clients() or {}, defer_uncertain=True)
+                if source == 'scan' and outcome[0] in {
+                        'confirmed', 'local_only', 'waiting_for_account', 'missing'}:
+                    worker_phases.skip_current_record()
             except (YouTubeMusicUnavailable, IntegrationUnavailable, BridgeError) as exc:
                 deferred[0] = exc
                 return {'deferred': True}
@@ -134,14 +192,27 @@ class BackgroundJobs:
                         playlist_id, exc, delay)
             return Again(delay)
         with self._mirror_lock:
-            if outcome[0] == 'changed':
-                if playlist_id not in self._mirror_priority:
-                    self._mirror_priority.append(playlist_id)
-            elif source == 'dirty':
+            result_outcome = outcome[0]
+            if result_outcome == 'changed':
+                runs = self._mirror_changed_runs.get(playlist_id, 0) + 1
+                if runs <= MAX_MIRROR_CHANGED_RETRIES:
+                    self._mirror_changed_runs[playlist_id] = runs
+                    if playlist_id not in self._mirror_priority:
+                        self._mirror_priority.append(playlist_id)
+                    return Again(2)
+                self._mirror_changed_runs.pop(playlist_id, None)
+                self._mirror_retry_at[playlist_id] = time.monotonic() + MIRROR_RETRY_COOLDOWN_S
+            else:
+                self._mirror_changed_runs.pop(playlist_id, None)
+                if result_outcome in _NON_PROGRESSING_MIRROR_OUTCOMES:
+                    self._mirror_retry_at[playlist_id] = time.monotonic() + MIRROR_RETRY_COOLDOWN_S
+                else:
+                    self._mirror_retry_at.pop(playlist_id, None)
+            if source == 'dirty':
                 self._dirty_mirror_cursor = playlist_id
             elif source == 'scan':
                 self._mirror_cursor = playlist_id
-        return Again(0)
+        return Again(1 if source == 'scan' else 0)
 
     def _owns_active_on_air(self, playlist_id):
         radio = getattr(self.ctx, 'radio', None)

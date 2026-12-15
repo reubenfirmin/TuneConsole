@@ -7,3 +7,15 @@
   <span class="music-search-action-note" x-show="['pending', 'retry', 'saving', 'checking'].includes(state(item))" x-text="label(item)"></span>
 </button>
 {% endmacro %}
+
+{% macro song_bookmark(song) %}
+<button type="button" class="music-search-icon music-search-add"
+        x-data='tcSongBookmark({{ song|tojson }})'
+        :class="{'is-saved': currentState === 'saved'}"
+        :disabled="currentState === 'saved' && !can_remove"
+        :aria-pressed="(currentState === 'saved').toString()"
+        :aria-label="label + ': ' + title" :title="label" @click.stop.prevent="toggle()">
+  <svg viewBox="0 0 24 24" :fill="currentState === 'saved' ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14v19l-7-4-7 4z"/></svg>
+  <span class="music-search-action-note" x-show="currentState === 'retry'" x-text="label"></span>
+</button>
+{% endmacro %}

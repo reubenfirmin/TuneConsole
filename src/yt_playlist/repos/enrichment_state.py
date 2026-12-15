@@ -22,6 +22,10 @@ from yt_playlist.core.sql import chunked, in_placeholders
 # once for every candidate in every provider coverage scan.
 _ENRICHMENT_SUBJECT = f'SELECT 1 FROM ({ENRICHMENT_SQL}) scope WHERE scope.recording_id=r.id'
 _ENRICHMENT_ENTRY = f'SELECT 1 FROM ({ENRICHMENT_SQL}) scope WHERE scope.recording_id=e.recording_id'
+_LOCAL_ABSENT_ARTWORK = (
+    "e.source_type='local' AND e.local_present=1 AND e.effective_thumbnail IS NULL "
+    "AND e.artwork_status='absent' AND COALESCE(e.artwork_error,'')=''"
+)
 _ENRICHMENT_SELECTED = enrichment_tracks_sql(
     'SELECT id,identity_key FROM recordings WHERE id IN (SELECT value FROM json_each(:ids))'
 )
@@ -230,8 +234,16 @@ class EnrichmentStateRepo(Repo):
             if file_record is not None:
                 metadata_file_writes.complete(self.conn, file_record, kind='alternatives',
                     owner=(recording, inputs['provider_id']), revision=result['at'])
-            elif result['status'] != 'retry' or result.get('fields'):
+            elif result['status'] not in ('retry', 'no_match') or result.get('fields'):
                 raise ValueError('Provider attempt requires its reserved file')
+            elif result['status'] == 'no_match' and inputs.get('provider_id') is not None:
+                from yt_playlist.core.metadata_file_contract import owner_key
+                self.conn.execute(
+                    "UPDATE collection_file_writes SET selected=0 "
+                    "WHERE kind='runtime-metadata' AND receipt_subkind='alternatives' "
+                    "AND metadata_owner_key=? AND selected=1",
+                    (owner_key('alternatives', (recording, inputs['provider_id'])),),
+                )
             self.conn.execute('INSERT INTO enrichment_provider_state(recording_id,provider,cycle,at,status,failures,retry_at,error) '
                 'VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(recording_id,provider) DO UPDATE SET '
                 'cycle=excluded.cycle,at=excluded.at,status=excluded.status,failures=excluded.failures,'
@@ -312,10 +324,10 @@ class EnrichmentStateRepo(Repo):
         """Keep writer ownership across the expiry slice and its separate commits."""
         return self._lock
 
-    @synchronized
+    @snapshot_read
     def expiry_state(self):
         from yt_playlist.repos import worker_documents
-        return json.loads(worker_documents.get(self.conn, EXPIRY))
+        return dict(worker_documents.read_document(self.conn, EXPIRY))
 
     @synchronized
     def expiry_page(self, cursor, *, limit):
@@ -381,9 +393,9 @@ class EnrichmentStateRepo(Repo):
     def store_expiry_cursor(self, cursor, after):
         from yt_playlist.repos import worker_documents
         with self.conn.atomic():
-            state = json.loads(worker_documents.get(self.conn, EXPIRY))
+            state = dict(worker_documents.read_document(self.conn, EXPIRY))
             state.update(gc_cursor=cursor, gc_after=metadata_runtime.clock(after))
-            worker_documents.put(self.conn, {EXPIRY: json.dumps(state)})
+            worker_documents.write_document(self.conn, EXPIRY, state)
 
     @synchronized
     def retire_file_revisions(self, kind, owner, keep, *, limit=128):
@@ -426,7 +438,7 @@ class EnrichmentStateRepo(Repo):
         with self.conn.atomic():
             return metadata_file_writes.delete_unselected(self.conn, identities)
 
-    @synchronized
+    @snapshot_read
     def unselected_metadata_receipts(self, *, limit=256):
         return [row[0] for row in self.conn.execute(
             "SELECT file_address FROM collection_file_writes WHERE kind='runtime-metadata' "
@@ -438,7 +450,7 @@ class EnrichmentStateRepo(Repo):
             'SELECT provider,cooldown_failures failures,cooldown_retry_at retry_at,cooldown_error error '
             'FROM enrichment_provider_config WHERE cooldown_failures IS NOT NULL')}
 
-    @synchronized
+    @snapshot_read
     def retry_status_inputs(self):
         tracks = enrichment_tracks_sql('SELECT r.id,r.identity_key')
         row = self.conn.execute(
@@ -481,10 +493,11 @@ class EnrichmentStateRepo(Repo):
     @synchronized
     def due_artwork_retries(self, now, limit=1):
         rows = self.conn.execute(
-            'SELECT id AS entry_id,artwork_status AS status,artwork_failures AS failures,'
+            'SELECT id AS entry_id,source_type,artwork_status AS status,artwork_failures AS failures,'
             'artwork_retry_at AS retry_at,artwork_error AS error '
-            f"FROM track_sources e WHERE artwork_status='retry' AND artwork_retry_at<=? AND EXISTS ({_ENRICHMENT_ENTRY}) "
-            'ORDER BY artwork_retry_at,id LIMIT ?',
+            f"FROM track_sources e WHERE ((artwork_status='retry' AND artwork_retry_at<=?) "
+            f"OR ({_LOCAL_ABSENT_ARTWORK})) AND EXISTS ({_ENRICHMENT_ENTRY}) "
+            "ORDER BY (artwork_status<>'retry'),artwork_retry_at,id LIMIT ?",
             (now, limit),
         ).fetchall()
         if not rows:
@@ -501,8 +514,10 @@ class EnrichmentStateRepo(Repo):
 
     @synchronized
     def artwork_retry_status(self):
-        row = self.conn.execute('SELECT COUNT(*) count,MIN(artwork_retry_at) retry_at '
-            "FROM track_sources e WHERE artwork_status='retry' AND "
+        row = self.conn.execute(
+            'SELECT COUNT(*) count,'
+            "MIN(CASE WHEN artwork_status='retry' THEN artwork_retry_at ELSE 0 END) retry_at "
+            f"FROM track_sources e WHERE (artwork_status='retry' OR ({_LOCAL_ABSENT_ARTWORK})) AND "
             f"EXISTS ({_ENRICHMENT_ENTRY})").fetchone()
         return dict(row)
 
@@ -511,7 +526,7 @@ class EnrichmentStateRepo(Repo):
                                 (provider,)).fetchone()
         return row is not None and tuple(row) == (current['fingerprint'], current['status'])
 
-    @synchronized
+    @snapshot_read
     def configuration_inputs(self, providers):
         return {'runtime': True,
                 'configuration': {row['provider']: {'fingerprint': row['fingerprint'], 'status': row['status']}

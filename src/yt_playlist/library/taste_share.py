@@ -308,6 +308,8 @@ class GuestProfile:
     _rank_signature: tuple | None = field(default=None, repr=False)
     _ranked: list = field(default_factory=list, repr=False)
     _vector_indices: dict = field(default_factory=dict, repr=False)
+    _artwork_cache: dict | None = field(default=None, repr=False)
+    _collections_cache: list | None = field(default=None, repr=False)
 
     def catalog(self):
         return {song['key']: song for song in self.document['catalog']}
@@ -322,6 +324,8 @@ class GuestProfile:
         keys = [key for key, song in catalog.items() if key not in blocked and
                 (song.get('artist') or '').casefold() not in muted]
         if not keys:
+            self._ranked = []
+            self._rank_signature = signature
             return []
         scores = np.full(len(keys), np.nan, dtype=np.float64)
         for name in ('cooccurrence', 'content'):

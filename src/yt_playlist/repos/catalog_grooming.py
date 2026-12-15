@@ -7,8 +7,9 @@ import re
 from uuid import uuid4
 
 from yt_playlist.repos import catalog_artist_evidence, catalog_source_grooming, metadata_native
-from yt_playlist.repos import recording_relationships, recording_versions, worker_settings
+from yt_playlist.repos import recording_relationships, recording_versions
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
+from yt_playlist.repos.state_document_files import WORKERS
 from yt_playlist.core.metadata_values import CORRECTED_FIELD_BITS, has_corrected_field
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 from yt_playlist.util.matching import normalize
@@ -32,7 +33,7 @@ SONG_SOURCE_FIELDS = ('video_id', 'orig_title', 'orig_artist', 'album', 'duratio
 
 
 def _state(conn):
-    return json.loads(worker_settings.read(conn, STATE, '{}'))
+    return dict(WORKERS.read(conn, STATE) or {})
 
 
 def due(conn, now):
@@ -49,7 +50,7 @@ def revisit_song(conn, recording, title):
     state['version_cursor'] = min(state.get('version_cursor', first), first)
     state.update(song_versions_done=False, album_done=False)
     state.pop('next_at', None)
-    worker_settings.save(conn, STATE, json.dumps(state))
+    WORKERS.write(conn, STATE, state)
 
 
 def _mix_context(source):
@@ -401,16 +402,12 @@ def _unsupported_album_works(conn, recordings):
 
 
 def _sweep_state(conn, state_key):
-    state = json.loads(worker_settings.read(conn, state_key, '{}'))
+    state = dict(WORKERS.read(conn, state_key) or {})
     # The former queue only traversed saved enrichment IDs. Start the expanded
     # metadata queue once, even when that old cursor has a future weekly deadline.
     if state_key == WORK_STATE and not state.get('metadata_search'):
         return {'metadata_search': True}
     return state
-
-
-def _work_state(conn):
-    return _sweep_state(conn, WORK_STATE)
 
 
 def _eligible_work_cte(*, official_only=False):
@@ -519,7 +516,7 @@ def _defer_sweep_subject(conn, state_key, recording, now):
     state.setdefault('retries', {})[str(recording)] = now + REVISIT_SECONDS
     if 'next_at' not in state:
         state['cursor'] = max(state.get('cursor', 0), recording)
-    worker_settings.save(conn, state_key, json.dumps(state))
+    WORKERS.write(conn, state_key, state)
 
 
 def _finish_sweep_state(conn, state_key, recording):
@@ -531,7 +528,7 @@ def _finish_sweep_state(conn, state_key, recording):
     else:
         state['cursor'] = recording
         state.pop('next_at', None)
-    worker_settings.save(conn, state_key, json.dumps(state))
+    WORKERS.write(conn, state_key, state)
 
 
 def has_next_work_subject(conn, now):
@@ -701,7 +698,7 @@ def groom_batch(conn, now, batch):
         state = {'next_at': now + REVISIT_SECONDS, 'album_done': True, 'song_versions_done': True}
     if changed:
         recording_relationships._changed(conn)
-    worker_settings.save(conn, STATE, json.dumps(state, sort_keys=True))
+    WORKERS.write(conn, STATE, state)
     return changed
 
 
@@ -726,11 +723,11 @@ class CatalogGroomingRepo(Repo):
             state['source_cursor'] = min(state.get('source_cursor', subject['id'] - 1), subject['id'] - 1)
             state['sources_done'] = False
             state.pop('next_at', None)
-            worker_settings.save(self.conn, STATE, json.dumps(state))
+            WORKERS.write(self.conn, STATE, state)
 
     def _next_catalog_sweep_subject(self, now, *, state_key, prepare, has_next):
         with self._store.read_snapshot() as snapshot:
-            previous = worker_settings.read(snapshot.store.conn, state_key, '{}')
+            previous = dict(WORKERS.read(snapshot.store.conn, state_key) or {})
             subject, checkpoint = prepare(snapshot.store.conn, now)
             if checkpoint is not None:
                 saved = False
@@ -738,11 +735,11 @@ class CatalogGroomingRepo(Repo):
                 def save_checkpoint():
                     nonlocal saved
                     with self._lock:
-                        if worker_settings.read(self.conn, state_key, '{}') != previous:
+                        if dict(WORKERS.read(self.conn, state_key) or {}) != previous:
                             return
                         if subject is None and has_next(self.conn, now):
                             return
-                        worker_settings.save(self.conn, state_key, json.dumps(checkpoint))
+                        WORKERS.write(self.conn, state_key, checkpoint)
                         saved = True
 
                 if not (snapshot.publish(save_checkpoint) and saved):

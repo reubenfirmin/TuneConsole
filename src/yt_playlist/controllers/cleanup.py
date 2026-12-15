@@ -14,9 +14,10 @@ def prepare_cleanup(store):
 
 
 class Cleanup:
-    def __init__(self, preferences, accounts, *, capture, publish, paused, now):
+    def __init__(self, preferences, accounts, *, capture, publish, paused, now, store=None):
         self.preferences, self.accounts = preferences, accounts
         self.capture, self.publish, self.paused, self.now = capture, publish, paused, now
+        self.store = store
 
     def page(self):
         from yt_playlist.library import cleanup_analysis as analysis

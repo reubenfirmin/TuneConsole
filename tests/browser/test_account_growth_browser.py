@@ -315,8 +315,7 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     page.set_viewport_size({'width': 1440, 'height': 1000})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
-    with page.expect_response('**/home/growth'):
-        page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
+    page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     model = "Alpine.$data(document.querySelector('.home-growth'))"
     page.wait_for_function(f"{model} && !{model}.refreshing")
     notice = page.locator('.growth-unlock-notice')
@@ -484,6 +483,7 @@ def test_home_star_uses_server_retirement_with_fresh_browser_storage(
     page.route('**/home/growth*', growth)
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(live_app + '/?panel=directions#directions')
+    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh()")
     page.wait_for_function("Alpine.$data(document.querySelector('.home-growth')).growth.nodes.length > 0")
     star = page.get_by_role('tab', name='Your unlocks')
     banner = page.locator('.growth-unlock-notice')
@@ -502,6 +502,7 @@ def test_home_star_uses_server_retirement_with_fresh_browser_storage(
     retired['value'] = True
     page.evaluate("localStorage.clear()")
     page.reload()
+    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh()")
     expect(star).to_be_hidden()  # A fresh browser does not restart the clock.
     expect(banner).to_be_hidden()
 
@@ -517,11 +518,13 @@ def test_home_star_uses_server_retirement_with_fresh_browser_storage(
     integration['value'] = True
     page.evaluate('localStorage.clear()')
     page.reload()
+    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh()")
     expect(banner).to_contain_text('Last.fm')
     expect(banner.locator('.growth-star')).to_be_hidden()
     banner.get_by_role('button', name='Mark as seen').click()
     expect(banner).to_be_hidden()
     page.reload()
+    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).refresh()")
     expect(banner).to_be_hidden()
 
 
@@ -688,7 +691,7 @@ def test_festival_states_notices_home_choice_and_bonus_details(
         'routes => routes.every(route => getComputedStyle(route).display === "none")')
     assert page.locator('.festival-routes path').evaluate_all(
         'paths => paths.every(path => getComputedStyle(path).strokeDasharray === "none")')
-    assert page.locator('.festival-grounds').get_attribute('href') == '/static/festival-grounds-v4.png'
+    assert page.locator('.festival-grounds').get_attribute('href') == '/static/festival-grounds-v4.webp'
     expect(page.locator('.landmark-hint:visible')).to_have_count(1)
     # Prior successful use does not acknowledge either unlock notification.
     for _ in range(5):

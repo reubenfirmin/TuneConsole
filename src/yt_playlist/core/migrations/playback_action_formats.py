@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from yt_playlist.core import collection_recovery, fao, file_paths
-from yt_playlist.core.document_paths import record_id, record_path
+from yt_playlist.core.file_paths import document_record_id as record_id, document_record_path as record_path
 from yt_playlist.core.playback_inbox_file import InboxFile, validate_capture
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos import collection_documents, collection_recovery_epoch

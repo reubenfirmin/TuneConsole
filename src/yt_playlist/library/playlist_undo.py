@@ -159,8 +159,8 @@ def _restore_saved_backup(store, payload, step, now, save, *, remote=None, detai
     from yt_playlist.core.db_writes import atomic_write
 
     saved = payload['local_playlist']
-    entries = [(item['track_source_id'], item['recording_id'], item['recording_reference'],
-                item['playback_source_policy'], item['source_pin_id']) for item in saved['entries']]
+    entries = [(item['track_source_id'], item['recording_id'], item['recording_reference'])
+               for item in saved['entries']]
     positions = []
     if remote is not None:
         entries, positions = store.playlists.prepare_saved_playlist_restore(
@@ -311,8 +311,7 @@ def undo_action(store, action_id, clients, now, *, files=None):
                         saved = payload["local_playlist"]
                         restored_entries = [
                             (item["id"], item["track_source_id"], item["recording_id"],
-                             item["recording_reference"], item["playback_source_policy"],
-                             item["source_pin_id"])
+                             item["recording_reference"])
                             for item in saved["entries"]
                         ]
                         store.playlists.replace_device_playlist(pl.id, restored_entries, now=now)

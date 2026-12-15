@@ -15,7 +15,7 @@ from yt_playlist.repos import recommendation_impressions
 from yt_playlist.web.app import create_app
 from yt_playlist.rec.home_prepared import ROTATING_CARDS
 from yt_playlist.web.routes.home_views import HomeViews
-from yt_playlist.web.spotify_import import load_job, save_job
+from tests.spotify_import_support import load_job, save_job
 from yt_playlist.core.worker_coordinator import BACKGROUND
 
 

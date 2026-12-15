@@ -359,3 +359,345 @@ def test_complete_rank_rows_materializes_scoped_positions_and_preserves_ranks(st
 
     # Also verify non-metadata playable_source helper stayed untouched.
     assert playable_source_sql('s')
+
+
+def test_single_album_notes_read_skips_unrelated_albums(file_backed_store, monkeypatch):
+    from yt_playlist.rec import album_notes
+    from yt_playlist.repos import album_note_outputs
+    from yt_playlist.repos.state_document_files import Owner
+
+    store = file_backed_store
+    for index in range(6):
+        store.album_notes.publish(
+            f'ALB-{index}',
+            {
+                'editorial_version': 7,
+                'retry_at': 9999999999,
+                'rating': {'score': '8.5', 'url': 'https://pitchfork.com/reviews/albums/test/'},
+            },
+            100.0 + index,
+        )
+
+    read_names = []
+    orig_read = Owner.read
+
+    def spy_read(self, conn, name):
+        read_names.append(name)
+        return orig_read(self, conn, name)
+
+    monkeypatch.setattr(Owner, 'read', spy_read)
+    note = album_notes.read(store, {'browse_id': 'ALB-2', 'artist': 'Artist', 'title': 'Album 2'})
+    assert note['rating']['score'] == '8.5'
+    assert read_names == ['note:ALB-2']
+
+    read_names.clear()
+    needed = store.album_notes.capture_request(
+        SimpleNamespace(record=lambda *a, **kw: None),
+        [
+            {'browse_id': 'ALB-1', 'artist': 'Artist', 'title': 'Album 1'},
+            {'browse_id': 'ALB-NEW', 'artist': 'Artist', 'title': 'Album New'},
+        ],
+        200.0,
+    )
+    assert needed == {'ALB-NEW'}
+    assert read_names == ['note:ALB-1']
+    assert set(album_note_outputs.read_many(store.conn, ['ALB-0', 'ALB-3', 'ALB-MISSING'])) == {'ALB-0', 'ALB-3'}
+
+
+def test_receipt_caches_invalidate_when_file_receipts_advance(file_backed_store):
+    from yt_playlist.rec import choice_bandit, group_learning
+
+    store = file_backed_store
+    # 1. Listener permanent weights receipt invalidation
+    store.rec_proposals.put_proposals('listener_permanent_v2', {'weights': {'genre:house': 0.8}}, 10.0)
+    first_weights = store.rec_model.get_weights(now=10.0)
+    assert first_weights['genre:house'] == 0.8
+
+    store.rec_proposals.put_proposals('listener_permanent_v2', {'weights': {'genre:house': 0.25}}, 20.0)
+    store._memoized_reads = None
+    second_weights = store.rec_model.get_weights(now=20.0)
+    assert second_weights['genre:house'] == 0.25
+
+    # 2. Compiled group_learning estimates receipt invalidation
+    params = choice_bandit.parameters(store)
+    preview = {'groups': [{'group_id': 'g1', 'name': 'House', 'genres': [('House', 1)]}]}
+    obs_one = {
+        'opportunity': 'opp-1',
+        'positive': 1.0,
+        'negative': 0.0,
+        'selected': True,
+        'day': 1,
+        'offer_at': 10.0,
+        'expires_at': 1000.0,
+        'option': {'id': 'opt-1', 'label': 'House', 'genres': ['House'], 'group_id': 'g1'},
+    }
+    store.rec_proposals.put_proposals(
+        'group_choice_bandit',
+        {'schema': 1, 'policy': group_learning.POLICY, 'parameters': params, 'at': 10.0,
+         'themes': [obs_one], 'excluded': {}, 'state_version': 'v1'},
+        10.0,
+    )
+    first_state = group_learning.current_state(store, preview, 20.0, estimates_only=True)
+    assert first_state['rows'][0]['estimate'] > 0.5
+
+    obs_two = {**obs_one, 'opportunity': 'opp-2', 'positive': 0.0, 'negative': 5.0, 'selected': False}
+    store.rec_proposals.put_proposals(
+        'group_choice_bandit',
+        {'schema': 1, 'policy': group_learning.POLICY, 'parameters': params, 'at': 20.0,
+         'themes': [obs_two], 'excluded': {}, 'state_version': 'v2'},
+        20.0,
+    )
+    second_state = group_learning.current_state(store, preview, 30.0, estimates_only=True)
+    assert second_state['rows'][0]['estimate'] < 0.5
+
+
+def test_revisit_hydrates_only_selected_playlists_and_batches_credits(store, monkeypatch):
+    from yt_playlist.rec import home_prepared
+
+    account = store.accounts.upsert_account('Main', None, True)
+    playlist_ids = []
+    for index in range(5):
+        eid = store.tracks.upsert_track(f'rv-{index}', f'Song {index}', f'Artist {index}', 'Album', 180)
+        pid = store.playlists.upsert_playlist(account, f'PL-RV-{index}', f'Revisit {index}', 1, f'h-{index}', 100)
+        store.playlists.set_playlist_tracks(pid, [eid])
+        playlist_ids.append(pid)
+
+    store.rec_proposals.put_proposals(
+        'home_revisit',
+        {
+            'rediscover': [{'id': pid, 'last_played': '2 months ago'} for pid in playlist_ids],
+            'rediscover_albums': [],
+            'rediscover_tracks': [],
+        },
+        1000.0,
+    )
+
+    preview_calls = []
+    orig_preview = store.playlists.home_preview
+    monkeypatch.setattr(
+        store.playlists,
+        'home_preview',
+        lambda pid: (preview_calls.append(pid), orig_preview(pid))[1],
+    )
+    credit_calls = []
+    orig_credits = store.artists.video_credits_many
+    monkeypatch.setattr(
+        store.artists,
+        'video_credits_many',
+        lambda videos: (credit_calls.append(list(videos)), orig_credits(videos))[1],
+    )
+
+    result = home_prepared.revisit(store, 2000.0)
+    assert len(result['rediscover']) == 2
+    assert len(preview_calls) == 2
+    assert len(credit_calls) == 1
+    assert all('artist_credits' in tr for pl in result['rediscover'] for tr in pl['tracks'])
+
+
+def test_comfort_facts_parity_and_library_scope(store):
+    from yt_playlist.library import ratings
+
+    account = store.accounts.upsert_account('Main', None, True)
+    with store.conn:
+        listening.calendar(store.conn, account, 'UTC')
+
+    entry_id = store.tracks.upsert_track('cf_lib', 'Comfort Song', 'Artist', 'Album', 180)
+    lib_key = store.tracks.catalog_subject(entry_id)['identity_key']
+    # Non-library observed song (e.g. discovery / scored outside library) must be excluded.
+    non_lib_key = store.tracks.observe_track('cf_outside', 'Outside Song', 'Other', album='Outside', duration_s=180)
+    with store.conn:
+        store.conn.execute(
+            "UPDATE recordings SET discovery_entry_id=1 WHERE identity_key=?",
+            (non_lib_key,),
+        )
+
+    day1, day2 = 86400, 2 * 86400
+    # day1: 2 exact plays (>1h apart so distinct events) plus a calendar observation on the same day (must not double-count day1)
+    # day2: calendar-only fallback observation (contributes 1 play)
+    store.history.record_play_event(account, lib_key, 'cf_lib', day1 + 10, source_timezone='UTC', context_choice=False)
+    store.history.record_play_event(account, lib_key, 'cf_lib', day1 + 5000, source_timezone='UTC', context_choice=True)
+    with store.conn:
+        listening.observe_day(store.conn, account, lib_key, listening.day_at(day1, 'UTC'), 'independent', 'UTC', day1 + 30)
+        listening.observe_day(store.conn, account, lib_key, listening.day_at(day2, 'UTC'), 'independent', 'UTC', day2 + 40)
+    ratings.record_observations(store, account, {'cf_lib': 'LIKE'}, source='sync', now=day1 + 60)
+
+    facts = store.rec_candidates.comfort_facts([lib_key, non_lib_key])
+    assert len(facts) == 1
+    assert facts[0]['key'] == lib_key
+    assert facts[0]['liked'] == 1
+    assert facts[0]['plays'] == 3
+    assert facts[0]['last_played'] == float(day2 + 12 * 3600 + 86400)
+
+
+def test_mix_candidates_local_sources_uses_partial_local_index(store):
+    with store.conn:
+        rec_id = store.conn.execute(
+            "INSERT INTO recordings(identity_key,title,artist,effective_title,effective_artist,has_saved_source) "
+            "VALUES ('local mix|artist','Local Mix','Artist','Local Mix','Artist',1) RETURNING id"
+        ).fetchone()[0]
+        store.conn.execute(
+            "INSERT INTO track_sources(recording_id,video_id,title,artist,"
+            "source_type,local_id,local_root,local_path,local_present,available,library_origin) "
+            "VALUES (?,NULL,'Local Mix','Artist','local','loc-2592-mix','/music',"
+            "'mix.mp3',1,1,'local_music')",
+            (rec_id,),
+        )
+        pool_id = store.conn.execute(
+            "INSERT INTO recommendation_pools(surface,mode_key,pool_key,purpose,eligible_count) "
+            "VALUES ('home','all','wheelhouse','card',1) RETURNING id"
+        ).fetchone()[0]
+        store.conn.execute(
+            "INSERT INTO recommendation_candidates(pool_id,recording_id,order_key,score,evaluated_at) "
+            "VALUES (?,?,0,1.0,100.0)",
+            (pool_id, rec_id),
+        )
+
+    plans = []
+    with store.read_view(pinned=True) as reader:
+        original_execute = reader.conn.execute
+
+        def trace_execute(sql, params=()):
+            if 'local_sources AS MATERIALIZED' in sql:
+                plans.extend(row[-1] for row in original_execute('EXPLAIN QUERY PLAN ' + sql, params).fetchall())
+            return original_execute(sql, params)
+
+        reader.conn.execute = trace_execute
+        try:
+            slots = (('home', 'all', 'wheelhouse'),)
+            ranks_by_slot, facts = reader.recommendations.repository.complete_rank_rows(slots, include_metadata=True)
+        finally:
+            reader.conn.execute = original_execute
+
+    assert rec_id in facts
+    assert any('ix_track_source_local_id' in line for line in plans), plans
+    assert not any('SCAN s USING INDEX ix_entries_recording' in line for line in plans), plans
+
+
+def test_version_policy_epoch_cache_reuses_and_invalidates(file_backed_store, monkeypatch):
+    from yt_playlist.repos.tracks import TrackRepo
+    from yt_playlist.util.version_policy import VersionSelection
+
+    store = file_backed_store
+    keys = []
+    for video in ('orig-cache', 'remix-cache'):
+        source = store.tracks.upsert_track(video, video, 'Artist', available=True)
+        keys.append(store.tracks.catalog_subject(source)['identity_key'])
+    store.tracks.edit_recording_relationships('remix-cache', 'link', kind='remix_of',
+                                              other_video='orig-cache', now=20)
+
+    loads = []
+    orig_load = TrackRepo._load_version_policy
+
+    def counted_load(self):
+        loads.append(True)
+        return orig_load(self)
+
+    monkeypatch.setattr(TrackRepo, '_load_version_policy', counted_load)
+
+    with store.read_view(pinned=True) as reader:
+        first = reader.tracks.version_policy(destination=[keys[0]])
+    assert not VersionSelection(first).permits(keys[1])
+    first['confirmed_memberships'].clear()
+    with store.read_view(pinned=True) as reader:
+        second = reader.tracks.version_policy(destination=[keys[0]])
+    assert not VersionSelection(second).permits(keys[1])
+    assert len(loads) == 1
+
+    group = next(row for row in store.tracks.recording_relationships('remix-cache')['relationships']
+                 if row['kind'] == 'version_group')
+    store.tracks.edit_recording_relationships('remix-cache', 'split', relationship=group['id'], now=21)
+    with store.read_view(pinned=True) as reader:
+        split = reader.tracks.version_policy(destination=[keys[0]])
+    assert split['membership_revision'] != second['membership_revision']
+    assert VersionSelection(split).permits(keys[1])
+    assert len(loads) == 2
+
+
+def test_complete_rank_rows_per_pool_limit_and_chunked_additional_artists(file_backed_store):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from yt_playlist.rec import home_cards
+    from yt_playlist.controllers.recommendation_publications import RecommendationPublications
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    pid = store.playlists.upsert_playlist(account, 'PL-2660', 'Owned', 0, 'h', 0)
+    e1 = store.tracks.upsert_track('v-2660-1', 'Song One', 'Artist One', 'Album 1', 180)
+    e2 = store.tracks.upsert_track('v-2660-2', 'Song Two', 'Artist Two', 'Album 2', 190)
+    store.playlists.set_playlist_tracks(pid, [e1, e2])
+    r1 = store.tracks.catalog_subject(e1)['recording_id']
+    r2 = store.tracks.catalog_subject(e2)['recording_id']
+    with store.conn:
+        pool_id = store.conn.execute(
+            "INSERT INTO recommendation_pools(surface,mode_key,pool_key,purpose,eligible_count) "
+            "VALUES ('home','all','wheelhouse','card',2) RETURNING id"
+        ).fetchone()[0]
+        store.conn.executemany(
+            'INSERT INTO recommendation_candidates(pool_id,recording_id,order_key,score,evaluated_at) VALUES (?,?,?,?,?)',
+            [(pool_id, r1, 0.0, 0.9, 100.0), (pool_id, r2, 1.0, 0.8, 100.0)],
+        )
+
+    queries = []
+    with store.read_view(pinned=True) as reader:
+        original_execute = reader.conn.execute
+
+        def trace_execute(sql, params=()):
+            if 'recording_additional_artists' in sql:
+                queries.append((sql, tuple(params)))
+            return original_execute(sql, params)
+
+        reader.conn.execute = trace_execute
+        try:
+            ranks_by_slot, facts = reader.recommendations.complete_ranks(
+                (('home', 'all', 'wheelhouse'),),
+                include_metadata=True,
+                per_pool_limit=1,
+            )
+        finally:
+            reader.conn.execute = original_execute
+
+    assert len(ranks_by_slot[0]) == 1
+    assert set(facts) == {r1}
+    assert ranks_by_slot[0][0][2:] == (0, 0.9, r1)
+    assert len(queries) == 1
+    assert 'WHERE recording_id IN (?)' in queries[0][0]
+    assert queries[0][1] == (r1,)
+
+    # Verify Mix Tapes batch cache shares across ephemeral HomeCards.live instances and invalidates on write.
+    loads = []
+    orig_mix = RecommendationPublications.mix_candidates
+
+    def counted_mix(self, *args, **kwargs):
+        loads.append(True)
+        return orig_mix(self, *args, **kwargs)
+
+    class NullJobs:
+        def latest(self, kind, parameters):
+            return None
+
+    home_cards._MIX_BATCH_CACHE.clear()
+    summary = {'breadth': {'families': {}}, 'eras': {}, 'genre_options': []}
+    orig_attr = RecommendationPublications.mix_candidates
+    RecommendationPublications.mix_candidates = counted_mix
+    try:
+        for _ in range(2):
+            with store.read_view(pinned=True) as reader:
+                cards = home_cards.HomeCards.live(reader, NullJobs(), SimpleNamespace(warning=lambda *a, **k: None), summary)
+                batch_key = (reader.recommendations.catalog_read_version(), reader.db_epoch())
+                if (cached := home_cards._get_cached_mix_batch(store, batch_key)) is None:
+                    loaded_batch = cards._load_mix_batch(100.0, None)
+                    home_cards._set_cached_mix_batch(store, batch_key, loaded_batch, ())
+                else:
+                    rebound = cached[0].candidates.rebind(reader.recommendations.repository)
+                    assert rebound.repository is reader.recommendations.repository
+        assert len(loads) == 1
+        store.settings.set_setting('cache_bump_2660', '1')
+        with store.read_view(pinned=True) as reader:
+            cards = home_cards.HomeCards.live(reader, NullJobs(), SimpleNamespace(warning=lambda *a, **k: None), summary)
+            next_key = (reader.recommendations.catalog_read_version(), reader.db_epoch())
+            if home_cards._get_cached_mix_batch(store, next_key) is None:
+                cards._load_mix_batch(101.0, None)
+        assert len(loads) == 2
+    finally:
+        RecommendationPublications.mix_candidates = orig_attr
+        home_cards._MIX_BATCH_CACHE.clear()

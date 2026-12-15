@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from yt_playlist.rec import rose
+from yt_playlist.web import rose
 
 
 @pytest.mark.parametrize("highest,scale", [(1.06, .15), (1.5, .5)])

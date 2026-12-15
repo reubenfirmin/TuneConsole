@@ -6,7 +6,7 @@ from pathlib import Path
 
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core import fao, file_paths
+from yt_playlist.core import fao, file_pack, file_paths
 from yt_playlist.core.file_collection import collector, retained_reader
 from yt_playlist.core.native_metadata_policy import source_key as native_source_key
 from yt_playlist.repos import metadata_file_writes, runtime_metadata_choices as choices
@@ -31,7 +31,7 @@ def publish(conn, kind, owner, revision, data):
     record = contract.describe(kind, owner, revision, data)
     previous = metadata_file_writes.reference(conn, kind, owner, revision)
     if previous:
-        if previous[1:] != (record['digest'], record['size']):
+        if previous[1:3] != (record['digest'], record['size']):
             raise ValueError('Runtime metadata revision cannot change its content')
         port.read(kind, owner, revision, reference=previous)
         return contract.record_path(port.root, previous[0])
@@ -121,12 +121,30 @@ def read_at(root, kind, owner, revision, *, missing=False, max_bytes=MAX_BYTES, 
         if missing:
             return None
         raise ValueError('Missing runtime metadata file receipt')
-    path = contract.record_path(root, reference[0])
     limit = min(max_bytes, MAX_BYTES)
-    if type(reference[2]) is not int or not 0 < reference[2] <= limit:
+    identity, digest, size = reference[:3]
+    pack_file_id = reference[3] if len(reference) >= 6 else None
+    if type(size) is not int or not 0 < size <= limit:
         raise WorkBudgetExceeded('Runtime metadata document exceeds its byte budget')
+    if pack_file_id is not None:
+        pack_offset, pack_length = reference[4], reference[5]
+        path = contract.record_path(root, pack_file_id)
+        try:
+            encoded = file_pack.read_slice(path, pack_offset, pack_length, digest=digest, max_bytes=limit)
+        except FileNotFoundError:
+            if missing:
+                return None
+            raise ValueError('Missing runtime metadata document: ' + str(path)) from None
+        except fao.FileBudgetExceeded as exc:
+            raise WorkBudgetExceeded('Runtime metadata document exceeds its byte budget') from exc
+        except fao.CorruptFile as exc:
+            raise ValueError('Runtime metadata file differs from its SQL receipt') from exc
+        if len(encoded) != size:
+            raise ValueError('Runtime metadata file differs from its SQL receipt')
+        return verified_data(encoded, kind, owner, revision)
+    path = contract.record_path(root, identity)
     try:
-        encoded = fao.read(path, max_bytes=limit, digest=reference[1]).bytes
+        encoded = fao.read(path, max_bytes=limit, digest=digest).bytes
     except FileNotFoundError:
         if missing:
             return None
@@ -135,14 +153,22 @@ def read_at(root, kind, owner, revision, *, missing=False, max_bytes=MAX_BYTES, 
         raise WorkBudgetExceeded('Runtime metadata document exceeds its byte budget') from exc
     except fao.CorruptFile as exc:
         raise ValueError('Runtime metadata file differs from its SQL receipt') from exc
-    if len(encoded) != reference[2]:
+    if len(encoded) != size:
         raise ValueError('Runtime metadata file differs from its SQL receipt')
     return verified_data(encoded, kind, owner, revision)
 
 
 def verified_data(encoded, kind, owner, revision):
     document = json.loads(encoded)
-    body = document.get('body') if isinstance(document, dict) else None
+    if not isinstance(document, dict):
+        raise ValueError('Runtime metadata document differs from its owner or checksum')
+    if document.get('format') == 2:
+        if (document.get('kind') == kind and document.get('owner') == list(owner)
+                and document.get('revision') == revision and 'data' in document):
+            return document['data']
+        raise ValueError('Runtime metadata document differs from its owner or checksum')
+    # XXX: legacy metadata-runtime v1 {body, sha256} envelope reader (#2628)
+    body = document.get('body')
     if (not isinstance(body, dict) or set(document) != {'body', 'sha256'}
             or body.get('format') != 1 or body.get('kind') != kind
             or body.get('owner') != list(owner) or body.get('revision') != revision

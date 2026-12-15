@@ -2,8 +2,7 @@
 import json
 from math import isfinite
 
-from yt_playlist.repos.worker_settings import read, save
-from yt_playlist.repos.state_document_files import PREPARATION
+from yt_playlist.repos.state_document_files import PREPARATION, WORKERS
 
 KEYS = {'rec_preparation_basis': 'basis', 'rec_preparation_full': 'full', 'rec_preparation_fit': 'fit'}
 FIELDS = {
@@ -21,17 +20,24 @@ CHECKPOINTS = {key: f'content_preparation_{phase}' for key, phase in KEYS.items(
 FIT_VERSION = 'content_fit_version'
 
 
+def _owner_for(key):
+    return PREPARATION if key == 'rec_preparation_full' else WORKERS
+
+
+def read_checkpoint(conn, key, default=None):
+    document = _owner_for(key).read(conn, CHECKPOINTS[key])
+    return default if document is None else document
+
+
 def get(conn, key, default=None):
-    if key == 'rec_preparation_full':
-        document = PREPARATION.read(conn, CHECKPOINTS[key])
-        return json.dumps(document) if document is not None else default
-    return read(conn, CHECKPOINTS[key], default)
+    document = read_checkpoint(conn, key)
+    return json.dumps(document) if document is not None else default
 
 
 def fitted_revision(conn):
     """A reassignment can remove the newest row from both fitted corpora."""
-    basis = json.loads(get(conn, 'rec_preparation_basis') or '{}')
-    full = PREPARATION.read(conn, CHECKPOINTS['rec_preparation_full']) or {}
+    basis = read_checkpoint(conn, 'rec_preparation_basis') or {}
+    full = read_checkpoint(conn, 'rec_preparation_full') or {}
     return max(basis.get('serial', 0), full.get('content', 0))
 
 
@@ -42,17 +48,18 @@ def _nonnegative(value):
 def put(conn, values):
     for key, raw in values.items():
         phase = KEYS[key]
-        value = json.loads(raw) if raw else {}
+        if isinstance(raw, str):
+            value = json.loads(raw) if raw else {}
+        else:
+            value = raw if raw is not None else {}
         allowed = set(FIELDS[key]) | ({'config'} if phase == 'full' else {'phase_bytes'})
         if phase == 'basis':
             allowed.add('modes')
         if not isinstance(value, dict) or set(value) - allowed:
             raise ValueError('Unsupported content preparation checkpoint')
+        owner = _owner_for(key)
         if not raw:
-            if phase == 'full':
-                PREPARATION.clear(conn, CHECKPOINTS[key])
-            else:
-                save(conn, CHECKPOINTS[key], None)
+            owner.clear(conn, CHECKPOINTS[key])
             continue
         if phase == 'fit' and value.get('state') not in (None, 'ready', 'waiting', 'deferred'):
             raise ValueError('Unsupported content fit state')
@@ -82,6 +89,4 @@ def put(conn, values):
         value = {field: value for field, value in value.items() if value is not None}
         if phase == 'full':
             value.setdefault('at', None)
-            PREPARATION.write(conn, CHECKPOINTS[key], value)
-        else:
-            save(conn, CHECKPOINTS[key], json.dumps(value, allow_nan=False))
+        owner.write(conn, CHECKPOINTS[key], value)

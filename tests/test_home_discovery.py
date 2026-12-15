@@ -17,7 +17,7 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, uncontended_file_consumer_store as store)
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
-from yt_playlist.composition import mode_composition, pool_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.rec import discover, fresh_pool, home_cards, home_prepared, home_vibe, surfaces
 from yt_playlist.web.app import create_app
 
@@ -176,7 +176,7 @@ def test_persisted_recommendations_are_ready_when_discover_opens_and_survive_ref
     monkeypatch.setattr(discover.ContentProjection, "fit", forbidden)
     monkeypatch.setattr(surfaces, "cold_candidates", forbidden)
     monkeypatch.setattr(pool_composition, "prepare_fresh", forbidden)
-    monkeypatch.setattr(mode_composition, "scheduled", forbidden)
+    monkeypatch.setattr(pool_composition, "scheduled", forbidden)
     initial = client.get("/")
     assert initial.status_code == 200
     assert 'hx-get="/?panel=discover&amp;fragment=1"' in initial.text
@@ -383,7 +383,7 @@ def test_discovery_survives_model_cache_invalidation_and_rechecks_eligibility(st
     monkeypatch.setattr(discover.ContentProjection, 'fit', forbidden)
     monkeypatch.setattr(surfaces, 'cold_candidates', forbidden)
     monkeypatch.setattr(pool_composition, 'prepare_fresh', forbidden)
-    monkeypatch.setattr(mode_composition, 'scheduled', forbidden)
+    monkeypatch.setattr(pool_composition, 'scheduled', forbidden)
     # The journey gate may read the existing ranked Fresh reserve. Forbid
     # ranking itself, rather than its bounded, eligibility-filtered reader.
     monkeypatch.setattr(home_vibe, 'rank', forbidden)

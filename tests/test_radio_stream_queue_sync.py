@@ -239,7 +239,7 @@ def test_native_boundary_does_not_skip_a_local_next_occurrence(switched_radio, t
     assert h.ctx.store.playlists.edit_device_playlist(
         h.started['local_id'], saved['content_hash'], 'insert_after',
         occurrence=saved['entries'][0]['id'],
-        added=[(source['id'], source['recording_id'], None, 'local', source['id'])])
+        added=[(source['id'], source['recording_id'], None)])
     h.radio.recordings.reconcile(h.radio.session)
     local = h.radio.recordings.entries(h.radio.session, position=1, count=1)[0]
     assert local['source'] == 'local'

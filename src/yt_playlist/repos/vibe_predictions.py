@@ -23,7 +23,98 @@ ACOUSTICBRAINZ = '*acousticbrainz'
 JOINT_ARTIST = '@joint-artist:'
 RECORDING_ARTIST = '@recording-artist:'
 CAPTURE_RUN_PAGE = 16
+RETAIN_SECONDS = 7 * 86400
 _UNSET = object()
+_ACOUSTICBRAINZ_VIBES = ('cruise', 'release', 'relax', 'uplift', 'energize', 'concentrate')
+_ACOUSTICBRAINZ_VIBE_SET = frozenset(_ACOUSTICBRAINZ_VIBES)
+
+
+def _served_fit_tuples(conn, recording_ids, *, positive_support_only=False, full_columns=True):
+    """Read served vibe fits as compact tuples, skipping AB fallback when all 6 vibes exist."""
+    ids = sorted({rid for rid in recording_ids if rid is not None})
+    if not ids:
+        return []
+    columns = (
+        'recording_id,vibe,score,support,source,recordings,variance,prediction_id'
+        if full_columns
+        else 'recording_id,vibe,score,support,source'
+    )
+    rows = []
+    present = set()
+    ab_counts = {}
+    for batch in chunked(ids):
+        marks = in_placeholders(batch)
+        for row in conn.execute(
+            f'SELECT {columns} FROM recording_vibes WHERE recording_id IN ({marks}) '
+            "AND source NOT IN ('provider_measurement','heuristic')",
+            batch,
+        ).fetchall():
+            rid, vibe = row[0], row[1]
+            if vibe in _ACOUSTICBRAINZ_VIBE_SET:
+                present.add((rid, vibe))
+                ab_counts[rid] = ab_counts.get(rid, 0) + 1
+            if positive_support_only and not (row[3] is not None and row[3] > 0):
+                continue
+            rows.append(tuple(row))
+    missing = [rid for rid in ids if ab_counts.get(rid, 0) < len(_ACOUSTICBRAINZ_VIBES)]
+    if not missing:
+        return rows
+    has_acousticbrainz = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rec_musical_links'"
+    ).fetchone() is not None
+    if not has_acousticbrainz:
+        return rows
+    has_ab_index = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_recording_acousticbrainz_estimates'"
+    ).fetchone() is not None
+    ab_source = ('recordings r INDEXED BY ix_recording_acousticbrainz_estimates'
+                 if has_ab_index else 'recordings r')
+    for batch in chunked(missing):
+        marks = in_placeholders(batch)
+        for row in conn.execute(f'''
+            SELECT r.id AS recording_id,
+                   r.acousticbrainz_cruise,r.acousticbrainz_release,r.acousticbrainz_relax,
+                   r.acousticbrainz_uplift,r.acousticbrainz_energize,r.acousticbrainz_concentrate
+            FROM {ab_source}
+            CROSS JOIN rec_musical_links l INDEXED BY ix_musical_links_acousticbrainz_classifiers
+              ON l.recording_id=r.id AND l.classifier_danceability IS NOT NULL
+            CROSS JOIN rec_musical_sources s ON s.id=l.source_id
+            WHERE r.id IN ({marks})
+              AND s.provider='acousticbrainz' AND s.scope='recording'
+              AND lower(r.effective_mb_recording_id)=lower(s.entity_id)
+              AND (r.acousticbrainz_cruise IS NOT NULL OR r.acousticbrainz_release IS NOT NULL
+                   OR r.acousticbrainz_relax IS NOT NULL OR r.acousticbrainz_uplift IS NOT NULL
+                   OR r.acousticbrainz_energize IS NOT NULL OR r.acousticbrainz_concentrate IS NOT NULL)
+              AND EXISTS (SELECT 1 FROM track_sources ts WHERE ts.recording_id=r.id)
+              AND EXISTS (
+                  SELECT 1 FROM recording_identifiers identifier INDEXED BY ix_acousticbrainz_musicbrainz_match
+                  WHERE identifier.scheme='musicbrainz' AND identifier.entity_type='recording'
+                    AND identifier.recording_id=r.id AND identifier.source='musicbrainz'
+                    AND identifier.status<>'conflicting' AND identifier.value COLLATE NOCASE=lower(s.entity_id)
+              )
+        ''', batch).fetchall():
+            rid = row[0]
+            for vibe, score in zip(_ACOUSTICBRAINZ_VIBES, row[1:]):
+                if score is not None and (rid, vibe) not in present:
+                    rows.append((
+                        (rid, vibe, score, 1.0, 'acousticbrainz_estimate', None, None, None)
+                        if full_columns else (rid, vibe, score, 1.0, 'acousticbrainz_estimate')
+                    ))
+    return rows
+
+
+def served_fits_for_recordings(conn, recording_ids, *, positive_support_only=False):
+    """Read current served vibe fits for bounded recording_ids without 6x view scans."""
+    return [{
+        'recording_id': row[0],
+        'vibe': row[1],
+        'score': row[2],
+        'support': row[3],
+        'source': row[4],
+        'recordings': row[5],
+        'variance': row[6],
+        'prediction_id': row[7],
+    } for row in _served_fit_tuples(conn, recording_ids, positive_support_only=positive_support_only)]
 
 
 class VibePredictionsRepo(Repo):
@@ -144,7 +235,6 @@ class VibePredictionsRepo(Repo):
 
     @synchronized
     def retire_history(self, now, after, limit=128):
-        from yt_playlist.core.vibe_history import RETAIN_SECONDS
         if type(limit) is not int or not 1 <= limit <= 1024:
             raise ValueError('Invalid vibe history collection budget')
         removed = 0
@@ -533,7 +623,7 @@ class VibePredictionsRepo(Repo):
                         'JOIN rec_musical_sources s ON s.id=l.source_id '
                         f"WHERE l.recording_id IN ({marks}) AND s.scope IN ('recording','artist','release')",
                         batch))
-            for table in (self.entry_artists_table, 'track_sources', 'unresolved_items'):
+            for table in (self.entry_artists_table, 'track_sources'):
                 guards.enter_context(keyed_reads(self._store, table, entries))
             guards.enter_context(keyed_reads(self._store, 'rec_musical_sources', sources))
             video_cache = {}
@@ -648,15 +738,10 @@ class VibePredictionsRepo(Repo):
                     + in_placeholders(batch) + ')', batch))
         # The served fits view checks the selected MusicBrainz ID for provider
         # estimates. Other recording metadata cannot change these results.
-        rows = []
         with column_group_reads(self._store, 'recordings', 'vibe_evidence'), \
                 keyed_reads(self._store, 'recording_vibes', ids):
-            for batch in chunked(ids):
-                rows.extend((ids[row['recording_id']], dict(row)) for row in self.conn.execute(
-                    'SELECT recording_id,vibe,score,support,source,recordings,variance,prediction_id '
-                    'FROM served_vibe_fits WHERE recording_id IN (' + in_placeholders(batch) + ') AND support>0',
-                    batch))
-        return rows
+            fits = served_fits_for_recordings(self.conn, list(ids), positive_support_only=True)
+            return [(ids[row['recording_id']], row) for row in fits]
 
     @snapshot_read
     def fit_scores(self, keys, preset):
@@ -702,6 +787,23 @@ class VibePredictionsRepo(Repo):
                 ''', (*batch, preset)):
                     result[row['identity_key']] = dict(row)
         return result
+
+    @snapshot_read
+    def confidence_histogram(self):
+        """Aggregate specialist confidence decile counts directly in SQL."""
+        return self.conn.execute(f'''
+            WITH eligible AS NOT MATERIALIZED ({recording_library.ENRICHMENT_SQL})
+            SELECT fit.vibe,
+                   min(9, CAST((fit.support * max(0.0, 1.0 - fit.variance / 0.25)) * 10 AS INTEGER)) AS band,
+                   count(*) AS songs
+            FROM served_vibe_fits fit
+            JOIN eligible USING(recording_id)
+            JOIN vibe_definitions d ON d.vibe=fit.vibe AND d.kind='specialist'
+            WHERE fit.source IN ('artist','artist_genre','genre')
+              AND fit.variance IS NOT NULL AND fit.variance>=0
+              AND fit.support>0 AND fit.support<=1
+            GROUP BY fit.vibe, band
+        ''').fetchall()
 
     @snapshot_read
     def confidence_rows(self):

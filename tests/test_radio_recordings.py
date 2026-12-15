@@ -860,7 +860,7 @@ def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(stor
     from fastapi.testclient import TestClient
     from tests.conftest import FakeClient
     from yt_playlist.library import generated_acquisition as playlist_generated
-    from yt_playlist.composition.worker_composition import collection_commands
+    from yt_playlist.controllers.recommendation_jobs import CollectionCommands
     from yt_playlist.web.app import create_app
 
     store.tracks.publish_local_music(snapshot(tmp_path), 10)
@@ -884,7 +884,7 @@ def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(stor
         assert repo.confirm_mirror(local_id, {'local_revision': revision, 'items': []}, attempt_marker=marker)
         assert any(p.id == local_id for p in store.playlists.get_quarantined_playlists())
 
-        protected = collection_commands(app.state.ctx.rec_worker).protected_playlists
+        protected = CollectionCommands.for_context(app.state.ctx, app.state.ctx.work).protected_playlists
         assert remote in protected()
         assert playlist_generated.gc_generated_playlists(
             store, {account: FakeClient()}, app.state.ctx.now_fn(), protected_playlists=protected) == []
@@ -1129,8 +1129,7 @@ def test_playlist_radio_keeps_recordings_and_changes_only_unheard_future(store, 
         assert radio.session.tracks[radio.session.position] == current
 
 
-@pytest.mark.parametrize('choice', ['local-policy', 'local-pin', 'youtube-pin', 'repeated-recording'])
-def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(store, tmp_path, monkeypatch, choice):
+def test_selecting_a_saved_radio_song_preserves_its_occurrence_order(store, tmp_path, monkeypatch):
     import time
     from fastapi.testclient import TestClient
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
@@ -1157,8 +1156,7 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
         following = radio.recording_transition(started['episode_id'], initial[0]['occurrenceId'], advance=True)
         assert following['entries'][0]['occurrenceId'] == initial[1]['occurrenceId']
         assert radio.rotate_recording(started['episode_id'], initial[1]['occurrenceId'])['ok']
-        if choice == 'repeated-recording':
-            assert radio.rotate_recording(started['episode_id'], initial[2]['occurrenceId'])['ok']
+        assert radio.rotate_recording(started['episode_id'], initial[2]['occurrenceId'])['ok']
         # Application rotation is immediate; wait for scheduled direction
         # preparation explicitly before trying to choose one of its songs.
         deadline = time.monotonic() + 10
@@ -1167,11 +1165,8 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
         assert not radio.session.directions_worker_active
         assert radio.work.wait(10)
         monkeypatch.setattr(radio.queue, 'selected', radio.queue.dispatch)
-        target_position = 5 if choice == 'repeated-recording' else 3 if choice == 'youtube-pin' else 2
+        target_position = 5
         target = initial[target_position]
-        playlist = store.playlists.device_playlist(started['local_id'])
-        assert api.set_playlist_source(started['local_id'], target['occurrenceId'], playlist['content_hash'],
-            **({'policy': 'local'} if choice == 'local-policy' else {'pin': ordered[target_position]['id']}))
         before = store.playlists.device_playlist(started['local_id'])
         directions = radio.session.directions
         branch = directions.slots[directions.active]
@@ -1185,7 +1180,7 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
         entry = selected['entries'][0]
         assert entry['occurrenceId'] == target['occurrenceId']
         assert entry['sourceId'] == ordered[target_position]['id']
-        assert entry['source'] == ('youtube' if choice == 'youtube-pin' else 'local')
+        assert entry['source'] == 'local'
         assert store.playlists.device_playlist(started['local_id']) == before
         assert radio.session.heard == history
         # Rotation follows the application's requested occurrence; native

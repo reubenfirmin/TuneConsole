@@ -75,18 +75,6 @@ class EnrichmentRepo(Repo):
                 'sources': metadata.selected_sources(self.conn, entry,
                     (*metadata_values.ITEM_FIELDS, *metadata_values.RECORDING_FIELDS))}
 
-    @snapshot_read
-    def hint_inputs(self, entry, fields):
-        track = self.conn.execute('SELECT * FROM catalog_tracks WHERE id=?', (entry,)).fetchone()
-        if track is None:
-            return None
-        result = {}
-        for field in fields:
-            if field not in (*metadata_values.ITEM_FIELDS, *metadata_values.RECORDING_FIELDS):
-                continue
-            result[field] = {'current': track[field], 'source': metadata.selected_source(self.conn, entry, field), 'hints': []}
-        return {'entry_id': entry, 'layout': 'runtime', 'fields': result}
-
     @contextmanager
     def conflict_transaction(self):
         with self._lock:
@@ -96,11 +84,8 @@ class EnrichmentRepo(Repo):
 
     @contextmanager
     def file_reservation(self):
-        with self._lock:
-            if self.conn.in_transaction:
-                raise ValueError('Metadata file reservation requires its own transaction')
-            with self.conn.atomic():
-                yield
+        with self._lock, metadata_file_writes.file_reservation(self.conn):
+            yield
 
     @snapshot_read
     def conflict_inputs(self, track_id, field=None):
@@ -170,7 +155,7 @@ class EnrichmentRepo(Repo):
         if column not in _ALLOWED_RESOLUTION_COLUMNS:
             raise ValueError(f'Invalid enrichment resolution column: {column}')
         row = self.conn.execute(
-            f"SELECT c.candidates, t.{column} current_value FROM enrichment_conflict c "
+            f"SELECT t.{column} current_value FROM enrichment_conflict c "
             "JOIN catalog_tracks t ON t.id=c.track_id WHERE c.track_id=? AND c.field=?",
             (track_id, field)).fetchone()
         if row is None:

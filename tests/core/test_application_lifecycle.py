@@ -41,7 +41,7 @@ def test_retained_owner_failure_releases_already_admitted_lifetimes(monkeypatch,
         assert events == [('enter', 'registered'), ('enter', 'evidence'),
                           ('exit', 'registered')]
     else:
-        names = ('registered', 'evidence', 'served', 'collections', 'groups', 'recommendations', 'metadata-runtime')
+        names = ('registered', 'evidence', 'served', 'collections', 'recommendations', 'metadata-runtime')
         assert events == ([('enter', name) for name in names] +
                           [('exit', name) for name in reversed(names)])
 

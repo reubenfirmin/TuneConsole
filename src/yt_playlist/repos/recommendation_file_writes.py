@@ -3,9 +3,9 @@
 The calling repository owns its transaction. These functions never access files
 or open a transaction.
 """
-from yt_playlist.core.document_paths import record_id
+from yt_playlist.core.file_paths import document_record_id as record_id
 from yt_playlist.core.recommendation_content import FILE_IDENTITY, FILE_KIND
-from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.repos import collection_file_writes
 from yt_playlist.repos.collection_file_writes import validate_receipt
 
 OWNERS = frozenset({'listening_output_files', 'home_display_files',
@@ -40,29 +40,17 @@ def reserve_output(conn, owner, surface, chunk_key, integrity):
 def complete(conn, identity, owner, surface, chunk_key, reference):
     if record_id(reference[0]) != identity:
         raise ValueError('Recommendation file reservation changed before completion')
-    changed = conn.execute(
-        "UPDATE collection_file_writes SET file_status='ready' "
-        f"WHERE kind='{FILE_KIND}' AND {FILE_IDENTITY}=? "
-        'AND receipt_subkind=? AND owner_id=? AND owner_revision=? '
-        'AND content_digest=? AND byte_size=? '
-        "AND file_status='pending'",
+    collection_file_writes.complete_ready(
+        conn, FILE_KIND,
+        f'{FILE_IDENTITY}=? AND receipt_subkind=? AND owner_id=? AND owner_revision=? AND content_digest=? AND byte_size=?',
         (identity, owner, surface, chunk_key, *reference[1:]),
-    ).rowcount
-    if changed != 1:
-        raise ValueError('Recommendation file reservation changed before completion')
+        error_message='Recommendation file reservation changed before completion',
+    )
 
 
 def discard_pending(conn, identities):
     """Delete uncompleted pending recommendation-output reservations."""
-    ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
-    if not ids:
-        return 0
-    removed = 0
-    for batch in chunked(ids):
-        marks = in_placeholders(batch)
-        removed += conn.execute(
-            f"DELETE FROM collection_file_writes WHERE kind='{FILE_KIND}' "
-            f'AND {FILE_IDENTITY} IN ({marks}) '
-            "AND file_status='pending' AND selected=0 AND display_key IS NULL",
-            batch).rowcount
-    return removed
+    return collection_file_writes.delete_identities(
+        conn, FILE_KIND, identities, id_column=FILE_IDENTITY,
+        extra_where="file_status='pending' AND selected=0 AND display_key IS NULL",
+    )

@@ -1,4 +1,5 @@
 """StaticFiles admission/conditional requests with managed original-byte delivery."""
+import gzip
 from hashlib import sha256
 from pathlib import Path
 
@@ -17,7 +18,7 @@ APP_SHELL_SCRIPTS = (
     'music-client-player', 'setup-status',
     'playback-controls', 'album-player', 'album-library', 'app',
     'music-search', 'app-navigation', 'rating-actions', 'player-card', 'album-listening',
-    'onboarding-playback', 'song-actions', 'custom-commands', 'visualization-tooltips',
+    'onboarding-playback', 'song-actions', 'command-run', 'visualization-tooltips',
     'app-update',
 )
 _LISTENING_ANCHOR = APP_SHELL_SCRIPTS.index('app-navigation') + 1
@@ -42,6 +43,26 @@ def _cache_control(scope):
     return 'no-cache'
 
 
+def _accepts_gzip(scope):
+    return scope.get('method') == 'GET' and 'gzip' in Headers(scope=scope).get('accept-encoding', '').lower()
+
+
+def _encoded_response(content, gz_content, etag, media_type, scope):
+    gzip_body = _accepts_gzip(scope)
+    headers = {
+        'etag': f'{etag[:-1]}-gzip"' if gzip_body else etag,
+        'cache-control': _cache_control(scope),
+        'vary': 'Accept-Encoding',
+        'content-length': str(len(gz_content if gzip_body else content)),
+    }
+    if gzip_body:
+        headers['content-encoding'] = 'gzip'
+        body = gz_content
+    else:
+        body = content if scope['method'] == 'GET' else b''
+    return Response(body, media_type=media_type, headers=headers)
+
+
 class ManagedStaticFiles(StaticFiles):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -49,9 +70,8 @@ class ManagedStaticFiles(StaticFiles):
         self._stylesheet = None
 
     def bundle_response(self, path, scope):
-        content, etag = self.bundle(path)
-        result = Response(content if scope['method'] == 'GET' else b'', media_type=STATIC_BUNDLES[path][3], headers={
-            'etag': etag, 'cache-control': _cache_control(scope), 'content-length': str(len(content))})
+        content, gz_content, etag = self.bundle(path)
+        result = _encoded_response(content, gz_content, etag, STATIC_BUNDLES[path][3], scope)
         return NotModifiedResponse(result.headers) if self.is_not_modified(result.headers, Headers(scope=scope)) else result
 
     def bundle(self, path):
@@ -62,7 +82,8 @@ class ManagedStaticFiles(StaticFiles):
         cached = self._bundles.get(path)
         if cached is None or cached[0] != identities:
             content = separator.join(fao.read_asset(path).bytes for path in paths)
-            cached = self._bundles[path] = identities, content, f'"{sha256(content).hexdigest()}"'
+            gz_content = gzip.compress(content, compresslevel=6)
+            cached = self._bundles[path] = identities, content, gz_content, f'"{sha256(content).hexdigest()}"'
         return cached[1:]
 
     async def get_response(self, path, scope):
@@ -76,12 +97,12 @@ class ManagedStaticFiles(StaticFiles):
             cached = self._stylesheet
             if cached is None or cached[0] != identity:
                 content = fao.read_asset(full_path).bytes
-                cached = self._stylesheet = identity, content, f'"{sha256(content).hexdigest()}"'
-            _, content, etag = cached
-            result = Response(content if scope['method'] != 'HEAD' else b'', media_type='text/css', headers={
-                'etag': etag, 'cache-control': _cache_control(scope), 'content-length': str(len(content))})
+                gz_content = gzip.compress(content, compresslevel=6)
+                cached = self._stylesheet = identity, content, gz_content, f'"{sha256(content).hexdigest()}"'
+            _, content, gz_content, etag = cached
+            result = _encoded_response(content, gz_content, etag, 'text/css', scope)
         else:
-            result = response(fao.read_asset(full_path))
+            result = response(fao.read_asset(full_path), headers={'cache-control': _cache_control(scope)})
         result.status_code = status_code
         if self.is_not_modified(result.headers, Headers(scope=scope)):
             return NotModifiedResponse(result.headers)

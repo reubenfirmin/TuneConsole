@@ -35,7 +35,7 @@ def test_newer_edit_during_publish_wins_and_is_delivered_once(output_only, requi
         return 'saved', revision
 
     playback.clients = dict
-    playback.youtube = Mock(mirror_state=lambda pid: dict(state), publish_membership=publish)
+    playback.youtube = Mock(_store=None, mirror_state=lambda pid: dict(state), publish_membership=publish)
     playback.request = lambda pid, mirror, **kw: PlaybackRequest('saved', ('a', mirror['local_revision'], 'a'))
     playback.sync(delivery)
     playback.sync(delivery)

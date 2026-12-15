@@ -3,7 +3,7 @@ import re
 from typing import Literal
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.core.activity import activity_for
@@ -37,24 +37,32 @@ def build(ctx):
             recording_id, status, advance=advance,
             listening_choice=listening_choice)
 
+    def _history_version(history):
+        times = history.get('listening_times') or ()
+        return f'{len(times)}:{times[-1] if times else 0}'
+
     def render_track(request, track, known):
-        catalog = request.app.state.local_music.catalog
         video = track.get('source_key') or track['video_id']
-        local = catalog['tracks'].get(track.get('local_id'))
-        history = track_detail.history(ctx.store, video, track if known else None)
-        profile, sources, truncated = track_detail.profile_evidence(ctx.store, track, known)
+        local_id = track.get('local_id')
+        local = request.app.state.local_music.catalog['tracks'].get(local_id) if local_id else None
         browse = track.get('album_browse')
-        relationships = (ctx.store.tracks.recording_relationships(
-            video, local=bool(local), include_works=False, now=ctx.now()) if known else None)
-        rating = recording_rating(track) if known else 'INDIFFERENT'
         from yt_playlist.web.context import Ctx
-        playlists = Ctx.playlist_queries(ctx).listing(playlist_ids=[p['id'] for p in track['playlists']])
-        variants = track_detail.variants(ctx.store, track, relationships) if known else []
-        metadata_sources = ctx.store.enrichment_reports.track_metadata_provenance(track) if known else []
-        track.pop('_metadata_entries', None)
-        saved_album = bool(browse and browse in ctx.store.collection.saved_album_ids())
-        albums = ctx.store.tracks.recording_albums(
-            [track['recording_id'], *(row['recording_id'] for row in variants)]) if known else []
+        playlist_ids = [p['id'] for p in track['playlists']]
+        with ctx.store.read_view() as reader:
+            history = track_detail.history(reader, video, track if known else None)
+            profile, sources, truncated = track_detail.profile_evidence(reader, track, known)
+            relationships = (reader.tracks.recording_relationships(
+                video, local=bool(local), include_works=False, now=ctx.now()) if known else None)
+            rating = reader.tracks.recording_rating_status(track['recording_id']) if known else 'INDIFFERENT'
+            playlists = Ctx.playlist_queries(ctx).listing(playlist_ids=playlist_ids, reader=reader)
+            variants = track_detail.variants(reader, track, relationships) if known else []
+            metadata_sources = reader.enrichment_reports.track_metadata_provenance(track) if known else []
+            track.pop('_metadata_entries', None)
+            saved_album = bool(browse and browse in reader.collection.saved_album_ids(browse_ids=(browse,)))
+            albums = reader.tracks.recording_albums(
+                [track['recording_id'], *(row['recording_id'] for row in variants)]) if known else []
+            album_browses = [bid for bid in (browse, *(a.get('browse') for a in albums)) if bid]
+            saved_owners = reader.collection.saved_album_owners(browse_ids=album_browses)
         if not albums and (track.get('album') or browse):
             albums = [{'album': track.get('album') or 'Album', 'browse': browse,
                        'saved': saved_album,
@@ -65,21 +73,35 @@ def build(ctx):
             # Unidentified files have a temporary recording identity too.
             'can_like': known and (bool(track['rating_video_id']) or not track['identity_key'].startswith('@local-recording:')),
             'ledger': history['ledger'], 'listening_times': history['listening_times'],
+            'history_version': _history_version(history),
             'musical': describe(profile, sources, truncated=truncated),
             'variant_tracks': variants,
             'metadata_sources': metadata_sources,
             'playlist_rows': playlists['rows'], 'has_groups': playlists['has_groups'],
-            'albums': albums, 'saved_owners': ctx.store.collection.saved_album_owners(),
+            'albums': albums, 'saved_owners': saved_owners,
             'saved': saved_album,
             'is_owned_youtube_album': bool(browse and is_owned_youtube_album(browse)),
         })
 
     @router.get('/track/recording/{recording_id}/history')
-    def recording_history(request: Request, recording_id: int):
-        if not (track := ctx.store.tracks.recording_detail(recording_id)):
-            raise HTTPException(404, 'Track not found')
+    def recording_history(request: Request, recording_id: int, v: str = ''):
+        client_version = v or request.headers.get('X-History-Version', '')
+        with ctx.store.read_view() as reader:
+            if client_version:
+                version = reader.tracks.track_play_ledger_version(
+                    recording_id, limit=track_detail.HISTORY_LEDGER_LIMIT)
+                if version is None:
+                    raise HTTPException(404, 'Track not found')
+                if version == client_version:
+                    return Response(status_code=204)
+            if not (track := reader.tracks.recording_detail(recording_id)):
+                raise HTTPException(404, 'Track not found')
+            history = track_detail.history(reader, None, track)
+        version = _history_version(history)
+        if client_version and client_version == version:
+            return Response(status_code=204)
         return ctx.templates.TemplateResponse(request, '_partials/track_history.html',
-                                              track_detail.history(ctx.store, None, track))
+                                              {**history, 'history_version': version})
 
     @router.get('/track/recording/{recording_id}')
     def recording_page(request: Request, recording_id: int):
@@ -124,14 +146,25 @@ def build(ctx):
         return RedirectResponse(track_url(track), status_code=303)
 
     @router.get('/track/{video_id}/history')
-    def track_history(request: Request, video_id: str):
+    def track_history(request: Request, video_id: str, v: str = ''):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', video_id):
             raise HTTPException(404, 'Track not found')
+        client_version = v or request.headers.get('X-History-Version', '')
         # Poll local listening evidence only. Opening a preview or pressing Play cannot create it.
-        identity = ctx.store.tracks.recording_for_source(video_id)
-        track = ctx.store.tracks.recording_detail(identity) if identity else None
+        with ctx.store.read_view() as reader:
+            identity = reader.tracks.recording_for_source(video_id)
+            if client_version:
+                version = (reader.tracks.track_play_ledger_version(identity, limit=track_detail.HISTORY_LEDGER_LIMIT)
+                           if identity else '0:0') or '0:0'
+                if version == client_version:
+                    return Response(status_code=204)
+            track = reader.tracks.recording_detail(identity) if identity else None
+            history = track_detail.history(reader, video_id, track)
+        version = _history_version(history)
+        if client_version and client_version == version:
+            return Response(status_code=204)
         return ctx.templates.TemplateResponse(request, '_partials/track_history.html',
-                                              track_detail.history(ctx.store, video_id, track))
+                                              {**history, 'history_version': version})
 
     # Register this after the existing /track/... literal and action routes.
     @router.get('/track/{video_id}')

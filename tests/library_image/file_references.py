@@ -3,12 +3,11 @@ from dataclasses import dataclass
 from pathlib import Path
 import time
 
-from yt_playlist.core import metadata_file_contract
+from yt_playlist.core import evidence_ledger, metadata_file_contract
+from yt_playlist.core.migrations import metadata_runtime_cutover
 from yt_playlist.composition import file_owners
-from yt_playlist.repos import choice_evidence_files, metadata_runtime_files, served_facts, served_impression_facts
-from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import metadata_runtime_files, served_facts, served_impression_facts
 from yt_playlist.repos import paid_description_access
-from yt_playlist.repos import runtime_metadata_choices
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
 
 
@@ -110,31 +109,55 @@ def document_file_references(conn):
                         yield owner, name, document, index, 'retained_filename'
 
 
+def _has_table(conn, table):
+    return conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
+def _runtime_choice_relation(conn):
+    installed = conn.execute("SELECT 1 FROM sqlite_schema WHERE name='current_runtime_choices'").fetchone()
+    return 'current_runtime_choices' if installed else 'metadata_runtime_choices'
+
+
 def publication_file_references(conn):
-    from yt_playlist.repos import recommendation_outputs
     from yt_playlist.repos import publication_files
 
-    for table in publication_files.PREFIXES:
-        if publication_files.installed_table(conn, table):
+    for table, prefix in publication_files.PREFIXES.items():
+        if _has_table(conn, table):
             if table == publication_files.REPORT_TABLE:
-                if conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (recommendation_outputs.REPORT_PARTS,)).fetchone():
+                if _has_table(conn, 'recommendation_report_parts'):
                     for identity, filename in conn.execute('SELECT id,filename FROM recommendation_report_parts'):
                         yield table, identity, Path(filename)
                 continue
             if not conn.execute("SELECT 1 FROM pragma_table_info(?) WHERE name='files'", (table,)).fetchone():
                 continue
-        if 'settings' in tables(conn):
-            for identity, _, _, filename, _, _ in publication_files.references(conn, table):
+            for identity, filename in conn.execute(
+                f'SELECT f.value->>0,f.value->>3 FROM {table} p,json_each(p.files) f'
+            ):
+                yield table, identity, Path(filename)
+            continue
+        for identity, _, _, filename, _, _ in publication_files.references(conn, table):
+            yield table, identity, Path(filename)
+        if 'settings' in tables(conn) and not publication_files.PREPARATION.available(conn):
+            relation = ('prepared_display_manifests'
+                        if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='view' AND name='prepared_display_manifests'").fetchone()
+                        else 'settings')
+            if prefix == publication_files.REPORT:
+                sql = (f"SELECT f.value->>0,f.value->>1 FROM {relation} p,json_each(p.value,'$.parts') f "
+                       "WHERE p.key GLOB ? AND f.type='array'")
+            else:
+                sql = (f"SELECT f.value->>0,f.value->>3 FROM {relation} p,json_each(p.value,'$.files') f "
+                       "WHERE p.key GLOB ? AND f.type='array'")
+            for identity, filename in conn.execute(sql, (prefix + '*',)):
                 yield table, identity, Path(filename)
 
 
 def _runtime_revisions(conn, source_tables):
     source_cols = {row[1] for row in conn.execute("PRAGMA table_info('rec_musical_sources')")}
     if 'metadata_runtime_providers' not in source_tables and 'source_key' not in source_cols:
-        yield from metadata_runtime_files.active_references(conn, choice_relation=runtime_metadata_choices.relation(conn))
+        yield from metadata_runtime_files.active_references(conn, choice_relation=_runtime_choice_relation(conn))
         return
     if 'metadata_runtime_providers' not in source_tables:
-        choice_relation = runtime_metadata_choices.relation(conn)
+        choice_relation = _runtime_choice_relation(conn)
         for recording, code, at in conn.execute(
                 'SELECT s.recording_id,p.metadata_provider_id,s.at FROM enrichment_provider_state s '
                 'JOIN enrichment_provider_config p ON p.provider=s.provider AND p.metadata_provider_id IS NOT NULL '
@@ -188,14 +211,14 @@ def owners(conn):
     from yt_playlist.core.migrations import managed_layout
     current = (conn.execute("SELECT 1 FROM pragma_table_info('schema_changes') WHERE name='name'").fetchone()
                and conn.execute("SELECT 1 FROM schema_changes WHERE name=?", (managed_layout.NAME,)).fetchone())
-    evidence = EvidenceReferences(choice_evidence_files.directory(conn), owned, not current)
-    yield 'choice_evidence', choice_evidence_files, (evidence,)
+    evidence = EvidenceReferences(evidence_ledger.directory(conn), owned, not current)
+    yield 'choice_evidence', evidence_ledger, (evidence,)
     if served_impression_facts.available(conn):
         root = served_facts.directory(conn)
         yield 'served', served_facts, (Reference(root / served_facts.relative(row['id']))
                                       for row in served_impression_facts.references(conn))
-    if (('metadata_runtime_choices' in source_tables or runtime_metadata_choices.relation(conn) == runtime_metadata_choices.VIEW)
-            and metadata_runtime.active(conn)):
+    if (('metadata_runtime_choices' in source_tables or _runtime_choice_relation(conn) == 'current_runtime_choices')
+            and metadata_runtime_cutover.runtime_active(conn)):
         revisions = _runtime_revisions(conn, source_tables)
         if 'metadata_file_references' in source_tables:
             root = metadata_runtime_files.directory(conn)
@@ -283,10 +306,11 @@ def reader_roots(conn):
     database = conn.execute('PRAGMA database_list').fetchone()[2]
     memory_key = getattr(conn, '_policy_memory_key', id(conn))
     yield from (file_paths.root_for_database(database, memory_key, domain) for domain in file_owners.owners())
-    yield choice_evidence_files.directory(conn)
+    yield evidence_ledger.directory(conn)
     if served_impression_facts.available(conn):
         yield served_facts.directory(conn)
-    if metadata_runtime.installed(conn) or runtime_metadata_choices.relation(conn) == runtime_metadata_choices.VIEW:
+    if (conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='view' AND name='current_runtime_choices'").fetchone() is not None
+            or _runtime_choice_relation(conn) == 'current_runtime_choices'):
         yield metadata_runtime_files.directory(conn)
     for table, module in (('sample_attributes', sample_files), ('album_feedback', collection_recovery),
             ('prepared_outputs', recommendation_outputs), ('metadata_deliveries', metadata_delivery_files)):
@@ -295,5 +319,5 @@ def reader_roots(conn):
     for table, domain in (('recommendation_policies', 'policies'), ('group_versions', 'groups')):
         if table in source_tables:
             yield file_paths.directory(conn, domain)
-    if recommendation_output_records.has_relation(conn, 'recommendation_chunks'):
+    if 'recommendation_chunks' in source_tables:
         yield recommendation_outputs.directory(conn)

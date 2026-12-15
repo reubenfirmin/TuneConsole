@@ -99,11 +99,13 @@ def impression_facts(items, keys, resolved, content, discovered, last_plays, gen
                          item.get("out_of_corpus") else "unknown",
             "last_played": last_plays.get(key), "video_id": details.get("video_id"),
         }
+        serving_context = {k: v for k, v in (item.get("serving_context") or {}).items()
+                           if k != 'intensity_ensemble'}
         rows.append({"identity_key": key, "rank": item.get("rank", rank),
                      "lane": item.get("lane") or lane, "mode_id": item.get("mode_id", mode_id),
                      "score": item.get("score"),
                      "provenance": {"ranker": ranker, **(provenance or {}),
-                                    **item.get("serving_context", {}), "candidate": candidate,
+                                    **serving_context, "candidate": candidate,
                                     "policy_kind": policy_kind, "propensity": propensity,
                                     "experiment": experiment,
                                     "score_available": item.get("score") is not None}})

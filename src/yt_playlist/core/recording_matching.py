@@ -73,6 +73,43 @@ def artists(row, aliases=None):
     return frozenset(aliases.get(key, key) for name in names if (key := artist_key(name)))
 
 
+_ALBUM_EDITION_RE = re.compile(
+    r'\s+(?:(?:\d+(?:st|nd|rd|th)\s+)?anniversary(?:\s+(?:super\s+)?(?:deluxe|expanded|special|remaster(?:ed)?))*(?:\s+(?:edition|version))?|'
+    r'(?:super\s+)?deluxe(?:\s+(?:edition|version|remaster(?:ed)?))*|'
+    r'expanded(?:\s+(?:edition|version))?|special(?:\s+(?:edition|version))?|'
+    r'complete(?:\s+(?:edition|version))?|collector[\'’]?s(?:\s+(?:edition|version))?|'
+    r'(?:\d{4}\s+)?(?:(?:\d+(?:st|nd|rd|th)\s+)?anniversary\s+)?'
+    r'remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:edition|version))?|'
+    r'(?:with\s+)?bonus(?:\s+tracks?)?(?:\s+(?:edition|version))?|'
+    r'dj\s+mix|mixed(?:\s+version)?|explicit|clean)$',
+    re.I,
+)
+
+
+def album_key(value, artist=''):
+    """Normalize album titles across edition and DJ-mix suffixes without collapsing volumes."""
+    title = str(value or '')
+    if artist:
+        parts = re.split(r'\s+[-–—]\s+', title, maxsplit=1)
+        artist_names = {text_key(artist), *artists({'artist': artist})}
+        if len(parts) == 2 and text_key(parts[0]) in artist_names:
+            title = parts[1]
+    title = re.sub(r'\s*[\[(](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]', '', title, flags=re.I)
+    normalized = text_key(title)
+    while True:
+        shorter = _ALBUM_EDITION_RE.sub('', normalized).strip()
+        if shorter == normalized:
+            return normalized
+        normalized = shorter
+
+
+def _is_mix_album(row):
+    if row.get('mix_context') == 'mixed':
+        return True
+    name = album(row)
+    return bool(name and re.search(r'(?:[\[(]\s*(?:dj\s+mix|mixed(?:\s+version)?)\s*[\])]|:\s*dj\s+mix\b)', name, re.I))
+
+
 def album(row):
     value = row.get('album') or ''
     return value.get('name') or '' if isinstance(value, dict) else value
@@ -101,27 +138,49 @@ def title_keys(row):
     return keys
 
 
-def _unqualified_keys(row):
+_GENERIC_EDIT_RE = re.compile(
+    r'\s*(?:[-–—]\s*|[\[(]\s*)(?:single(?: mix| version)?|radio (?:edit|mix|version)|edit)\s*[\])]?$',
+    re.I,
+)
+_EXTENDED_EDIT_RE = re.compile(
+    r'\s*(?:[-–—]\s*|[\[(]\s*)(?:single(?: mix| version)?|radio (?:edit|mix|version)|edit|'
+    r'extended(?:\s+(?:mix|version))?|club(?:\s+mix)?|album(?:\s+(?:mix|version))?)\s*[\])]?$',
+    re.I,
+)
+_MIX_EXCERPT_RE = re.compile(
+    r'\s*(?:[-–—]\s*|[\[(]\s*)(?:mixed|mix cut)\s*[\])]?$',
+    re.I,
+)
+
+
+def _unqualified_keys(row, *, include_extended=False, include_mixed=False):
     # Only a separately written generic edition can be omitted. Named remixes,
     # mixed excerpts and instrumental/live versions remain explicit identity.
-    title = re.sub(r'\s*(?:[-–—]\s*|[\[(]\s*)(?:single(?: mix| version)?|radio (?:edit|mix|version)|edit)\s*[\])]?$',
-                   '', full_title(row), flags=re.I)
-    return title_keys({**row, 'title': title, 'version': ''}) if title != full_title(row) else set()
+    pattern = _EXTENDED_EDIT_RE if include_extended else _GENERIC_EDIT_RE
+    base = full_title(row)
+    title = pattern.sub('', base)
+    if include_mixed and title == base:
+        title = _MIX_EXCERPT_RE.sub('', base)
+    return title_keys({**row, 'title': title, 'version': ''}) if title != base else set()
 
 
 def index_keys(row):
-    return title_keys(row) | _unqualified_keys(row)
+    return title_keys(row) | _unqualified_keys(row, include_extended=True, include_mixed=True)
 
 
 def _titles_agree(wanted, candidate, measured):
     left, right = title_keys(wanted), title_keys(candidate)
     if left & right:
         return True
-    if not measured:
+    same_album = bool(album(wanted)) and album_key(album(wanted)) == album_key(album(candidate))
+    same_mix_album = (_is_mix_album(wanted) or _is_mix_album(candidate)) and same_album
+    if not measured and not same_mix_album:
         return False
-    first, second = _unqualified_keys(wanted), _unqualified_keys(candidate)
-    # An absent label can be supported by duration; two conflicting explicit
-    # editions cannot be made equal by removing both labels.
+    first = _unqualified_keys(wanted, include_extended=measured and same_album, include_mixed=same_mix_album)
+    second = _unqualified_keys(candidate, include_extended=measured and same_album, include_mixed=same_mix_album)
+    # An absent label can be supported by duration (with a matching album for
+    # extended/club mixes, or a shared DJ-mix album for - Mixed / Mix Cut); two
+    # conflicting explicit editions never match.
     return bool(first & right if not second else second & left if not first else False)
 
 
@@ -138,15 +197,50 @@ def comparison(wanted, candidate, *, aliases=None, require_duration=False):
     if not _titles_agree(wanted, candidate, first is not None and second is not None):
         return 'different_title_or_version'
     support = (first is not None and second is not None
-               or bool(album(wanted)) and text_key(album(wanted)) == text_key(album(candidate)))
+               or bool(album(wanted)) and album_key(album(wanted)) == album_key(album(candidate)))
     return performer_comparison(wanted, candidate, aliases=aliases, supported=support)
+
+
+def performer_ids_equivalent(left_ids, right_ids, left_profiles=None, right_profiles=None):
+    """Match performer sets directly, or across unmerged single-namespace artist duplicates."""
+    left_set, right_set = set(left_ids), set(right_ids)
+    if left_set == right_set:
+        return True
+    if not left_profiles or not right_profiles or len(left_set) != len(right_set):
+        return False
+    shared = left_set & right_set
+    left_diff = [profile for profile in left_profiles if profile['artist_id'] not in shared]
+    right_diff = [profile for profile in right_profiles if profile['artist_id'] not in shared]
+    if not left_diff or len(left_diff) != len(right_diff):
+        return False
+    left_by_key = {profile['key']: profile for profile in left_diff if profile.get('key')}
+    right_by_key = {profile['key']: profile for profile in right_diff if profile.get('key')}
+    if len(left_by_key) != len(left_diff) or len(right_by_key) != len(right_diff):
+        return False
+    if set(left_by_key) != set(right_by_key):
+        return False
+    # Differing artist IDs can represent the same performer only when each came
+    # from disjoint provider namespaces (e.g. YouTube vs MusicBrainz); two distinct
+    # artists from the same provider remain distinct.
+    return all(
+        left_by_key[key]['providers']
+        and right_by_key[key]['providers']
+        and not (left_by_key[key]['providers'] & right_by_key[key]['providers'])
+        for key in left_by_key
+    )
 
 
 def performer_comparison(wanted, candidate, *, aliases=None, supported=False):
     """Compare complete credits, allowing provider grouping with independent support."""
     wanted_ids, candidate_ids = wanted.get('performer_ids'), candidate.get('performer_ids')
     if wanted_ids and candidate_ids:
-        return 'matched' if set(wanted_ids) == set(candidate_ids) else 'different_performers'
+        if set(wanted_ids) == set(candidate_ids):
+            return 'matched'
+        if supported and performer_ids_equivalent(
+            wanted_ids, candidate_ids, wanted.get('performer_profiles'), candidate.get('performer_profiles')
+        ):
+            return 'matched'
+        return 'different_performers'
     left, right = artists(wanted, aliases), artists(candidate, aliases)
     if not left or not right:
         return 'missing_artist'
@@ -196,24 +290,36 @@ def select(wanted, rows, *, aliases=None, youtube=False, compare=None):
     groups = identities(usable)
     if len(groups) > 1:
         supported = [row for row in usable if album(wanted)
-                     and text_key(album(wanted)) == text_key(album(row))]
+                     and album_key(album(wanted)) == album_key(album(row))]
         if supported:
             usable = supported
         # Equal titles alone cannot collapse different recordings. An agreeing
         # source duration or shared release supports equivalent provider uploads;
         # every upload must still agree in title, performers and measured length.
+        # Unmerged catalog rows sharing the exact verified MusicBrainz recording
+        # ID also represent the same recording.
         first = usable[0]
-        release_support = album(first) and all(text_key(album(first)) == text_key(album(row))
+        release_support = album(first) and all(album_key(album(first)) == album_key(album(row))
                                                 for row in usable[1:])
-        equivalent = (youtube and not any(row.get('recording_id') for row in usable)
-                      and (duration(wanted) or release_support)
-                      and all(agrees(left, right, aliases=aliases, require_duration=True)
-                              for index, left in enumerate(usable) for right in usable[index + 1:]))
+        mbids = {row.get('mb_recording_id') for row in usable}
+        same_mbid = len(mbids) == 1 and bool(next(iter(mbids)))
+        has_catalog = any(row.get('recording_id') for row in usable)
+        equivalent = (
+            (same_mbid and has_catalog
+             and all(agrees(left, right, aliases=aliases)
+                     for index, left in enumerate(usable) for right in usable[index + 1:]))
+            or (youtube and not has_catalog
+                and (duration(wanted) or release_support)
+                and all(agrees(left, right, aliases=aliases, require_duration=True)
+                        for index, left in enumerate(usable) for right in usable[index + 1:]))
+        )
         if len(identities(usable)) > 1 and not equivalent:
             return result('ambiguous')
     def preference(row):
-        return (row.get('metadata_basis') == 'video_title',
-                text_key(album(row)) != text_key(album(wanted)),
+        playable = bool(row.get('videoId') or row.get('video_id')) and not unavailable_source(row)
+        return (not playable,
+                row.get('metadata_basis') == 'video_title',
+                album_key(album(row)) != album_key(album(wanted)),
                 abs(duration(wanted) - duration(row)) if duration(wanted) and duration(row) else math.inf,
                 str(row.get('videoId') or row.get('video_id') or row.get('recording_id')))
     return result('matched', min(usable, key=preference))

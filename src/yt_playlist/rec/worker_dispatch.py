@@ -18,24 +18,57 @@ class PendingDispatch:
         # second projector; the journal owns their ordering and retry.
         return self.commands.observations_pending()
 
-    def taste(self, batch):
-        if not batch.pop(Job.TASTE, False):
-            return
-        state = self.retry[Job.TASTE]
-        state.started(self.clock())
+    def _call(self, job, target, *args, message, on_error=None, **kwargs):
         try:
-            # Confirmed ratings have now been projected. Current preferences
-            # must publish before model fitting, collection cleanup or Home
-            # producers; none of those is a prerequisite for learning a Like.
-            # History receives only one resumable page in this pass.
-            more = self.execute(Job.TASTE, self.commands.taste)
-            state.succeeded()
-            state.retry_at = self.clock() + (5 if more else 30)
+            return True, self.execute(job, target, *args, **kwargs)
         except WorkClosing:
             raise
         except Exception:
-            state.failed(self.clock(), base=5, cap=30)
-            self.logger.warning('Taste preparation failed; retaining published preferences', exc_info=True)
+            if on_error is not None:
+                on_error()
+            else:
+                self.logger.warning(message, exc_info=True)
+            return False, None
+
+    def _fail(self, state, message, *, locked=False, log_backoff=False):
+        def handle():
+            if locked:
+                with self.lock:
+                    backoff = state.failed(self.clock())
+            else:
+                backoff = state.failed(self.clock())
+            if log_backoff:
+                self.logger.warning(message, backoff, exc_info=True)
+            else:
+                self.logger.warning(message, exc_info=True)
+        return handle
+
+    def _due_or_defer(self, job):
+        state = self.retry[job]
+        if state.due(self.clock()):
+            return state
+        with self.lock:
+            state.dirty = True
+        return None
+
+    def taste(self, batch):
+        if not batch.pop(Job.TASTE, False):
+            return
+        state = self._due_or_defer(Job.TASTE)
+        if state is None:
+            return
+        now = self.clock()
+        state.started(now)
+        # Confirmed ratings have now been projected. Current preferences must publish
+        # before model fitting, collection cleanup or Home producers; none of those
+        # is a prerequisite for learning a Like. History receives one resumable page.
+        ok, more = self._call(
+            Job.TASTE, self.commands.taste,
+            message='Taste preparation failed; retaining published preferences',
+            on_error=self._fail(state, 'Taste preparation failed; retaining published preferences'),
+        )
+        if ok:
+            state.succeeded(now, cooldown=5 if more else 30)
 
     def groups(self):
         self.execute(Job.GROUPS, self.commands.groups)
@@ -48,59 +81,71 @@ class PendingDispatch:
         if Job.EVIDENCE_STORAGE in batch:
             state = self.retry[Job.EVIDENCE_STORAGE]
             state.retry_at = self.clock() + 300
-            try:
-                result = self.execute(Job.EVIDENCE_STORAGE, self.commands.evidence, should_yield=self.capture_due)
-                if result and result.get('deferred'):
-                    state.retry_at = self.clock() + 5
-            except WorkClosing:
-                raise
-            except Exception:
+            def _evidence_error():
                 state.retry_at = self.clock() + 5
                 self.logger.warning('Listening evidence maintenance failed', exc_info=True)
+            ok, result = self._call(
+                Job.EVIDENCE_STORAGE, self.commands.evidence, should_yield=self.capture_due,
+                message='Listening evidence maintenance failed', on_error=_evidence_error,
+            )
+            if ok and result and result.get('deferred'):
+                state.retry_at = self.clock() + 5
             yield
         if Job.RETENTION in batch:
             state = self.retry[Job.RETENTION]
             state.retry_at = float('inf')
-            try:
-                state.retry_at = self.execute(Job.RETENTION, self.commands.retention)
-            except WorkClosing:
-                raise
-            except Exception:
-                state.failed(self.clock(), base=5, cap=300)
-                self.logger.warning('Retention maintenance failed; continuing other preparation', exc_info=True)
+            ok, next_at = self._call(
+                Job.RETENTION, self.commands.retention,
+                message='Retention maintenance failed; continuing other preparation',
+                on_error=self._fail(state, 'Retention maintenance failed; continuing other preparation'),
+            )
+            if ok:
+                state.retry_at = next_at
             yield
         if full and self.clock() < self.retry[Job.FULL].retry_at:
             self.retry[Job.FULL].dirty = True
             full = False
         if Job.RATINGS in batch:
+            ok, changed = self._call(
+                Job.RATINGS, self.commands.ratings,
+                message='rating subject update failed',
+            )
+            if ok and changed:
+                # A previously unresolved video may acquire its recording here.
+                # Learn that evidence on the next serial pass.
+                self.schedule(full=False, taste=True)
+            yield
+        if Job.PREPARE in batch:
+            state = self._due_or_defer(Job.PREPARE)
+            if state is not None:
+                ok, prepared = self._call(
+                    Job.PREPARE, self.commands.prepare,
+                    message='Content preparation failed: retry_backoff=%.1fs',
+                    on_error=self._fail(state, 'Content preparation failed: retry_backoff=%.1fs',
+                                        locked=True, log_backoff=True),
+                )
+                if ok and prepared and Job.BUNDLES not in batch:
+                    self.schedule(full=False, bundles=True)
+            yield
+        if full:
+            state = self.retry[Job.FULL]
             try:
-                changed = self.execute(Job.RATINGS, self.commands.ratings)
-                if changed:
-                    # A previously unresolved video may acquire its recording
-                    # here. Learn that evidence on the next serial pass.
-                    self.schedule(full=False, taste=True)
+                due = self.commands.full_due()
             except WorkClosing:
                 raise
             except Exception:
-                self.logger.warning('rating subject update failed', exc_info=True)
+                backoff = state.failed(self.clock())
+                self.logger.warning('rec worker rebuild failed: retry_backoff=%.1fs', backoff, exc_info=True)
+                due = False
+            if not due:
+                state.dirty = False
+            else:
+                self._call(
+                    Job.FULL, self.commands.rebuild,
+                    message='rec worker rebuild failed: retry_backoff=%.1fs',
+                    on_error=self._fail(state, 'rec worker rebuild failed: retry_backoff=%.1fs', log_backoff=True),
+                )
             yield
-        try:
-            if Job.PREPARE in batch:
-                prepared = self.execute(Job.PREPARE, self.commands.prepare)
-                if prepared and Job.BUNDLES not in batch:
-                    self.schedule(full=False, bundles=True)
-                yield
-            if full and not self.commands.full_due():
-                self.retry[Job.FULL].dirty = False
-                full = False
-            if full:
-                self.execute(Job.FULL, self.commands.rebuild)
-            yield
-        except WorkClosing:
-            raise
-        except Exception:
-            backoff = self.retry[Job.FULL].failed(self.clock(), base=2, exponent_cap=4)
-            self.logger.warning('rec worker rebuild failed: retry_backoff=%.1fs', backoff, exc_info=True)
         # Pool repair has its own inputs and retry clock. A failed model
         # fit must not discard this detached work or its completed inputs.
         if Job.BUNDLES in batch:
@@ -113,64 +158,70 @@ class PendingDispatch:
                 self.commands.projection(name)
                 yield
         if Job.HOME in batch:
-            try:
-                state = self.retry[Job.HOME]
-                state.attempted_at = self.clock()
-                dirty = self.execute(Job.HOME, self.commands.home)
+            state = self.retry[Job.HOME]
+            if self.clock() >= state.retry_at:
+                state.started(self.clock())
+                def _run_home():
+                    dirty = self.commands.home()
+                    if dirty:
+                        state.deferred(self.clock())
+                    else:
+                        state.succeeded()
+                    self.commands.poll_tv()
+                self._call(
+                    Job.HOME, _run_home,
+                    message='Home preparation failed; retaining previous collections',
+                    on_error=self._fail(state, 'Home preparation failed; retaining previous collections', locked=True),
+                )
+            else:
                 with self.lock:
-                    state.dirty |= dirty
-                self.commands.poll_tv()
-            except WorkClosing:
-                raise
-            except Exception:
-                with self.lock:
-                    self.retry[Job.HOME].dirty = True
-                self.logger.warning('Home preparation failed; retaining previous collections', exc_info=True)
+                    state.dirty = True
             yield
         if Job.CHOICES in batch:
             state = self.retry[Job.CHOICES]
             state.started(self.clock())
-            try:
-                if self.execute(Job.CHOICES, self.commands.choices):
+            ok, changed = self._call(
+                Job.CHOICES, self.commands.choices,
+                message='Daily listening evaluation failed; retaining previous report',
+                on_error=self._fail(state, 'Daily listening evaluation failed; retaining previous report'),
+            )
+            if ok:
+                if changed:
                     self.schedule(full=False, bundles=True, home=True)
                 state.succeeded()
-            except WorkClosing:
-                raise
-            except Exception:
-                state.failed(self.clock(), base=60, cap=3600)
-                self.logger.warning('Daily listening evaluation failed; retaining previous report', exc_info=True)
             yield
         if Job.ARTWORK in batch:
-            try:
-                self.execute(Job.ARTWORK, self.commands.artwork, batch[Job.ARTWORK])
-            except WorkClosing:
-                raise
-            except Exception:
-                self.logger.warning('Artist image repair failed', exc_info=True)
+            self._call(Job.ARTWORK, self.commands.artwork, batch[Job.ARTWORK],
+                       message='Artist image repair failed')
             yield
         if Job.STORIES in batch:
-            try:
-                self.retry[Job.STORIES].attempted_at = self.clock()
-                if self.execute(Job.STORIES, self.commands.stories):
-                    self.schedule(full=False, stories=True)
-            except WorkClosing:
-                raise
-            except Exception:
-                self.logger.warning('Story preparation failed; retaining previous stories', exc_info=True)
+            self.retry[Job.STORIES].attempted_at = self.clock()
+            ok, more = self._call(
+                Job.STORIES, self.commands.stories,
+                message='Story preparation failed; retaining previous stories',
+            )
+            if ok and more:
+                self.schedule(full=False, stories=True)
             yield
         if Job.TV in batch:
             state = self.retry[Job.TV]
             if self.clock() >= state.retry_at:
                 state.started(self.clock())
-                try:
-                    more, needs_fill = self.execute(Job.TV, self.commands.tv)
-                    state.succeeded()
-                    state.dirty = more
-                    if more and needs_fill:
+                ok, result = self._call(
+                    Job.TV, self.commands.tv,
+                    message='TV preparation failed; retaining previous videos',
+                    on_error=self._fail(state, 'TV preparation failed; retaining previous videos'),
+                )
+                if ok:
+                    more, needs_fill = result
+                    if not more:
+                        state.succeeded()
+                    elif needs_fill and state.deferrals == 0:
+                        state.failures = 0
+                        state.deferrals = 1
+                        state.dirty = True
                         state.retry_at = min(state.retry_at, state.attempted_at + 5)
-                except WorkClosing:
-                    raise
-                except Exception:
-                    state.failed(self.clock(), base=60, cap=3600)
-                    self.logger.warning('TV preparation failed; retaining previous videos', exc_info=True)
+                    else:
+                        state.failures = 0
+                        state.deferred(self.clock())
             yield

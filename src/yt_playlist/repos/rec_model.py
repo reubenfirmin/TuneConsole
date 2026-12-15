@@ -229,8 +229,15 @@ class RecModelRepo(Repo):
             + predicate + ' ORDER BY item_key LIMIT ?', (*((after,) if after is not None else ()), limit))]
 
     @lookup_read
-    def list_dislikes(self):
-        return self.conn.execute("SELECT item_key,until,created_at FROM rec_feedback WHERE kind='dislike' ORDER BY created_at DESC").fetchall()
+    def list_dislikes(self, *, limit=None, offset=0):
+        sql = "SELECT item_key,until,created_at FROM rec_feedback WHERE kind='dislike' ORDER BY created_at DESC"
+        if limit is not None:
+            return self.conn.execute(sql + ' LIMIT ? OFFSET ?', (int(limit), max(0, int(offset)))).fetchall()
+        return self.conn.execute(sql).fetchall()
+
+    @lookup_read
+    def dislike_count(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM rec_feedback WHERE kind='dislike'").fetchone()[0])
 
     @lookup_read
     def recent_liked_keys(self, limit=None):

@@ -11,8 +11,13 @@ FILE_JOIN = ("LEFT JOIN collection_file_writes f ON f.kind='local-library-state'
              "AND f.owner_id='file:'||s.local_id AND f.file_status='ready'")
 
 
-def get(conn, key, default=None):
+def read_document(conn, key, default=None):
     value = LOCAL.read(conn, key)
+    return default if value is None else value
+
+
+def get(conn, key, default=None):
+    value = read_document(conn, key)
     return json.dumps(value) if value is not None else default
 
 
@@ -21,7 +26,7 @@ def put(conn, values):
         if raw is None:
             LOCAL.clear(conn, key)
         else:
-            LOCAL.write(conn, key, json.loads(raw))
+            LOCAL.write(conn, key, json.loads(raw) if isinstance(raw, str) else raw)
 
 
 def write_file(conn, identity, document):

@@ -146,7 +146,7 @@ def test_mirror_requeues_changed_and_contended_publish_wakes_mirror(store):
         ctx = SimpleNamespace(store=store, work=work, clients=lambda: {account: remote},
                               now_fn=lambda: 1000.0, setup=None, bridge=SimpleNamespace(connected=True, connection_id=1))
         jobs = BackgroundJobs(ctx)
-        assert jobs._mirror() == Again(0)
+        assert jobs._mirror() == Again(2)
         assert list(jobs._mirror_priority) == [pid]
         assert jobs._dirty_mirror_cursor == 0
         assert jobs._mirror() == Again(0)

@@ -46,7 +46,7 @@ def test_reader_setup_work_is_bounded_on_a_large_schema(file_backed_store, monke
 
 def test_short_lived_reader_binds_and_reads_without_catalog_queries(file_backed_store, monkeypatch):
     from yt_playlist.rec import musical_character, vibe_intensity
-    from yt_playlist.repos import catalog_writes
+    from tests import catalog_write_support as catalog_writes
 
     track = file_backed_store.tracks.upsert_track('choice', 'Song', 'Artist', '', 100)
     with file_backed_store.conn:
@@ -67,17 +67,13 @@ def test_short_lived_reader_binds_and_reads_without_catalog_queries(file_backed_
         assert reader.radio_catalog.tuning_ranks('radio', 'membership', intensity=intensity) == []
 
 
-@pytest.mark.parametrize('prepared', [False, True], ids=['pending-metadata', 'prepared-metadata'])
-def test_current_track_writes_choices_and_tuning_use_admitted_owners(file_backed_store, prepared):
-    from yt_playlist.repos import metadata_writes as metadata, metadata_runtime
-    from yt_playlist.repos import catalog_writes as catalog
+def test_current_track_writes_choices_and_tuning_use_admitted_owners(file_backed_store):
+    from yt_playlist.repos import metadata_writes as metadata
+    from tests import catalog_write_support as catalog
 
     store = file_backed_store
     store.genres.configure_catalog()
     conn = store.conn
-    if prepared:
-        with conn:
-            metadata_runtime.activate(conn)
 
     conn.set_authorizer(deny_schema_access)
     try:

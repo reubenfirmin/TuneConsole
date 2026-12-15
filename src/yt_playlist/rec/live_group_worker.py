@@ -244,8 +244,8 @@ def _groom_batch(store, now):
                 store.conn, descriptions, write_file=staged_descriptions is None
             )
             live_group_queries.commit_staged_descriptions(store.conn, staged_descriptions)
-            worker_settings.save(store.conn, group_graph.GROOM_CURSOR,
-                                 json.dumps(cursor, separators=(',', ':')))
+            from yt_playlist.repos.state_document_files import WORKERS
+            WORKERS.write(store.conn, group_graph.GROOM_CURSOR, cursor)
 
         # Calculations may hand off; the complete publication below may not.
         # New evidence belongs to the next pass. Concrete membership conflicts

@@ -88,7 +88,7 @@ def test_album_tracks_table_returns_constant_without_opening_reader(file_backed_
     assert store.tracks.repository.album_tracks_table == 'album_tracks'
 
 
-def test_local_display_metadata_caches_across_readers_batches_choices_and_skips_complete_rows(
+def test_local_display_metadata_batches_choices_and_skips_complete_rows(
         file_backed_store, tmp_path, monkeypatch):
     from yt_playlist.library import local_music
 
@@ -130,18 +130,6 @@ def test_local_display_metadata_caches_across_readers_batches_choices_and_skips_
     # At most 6 queries on a cold miss regardless of how many @local-recording: tracks exist.
     assert first_queries <= 6, first_queries
 
-    exec_count.clear()
-    second = store.tracks.local_display_metadata()
-    assert second is first
-    # Cache hit executes only PRAGMA data_version (1 query), zero table scans.
-    assert len(exec_count) <= 1, exec_count
-
-    with RequestRead(store).entered():
-        exec_count.clear()
-        third = store.tracks.local_display_metadata()
-        assert third is first
-        assert len(exec_count) <= 1, exec_count
-
     # Complete YouTube rows skip local_display_metadata altogether.
     called = []
     monkeypatch.setattr(store.tracks.local_sources, 'local_display_metadata_by_recording',
@@ -150,11 +138,10 @@ def test_local_display_metadata_caches_across_readers_batches_choices_and_skips_
     assert store.tracks.recording_presentation(rows) == rows
     assert called == []
 
-    # Writing a new choice invalidates the cache immediately on the next read.
+    # Writing a new choice appears immediately on the next read.
     entry1 = store.conn.execute("SELECT id FROM track_sources WHERE local_id='local-1'").fetchone()[0]
     store.metadata_choices.choose(entry1, 'album', 'New Album', now=102.)
     refreshed = store.tracks.local_display_metadata()
-    assert refreshed is not first
     assert refreshed['local-1']['album'] == 'New Album'
 
 

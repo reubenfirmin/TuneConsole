@@ -6,7 +6,8 @@ import json
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.core.worker_coordinator import checkpoint, finalizer
 from yt_playlist.rec import group_neighbors, group_similarity, musical_profiles
-from yt_playlist.repos import group_neighbor_inputs, live_group_queries, recording_neighbor_edges, worker_settings
+from yt_playlist.repos import group_neighbor_inputs, live_group_queries, recording_neighbor_edges
+from yt_playlist.repos.state_document_files import WORKERS
 
 
 INITIAL_SWEEP = 'graph_initial_sweep_complete'
@@ -115,14 +116,17 @@ def prepare_initial(store, now):
             live_group_queries.require_current_recordings(
                 store.conn, (endpoint for row in pairs for endpoint in row[:2]))
             recording_neighbor_edges.replace_current(store.conn, pairs, pending_audio=pending)
-            worker_settings.save(store.conn, INITIAL_SWEEP, '1')
+            WORKERS.write(store.conn, INITIAL_SWEEP, '1')
 
         return snapshot.publish(publish, validate_inputs=False)
 
 
 def _cursor(store):
-    raw = store.settings.get_setting(GROOM_CURSOR)
-    value = json.loads(raw) if raw else {}
+    if hasattr(store, 'conn'):
+        value = dict(WORKERS.read(store.conn, GROOM_CURSOR) or {})
+    else:
+        raw = store.settings.get_setting(GROOM_CURSOR)
+        value = json.loads(raw) if raw else {}
     if (not isinstance(value, dict) or not isinstance(value.get('after', ''), str)
             or type(value.get('cycle', 0)) is not int or value.get('cycle', 0) < 0
             or type(value.get('at', 0)) not in (int, float)
@@ -159,4 +163,4 @@ def record_groom_runtime(store, now, seconds):
         if now - cursor.get('window_at', now - GROOM_INTERVAL) >= GROOM_INTERVAL:
             cursor.update(window_at=now, runtime=0)
         cursor['runtime'] += seconds
-        worker_settings.save(store.conn, GROOM_CURSOR, json.dumps(cursor, separators=(',', ':')))
+        WORKERS.write(store.conn, GROOM_CURSOR, cursor)

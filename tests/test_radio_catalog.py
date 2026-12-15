@@ -11,7 +11,7 @@ from yt_playlist.rec import embedding_vectors as embed, radio_catalog, radio_tun
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, RadioCandidates
 from yt_playlist.rec.radio_directions import DEPTH, RadioDirections
 from yt_playlist.rec.radio_genres import genre
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.repos import track_sources
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.util.matching import identity_key
@@ -196,44 +196,6 @@ def test_live_chill_query_does_not_promote_uncertain_low_scores(store, variance,
     assert musical_character.chill_evidence(item) == pytest.approx(expected)
 
 
-@pytest.mark.parametrize('reserve', [False, True])
-def test_initial_queue_uses_other_artists_before_relaxing_a_single_artist_group(store, reserve):
-    from yt_playlist.rec.radio_startup import prepared_launch_tracks
-
-    same_artist = [catalog_track(store, f'kula-{i}', artist='Kula Shaker')[0] for i in range(4)]
-    others = [catalog_track(store, f'other-{i}')[0] for i in range(8)] if reserve else []
-    publish_keyed(store, [('Downtempo', [track['key'] for track in same_artist], .5),
-                         *([('Indie Rock', [track['key'] for track in others], .5)] if others else [])])
-    publish_bundles(store, {'all': {'wheelhouse': [*same_artist, *others]},
-                            '_radio': {'members': {'all': [track['key'] for track in same_artist + others]}}})
-    seed = same_artist[0]
-    seed['artist_ids'] = sorted(store.artists.track_keys(keys=[seed['key']])[seed['key']])
-    picks = prepared_launch_tracks(store, [seed], 2, 100_000, 600)
-    assert len(picks) == 2
-    assert len({track['key'] for track in [seed, *picks]}) == 3
-    if reserve:
-        assert all(track['artist'] != 'Kula Shaker' for track in picks)
-        assert len({track['artist'] for track in picks}) == 2
-    else:
-        assert all(track['artist'] == 'Kula Shaker' for track in picks)
-
-
-def test_initial_queue_resolves_collaborators_before_comparing_artist_gaps(store):
-    from yt_playlist.rec.radio_startup import prepared_launch_tracks
-
-    rita = dict(name='Rita Payés', id='rita')
-    first, _ = catalog_track(store, 'first-duet', artist='Rita Payés, Elisabeth Roma',
-                             credits=[rita, dict(name='Elisabeth Roma', id='elisabeth')])
-    second, _ = catalog_track(store, 'second-duet', artist='Rita Payés, Lau Noah',
-                              credits=[rita, dict(name='Lau Noah', id='lau')])
-    other, _ = catalog_track(store, 'other-performer')
-    tracks = [first, second, other]
-    publish_keyed(store, [('Downtempo', [track['key'] for track in tracks], .5)])
-    publish_bundles(store, {'all': {'wheelhouse': tracks},
-                            '_radio': {'members': {'all': [track['key'] for track in tracks]}}})
-    assert prepared_launch_tracks(store, [first], 1, 100_000, 600)[0]['key'] == other['key']
-
-
 @pytest.fixture
 def seed(store):
     return seed_catalog(store)
@@ -291,10 +253,6 @@ def test_flat_groups_feed_on_air_from_current_membership(store, seed):
     with prepared.planning_read():
         assert [track['key'] for track in prepared.tracks('radio', group, 'membership',
             allowed=lambda _track: True)] == [seed['key']]
-    launch = store.radio_catalog.launch_pools(seed['key'])
-    assert launch['radio']['mode_key'] == group
-    assert [track['key'] for track in store.radio_catalog.starting_group_tracks(
-        launch['radio']['id'], 0, 4, 0, group_key=group)] == [seed['key']]
     assert [row['mode_key'] for row in prepared.tuning_ranks('membership', energy=False)] == [group]
     prepared.close()
     assert not store.conn.execute("SELECT 1 FROM settings WHERE key GLOB "
@@ -805,13 +763,12 @@ def test_prepared_pool_reuses_the_recordings_preferred_playable_video(store, see
     store.tracks.upsert_track('playable', seed['title'], seed['artist'], '', 200)
     store.tracks.remember_playback_source({**seed, 'duration': 200}, actual,
         evidence={'playlist': 'PL', 'set_video_id': 'owned'}, now=1)
-    selected = store.radio_catalog.launch_seed(seed['video_id'])
-    assert (selected['video_id'], selected['duration']) == ('playable', 200)
+    assert store.tracks.preferred_playback_sources([seed['video_id']])[seed['video_id']]['video_id'] == 'playable'
     c = candidates(store)
     assert [t['video_id'] for t in c._load(c.cluster_for(seed))] == ['playable']
     assert c.seed_offer(1)[0]['video_id'] == 'playable'
     store.tracks.upsert_track('playable', seed['title'], seed['artist'], '', 200, available=False)
-    assert store.radio_catalog.launch_seed(seed['video_id'])['video_id'] == seed['video_id']
+    assert store.tracks.preferred_playback_sources([seed['video_id']]) == {}
 
 
 def test_album_links_survive_prepared_and_catalog_hydration_and_metadata_refresh(store, seed):

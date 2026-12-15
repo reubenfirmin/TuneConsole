@@ -15,7 +15,7 @@ from tests.store_fixture_support import bounded_consumer_schema, without_query_t
 from yt_playlist.core import evidence_ledger, file_collection
 from yt_playlist.repos import profile_files
 from yt_playlist.repos import profile_file_references
-from yt_playlist.core.profile_paths import record_path
+from yt_playlist.core.file_paths import profile_record_path as record_path
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import home_prepared, musical_profiles
 

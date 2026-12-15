@@ -322,8 +322,16 @@ def test_track_outage_uses_shared_provider_cooldown(boundary, store):
     for uri in ("spotify:track:one", "spotify:track:two"):
         with spotify.access(store), pytest.raises(IntegrationUnavailable):
             spotify.track_metadata(uri)
-    assert len(b.calls) == 1
+    # Connection errors don't trip provider-wide cooldown until the 3rd failure.
+    assert len(b.calls) == 2
+    assert store.enrichment_state.integration_cooldown("spotify") is None
+    with spotify.access(store), pytest.raises(IntegrationUnavailable):
+        spotify.track_metadata("spotify:track:three")
+    assert len(b.calls) == 3
     assert store.enrichment_state.integration_cooldown("spotify")["retry_at"] == 1060
+    with spotify.access(store), pytest.raises(IntegrationUnavailable):
+        spotify.track_metadata("spotify:track:four")
+    assert len(b.calls) == 3
 
 
 @pytest.mark.parametrize("uri", [None, "https://evil.example/audio", "spotify:album:abc", "spotify:track:../a"])

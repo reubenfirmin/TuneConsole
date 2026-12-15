@@ -5,7 +5,7 @@ import pytest
 
 from tests.test_mode_refresh_worker import scheduled
 from yt_playlist.rec import rec_worker
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
 from yt_playlist.rec.worker_queue import Job
 
@@ -37,7 +37,7 @@ def test_ticker_admits_content_beside_pool_retries(scheduled, monkeypatch, retry
             raise RuntimeError('pool unavailable')
         return {'built_at': worker.ctx.now_fn()} if pool_outcome == 'success' else None
 
-    monkeypatch.setattr(mode_composition, 'scheduled', pools)
+    monkeypatch.setattr(pool_composition, 'scheduled', pools)
     worker.jobs.retry[Job.BUNDLES].dirty = retry_pending
     for _ in range(6):
         worker._groom()

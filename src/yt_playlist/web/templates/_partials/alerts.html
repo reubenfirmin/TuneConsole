@@ -1,8 +1,11 @@
-{% set nudge_count = (1 if show_intro else 0) + (1 if show_lastfm_nudge else 0) + (1 if show_identities_nudge else 0) + (1 if show_backend_update else 0) + (1 if recap else 0) + (1 if spotify_library_job else 0) + (1 if show_acoustid_nudge else 0) %}
+{% set nudge_count = (1 if show_intro else 0) + (1 if show_lastfm_nudge else 0) + (1 if show_identities_nudge else 0) + (1 if show_backend_update else 0) + (1 if recap else 0) + (1 if spotify_library_job else 0) + (1 if spotify_history_job else 0) + (1 if show_acoustid_nudge else 0) %}
 {% if actions or nudge_count %}
 <section class="alerts" aria-label="Needs attention">
   {% if spotify_library_job %}
     {% with job=spotify_library_job %}{% include "_partials/spotify_library_notice.html" %}{% endwith %}
+  {% endif %}
+  {% if spotify_history_job %}
+    {% with job=spotify_history_job %}{% include "_partials/spotify_history_job_notice.html" %}{% endwith %}
   {% endif %}
 
   {# The welcome always leads the row. #}
@@ -10,7 +13,7 @@
   <div class="alert-card card card--featured alert-nudge" id="intro-nudge">
     <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
             hx-post="/onboard/intro/dismiss" hx-target="#intro-nudge" hx-swap="outerHTML swap:200ms">×</button>
-    <span class="alert-cover"><img src="/static/nag/intro.png" alt="" loading="lazy"
+    <span class="alert-cover"><img src="/static/nag/intro.webp" alt="" loading="lazy"
          onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
     <div class="alert-body">
       <span class="alert-title">You're all set. TuneConsole keeps learning your taste as you listen, save,
@@ -25,7 +28,7 @@
   <div class="alert-card card card--featured alert-nudge recap-nudge" id="recap-nudge">
     <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
             hx-post="/onboard/recap/dismiss?month={{ recap.month }}" hx-target="#recap-nudge" hx-swap="outerHTML swap:200ms">×</button>
-    <span class="alert-cover"><img src="/static/nag/trends.png" alt="" loading="lazy"
+    <span class="alert-cover"><img src="/static/nag/trends.webp" alt="" loading="lazy"
          onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
     <div class="alert-body">
       <span class="alert-title"><strong>Your {{ recap.month_name }} is wrapped.</strong> A one-minute recap of how you actually listened.</span>
@@ -40,7 +43,7 @@
     <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
             {% if backend_update.kind in ('flatpak', 'macos') %}:disabled="working"{% endif %}
             hx-post="/onboard/update/dismiss?v={{ backend_update.latest }}" hx-target="#update-nudge" hx-swap="outerHTML swap:200ms">×</button>
-    <span class="alert-cover"><img src="/static/nag/update.png" alt="" loading="lazy"
+    <span class="alert-cover"><img src="/static/nag/update.webp" alt="" loading="lazy"
          onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
     <div class="alert-body">
       <span class="alert-title">TuneConsole {{ backend_update.latest }} is available. You're using {{ backend_update.current }}.</span>
@@ -84,10 +87,10 @@
     <button type="button" class="alert-x" aria-label="Snooze" title="Snooze this"
             hx-post="/recs/feedback" hx-target="closest .alert-card" hx-swap="outerHTML swap:200ms"
             hx-vals='{"item": {{ a.key|tojson }}, "surface": "alert", "kind": "not_now"}'>×</button>
-    {% set fallback = a.thumbnail or '/static/nag/intro.png' %}
+    {% set fallback = a.thumbnail or '/static/nag/intro.webp' %}
     {% set covers = a.thumbnails if a.thumbnails else [fallback] %}
     <span class="alert-cover{{ ' alert-cover-2' if covers|length > 1 }}">
-      {% for src in covers %}<img src="{{ src }}" alt="" referrerpolicy="no-referrer"
+      {% for src in covers %}<img src="{{ src }}" alt="" loading="lazy" referrerpolicy="no-referrer"
            data-fallback="{{ fallback }}" onerror="this.onerror=null; this.src=this.dataset.fallback">{% endfor %}
     </span>
     <div class="alert-body">
@@ -107,7 +110,7 @@
   <div class="alert-card card card--featured alert-nudge" id="lastfm-nudge">
     <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
             hx-post="/onboard/lastfm/dismiss" hx-target="#lastfm-nudge" hx-swap="outerHTML swap:200ms">×</button>
-    <span class="alert-cover"><img src="/static/nag/lastfm.png" alt="" loading="lazy"
+    <span class="alert-cover"><img src="/static/nag/lastfm.webp" alt="" loading="lazy"
          onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
     <div class="alert-body">
       <span class="alert-title">Add a Last.fm API key to look up more genre and release information.</span>
@@ -120,7 +123,7 @@
   <div class="alert-card card card--featured alert-nudge" id="identities-nudge">
     <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
             hx-post="/onboard/identities/dismiss" hx-target="#identities-nudge" hx-swap="outerHTML swap:200ms">×</button>
-    <span class="alert-cover"><img src="/static/nag/identities.png" alt="" loading="lazy"
+    <span class="alert-cover"><img src="/static/nag/identities.webp" alt="" loading="lazy"
          onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
     <div class="alert-body">
       <span class="alert-title">Multiple YouTube identities with music? Merge their catalogs into one.</span>
@@ -133,7 +136,7 @@
   <div class="alert-card card card--featured alert-nudge" id="acoustid-nudge">
     <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
             hx-post="/onboard/acoustid/dismiss" hx-target="#acoustid-nudge" hx-swap="outerHTML swap:200ms">×</button>
-    <span class="alert-cover"><img src="/static/nag/lastfm.png" alt="" loading="lazy"
+    <span class="alert-cover"><img src="/static/nag/lastfm.webp" alt="" loading="lazy"
          onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
     <div class="alert-body">
       <span class="alert-title">Connect AcoustID to identify the music in your local folder by sound.</span>

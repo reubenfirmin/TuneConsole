@@ -11,7 +11,6 @@ from fastapi.testclient import TestClient
 
 from tests.home_fixture_support import returning_listener
 from yt_playlist.library import listening_window
-from yt_playlist.composition import vibes_access_composition
 from yt_playlist.rec import account_growth, home_vibe, mix_tuning
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes.home_views import HomeViews
@@ -69,7 +68,7 @@ def test_earned_vibe_selection_reads_access_once_and_skips_on_air(file_backed_st
 def test_rejected_vibe_does_not_wait_for_an_unrelated_writer(file_backed_store, monkeypatch, allowed, status):
     store = file_backed_store
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args, **kwargs: allowed)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *args, **kwargs: allowed)
     entered, release = threading.Event(), threading.Event()
 
     def hold():
@@ -101,7 +100,7 @@ def test_rejected_vibe_does_not_wait_for_an_unrelated_writer(file_backed_store, 
 def test_rejected_vibe_does_not_wait_for_held_coordinator_writer(file_backed_store, monkeypatch, allowed, status):
     store = file_backed_store
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args, **kwargs: allowed)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *args, **kwargs: allowed)
     entered, release = threading.Event(), threading.Event()
 
     def hold_coordinator():
@@ -131,7 +130,7 @@ def test_vibe_reader_waits_leave_the_event_loop_responsive(file_backed_store, mo
     store = file_backed_store
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
     # This fault probe isolates reader ownership, independently of music readiness.
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args, **kwargs: True)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *args, **kwargs: True)
     entered, release = threading.Event(), threading.Event()
     original_view = store.read_view
     loop_thread = threading.get_ident()

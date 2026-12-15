@@ -12,7 +12,6 @@ from tests.test_audio_vibes import sample
 from tests.store_fixture_support import file_consumer_store, without_query_timing
 from yt_playlist.core import fao
 from yt_playlist.repos import sample_files
-from yt_playlist.core.sqlite_lifecycle import coordinate_updates
 from yt_playlist.composition.store import Store
 
 
@@ -124,9 +123,8 @@ def test_noncanonical_installed_sample_bytes_remain_readable(file_consumer_store
     filename = sample_files.record_path(sample_files.directory(store.conn), value['id'])
     fao.write(filename, encoded)
     with store.conn.atomic():
-        with coordinate_updates(store.conn, ['sample_attributes']):
-            store.conn.execute('UPDATE sample_attributes SET filename=?,content_digest=? WHERE id=?',
-                               (str(filename), hashlib.sha256(encoded).hexdigest(), value['id']))
+        store.conn.execute('UPDATE sample_attributes SET filename=?,content_digest=? WHERE id=?',
+                           (str(filename), hashlib.sha256(encoded).hexdigest(), value['id']))
     assert store.audio_vibes.samples(value['run_id']) == [value]
     assert fao.read(filename).bytes == encoded
     with pytest.raises(ValueError, match='byte budget'):

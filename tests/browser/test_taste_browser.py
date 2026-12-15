@@ -412,12 +412,12 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
     from tests.test_score_trace import _model
 
     title = 'A song with a "long" title & another verse'
-    _model(store, album='Comparison album', thumbnail='/static/nag/intro.png')
+    _model(store, album='Comparison album', thumbnail='/static/nag/intro.webp')
     store.rec_model.set_weight('genre:techno', 2.0, now=1)
     trace = {"durable": .4, "transient_delta": .1, "session_delta": 0,
              "audio_delta": 0, "axes": {}, "contexts": [{"name": "Night drive"}]}
     sample = [surfaces.ForYouItem(title, "Artist & guest", "An album", "preview-song",
-                                  "/static/nag/intro.png", 0, "In your taste neighbourhood",
+                                  "/static/nag/intro.webp", 0, "In your taste neighbourhood",
                                   key="song|artist", lane="neighbourhood", trace=trace),
               surfaces.ForYouItem("Missing artwork", "Another artist", "", "missing-art",
                                   "/static/missing-art.jpg", 0, "A deep cut",
@@ -580,7 +580,7 @@ def test_experiment_comparison_makes_no_effect_clear(live_app, store, page, widt
     from tests.test_score_trace import _model
     from yt_playlist.controllers.taste_experiments import TasteExperiments
 
-    _model(store, album='Comparison album', thumbnail='/static/nag/intro.png')
+    _model(store, album='Comparison album', thumbnail='/static/nag/intro.webp')
     rec_params.set_param(store, 'axis_weight_cap', 1.4)
     TasteExperiments(store.settings, store.rec_model).save('Lower preference limit')
     rec_params.set_param(store, 'axis_weight_cap', 2)
@@ -820,9 +820,9 @@ def test_feedback_uses_track_table_with_artwork_sorting_and_unban(live_app, stor
     artist = "Artist's Band"
     key = identity_key(title, artist)
     store.tracks.upsert_track("feedback-alpha", title, artist, "First Album", None,
-                       thumbnail="/static/nag/intro.png")
+                       thumbnail="/static/nag/intro.webp")
     store.tracks.upsert_track("feedback-zeta", "Zeta Song", "Another Artist", "Last Album", None,
-                       thumbnail="/static/nag/trends.png")
+                       thumbnail="/static/nag/trends.webp")
     observe_rating(store, key, 'DISLIKE', now=2.0)
     seed_dislike(store, "zeta song|another artist", until=None, now=3.0)
     seed_dislike(store, "removed song|former artist", until=None, now=1.0)

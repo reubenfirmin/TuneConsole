@@ -1,7 +1,7 @@
 {% from '_album_actions.html' import album_play_control %}
 {% from '_partials/thumbnails.html' import album_thumbnail %}
 <div id="onboarding-start"{% if not album %}
-     hx-get="/home/onboard/start" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+     hx-get="/home/onboard/start" hx-trigger="every 3s [document.visibilityState === 'visible' && document.getElementById('onboarding-start')?.offsetParent !== null]" hx-swap="outerHTML"{% endif %}>
   {% if album %}
   <section class="starter-album" data-onboarding-starter aria-labelledby="starter-album-title">
     {% call album_thumbnail(album.thumbnail, album.title, css='starter-album-art') %}

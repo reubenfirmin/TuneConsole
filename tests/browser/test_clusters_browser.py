@@ -26,7 +26,7 @@ def seed_cluster_library(store):
         for i in range(12):
             title = SONG if a == 0 and i == 0 else f"Song {a}-{i}"
             store.tracks.upsert_track(f"v{a}-{i}", title, artist, f"Album {a}-{i // 2}", 180,
-                               thumbnail="/static/nag/intro.png")
+                               thumbnail="/static/nag/intro.webp")
             key = identity_key(title, artist)
             angle = math.radians(a * 65 + i)
             rows.append((key, np.array([math.cos(angle), math.sin(angle)], dtype=np.float32).tobytes()))

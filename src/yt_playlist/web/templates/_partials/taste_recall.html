@@ -1,5 +1,5 @@
 {% from "charts/meters.html" import coverage_meter %}
-<div id="model-health-checks"{% if health_pending %} hx-get="/taste/recall" hx-trigger="every 10s" hx-swap="outerHTML"{% endif %}>
+<div id="model-health-checks"{% if health_pending %} hx-get="/taste/recall?v={{ recall_version|default('') }}" hx-trigger="every 10s [document.visibilityState === 'visible']" hx-swap="outerHTML"{% endif %}>
   {% if health_pending %}
   <p role="status">{% if health_failed %}Prediction checks couldn't finish. They will retry in the background.{% else %}Preparing prediction checks in the background.{% endif %}{% if health_ready %} Showing the last prepared results while they update.{% endif %}</p>
   {% endif %}

@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 
 from tests.core.test_action_work_migration import backup
-from yt_playlist.composition.playback_inbox_composition import inbox_for_database
+from yt_playlist.composition.application_lifecycle import inbox_for_database
 from yt_playlist.composition.store import Store
 from yt_playlist.core import collection_recovery, fao
 from yt_playlist.core.migrations import managed_layout, migrate, regular, schema_bootstrap

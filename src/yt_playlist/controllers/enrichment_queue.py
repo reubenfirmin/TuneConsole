@@ -91,8 +91,14 @@ class EnrichmentQueue:
     def start_run(self):
         return self.repository.start_run()
 
-    @finalizer
     def finish_run(self):
+        if hasattr(self.repository, 'active_run_id') and self.repository.active_run_id() is None:
+            return
+        if self.state.enrichment_retry_status()['count'] != 0:
+            return
+        finalize(self._finish_run_committed)
+
+    def _finish_run_committed(self):
         if self.state.enrichment_retry_status()['count'] == 0:
             self.repository.finish_run()
 

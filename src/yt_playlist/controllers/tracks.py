@@ -12,7 +12,8 @@ from yt_playlist.core.metadata_contract import clock
 from yt_playlist.core.native_metadata_policy import result_hash
 from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.repos.metadata_observations import MetadataObservation
-from yt_playlist.util.music_catalog import release_year
+from yt_playlist.util.music_catalog import release_year, source_fields
+from yt_playlist.util.thumbnails import best_thumb
 from yt_playlist.util.matching import identity_key, normalize, search_squash
 from yt_playlist.core.local_source_policy import local_changes, metadata_conflicts, verified_identification
 from yt_playlist.library import local_catalog_matching, local_filename_formats
@@ -132,15 +133,22 @@ class Tracks:
         match = self.recording_matcher().catalog({'title': title, 'artist': artist})['match']
         return match['identity_key'] if match else None
 
-    def recording_matcher(self):
-        rows, names = self.repository.recording_matching_inputs()
+    @staticmethod
+    def _artist_alias_map(names):
         candidates = {}
         for row in names:
             canonical = recording_matching.artist_key(row['name'])
             for name in (row['name'], row['alias']):
                 if name:
                     candidates.setdefault(recording_matching.artist_key(name), set()).add(canonical)
-        aliases = {name: next(iter(values)) for name, values in candidates.items() if len(values) == 1}
+        return {name: next(iter(values)) for name, values in candidates.items() if len(values) == 1}
+
+    def artist_aliases(self):
+        return self._artist_alias_map(self.repository.recording_matching_aliases())
+
+    def recording_matcher(self):
+        rows, names = self.repository.recording_matching_inputs()
+        aliases = self._artist_alias_map(names)
         descriptions = []
         for row in rows:
             descriptions.append(row)
@@ -238,6 +246,9 @@ class Tracks:
                     if value := display.get(field):
                         row[field] = value
         return result
+
+    def version_revision(self):
+        return self.repository.version_revision()
 
     def version_policy(self, **options):
         return self.repository.version_policy(**options)
@@ -445,9 +456,9 @@ class Tracks:
                 continue
             self._link_verified_file(row, local, now, evidence={'local_id': local['local_id'],
                           'local': {field: named[field] for field in (
-                              'title', 'version', 'artist', 'album', 'duration', 'performer_ids') if field in named},
+                              'title', 'version', 'artist', 'album', 'duration') if named.get(field) is not None},
                           'youtube': {field: row[field] for field in (
-                              'title', 'artist', 'album', 'duration', 'performer_ids', 'credits') if field in row}})
+                              'title', 'artist', 'album', 'duration') if row.get(field) is not None}})
         if not unresolved:
             return None
         # A MusicBrainz tie concerns the external identifier, not this file's
@@ -500,9 +511,16 @@ class Tracks:
     def track_play_ledger(self, recording_id, **options):
         return self.repository.track_play_ledger(recording_id, **options)
 
+    def track_play_ledger_version(self, recording_id, **options):
+        return self.repository.track_play_ledger_version(recording_id, **options)
+
     @finalizer
     def associate_youtube_item(self, video_id, recording_id, *, source, evidence, now, same_recording=False):
         return self.associate_item(video_id, recording_id, source=source, evidence=evidence, now=now, same_recording=same_recording)
+
+    @finalizer
+    def save_duplicate_dedupe_state(self, state: dict) -> None:
+        self.repository.save_duplicate_dedupe_state(state)
 
     def resolve_identity_key(self, key, video_id=None):
         return self.repository.resolve_identity_key(key, video_id)
@@ -559,7 +577,9 @@ class Tracks:
                 entry = self.repository.create_entry(recording, key, video_id, source_ref, title, artist)
             else:
                 entry, recording = current['id'], current['recording_id']
-        source = 'youtube' if video_id else 'source_entry'
+        source = 'youtube' if video_id else (
+            'spotify_export' if source_ref and source_ref.startswith('spotify:track:') else 'source_entry'
+        )
         if preferred != alias and (current is None or self.repository.alias_binding_exists(preferred, recording)):
             self.keys.add_alias(preferred, recording, source)
         self.keys.add_alias(alias, recording, source)
@@ -568,18 +588,105 @@ class Tracks:
             video_type=video_type, artist_browse_id=artist_browse_id, album_browse_id=album_browse_id)
         originals = dict(title=title, artist=artist, orig_title=title, orig_artist=artist)
         inputs = self.repository.catalog_metadata_inputs(entry, [*values, *originals])
+        weak_sources = (None, 'youtube', 'legacy_unknown', 'source_entry', 'spotify_export')
         selected = {field: value for field, value in values.items()
-                    if value is not None and inputs['sources'][field] in (None, 'youtube', 'legacy_unknown')}
-        selected.update((field, value) for field, value in originals.items() if inputs['sources'][field] is None)
-        self.metadata_choices.select_fields(entry, selected, 'youtube', now=now)
-        self.artists.observe(entry, artist, credits, browse_id=artist_browse_id, now=now)
-        self.set_track_art(entry, thumbnail, source='youtube', now=now)
+                    if value is not None and inputs['sources'][field] in weak_sources}
+        selected.update((field, value) for field, value in originals.items()
+                        if inputs['sources'][field] is None
+                        or (video_id and inputs['sources'][field] in ('source_entry', 'spotify_export')))
+        self.metadata_choices.select_fields(entry, selected, source, now=now)
+        if source == 'spotify_export':
+            self.artists.observe_spotify(entry, artist, credits, source=source, now=now)
+        else:
+            self.artists.observe(entry, artist, credits, browse_id=artist_browse_id, now=now)
+        self.set_track_art(entry, thumbnail, source=source, now=now)
         if library:
             self.repository.add_library_membership(entry, now)
         if album_browse_id or album:
             self.albums.link(entry, album_browse_id, title=album, artist=artist)
         self.keys.resolve_listening(recording)
         return entry
+
+    def ensure_spotify_history_recording(self, uri, title, artist, album=None, duration_s=None,
+                                         credits=None, *, now=None, target_recording_id=None):
+        """Return an existing catalog identity for this Spotify track, or create an ordinary unresolved one."""
+        existing = self.repository.entry_for_source(None, uri)
+        if target_recording_id is not None:
+            if (existing is not None and existing.get('source_type') == 'unresolved'
+                    and existing['recording_id'] != target_recording_id):
+                self.merge_unresolved_recording(
+                    existing['recording_id'], target_recording_id,
+                    source='spotify_catalog_import',
+                    evidence={'spotify_uri': uri, 'target_recording_id': target_recording_id},
+                    now=now,
+                )
+            return None
+        if existing is not None:
+            return self.repository.catalog_subject(existing['id'])['identity_key']
+        entry = self._publish_track(
+            None, title, artist, album=album or None, duration_s=duration_s,
+            created_at=clock(now), library=False, source_ref=uri, credits=credits,
+        )
+        return self.repository.catalog_subject(entry)['identity_key']
+
+    @finalizer
+    def promote_unresolved_to_youtube(self, entry_id, recording_id, match, *, now=None):
+        """Attach a verified YouTube source directly to an unresolved Spotify recording."""
+        now = clock(now)
+        video_id = match['videoId']
+        existing = self.repository.entry_for_source(video_id, None)
+        if existing is not None and existing['recording_id'] != recording_id:
+            return self.merge_unresolved_recording(
+                recording_id, existing['recording_id'],
+                source='spotify_youtube_resolution',
+                evidence={'video_id': video_id},
+                now=now,
+            )
+        fields = source_fields(match)
+        title = match.get('title') or ''
+        credits = fields.get('credits') or []
+        artist = match.get('artist') or ', '.join(
+            person.get('name') or '' for person in credits if isinstance(person, dict) and person.get('name')
+        )
+        thumbnail = match.get('thumbnail') or best_thumb(match.get('thumbnails'))
+        with self.repository.catalog_transaction():
+            if not self.repository.promote_unresolved_entry(entry_id, video_id, title, artist, now=now):
+                return False
+            alias = identity_key(title, artist)
+            self.keys.add_alias(alias, recording_id, 'youtube')
+            self.repository.reconcile_admission(recording_id, video_id, now)
+        values = dict(
+            album=fields.get('album'), duration_s=fields.get('duration_s'),
+            available=None if fields.get('available') is None else int(fields['available']),
+            video_type=fields.get('video_type'), artist_browse_id=fields.get('artist_browse_id'),
+            album_browse_id=fields.get('album_browse_id'),
+        )
+        originals = dict(title=title, artist=artist, orig_title=title, orig_artist=artist)
+        inputs = self.repository.catalog_metadata_inputs(entry_id, [*values, *originals])
+        weak_sources = (None, 'youtube', 'legacy_unknown', 'source_entry', 'spotify_export')
+        selected = {field: value for field, value in values.items()
+                    if value is not None and inputs['sources'][field] in weak_sources}
+        selected.update((field, value) for field, value in originals.items()
+                        if inputs['sources'][field] in weak_sources)
+        self.metadata_choices.select_fields(entry_id, selected, 'youtube', now=now)
+        self.artists.observe(entry_id, artist, credits, browse_id=fields.get('artist_browse_id'), now=now)
+        self.set_track_art(entry_id, thumbnail, source='youtube', now=now)
+        if fields.get('album_browse_id') or fields.get('album'):
+            self.albums.link(entry_id, fields.get('album_browse_id'), title=fields.get('album'), artist=artist)
+        if release_year(fields.get('year')) is not None:
+            self.retain_youtube_year(entry_id, video_id, fields['year'],
+                                     album_browse_id=fields.get('album_browse_id'),
+                                     source_path=fields.get('year_source') or 'year', now=now)
+        self.keys.resolve_listening(recording_id)
+        self.associate_local_metadata(now, video=video_id)
+        return True
+
+    @finalizer
+    def merge_unresolved_recording(self, previous_recording_id, target_recording_id, *, source, evidence, now=None):
+        return self.repository.merge_unresolved_recording(
+            previous_recording_id, target_recording_id,
+            source=source, evidence_json=json.dumps(evidence, sort_keys=True),
+        )
 
     @finalizer
     def retain_youtube_year(self, entry, video, year, *, album_browse_id=None, source_path='year', now):
@@ -594,6 +701,9 @@ class Tracks:
 
     def identity_key_for_video(self, video_id):
         return self.repository.identity_key_for_video(video_id)
+
+    def identity_keys_for_videos(self, video_ids):
+        return self.repository.identity_keys_for_videos(video_ids)
 
     def library_identity_key_for_video(self, video_id):
         return self.repository.library_identity_key_for_video(video_id)
@@ -610,6 +720,9 @@ class Tracks:
 
     def song_library_membership(self, video_id):
         return self.repository.song_library_membership(video_id)
+
+    def song_library_memberships(self, video_ids):
+        return self.repository.song_library_memberships(video_ids)
 
     def identity_keys_for_videos(self, video_ids):
         return self.repository.identity_keys_for_videos(video_ids)

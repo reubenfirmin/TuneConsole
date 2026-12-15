@@ -4,7 +4,7 @@ import json
 import pytest
 
 from yt_playlist.core import json_cache
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects
 
 

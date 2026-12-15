@@ -243,16 +243,9 @@ def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
         assert cluster_fallback['recordingId'] == recording
         assert client.post('/clusters/sources', json=[dual_key]).json()[dual_key]['videoId'] == 'remote-exact'
         source_url = f'{path}/source/{first}'
-        choices = client.get(source_url)
-        assert choices.status_code == 200
-        assert choices.json()['policy'] is None
-        assert {item['source'] for item in choices.json()['sources']} == {'local', 'youtube'}
-        assert client.post(source_url, data={'revision': choices.json()['revision'],
-                                             'policy': 'local'}).status_code == 200
-        assert client.get(play).json()['entry'] is None
+        assert client.get(source_url).status_code == 404
         assert client.post(source_url, data={'revision': repo.device_playlist(pid)['content_hash'],
-                                             'policy': 'automatic'}).status_code == 200
-        assert client.get(play).json()['entry']['videoId'] == 'remote-exact'
+                                             'policy': 'local'}).status_code == 404
         media_id = saved['entries'][0]['local_id']
         assert client.get(play, params={'media_id': media_id}).json() == {'entry': None}
 
@@ -398,7 +391,7 @@ def test_setup_scan_reports_progress_and_publishes_only_after_completion(store, 
             assert began.wait(10)
             progress = client.get('/setup/local-music').text
             assert 'Scanning music folder' in progress
-            assert 'every 1s"' in progress
+            assert 'every 1s [' in progress
             assert client.post('/setup/local-music', data=data, headers=headers).status_code == 200
             assert not app.state.local_music.catalog['tracks']
         finally:
@@ -408,7 +401,7 @@ def test_setup_scan_reports_progress_and_publishes_only_after_completion(store, 
         assert 'Scan complete. Some files could not be read.' in complete
         assert 'in catalog' not in complete
         assert 'Identify tracks' not in complete
-        assert 'every 1s"' not in complete
+        assert 'every 1s' not in complete
         assert 'unreadable.mp3' not in complete
         review = client.get('/library/local').text
         assert 'Unreadable files · 1' in review

@@ -72,6 +72,10 @@ def response_record(offer, kind, now, *, option_id, action_id, visible, details)
     if offer['format'] == 'mixes' and details:
         details = {key: value for key, value in details.items()
             if key not in {'tracks', 'keys', 'feature', 'recipe', 'group_id', 'group_version', 'group_generation'}}
+    elif details and isinstance(details.get('tracks'), list):
+        details = {**details, 'tracks': [
+            {k: item[k] for k in ('video_id', 'key') if k in item}
+            if isinstance(item, dict) else item for item in details['tracks']]}
     identity = action_id or f"{offer['id']}:{kind}:{option_id or ''}"
     return {'schema': 1, 'id': identity, 'opportunity_id': offer['id'], 'kind': kind,
         'option_id': str(option_id) if option_id is not None else None,

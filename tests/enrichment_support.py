@@ -5,7 +5,7 @@ helpers only construct catalog metadata and completed recording jobs for consume
 They deliberately live outside production repositories.
 """
 from yt_playlist.repos import metadata_writes as metadata
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 
 
 def use_existing_album_tracks(store, monkeypatch):

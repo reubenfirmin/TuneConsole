@@ -168,6 +168,32 @@ class Artists:
         self.repository.store_credit(inputs['entry_id'], value, source, clock(now),
             delivery_key=delivery_key)
 
+    @finalizer
+    def observe_spotify(self, entry_id, credit, credits=None, *, source='spotify_export', now=None):
+        """Bind Spotify source credits to canonical artists/aliases before provisional fallback."""
+        inputs = self.repository.credit_observation_inputs(entry_id)
+        if inputs['credits']:
+            return
+        structured = [{'name': value['name']} for value in (credits or [])
+                      if isinstance(value, dict) and value.get('name')]
+        if not structured:
+            if not credit:
+                return
+            structured = [{'name': credit}]
+        value = artist_credits.normalize_credit(credit or structured[0]['name'], structured, source)
+        identities = []
+        for member in structured:
+            matched = self.resolve(member['name'])
+            if matched is not None and not self.repository.identity_inputs(matched)['ambiguous']:
+                identity = matched
+                with self.repository.transaction():
+                    self.repository.add_alias(identity, member['name'], source)
+            else:
+                identity = self.ensure_artist(member['name'], provider=source)
+            identities.append(identity)
+        value = artist_credits.bind_credit(value, identities)
+        self.repository.store_credit(inputs['entry_id'], value, source, clock(now))
+
     def resolve(self, value):
         return self.resolve_many([value])[value]
 
@@ -261,18 +287,30 @@ class Artists:
         return {value: identities.get(references[value]) if value in references else artist_policy.unique(aliases[value])
                 for value in values}
 
-    def state_id(self, value):
+    def state_id(self, value, *, allow_alias=False):
         identity = self.resolve_exact(value)
         if identity is not None:
             return identity
         if artist_policy.is_reference(value):
             raise ValueError(f'Unknown artist reference: {value}')
+        if allow_alias:
+            resolved = self.resolve(value)
+            if resolved is not None and not self.repository.identity_inputs(resolved)['ambiguous']:
+                return resolved
         return self.ensure_artist(str(value))
 
     def get_artist(self, value):
         identity = self.resolve(value)
         row = self.repository.artist_row(identity) if identity is not None else None
         return {**row, 'key': artist_policy.token(identity)} if row else None
+
+    def get_artists(self, values):
+        resolved = self.resolve_many(values)
+        rows = self.repository.artist_rows([i for i in resolved.values() if i is not None])
+        return {
+            value: ({**rows[identity], 'key': artist_policy.token(identity)} if identity in rows else None)
+            for value, identity in resolved.items()
+        }
 
     def key(self, value):
         identity = self.resolve(value)
@@ -295,26 +333,21 @@ class Artists:
     def track_credits(self, entry_id):
         return self.repository.track_credits(entry_id)
 
-    def enrichment_artist(self, entry_id, recording_mbid):
-        """Reuse an identified current credit; ambiguous or unrelated credits supply nothing."""
-        rows = self.repository.enrichment_artist_inputs(entry_id, recording_mbid)
-        if not rows or any(row['contextual_credit'] for row in rows):
-            return None
-        identities = {row['provider_id'] for row in rows if row['provider'] == 'musicbrainz'}
-        if len(identities) != 1:
-            return None
-        return dict(id=next(iter(identities)), name=rows[0]['name'], relations=[
-            {'url': {'resource': row['provider_id']}} for row in rows if row['provider'] == 'wikidata'])
-
     def provider_identity(self, browse):
         return self.repository.provider_id('youtube', browse)
 
     def video_credits_many(self, video_ids):
         return self.repository.video_credits_many(video_ids)
 
-    def navigation(self, *, name='', identity=None, browse=None, video=None, album=None, credits=(), stored=None):
+    def artist_names_many(self, identities):
+        return self.repository.artist_names_many(identities)
+
+    def navigation(self, *, name='', identity=None, browse=None, video=None, album=None, credits=(), stored=None,
+                   artist_name=None):
         """Use the credited subject, never a provider search for a display name."""
         if identity is not None:
+            if artist_name is not None:
+                return [{'name': name or artist_name, 'artist_id': identity}]
             artist = self.get_artist(f'@artist:{identity}')
             return [{'name': name or artist['name'], 'artist_id': artist['id']}] if artist else []
         if stored is None:
@@ -334,6 +367,20 @@ class Artists:
     def track_keys(self, *, library=False, keys=None):
         return {key: {artist_policy.token(identity) for identity in identities} for key, identities
                 in self.repository.track_artist_ids(library=library, keys=keys).items()}
+
+    def track_keys_for_artists(self, artist_tokens):
+        ids = {}
+        for token in artist_tokens:
+            if isinstance(token, int):
+                ids[token] = token
+            elif isinstance(token, str) and artist_policy.is_reference(token):
+                ref_id = artist_policy.reference_id(token)
+                if ref_id is not None:
+                    ids[ref_id] = ref_id
+        if not ids:
+            return {}
+        return {key: {artist_policy.token(identity) for identity in identities} for key, identities
+                in self.repository.track_keys_for_artists(ids).items()}
 
     def credited_rows(self, rows):
         """Attach artist identities in one read while keeping candidate order."""

@@ -795,9 +795,8 @@ def unlocked_home_controls(monkeypatch):
     Growth readiness and journey tests deliberately do not use this fixture.
     """
     from yt_playlist.rec import account_growth
-    from yt_playlist.composition import vibes_access_composition
     monkeypatch.setattr(account_growth, 'retained_access', lambda *_args: True)
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *_args, **_kwargs: True)
 
     monkeypatch.setattr(account_growth, 'view', lambda *_args, **_kwargs: {
         'nodes': [], 'trails': [], 'achievements': [], 'health': {'total': 0, 'processed': 0},

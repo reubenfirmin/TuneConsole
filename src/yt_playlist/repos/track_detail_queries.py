@@ -358,6 +358,35 @@ def track_play_ledger(conn, recording_id, *, page=0, limit=None):
     return [dict(row) for row in rows[:limit]], limit is not None and len(rows) > limit
 
 
+def track_play_ledger_version(conn, recording_id, *, limit=2000):
+    """Lightweight version key matching track_play_ledger without account joins or source lists."""
+    resolved = catalog.resolve_recording(conn, recording_id)
+    if conn.execute('SELECT 1 FROM recordings WHERE id=?', (resolved,)).fetchone() is None:
+        return None
+    rows = conn.execute(
+        "SELECT sort_at FROM ("
+        "  SELECT pe.played_at sort_at, 'play' kind, pe.id evidence_id "
+        "  FROM play_event_subjects pe WHERE pe.recording_id=? "
+        "  UNION ALL "
+        "  SELECT MAX(o.last_observed_at) sort_at, 'observation' kind, MIN(o.id) evidence_id "
+        "  FROM listening_observation_subjects o "
+        "  WHERE o.recording_id=? "
+        "    AND NOT (o.source='ytm_history' AND o.precision='calendar_day' AND EXISTS ("
+        "      SELECT 1 FROM play_event_subjects pe JOIN play_event_calendar c ON c.event_id=pe.id "
+        "      WHERE pe.recording_id=o.recording_id AND pe.account_id=o.account_id AND c.day=o.day)) "
+        "  GROUP BY o.account_id, o.source_day, o.precision, o.source, o.timezone"
+        ") ORDER BY sort_at DESC, kind, evidence_id DESC LIMIT ?",
+        (resolved, resolved, limit),
+    ).fetchall()
+    return f'{len(rows)}:{rows[-1][0] if rows else 0}'
+
+
+def recording_matching_aliases(conn):
+    return [dict(row) for row in conn.execute(
+        'SELECT a.id,a.name,l.alias FROM artists a LEFT JOIN artist_aliases l ON l.artist_id=a.id '
+        'WHERE a.redirect_artist_id IS NULL')]
+
+
 def recording_matching_inputs(conn):
     """One operation-wide catalog read, including recordings outside Library.
 
@@ -365,7 +394,7 @@ def recording_matching_inputs(conn):
     their own release/duration; artist credits are fetched once, not per song.
     """
     rows = [dict(row) for row in conn.execute(
-        'SELECT e.id,e.recording_id,r.identity_key,e.video_id,r.effective_title AS title,'
+        'SELECT e.id,e.recording_id,r.identity_key,e.video_id,e.source_type,r.effective_title AS title,'
         'r.effective_artist AS artist,e.effective_orig_title AS orig_title,'
         'e.effective_orig_artist AS orig_artist,e.effective_album AS album,'
         'e.effective_duration_s AS duration_s,e.effective_available AS available,'
@@ -378,7 +407,5 @@ def recording_matching_inputs(conn):
     for row in rows:
         if row['id'] in credits:
             row['credits'] = credits[row['id']]
-    aliases = [dict(row) for row in conn.execute(
-        'SELECT a.id,a.name,l.alias FROM artists a LEFT JOIN artist_aliases l ON l.artist_id=a.id '
-        'WHERE a.redirect_artist_id IS NULL')]
+    aliases = recording_matching_aliases(conn)
     return rows, aliases

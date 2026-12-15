@@ -18,7 +18,7 @@ from unittest.mock import patch
 from yt_playlist.core.numerics import limit_native_threads
 from yt_playlist.composition.store import Store
 from yt_playlist.core.work_diagnostics import work_span
-from yt_playlist.composition import mode_composition, model_composition
+from yt_playlist.composition import model_composition, pool_composition
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.rec import home_prepared
 
@@ -66,7 +66,7 @@ def measure(directory):
                 assert prepared is not None and 'rec_content_vectors' in prepared['vectors']
                 fits += 1
             with work_span('rec: recording rankings', announce=True, level=logging.DEBUG):
-                mode_composition.scheduled(store, now)
+                pool_composition.scheduled(store, now)
                 assert store.recommendations.available('home')
                 bundles += 1
                 with store.read_snapshot() as snapshot:

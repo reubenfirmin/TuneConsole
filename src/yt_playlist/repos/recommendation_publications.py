@@ -100,7 +100,7 @@ class RecommendationPublicationsRepo(Repo):
         return rows
 
     @snapshot_read
-    def ranking_batch(self, limit):
+    def ranking_batch(self, limit, *, allow_new_sweep=True):
         """A forward pass over changed inputs and a descending, finite catalog sweep."""
         if not 2 <= limit <= 128:
             raise ValueError('Invalid recording batch size')
@@ -126,11 +126,12 @@ class RecommendationPublicationsRepo(Repo):
         ids.update(row[0] for row in changed if row[0] is not None)
         remaining = limit - len(ids)
         # Descending IDs let the sweep finish even if new IDs arrive on every turn.
-        sweep = self.conn.execute(f'''SELECT recording_id FROM ({ENRICHMENT_SQL})
-            WHERE recording_id<? ORDER BY recording_id DESC LIMIT ?''',
-            (before or 2**63 - 1, remaining + 1)).fetchall()
-        before = sweep[remaining - 1][0] if len(sweep) > remaining else 0
-        ids.update(row[0] for row in sweep[:remaining])
+        if before or allow_new_sweep or not state:
+            sweep = self.conn.execute(f'''SELECT recording_id FROM ({ENRICHMENT_SQL})
+                WHERE recording_id<? ORDER BY recording_id DESC LIMIT ?''',
+                (before or 2**63 - 1, remaining + 1)).fetchall()
+            before = sweep[remaining - 1][0] if len(sweep) > remaining else 0
+            ids.update(row[0] for row in sweep[:remaining])
         current = {row['recording_id']: dict(row) for row in self.conn.execute(
             f'SELECT * FROM ({ENRICHMENT_SQL}) WHERE recording_id IN ({in_placeholders(ids)})', tuple(ids))}
         progress = [revision, before, latest] if before else [revision, 0]
@@ -174,7 +175,8 @@ class RecommendationPublicationsRepo(Repo):
                 conn.execute("""UPDATE recommendation_pools SET year_low=?,year_high=?
                     WHERE surface='home' AND mode_key='all' AND pool_key='explore'
                     AND (year_low IS NOT ? OR year_high IS NOT ?)""", (cuts or [None, None]) * 2)
-            WORKERS.write(conn, 'recording_rank_progress', progress)
+            if WORKERS.read(conn, 'recording_rank_progress') != progress:
+                WORKERS.write(conn, 'recording_rank_progress', progress)
 
     @snapshot_read
     def ranking_groups(self):
@@ -191,15 +193,6 @@ class RecommendationPublicationsRepo(Repo):
             conn = self.conn
             individual_rankings.replace_group(conn, group, keys, now)
 
-    @snapshot_read
-    def ranking_entries(self, surface, mode_key, purpose, recording_ids):
-        pool = self.pool(surface, mode_key, purpose)
-        if not pool or not recording_ids:
-            return {}
-        return {row['recording_id']: dict(row) for row in self.conn.execute(
-            'SELECT recording_id,order_key,score,evaluated_at FROM recommendation_candidates '
-            f'WHERE pool_id=? AND recording_id IN ({in_placeholders(recording_ids)})', (pool['id'], *recording_ids))}
-
     def revise_rankings(self, surface, mode_key, purpose, changes, *, evaluated_at):
         changes = tuple(changes)
         if len(changes) > 128:
@@ -213,8 +206,11 @@ class RecommendationPublicationsRepo(Repo):
 
     @snapshot_read
     def complete_rank_rows(self, slots, *, group_key=None, after=-1,
-                           include_metadata=False, fresh_start=None, vibe=None, scored_only=False):
+                           include_metadata=False, fresh_start=None, vibe=None, scored_only=False,
+                           per_pool_limit=None):
         """Read published ranks, optionally with selection facts joined once per recording."""
+        if per_pool_limit is not None and (type(per_pool_limit) is not int or per_pool_limit < 0):
+            raise ValueError('Invalid per-pool limit')
         slots = tuple(slots)
         if not slots:
             return ([], {}) if include_metadata else []
@@ -254,6 +250,9 @@ class RecommendationPublicationsRepo(Repo):
                 ranked_source = '''vibe_scores v CROSS JOIN pools p
                     JOIN positions c ON c.pool_id=p.pool_id AND c.recording_id=v.recording_id'''
                 params += vibe
+            position_cap = 'AND rank<?' if per_pool_limit is not None else ''
+            if per_pool_limit is not None:
+                params += (per_pool_limit,)
             params += rank_params
             pools = f'''
                 WITH requested(slot,surface,mode_key,purpose) AS (
@@ -268,7 +267,7 @@ class RecommendationPublicationsRepo(Repo):
                                row_number() OVER (PARTITION BY c.pool_id ORDER BY c.order_key, c.recording_id)-1 AS rank
                         FROM (SELECT DISTINCT pool_id FROM pools) p
                         CROSS JOIN recommendation_candidates c ON c.pool_id=p.pool_id
-                    ) WHERE recording_id IS NOT NULL
+                    ) WHERE recording_id IS NOT NULL {position_cap}
                 ), ranked AS NOT MATERIALIZED (
                     SELECT p.*, c.recording_id, c.rank, c.score
                     FROM {ranked_source}
@@ -549,7 +548,8 @@ class RecommendationPublicationsRepo(Repo):
         if has_local:
             ranked_recordings += f''', local_sources AS MATERIALIZED (
                     SELECT MIN(s.id) AS id,s.recording_id
-                    FROM track_sources s WHERE {local_playable_sql('s')} GROUP BY s.recording_id
+                    FROM track_sources s INDEXED BY ix_track_source_local_id
+                    WHERE {local_playable_sql('s')} GROUP BY +s.recording_id
                 )'''
             source_joins += ''' LEFT JOIN local_sources available_local ON available_local.recording_id=r.id
                 LEFT JOIN track_sources local ON local.id=available_local.id AND NOT r.has_playable_source'''
@@ -611,11 +611,14 @@ class RecommendationPublicationsRepo(Repo):
                     ranks_by_slot[slot].append((mode, pool_id, row[offset + 1],
                                                 row[offset + 2], recording_id))
         if facts:
-            credits = self.conn.execute('SELECT recording_id,artist_id FROM recording_additional_artists')
-            credits.row_factory = None
-            for recording_id, artist_id in credits.fetchall():
-                if (track := facts.get(recording_id)) is not None:
-                    track.setdefault('additional_credits', []).append(artist_id)
+            for batch in chunked(tuple(facts)):
+                marks = in_placeholders(batch)
+                credits = self.conn.execute(
+                    f'SELECT recording_id,artist_id FROM recording_additional_artists WHERE recording_id IN ({marks})',
+                    batch)
+                credits.row_factory = None
+                for recording_id, artist_id in credits.fetchall():
+                    facts[recording_id].setdefault('additional_credits', []).append(artist_id)
         rank_key = itemgetter(2)
         for slot, ranks in zip(slots, ranks_by_slot, strict=True):
             if slot[1] is None:

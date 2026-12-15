@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 
 from yt_playlist.controllers.road_trip_transitions import RoadTripFacts, RoadTripTransitions
+from yt_playlist.core import worker_coordinator
 from yt_playlist.library import personal_scores
 from yt_playlist.rec import embedding_vectors, road_trip_ranking
 from yt_playlist.rec.road_trip_artists import selected_artist
@@ -11,7 +12,7 @@ from yt_playlist.util.matching import identity_key
 
 
 def _driver_scores(reader, now, candidate_keys, *, stamp=None):
-    return personal_scores.driver_scores(reader, now, candidate_keys, stamp=stamp)
+    return personal_scores.driver_scores(reader, now, candidate_keys, stamp=stamp, allow_stale=True)
 
 
 def _candidate_content_space(reader, candidate_keys):
@@ -57,7 +58,8 @@ def transitions(store):
     @contextmanager
     def inputs():
         owned = getattr(store, '_read_only', False) or store._lock.held_by_current_thread
-        stamp = None if owned else personal_scores.capture_stamp(store)
+        in_worker = worker_coordinator._CURRENT.get() is not None
+        stamp = None if (owned or not in_worker) else personal_scores.capture_stamp(store)
         with (nullcontext(store) if owned else store.read_view(pinned=True)) as reader:
             def excluded_videos(rows, now):
                 videos = {source_id(row): row for row in rows}
@@ -70,6 +72,7 @@ def transitions(store):
             yield RoadTripFacts(reader.rec_query, reader.rec_model, reader.genres,
                                 rank=lambda *args, **kwargs: _rank(reader, *args, personal_stamp=stamp, **kwargs),
                                 excluded_videos=excluded_videos, version_policy=reader.tracks.version_policy,
+                                version_revision=reader.tracks.version_revision,
                                 version_keys=reader.tracks.identity_keys_for_sources)
     return RoadTripTransitions(inputs)
 
@@ -93,4 +96,5 @@ def drafts(store, *, now, work, spawn):
     return RoadTripDrafts(store.road_trip, transitions(store), acquisition(store), now=now,
         work=work, spawn=spawn, artist_genre=lambda name: candidates.artist_genre(store, name),
         served=store.rec_ledger.has_served_request, identity=store.tracks.identity_key_for_video,
+        identity_keys=store.tracks.identity_keys_for_videos,
         record=lambda *args, **kw: measurement.record_recommendations(store, *args, **kw))

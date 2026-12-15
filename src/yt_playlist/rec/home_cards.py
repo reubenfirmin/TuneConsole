@@ -9,10 +9,12 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from logging import Logger
+import threading
 from typing import Any, Protocol
 from copy import deepcopy
+import weakref
 
-from yt_playlist.rec import (arc_energy, home_audit, home_themes, home_vibe, journeys, musical_character,
+from yt_playlist.rec import (home_audit, home_themes, home_vibe, journeys, musical_character,
                              mix_tuning, ordering, rec_params, recipes, surfaces)
 from yt_playlist.controllers.discovery import Discovery
 from yt_playlist.controllers.rec_model import RecommendationModel
@@ -26,6 +28,27 @@ from yt_playlist.util.matching import identity_key
 from yt_playlist.util.version_policy import VersionPolicy, VersionSelection, capture, freshness_key
 
 _ROW_LANES = ("wheelhouse", "explore", "comfort", "fresh")
+_MIX_BATCH_LOCK = threading.Lock()
+_MIX_BATCH_CACHE: weakref.WeakKeyDictionary[Any, tuple[Any, Any, tuple]] = weakref.WeakKeyDictionary()
+
+
+def _get_cached_mix_batch(root, key):
+    with _MIX_BATCH_LOCK:
+        try:
+            entry = _MIX_BATCH_CACHE.get(root)
+        except TypeError:
+            return None
+        if entry is not None and entry[0] == key:
+            return entry[1], entry[2]
+    return None
+
+
+def _set_cached_mix_batch(root, key, batch, dependencies):
+    with _MIX_BATCH_LOCK:
+        try:
+            _MIX_BATCH_CACHE[root] = (key, batch, dependencies)
+        except TypeError:
+            pass
 
 
 class HomeRepositories(Protocol):
@@ -105,8 +128,10 @@ def _proto(store, lane, label, items, now, *, vibe=None, catalog=None):
 def project_proto(lane, label, tracks, now, genres, note, *, vibe=None):
     """Present a starter from supplied tracks and acquired theme facts."""
     when = datetime.fromtimestamp(now).strftime("%B %-d %Y")
+    cue = recipes.theme_cue(note)
+    base = f"{label} {cue}" if cue else label
     purpose = home_vibe.PRESETS.get(vibe, {}).get('label')
-    name = f"{label} - {purpose} - {when}" if purpose else f"{label} - {when}"
+    name = f"{base} - {purpose} - {when}" if purpose else f"{base} - {when}"
     return {"lane": lane, "label": label, "name": name,
             "note": note, "tracks": tracks,
             "genres": list(genres), "feedback_surface": "for_you" if lane == "fresh" else None}
@@ -151,7 +176,7 @@ def journey_values(items, journey, seed, decades, lastp, plays, axes, profiles, 
     """Order a card with captured listening, musical and taxonomy facts."""
     field = ordering._field
     keys = [field(item, 'key') or '' for item in items]
-    arc = arc_energy.arc_energies(keys, profiles)
+    arc = musical_character.arc_energies(keys, profiles)
 
     def feat(it):
         key, genre = field(it, "key") or "", field(it, "genre") or ""
@@ -426,15 +451,24 @@ class HomeCards:
         reads = getattr(store, '_snapshot_reads', None)
         batch = None
         if self.reuse_mix_candidates and not vibe:
-            version = store.recommendations.catalog_read_version()
-            loaded = self._mix_batch is None or self._mix_batch_version != version
+            db_epoch = store.db_epoch() if hasattr(store, 'db_epoch') else None
+            cacheable = not hasattr(store, 'db_epoch') or db_epoch is not None
+            root = getattr(store, '_evidence_source', store)
+            cache_key = (store.recommendations.catalog_read_version(), db_epoch) if cacheable else None
+            cached = _get_cached_mix_batch(root, cache_key) if cache_key is not None else None
+            loaded = cached is None
             if loaded:
                 with (reads.capture() if reads is not None else nullcontext(())) as dependencies:
-                    self._mix_batch = self._load_mix_batch(now, prepared)
-                self._mix_batch_version = version
-                self._mix_batch_dependencies = dependencies
-            batch = self._mix_batch
-            groups, group_dependencies = batch.groups, self._mix_batch_dependencies
+                    batch = self._load_mix_batch(now, prepared)
+                if cache_key is not None:
+                    _set_cached_mix_batch(root, cache_key, batch, dependencies)
+                group_dependencies = dependencies
+            else:
+                cached_batch, group_dependencies = cached
+                repo = getattr(store.recommendations, 'repository', None)
+                candidates = cached_batch.candidates.rebind(repo) if repo is not None else cached_batch.candidates
+                batch = MixBatch(cached_batch.groups, candidates)
+            groups = batch.groups
             if groups and not loaded and 'generation' not in groups['preview']:
                 with (reads.capture() if reads is not None else nullcontext(())) as current_dependencies:
                     batch = self._current_flat_batch(batch, now, prepared)

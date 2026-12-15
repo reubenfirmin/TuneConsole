@@ -55,7 +55,9 @@ def _placements(reader, subjects, cached, now, year_cuts):
         result['explore'][rid] = RankingChange(rid, -discovery, discovery, reason, 'explore')
         if (heard['liked'] or plays >= rest.repeated_plays) and (last is None or last <= rest.month):
             # Favor the longer rest between recordings with the same play count.
-            recency = 0. if last is None else 1. / (1 + (now - last) / 86400)
+            # Quantize recency to whole days so idle sweeps stay idempotent.
+            days = max(0, int((now - last) // 86400)) if last is not None else None
+            recency = 0. if days is None else 1. / (1 + days)
             result['comfort'][rid] = RankingChange(rid, -1 + 1 / (2 + plays - recency), plays,
                 "A favorite you haven't reached for lately", 'comfort')
     if fresh:
@@ -105,11 +107,12 @@ def _placements(reader, subjects, cached, now, year_cuts):
     return changes
 
 
-def run_batch(store, now, *, limit=64, catch_up=True):
+def run_batch(store, now, *, limit=64, catch_up=True, allow_new_sweep=True):
     """Keep the last completed score distribution usable through an import."""
     cached = personal_score_cache.get(store)
     with store.read_view(pinned=True) as reader:
-        subjects, progress, changed = reader.recommendations.repository.ranking_batch(limit)
+        subjects, progress, changed = reader.recommendations.repository.ranking_batch(
+            limit, allow_new_sweep=allow_new_sweep)
         if progress is None:
             return False
         cuts = _year_cuts(reader)

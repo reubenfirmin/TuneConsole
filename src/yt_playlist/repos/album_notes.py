@@ -11,6 +11,10 @@ class AlbumNotesRepo(Repo):
         return album_note_outputs.read(self.conn)
 
     @lookup_read
+    def outputs_for(self, browses):
+        return album_note_outputs.read_many(self.conn, browses)
+
+    @lookup_read
     def outputs_present(self):
         return self.conn.execute('SELECT 1 FROM album_provider_ids WHERE note_output_order IS NOT NULL LIMIT 1').fetchone() is not None
 

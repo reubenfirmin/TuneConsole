@@ -6,7 +6,10 @@ from yt_playlist.repos import acousticbrainz_projection, content_work, musical_s
 from yt_playlist.core.native_metadata_policy import (
     FIELDS,
     MAX_OBSERVATIONS,
+    empty_tags_miss as _empty_tags_miss,
     fold_observations,
+    hydrate_source_values as _hydrate_source_values,
+    legacy_result_hash as _legacy_result_hash,
     profile_value as _profile_value,
     result_hash as _result_hash,
     source_key as _file_owner_key,
@@ -53,7 +56,8 @@ def source_values(conn, source, max_bytes=256 * 1024, *, store=None):
     if row is None:
         return {}
     file_key = _file_owner_key(row['provider'], row['scope'], row['entity_id'])
-    return files.read(conn, 'native', (file_key,), row['revision'], max_bytes=max_bytes)['observations']
+    observations = files.read(conn, 'native', (file_key,), row['revision'], max_bytes=max_bytes)['observations']
+    return _hydrate_source_values(observations, row['scope'], row['entity_id'])
 
 
 def source_reference(conn, source, max_bytes=256 * 1024, *, store=None):
@@ -108,6 +112,8 @@ def _record_runtime(conn, entry_id, provider, grouped, *, run_id, now, recording
             'SELECT id,revision FROM rec_musical_sources WHERE provider=? AND scope=? AND entity_id=?',
             (provider, scope, entity),
         ).fetchone()
+        if source is None and _empty_tags_miss(values):
+            continue
         source_id = source['id'] if source else None
         previous = files.read(conn, 'native', (file_key,), source['revision']) if source else {}
         normalized = {payload['field']: _profile_value(payload) for payload in values}
@@ -115,7 +121,8 @@ def _record_runtime(conn, entry_id, provider, grouped, *, run_id, now, recording
         result_hash = _result_hash(values)
         replay = head is not None and head['run_id'] == run_id
         if replay:
-            changed_result = (head['result_hash'] != result_hash if head['result_hash'] is not None else
+            # XXX: legacy native profile_value hash fallback (#2628)
+            changed_result = (head['result_hash'] not in (result_hash, _legacy_result_hash(values)) if head['result_hash'] is not None else
                 any(previous.get('observations', {}).get(name) != value for name, value in normalized.items()))
             if changed_result:
                 raise ValueError('A native metadata run cannot change its result')
@@ -131,9 +138,14 @@ def _record_runtime(conn, entry_id, provider, grouped, *, run_id, now, recording
             # The selected revision is the durable provenance record. Fold
             # replaced values into it before older file revisions are collected.
             field_sources, history = retained['field_sources'], retained['history']
-            files.publish(conn, 'native', (file_key,), revision, {'observations': current, 'raw': values,
-                'field_sources': field_sources, 'history': history, 'entry_id': entry_id,
-                'recording_id': recording_id, 'provider': provider, 'run_id': run_id, 'at': now})
+            document = {'observations': current, 'field_sources': field_sources,
+                        'entry_id': entry_id, 'recording_id': recording_id,
+                        'provider': provider, 'run_id': run_id, 'at': now}
+            if history:
+                document['history'] = history
+            if retained['attributions']:
+                document['attributions'] = retained['attributions']
+            files.publish(conn, 'native', (file_key,), revision, document)
             if source:
                 # The new document contains the full history. A source can lose
                 # its last recording link before the recording sweep reaches it.

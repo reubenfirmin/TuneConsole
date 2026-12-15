@@ -8,11 +8,12 @@
   <button class="btn {{ 'btn-primary' if primary else 'btn-ghost' }}" type="submit">{{ label }}</button>
 </form>
 {% endmacro %}
+{% set review_polling = review.reason in ('fingerprint_pending', 'metadata_pending', 'acoustid_deferred', 'musicbrainz_deferred') or (review.evidence and review.evidence.reason == 'metadata_pending') or review.catalog_pending %}
 <section id="local-recording-association" class="track-detail-section"
          aria-labelledby="local-recording-association-title"
-         data-identified-recording="{{ review.match.recording_id if review.match else '' }}"
+         data-identified-recording="{{ review.match.recording_id if review.match else '' }}"{% if review_polling %}
          hx-get="/track/{{ review.id }}/recording-review?revision={{ review_revision }}"
-         hx-trigger="every 4s" hx-swap="outerHTML" hx-sync="this:drop" hx-request='{"timeout": 5000}'>
+         hx-trigger="every 4s [document.visibilityState === 'visible' && document.getElementById('local-recording-association')?.offsetParent !== null]" hx-swap="outerHTML" hx-sync="this:drop" hx-request='{"timeout": 5000}'{% endif %}>
   <h2 id="local-recording-association-title">{{ 'Which recording is this?' if review.review_candidates and not review.match and not review.source_match else 'Recording match' }}</h2>
   <p>{% if not review.match and not review.source_match %}Unidentified · {% endif %}{{ 'One recording to review' if review.reason == 'ambiguous' and review.review_candidates|length == 1 else identification_labels[review.reason] }}</p>
   {% if action_message %}<p class="section-note" role="status">{{ action_message }}</p>{% endif %}

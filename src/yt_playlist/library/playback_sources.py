@@ -9,19 +9,13 @@ from yt_playlist.util.navigation import track_url
 
 
 def playlist_sources(member, source='all'):
-    """Apply listener overrides, then On Air's YouTube-first playback policy.
+    """Apply On Air's YouTube-first playback policy after recording selection.
 
-    On Air has already selected the recording. An automatically saved source
-    ID or playback_preferred flag is not a listener's choice of local audio.
-    Try every usable YouTube copy before falling back to this recording's file.
-    Ordinary playlists retain their existing source order and explicit choices.
+    On Air has already selected the recording. Try every usable YouTube copy
+    before falling back to this recording's file. Ordinary playlists retain
+    their existing source order.
     """
     sources = member['sources']
-    pin = member['source_pin_id']
-    if pin is not None:
-        sources = [row for row in sources if row['id'] == pin]
-    if source == 'all' and member['playback_source_policy'] in ('local', 'youtube'):
-        source = member['playback_source_policy']
     if source != 'all':
         sources = [row for row in sources if row['source_type'] == source]
     if member.get('on_air'):

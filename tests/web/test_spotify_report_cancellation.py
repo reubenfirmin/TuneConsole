@@ -14,7 +14,7 @@ from tests.web.test_spotify_data_route import _select_library
 from yt_playlist.composition.spotify_transfer_composition import commands
 from yt_playlist.library.spotify_library import import_spotify_library, SPOTIFY_REPORT_SCHEMA
 from yt_playlist.web.app import create_app
-from yt_playlist.web.spotify_import import JOB_KEY, load_job, save_job
+from tests.spotify_import_support import JOB_KEY, load_job, save_job
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')

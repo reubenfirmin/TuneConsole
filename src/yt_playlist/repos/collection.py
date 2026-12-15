@@ -356,9 +356,19 @@ class CollectionRepo(Repo):
                                   (browse_id, identity))
             return identity
 
-    @synchronized
+    @snapshot_read
     def canonical_album_ids(self, browse_ids):
-        return {bid: album_catalog.lookup(self.conn, bid) for bid in set(browse_ids) if bid}
+        unique = list(dict.fromkeys(bid for bid in browse_ids if bid))
+        result = dict.fromkeys(unique)
+        for batch in chunked(unique):
+            placeholders = in_placeholders(batch)
+            for bid, aid in self.conn.execute(
+                "SELECT provider_id, album_id FROM album_provider_ids "
+                f"WHERE provider='youtube' AND provider_id IN ({placeholders})",
+                batch,
+            ):
+                result[bid] = aid
+        return result
 
     @lookup_read
     def preferred_album_ids(self, browse_ids):
@@ -415,27 +425,45 @@ class CollectionRepo(Repo):
             album_memberships.remove(self.conn, album_id, account_id)
             self.refresh_library((album_id,))
 
-    @synchronized
-    def get_saved_albums(self, *, account_id=None) -> list[dict]:
+    @snapshot_read
+    def get_saved_albums(self, *, account_id=None, browse_id=None) -> list[dict]:
         rows = self.conn.execute(
             f"SELECT browse_id browse, title, artist, COALESCE(year,'') year, type, thumbnail FROM {SAVED} saved "
             "WHERE (? IS NULL OR EXISTS (SELECT 1 FROM saved_album_memberships m "
             "JOIN album_provider_ids p ON p.album_id=m.album_id AND p.provider='youtube' "
             "WHERE p.provider_id=saved.browse_id AND m.account_id=?)) "
-            "ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE", (account_id,account_id)).fetchall()
+            "AND (? IS NULL OR saved.browse_id=?) "
+            "ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE",
+            (account_id, account_id, browse_id, browse_id),
+        ).fetchall()
         return [dict(r) for r in rows]
 
-    @synchronized
-    def saved_album_owners(self, browse_id=None) -> dict:
+    @snapshot_read
+    def saved_album_owners(self, browse_id=None, *, browse_ids=None) -> dict:
         """Retain inactive and unknown owners in combined-library reads and mutations."""
         owners = {}
+        sql = (
+            "SELECT p.provider_id browse,m.account_id,i.label,i.active "
+            "FROM saved_album_memberships m JOIN album_provider_ids p "
+            "ON p.album_id=m.album_id AND p.provider IN ('youtube','local') "
+            "LEFT JOIN accounts i ON i.id=m.account_id"
+        )
+        if browse_ids is not None:
+            requested = tuple(dict.fromkeys(bid for bid in browse_ids if bid))
+            if not requested:
+                return owners
+            for batch in chunked(requested):
+                placeholders = in_placeholders(batch)
+                for row in self.conn.execute(
+                    f"{sql} WHERE p.provider_id IN ({placeholders}) ORDER BY i.label COLLATE NOCASE,m.account_id",
+                    batch,
+                ):
+                    owners.setdefault(row['browse'], []).append({
+                        'account_id': row['account_id'], 'label': row['label'], 'active': bool(row['active'])})
+            return owners
         for row in self.conn.execute(
-                "SELECT p.provider_id browse,m.account_id,i.label,i.active "
-                "FROM saved_album_memberships m JOIN album_provider_ids p "
-                "ON p.album_id=m.album_id AND p.provider IN ('youtube','local') "
-                "LEFT JOIN accounts i ON i.id=m.account_id "
-                "WHERE (? IS NULL OR p.provider_id=?) ORDER BY i.label COLLATE NOCASE,m.account_id",
-                (browse_id,browse_id)):
+                f"{sql} WHERE (? IS NULL OR p.provider_id=?) ORDER BY i.label COLLATE NOCASE,m.account_id",
+                (browse_id, browse_id)):
             owners.setdefault(row['browse'], []).append({
                 'account_id': row['account_id'], 'label': row['label'], 'active': bool(row['active'])})
         return owners
@@ -540,25 +568,17 @@ class CollectionRepo(Repo):
             f"WITH {listening} SELECT identity_key,plays FROM {names['listening_day_counts']}", keys))
 
     @snapshot_read
-    def local_collection_recordings(self):
-        from yt_playlist.repos.recording_library import RECORDINGS_SQL
-
-        return {row['local_id']: dict(row) for row in self.conn.execute(f'''
-            SELECT s.local_id,r.recording_id,r.identity_key key,
-                   COALESCE(d.plays,0) plays
-            FROM track_sources s JOIN ({RECORDINGS_SQL}) r ON r.recording_id=s.recording_id
-            LEFT JOIN listening_day_counts d ON d.identity_key=r.identity_key
-            WHERE s.source_type='local' AND s.library_origin='local_music'
-        ''')}
-
-    @snapshot_read
     def collection_albums(self, *, playable_only=False):
-        return library_pages.album_rows(self.conn, album_tracks=self.album_tracks_table, playable_only=playable_only)
+        return library_pages.album_rows(
+            self.conn, album_tracks=self.album_tracks_table, playable_only=playable_only,
+        )
 
     @snapshot_read
     def collection_artists(self, *, playable_only=False):
-        return library_pages.artist_rows(self.conn, album_tracks=self.album_tracks_table,
-            entry_artists=self.entry_artists_table, playable_only=playable_only)
+        return library_pages.artist_rows(
+            self.conn, album_tracks=self.album_tracks_table,
+            entry_artists=self.entry_artists_table, playable_only=playable_only,
+        )
 
     @snapshot_read
     def artist_album_inputs(self, artist, browse_id=None):

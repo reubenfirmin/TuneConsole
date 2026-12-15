@@ -5,6 +5,7 @@ from fastapi.responses import Response
 from yt_playlist.controllers.taste import GENRE_PREFERENCES
 from yt_playlist.controllers.taste_experiments import PARAMETERS, ProfileSelectionError, TasteExperiments
 from yt_playlist.rec import experiments, rec_params, scorecard
+from yt_playlist.web import artist_links
 from yt_playlist.web.routes import taste_views
 from yt_playlist.core.activity import activity_for
 from yt_playlist.web.context import form_float, request_form
@@ -27,26 +28,42 @@ class TastePanels:
         self.ctx, self.taste, self.queries = ctx, taste, queries
         self.profiles = profiles
 
-    def taste_page(self, request: Request):
-        # The shell does no model work. Only the visible tab requests its data, including on a
-        # direct hash link; switching back keeps the loaded DOM and unsaved input positions.
-        return self.ctx.templates.TemplateResponse(request, "taste.html")
-
-    def taste_panel(self, request: Request, panel: str):
+    def _panel_context(self, request: Request, panel: str, *, page: int = 1):
         if panel == "experiment":
             data = {**taste_views.profile_context(self.profiles), "checkpoint": self.taste.checkpoint()}
         else:
             if panel not in self.queries.PANELS:
                 raise HTTPException(status_code=404)
-            data = self.queries.panel(panel, self.ctx.now())
+            try:
+                data = self.queries.panel(panel, self.ctx.now(), page=page)
+            except TypeError:
+                data = self.queries.panel(panel, self.ctx.now())
         if panel == 'overview':
             data['mode_refreshing'] = bool(self.ctx.rec_worker and self.ctx.rec_worker.busy)
         elif panel == 'profile':
             data.update(taste_views.viz_context(data['viz']))
+        elif panel == 'vibes':
+            data = taste_views.vibe_training_context(data)
         elif panel == 'settings':
             data = taste_views.settings_context(data)
+        elif panel == 'health':
+            data = taste_views.selection_context(data)
         elif panel == 'feedback':
             data = taste_views.feedback_context(data, self.ctx.now())
+            artist_links.preload(
+                request, self.ctx.store.artists,
+                tracks=data.get('bans') or (),
+                albums=data.get('album_feedback') or (),
+            )
+        return data
+
+    def taste_page(self, request: Request):
+        # Render Overview inline so opening /taste avoids an initial shell-to-tab waterfall.
+        data = self._panel_context(request, "overview")
+        return self.ctx.templates.TemplateResponse(request, "taste.html", {"initial_panel": "overview", **data})
+
+    def taste_panel(self, request: Request, panel: str, page: int = 1):
+        data = self._panel_context(request, panel, page=max(1, page))
         return self.ctx.templates.TemplateResponse(request, "_partials/taste_panel.html", {"panel": panel, **data})
 
     def taste_checkpoint(self, request: Request):
@@ -134,13 +151,15 @@ class TastePanels:
         return self.ctx.templates.TemplateResponse(request, "_partials/taste_playlist_influence.html",
                                           self.queries.playlist_influence())
 
-    def taste_recall(self, request: Request):
+    def taste_recall(self, request: Request, v: str = ''):
         now = self.ctx.now()
         if self.ctx.rec_worker:
             self.ctx.rec_worker.trigger_health_refresh()
-        return self.ctx.templates.TemplateResponse(request, "_partials/taste_recall.html",
-                                          self.queries.recall(now, failed=bool(
-                                              self.ctx.rec_worker and self.ctx.rec_worker.health_refresh_failed)))
+        data = self.queries.recall(now, failed=bool(
+            self.ctx.rec_worker and self.ctx.rec_worker.health_refresh_failed))
+        if v and v == data.get('recall_version'):
+            return Response(status_code=204)
+        return self.ctx.templates.TemplateResponse(request, "_partials/taste_recall.html", data)
 
     def taste_preview(self, request: Request):
         # Manual-refresh live sample of For You under the current knobs (recomputed only on demand).
@@ -228,7 +247,7 @@ class TasteSettings:
         return _refresh()
 
     def _autotune_status(self, request):
-        data = self.queries.selection(self.ctx.now())
+        data = taste_views.selection_context(self.queries.selection(self.ctx.now()))
         resp = self.ctx.templates.TemplateResponse(request, "_partials/autotune_status.html",
                                           data)
         if (data["selection"]["state"] not in ("running", "restoring")
@@ -262,9 +281,18 @@ class TasteSettings:
     def taste_autotune_status(self, request: Request):
         return self._autotune_status(request)
 
-    def model_selection_history(self, request: Request):
-        return self.ctx.templates.TemplateResponse(request, "model_selection_history.html",
-                                          self.queries.selection(self.ctx.now(), limit=100))
+    def model_selection_history(self, request: Request, page: int = 1):
+        per_page = 25
+        current_page = max(1, page)
+        total = self.ctx.store.model_selection.selection_runs_count() if hasattr(
+            self.ctx.store.model_selection, 'selection_runs_count') else None
+        pages = max(1, (total + per_page - 1) // per_page) if total is not None else 1
+        current_page = min(current_page, pages)
+        data = taste_views.selection_context(
+            self.queries.selection(self.ctx.now(), limit=per_page, offset=(current_page - 1) * per_page))
+        return self.ctx.templates.TemplateResponse(request, "model_selection_history.html", {
+            **data, 'history_page': current_page, 'history_pages': pages, 'history_total': total,
+        })
 
     def taste_model_status(self, request: Request):
         # Re-rendered when Auto-tune finishes (autotune-done) so the stat-grid reflects the new model.

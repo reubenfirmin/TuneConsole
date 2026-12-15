@@ -12,9 +12,9 @@
   <!-- Token layer first, then shared components and feature modules in cascade order. -->
   <link rel="stylesheet" href="/static/app-styles.css?v={{ asset_v }}">
   <!-- CSS token -> canvas bridge; must load before any script that paints. -->
-  <script src="/static/theme.js?v={{ asset_v }}"></script>
-  <script src="/static/story-reel.js?v={{ asset_v }}"></script>
-  <script defer src="/static/vendor/alpine.min.js"></script>
+  <script defer src="/static/theme.js?v={{ asset_v }}"></script>
+  <script defer src="/static/story-reel.js?v={{ asset_v }}"></script>
+  <script defer src="/static/vendor/alpine.min.js?v={{ asset_v }}"></script>
 </head>
 <body class="reel-body">
 {# Alpine auto-runs the component's init() method; do NOT also call it via x-init or the keydown

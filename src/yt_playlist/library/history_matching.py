@@ -12,11 +12,13 @@ def import_identity(identities):
 def spotify_rows(parsed, matches):
     matched, unmatched, listens = [], Counter(), []
     for row in parsed:
-        key = matches[description_key(row)]
-        listens.append((row['spotify_uri'], row['ts'], row['artist'], key))
-        if not key:
+        entry = matches[description_key(row)]
+        key, in_catalog = entry if isinstance(entry, tuple) else (entry, bool(entry))
+        listens.append((row['spotify_uri'], row['ts'], row['artist'], key) if in_catalog
+                       else (row['spotify_uri'], row['ts'], row['artist'], key, False))
+        if not in_catalog:
             unmatched[row['artist']] += 1
-        else:
+        if key:
             # Spotify ids never become YouTube video ids.
             matched.append((key, None, row['ts']))
     return matched, unmatched, listens

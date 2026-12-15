@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 
-from yt_playlist.repos.research_audio import sample_filenames
+from ..replay.research_audio import sample_filenames
 from yt_playlist.core.sqlite_lifecycle import enable_query_only
 
 import numpy as np

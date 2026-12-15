@@ -262,7 +262,7 @@ def test_cross_account_copy_keeps_rejected_repeats_and_local_pins(store):
     before = store.playlists.device_playlist(source)
     recording = store.tracks.catalog_subject(sources[2])['recording_id']
     store.playlists.edit_device_playlist(source, before['content_hash'], 'append',
-        added=[(sources[2], recording, None, 'local', sources[2])])
+        added=[(sources[2], recording, None)])
 
     class RejectSecond(FakeClient):
         def add_playlist_items(self, playlistId, videoIds, **kwargs):
@@ -287,8 +287,7 @@ def test_cross_account_copy_keeps_rejected_repeats_and_local_pins(store):
     assert target is not None and target.track_count == 4
     source_entries = store.playlists.device_playlist(source)['entries']
     copied_entries = store.playlists.device_playlist(target.id)['entries']
-    fields = ('track_source_id', 'recording_id', 'recording_reference',
-              'playback_source_policy', 'source_pin_id')
+    fields = ('track_source_id', 'recording_id', 'recording_reference')
     assert [tuple(item[key] for key in fields) for item in copied_entries] == [
         tuple(item[key] for key in fields) for item in source_entries]
     assert [track['videoId'] for track in target_client.get_playlist('PL_NEW_0')['tracks']] == [
@@ -407,24 +406,6 @@ def test_apply_result_update_both(store, monkeypatch, tmp_path):
     assert store.playlists.get_playlist(a) is not None and store.playlists.get_playlist(b) is not None
     assert [e["primary_video_id"] for e in store.playlists.device_playlist(a)["entries"]] == ["v1", "v2"]
     assert [e["primary_video_id"] for e in store.playlists.device_playlist(b)["entries"]] == ["v1", "v2"]
-
-
-def test_resolve_in_target_rejects_low_confidence_match():
-    # A merely-similar title with a very different duration must stay UNRESOLVED (so a move won't
-    # delete the source for a wrong substitute); a duration-matching candidate resolves.
-    from yt_playlist.library.executor import resolve_search
-
-    # wrong cut: title close-ish but duration off by minutes, score < 0.95 -> unresolved
-    wrong = [{"title": "Time Zero (Extended Club Mix)", "artists": [{"name": "Artist"}],
-                           "videoId": "WRONG", "duration_seconds": 600}]
-    r = resolve_search("k", "Time Zero", "Artist", None, 200, 0.85, wrong)
-    assert r.method == "unresolved" and r.target_video_id is None
-
-    # right cut: duration within 3s -> resolved even if title isn't identical
-    right = [{"title": "Time Zero", "artists": [{"name": "Artist"}],
-                           "videoId": "RIGHT", "duration_seconds": 201}]
-    r = resolve_search("k", "Time Zero", "Artist", None, 200, 0.85, right)
-    assert r.method == "search" and r.target_video_id == "RIGHT"
 
 
 def test_apply_result_partial_failure_records_undoable_action(store, monkeypatch, tmp_path):

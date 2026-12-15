@@ -121,8 +121,8 @@ def test_2360_clean_evidence_skip_cooldowns_and_idle_reconcile(store, monkeypatc
     )
     proj.run('trends')
     proj.run('eclecticism')
-    assert proj.retry_at['trends'] > 0
-    assert proj.retry_at['eclecticism'] > 0
+    assert proj.retry['trends'].retry_at > 0
+    assert proj.retry['eclecticism'].retry_at > 0
     proj.poll(kinds=('trends', 'eclecticism'))
     assert scheduled == []
     proj.request('trends')
@@ -205,12 +205,8 @@ def test_2361_playlist_refresh_measured_scores_member_sources_and_details(file_b
 
     monkeypatch.setattr(recording_library, 'refresh', track_refresh)
 
-    # Reorder & source pin must NOT call recording_library.refresh at all.
+    # Reorder must NOT call recording_library.refresh at all.
     assert store.playlists.repository.edit_device_playlist(pid, rev, 'up', occurrence=occ2, now=20.0)
-    rev = store.playlists.repository.device_playlist(pid)['content_hash']
-    assert store.playlists.repository.edit_device_playlist(
-        pid, rev, 'source', occurrence=occ1, source_policy='youtube', now=30.0,
-    )
     assert refreshes == []
 
     # Append of a single track refreshes ONLY that track's recording.

@@ -27,9 +27,7 @@ BOUNDARIES = {
   'repos/managed_file_candidates.py': ('prune_retired_tree', 'prune_retired_tree._sweep', '_retire_metadata_directory'),
  },
  'TOML configuration or credentials': {
-  'core/config_files.py': ('ConfigFiles.read', 'ConfigFiles.stage',
-                           'ConfigFiles.publish', 'ConfigFiles.restore'),
-  'core/config.py': ('load_accounts',), 'core/features.py': ('audio_vibes_enabled',),
+  'core/config.py': ('ConfigFiles.read', 'load_accounts',), 'core/features.py': ('audio_vibes_enabled',),
   'core/runtime.py': ('Runtime.load','Runtime.apply_setup'),
   'core/setup.py': ('prepared_config','write_config','restore_config'),
   'rec/audio_vibe_cruise.py': ('_configured',),

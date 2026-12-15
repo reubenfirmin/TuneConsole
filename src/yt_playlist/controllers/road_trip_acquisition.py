@@ -14,18 +14,20 @@ class RoadTripAcquisition:
         name, kind = item['name'], item['kind']
         input_key = policy.input_key(item)
         want = item.get('want') or ''
+        is_broad = bool(item.get('broad')) or want.startswith('genre:broad:')
         decade = want.split(':', 1)[1] if want.startswith('era:') else item.get('decade')
         neighborhoods = policy._neighborhoods(state)
         fresh, related = None, []
         if kind == 'genre':
-            genre = want.split(':', 1)[1] if want.startswith('genre:') else name
+            genre = (want.split(':', 1)[1] if want.startswith('genre:') else name).removeprefix('broad:')
             if decade:
                 genre = genre.removesuffix(f' {decade}s')
-            batch = neighborhoods.resolve(state['pool'], genre, state['other_cap'],
-                context=lambda name, **kwargs: self.context(client, name, **kwargs), project=self.project,
-                feature_axes=self.feature_axes, songs=lambda name, **kw: self.songs(client, name, **kw))
-            if batch is not None:
-                state['pool'], fresh = batch.pool, batch.fresh
+            if not is_broad:
+                batch = neighborhoods.resolve(state['pool'], genre, state['other_cap'],
+                    context=lambda name, **kwargs: self.context(client, name, **kwargs), project=self.project,
+                    feature_axes=self.feature_axes, songs=lambda name, **kw: self.songs(client, name, **kw))
+                if batch is not None:
+                    state['pool'], fresh = batch.pool, batch.fresh
         known = {c['video_id'] for c in state['pool']}
         theirs = [c for c in state['pool'] if c['source'] != 'mine']
         room = max(0, state['other_limit'] - len(theirs))
@@ -35,19 +37,28 @@ class RoadTripAcquisition:
             rows = [{**row, 'input': input_key} for row in rows if row['video_id'] not in known][:room]
             fresh = self.project(rows)
             if kind == 'genre':
-                origin = neighborhoods.genre_input(state['pool'], genre)
-                for candidate in fresh:
-                    candidate['genre_input'] = origin or genre
+                if is_broad:
+                    canon_broad = axes.canonical_genre(genre)
+                    for candidate in fresh:
+                        candidate['broad_genre'] = canon_broad
+                        candidate['genre_input'] = 'broad:' + canon_broad
+                        candidate['cluster_genre'] = ''
+                        candidate['anchors'] = []
+                else:
+                    origin = neighborhoods.genre_input(state['pool'], genre)
+                    for candidate in fresh:
+                        candidate['genre_input'] = origin or genre
         else:
             fresh = fresh[:room]
-        fresh = neighborhoods.attribute_input(input_key, kind, fresh, theirs, related, item.get('anchor'))
+        if not is_broad:
+            fresh = neighborhoods.attribute_input(input_key, kind, fresh, theirs, related, item.get('anchor'))
         if want:
             fresh = [c for c in fresh if axes.matches(c, want)]
         self.durations(client, fresh, cap=2)
         combined = theirs + fresh
         popularity = {c['video_id']: self.facts(c['title'], c['artist']).get('popularity') for c in combined}
         state['pool'] = [c for c in state['pool'] if c['source'] == 'mine'] + rank_rows(combined, popularity)
-        state['done_inputs'].append(input_key if item.get('artist_key') else item.get('browse_id') or name)
+        state['done_inputs'].append(input_key if (item.get('input_key') or item.get('artist_key')) else item.get('browse_id') or name)
         if item.get('widen_key'):
             state.setdefault('done_widening', []).append(item['widen_key'])
         if related and not item.get('related') and len(combined) < state['other_limit']:
@@ -60,7 +71,9 @@ class RoadTripAcquisition:
                     state['pending'].append({'kind': 'artist', 'name': ref['name'], 'browse_id': ref['browse_id'],
                                              'related': True, 'anchor': input_key})
                     queued.add(key)
-        return self.transitions.repick(state, now)
+        result = self.transitions.repick(state, now)
+        policy.advance_build_progress(result, item)
+        return result
 
     def fill(self, state, now=0, count=policy.OWN_FACT_LOOKUPS):
         with self.transitions.inputs() as facts:

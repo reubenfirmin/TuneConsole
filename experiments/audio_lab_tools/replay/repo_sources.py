@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from ..support.external_experiment import ROOT, digest
 
 
-_REPOS = ROOT / 'src/yt_playlist/repos'
-SOURCES = (Path(__file__), _REPOS / 'research_audio.py', _REPOS / 'research_replay.py')
+_HERE = Path(__file__).resolve().parent
+SOURCES = (Path(__file__), _HERE / 'research_audio.py', _HERE / 'research_replay.py')
 
 
 def source_hashes():

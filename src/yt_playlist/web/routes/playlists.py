@@ -8,14 +8,30 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.rec import journeys
+from yt_playlist.controllers.youtube.music_search import mirror_song_library_status
 from yt_playlist.controllers.youtube.playlist_mutation import PlaylistWriteUnconfirmed
 from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
-from yt_playlist.composition.music_api_composition import music_api
+from yt_playlist.core.work_budget import WorkClosing
+from yt_playlist.util.music_catalog import VIDEO_ID
 from yt_playlist.web.playlist_heading import title_context
 from yt_playlist.web.context import Ctx
+
+
+class CollectionSongToggle(BaseModel):
+    video_id: str
+    saved: bool = True
+    title: str = ''
+    artist: str = ''
+    album: str | None = None
+    album_browse_id: str | None = None
+    thumbnail: str | None = None
+    duration_s: int | None = None
+    add_token: str = ''
+    remove_token: str = ''
 
 
 def _ids(form):
@@ -90,18 +106,8 @@ class PlaylistPages:
             raise HTTPException(status_code=404, detail="playlist not found")
         pl, is_generated, build_recipe = data['pl'], data['is_generated'], data.pop('build_recipe')
         recipe = data['recipe']
-        unavailable = music_api(self.ctx).playlist_unavailable_sources(pid) if data['source_editable'] else {}
-        for track in data['tracks']:
-            track['source_unavailable'] = unavailable.get(track['occurrence_id'], False)
-            track['audio_unavailable'] = track['occurrence_id'] in unavailable and not track['source_unavailable']
-        requested_source = request.query_params.get('source', '')
-        source_prompt = next(({'occurrence': track['occurrence_id'], 'title': track['title']}
-            for track in data['tracks'] if str(track['occurrence_id']) == requested_source
-            and track['source_unavailable']), None)
         return self.ctx.templates.TemplateResponse(request, "playlist.html", {
             **data,
-            'source_prompt': source_prompt,
-            "playback_plan": self.ctx.store.youtube.playback_plan(pid),
             **title_context(pl.title, is_generated=is_generated, recipe=build_recipe, tracks=data['tracks']),
             "journey_label": journeys.JOURNEY_LABELS.get((recipe or {}).get("journey")) if is_generated else None,
             "journey_desc": journeys.JOURNEY_DESCRIPTIONS.get((recipe or {}).get("journey")) if is_generated else None,
@@ -177,6 +183,115 @@ class PlaylistPages:
             return Response(status_code=503)
         return JSONResponse({'video_id': video_id, 'duration': duration},
                             headers={'Cache-Control': 'no-store'})
+
+    def track_alternates(self, request: Request, video_id: str, title: str = '', artist: str = ''):
+        return self._render_track_alternates(request, video_id=video_id, title=title, artist=artist)
+
+    def recording_alternates(self, request: Request, recording_id: int, title: str = '', artist: str = ''):
+        return self._render_track_alternates(request, recording_id=recording_id, title=title, artist=artist)
+
+    def _render_track_alternates(self, request: Request, *, video_id=None, recording_id=None, title='', artist=''):
+        ctx_data = {'results': [], 'source_video_id': video_id or '', 'seed': {'title': title, 'artist': artist},
+                    'collection_mode': True, 'alt_error': ''}
+        try:
+            seed, results = self.ctx.ops().find_track_alternates(
+                video_id=video_id, recording_id=recording_id, title=title, artist=artist)
+            ctx_data['seed'] = seed
+            ctx_data['source_video_id'] = seed.get('video_id') or ''
+            ctx_data['results'] = results
+        except ActionInputError as exc:
+            messages = {
+                'account_disconnected': 'Connect YouTube Music to search for alternate versions.',
+                'song_required': 'Song details are unavailable for this track.',
+            }
+            ctx_data['alt_error'] = messages.get(exc.code, 'Search not completed. Try again.')
+        except Exception:  # noqa: BLE001
+            self.ctx.logger.exception("track alternate search failed for video=%s recording=%s", video_id, recording_id)
+            ctx_data['alt_error'] = 'Search not completed. Try again.'
+        return self.ctx.templates.TemplateResponse(request, "_partials/alternates_modal.html", ctx_data,
+                                                   headers={'X-Alternate-Results': 'true'})
+
+    def track_alternate_duration(self, video_id: str):
+        try:
+            duration = self.ctx.ops().track_alternate_duration(video_id)
+        except ActionInputError as exc:
+            return JSONResponse({'validation': exc.code}, status_code=422)
+        except Exception:
+            self.ctx.logger.exception("track alternate duration unavailable for %s", video_id)
+            return Response(status_code=503)
+        return JSONResponse({'video_id': video_id, 'duration': duration},
+                            headers={'Cache-Control': 'no-store'})
+
+    async def track_collection(self, selection: CollectionSongToggle):
+        store = self.ctx.store
+        if not VIDEO_ID.fullmatch(selection.video_id):
+            raise HTTPException(422)
+        if getattr(store, 'activity_paused', False):
+            raise HTTPException(503)
+
+        def persist():
+            video_id = selection.video_id
+            if selection.saved:
+                title = (selection.title or '').strip()
+                artist = (selection.artist or '').strip()
+                album = (selection.album or '').strip() or None
+                album_browse = (selection.album_browse_id or '').strip() or None
+                thumb = (selection.thumbnail or '').strip() or None
+                duration_s = selection.duration_s if (type(selection.duration_s) is int and selection.duration_s > 0) else None
+                if not title:
+                    rec_id = store.tracks.recording_for_source(video_id)
+                    detail = store.tracks.recording_detail(rec_id) if rec_id is not None else None
+                    if detail is not None:
+                        title = (detail.get('title') or '').strip()
+                        artist = artist or (detail.get('artist') or '').strip()
+                        album = album or (detail.get('album') or '').strip() or None
+                        album_browse = album_browse or detail.get('album_browse_id')
+                        thumb = thumb or detail.get('thumbnail')
+                        duration_s = duration_s or detail.get('duration_s')
+                if not title:
+                    raise ValueError('Song title is required')
+                store.tracks.upsert_track(
+                    video_id=video_id,
+                    title=title,
+                    artist=artist,
+                    album=album,
+                    album_browse_id=album_browse,
+                    thumbnail=thumb,
+                    duration_s=duration_s,
+                    available=True,
+                    library=True,
+                    created_at=self.ctx.now_fn(),
+                )
+            else:
+                store.tracks.remove_song_library_membership(video_id)
+            return store.tracks.song_library_membership(video_id)
+
+        try:
+            membership = await activity_for(self.ctx).to_thread(persist)
+        except ValueError as exc:
+            raise HTTPException(422) from exc
+
+        owned = bool(membership['owned'])
+        retained = bool(membership['retained'])
+        token = selection.add_token if selection.saved else (selection.remove_token if not owned else '')
+        if token:
+            def _mirror():
+                try:
+                    mirror_song_library_status(store, self.ctx.clients(), token)
+                except Exception:  # noqa: BLE001
+                    self.ctx.logger.debug('Async YouTube library mirror unavailable for %s', selection.video_id, exc_info=True)
+
+            try:
+                activity_for(self.ctx).start_worker(_mirror, name='collection song mirror', parallel=True)
+            except (WorkClosing, RuntimeError):
+                pass
+
+        return {
+            'video_id': selection.video_id,
+            'state': 'saved' if owned else 'removed',
+            'owned': owned,
+            'can_remove': owned and not retained,
+        }
 
 
 class PlaylistEdits:
@@ -510,6 +625,10 @@ def build(ctx) -> APIRouter:
     router.get("/playlist/{pid}/share.txt")(pages.playlist_share)
     router.get("/playlist/{pid}/alternates")(pages.playlist_alternates)
     router.get("/playlist/{pid}/alternates/duration")(pages.playlist_alternate_duration)
+    router.get("/track/recording/{recording_id}/alternates")(pages.recording_alternates)
+    router.get("/track/alternates/duration")(pages.track_alternate_duration)
+    router.get("/track/{video_id}/alternates")(pages.track_alternates)
+    router.post("/track/collection")(pages.track_collection)
     router.post("/playlist/{pid}/add-tracks")(edits.playlist_add_tracks)
     router.post("/playlist/{pid}/retry-placement")(edits.playlist_retry_placement)
     router.post("/playlist/{pid}/enrich")(edits.playlist_enrich)

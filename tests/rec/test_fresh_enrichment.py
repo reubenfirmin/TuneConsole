@@ -16,7 +16,7 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.composition.store import Store
 from yt_playlist.composition import pool_composition
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.composition import model_composition
@@ -76,7 +76,7 @@ def test_fresh_waits_for_metadata_then_generates_a_playlist_without_a_model(stor
     seed_publication_subjects(store, tracks, discoveries=keys, now=100)
 
     # Discovery alone supplies no ranking evidence. Keep the tracks queued for enrichment.
-    mode_composition.scheduled(store, 200)
+    pool_composition.scheduled(store, 200)
     assert fresh_pool.pick(store, 200) == []
     pending = store.discovery.get_discovered_tracks()
     assert {r["identity_key"] for r in pending} == set(keys)
@@ -243,7 +243,7 @@ def test_enrichment_updates_fresh_ranks_and_generated_playlist(store, monkeypatc
     # Enrichment only notifies the worker. The background pass reuses the library
     # encoder and original ranker before publishing the updated discovery pools.
     assert model_composition.preparation(store).rebuild(500) is not None
-    assert mode_composition.scheduled(store, 500) is not None
+    assert pool_composition.scheduled(store, 500) is not None
     assert store.rec_model.recording_encoder() == inputs.model
     ranked = _pool(store, 'home', 'all', 'fresh')
     assert {t['key'] for t in ranked} == set(changed + reference)

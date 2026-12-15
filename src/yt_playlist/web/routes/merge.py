@@ -5,7 +5,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.controllers.merge_drafts import ordered as _ordered, liked_id as _liked_id
+from yt_playlist.controllers.merge_drafts import ordered as _ordered, liked_id as _liked_id, normalize_params as _normalize_params
 from yt_playlist.controllers.youtube.playlist_mutation import PlaylistWriteUnconfirmed
 from yt_playlist.rec.actions import refresh_cleanup
 
@@ -35,16 +35,38 @@ class MergeHandlers:
         return self.ctx.merge_drafts().members_tracks(ids)
 
     def _draft(self, ids, members, *, return_to=None):
-        # Opening the editor may create its saved draft. The page remains a
-        # query-only reader; this specific mutation belongs to the coordinator.
-        return self.ctx.work.command(self.ctx.merge_drafts().draft, ids, members, return_to=return_to)
+        # Opening the editor stays read-only whenever a matching draft already exists;
+        # creating or updating return_to still goes through the coordinator.
+        drafts = self.ctx.merge_drafts()
+        existing = drafts.get_draft(ids, return_to=return_to)
+        if existing is not None:
+            return existing
+        return self.ctx.work.command(drafts.draft, ids, members, return_to=return_to)
 
     def _view(self, request, ids, members, tracks, draft):
-        draft_params = json.loads(draft.params_json)
+        draft_params = _normalize_params(json.loads(draft.params_json), tracks)
         draft_params["excluded"] = set(draft_params["excluded"])
-        rows = [{**t, "included": t["tid"] not in draft_params["excluded"],
-                 "picked": draft_params["pick"].get(t["tid"]), "present_count": sum(t["present"])}
-                for t in _ordered(tracks, draft_params)]
+        ordered_rows = _ordered(tracks, draft_params)
+        included_by_group = {}
+        for t in ordered_rows:
+            grp = t.get("alt_group")
+            if grp and t["tid"] not in draft_params["excluded"]:
+                included_by_group[grp] = included_by_group.get(grp, 0) + 1
+        rows = []
+        for idx, t in enumerate(ordered_rows):
+            grp = t.get("alt_group")
+            included = t["tid"] not in draft_params["excluded"]
+            prev_grp = ordered_rows[idx - 1].get("alt_group") if idx > 0 else None
+            next_grp = ordered_rows[idx + 1].get("alt_group") if idx + 1 < len(ordered_rows) else None
+            rows.append({
+                **t,
+                "included": included,
+                "picked": draft_params["pick"].get(t["tid"]),
+                "present_count": sum(t["present"]),
+                "alt_first": bool(grp) and prev_grp != grp,
+                "alt_last": bool(grp) and next_grp != grp,
+                "alt_sole_included": bool(grp) and included and included_by_group.get(grp, 0) == 1,
+            })
         return_label = {"/cleanup": "Back to cleanup", "/playlists": "Back to playlists",
                         "/": "Back to dashboard"}.get(urlsplit(draft_params["return_to"]).path, "Back")
         return {"request": request, "members": members, "rows": rows, "liked_id": _liked_id(members),

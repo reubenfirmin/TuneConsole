@@ -2,6 +2,7 @@
 from collections import Counter
 from copy import deepcopy
 
+from yt_playlist.rec.road_trip_artists import selected_artist
 from yt_playlist.rec.road_trip_rules import draft_tracks
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.artist_policy import token
@@ -11,7 +12,7 @@ from yt_playlist.util.thumbnails import best_thumb
 
 
 BLANK_RECIPE = {'id': None, 'name': '', 'own_pct': 50, 'familiarity_pct': 50,
-                'target_minutes': 60, 'artists': [], 'genres': [], 'blacklist_genres': []}
+                'target_minutes': 60, 'artists': [], 'genres': [], 'broad_genres': [], 'blacklist_genres': []}
 
 
 class RoadTripCommands:
@@ -35,18 +36,32 @@ class RoadTripCommands:
             draft = {**entry, 'state': {**entry['state'], 'build_error': bool(entry['state'].get('build_error'))}}
         loaded = recipe_id if recipe_id is not None else (draft or {}).get('recipe_id')
         recipe = None if blank or loaded is None else self.recipes.get_road_trip_recipe(loaded)
+        form_recipe = recipe or dict(BLANK_RECIPE)
+        artist_thumbnails = {}
+        if draft:
+            inputs = draft['state'].get('inputs') or {}
+            artist_refs = form_recipe.get('artist_refs') or inputs.get('artist_refs') or {}
+            artists = list(artist_refs) if artist_refs else list(form_recipe.get('artists') or inputs.get('artists') or ())
+            if artists:
+                for row in draft['state'].get('pool') or ():
+                    thumb = row.get('thumbnail')
+                    if not thumb:
+                        continue
+                    key = selected_artist(row, artists, artist_refs, include_origin=True)
+                    if key and key not in artist_thumbnails:
+                        artist_thumbnails[key] = thumb
         return {'recipes': self.recipes.list_road_trip_recipes(), 'draft': draft,
-                'error': error, 'form_recipe': recipe or dict(BLANK_RECIPE)}
+                'error': error, 'form_recipe': form_recipe, 'artist_thumbnails': artist_thumbnails}
 
     def save_recipe(self, *args, **kwargs):
         return self.drafts.save_recipe(*args, **kwargs, client=self.client())
 
-    def build(self, recipe_id):
+    def build(self, recipe_id, *, initial_targets=None):
         recipe = self.recipes.get_road_trip_recipe(recipe_id)
         if recipe is None:
             return {'missing': True}
         client = self.client()
-        state = self.drafts.build(recipe_id, client)
+        state = self.drafts.build(recipe_id, client, initial_targets=initial_targets)
         if state is None:
             return {'missing': True}
         if not state['building'] and not state['picks']:
@@ -133,6 +148,10 @@ class RoadTripCommands:
         names = Counter((option['name'] if channel else option).casefold()
                         for option, channel, _ in options.values())
         for option, channel, thumbnails in options.values():
-            if channel and names[option['name'].casefold()] > 1:
-                option.update(channel=channel, thumbnail=best_thumb(thumbnails))
+            if not channel:
+                continue
+            if thumb := best_thumb(thumbnails):
+                option['thumbnail'] = thumb
+            if names[option['name'].casefold()] > 1:
+                option['channel'] = channel
         return [option for option, _, _ in options.values()]

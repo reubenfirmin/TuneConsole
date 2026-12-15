@@ -3,10 +3,11 @@ from typing import Literal
 from collections import Counter
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from yt_playlist.web import artist_links
 from yt_playlist.web.context import Ctx
 from yt_playlist.web.commands import journal_endpoint
 
@@ -59,11 +60,30 @@ def build(ctx) -> APIRouter:
     router = APIRouter()
     templates = ctx.templates
 
+    def _discovery_context(request: Request, *, tab: str | None, page: int):
+        model = Ctx.discovery_actions(ctx).page(ctx.now_fn(), tab=tab, page=page)
+        artist_links.preload(
+            request, ctx.store.artists,
+            tracks=model.get('tracks') or (),
+            albums=model.get('albums') or (),
+            artist_ids=[a.get('artist_id') for a in model.get('artists') or ()],
+        )
+        all_tracks = model.pop('all_tracks', None)
+        if model['tab'] == 'tracks':
+            model['track_summary'] = track_pool_summary(all_tracks if all_tracks is not None else model['tracks'])
+        return model
+
     @router.get("/discovery")
-    def discovery(request: Request):
-        model = Ctx.discovery_actions(ctx).page(ctx.now_fn())
+    def discovery(request: Request, tab: str | None = None, page: int = Query(1, ge=1)):
         return templates.TemplateResponse(request, "discovery.html",
-            {**model, 'track_summary': track_pool_summary(model['tracks'])})
+            _discovery_context(request, tab=tab, page=page))
+
+    @router.get("/discovery/tab/{tab}")
+    def discovery_tab(request: Request, tab: str, page: int = Query(1, ge=1)):
+        if tab not in ('tracks', 'albums', 'artists'):
+            raise HTTPException(status_code=404)
+        return templates.TemplateResponse(request, "_partials/discovery_tab.html",
+            _discovery_context(request, tab=tab, page=page))
 
     @router.post("/discovery/impressions", status_code=204)
     @journal_endpoint

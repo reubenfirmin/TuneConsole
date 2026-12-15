@@ -2,7 +2,6 @@
 import json
 import logging
 import math
-import re
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,10 +10,6 @@ log = logging.getLogger(__name__)
 RETAIN_DAYS = 3
 PHASE_RETAIN_DAYS = 1
 PHASE_PREFIX = 'phases-'
-
-_PHASE_KIND_RE = re.compile(rb'"kind"\s*:\s*"phases"')
-_DURATION_KEY_RE = re.compile(rb'"duration"\s*:')
-_FINISHED_AT_RE = re.compile(rb'"finished_at"\s*:\s*(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)')
 
 
 def _is_finite_number(value):
@@ -25,32 +20,6 @@ def _valid_span(span, start, end):
     return (isinstance(span, list) and len(span) == 2
             and _is_finite_number(span[0]) and _is_finite_number(span[1])
             and start <= span[0] <= span[1] <= end)
-
-
-def _is_phase_line(line):
-    if b'"phases"' not in line:
-        return False
-    head = line[:256]
-    if _DURATION_KEY_RE.search(head):
-        return False
-    return _PHASE_KIND_RE.search(head) is not None or _PHASE_KIND_RE.search(line[-128:]) is not None
-
-
-def _phase_finished_at(line):
-    head = line[:512]
-    for marker in (b'"phases":', b'"phases" :', b'"jobs":', b'"jobs" :'):
-        pos = head.find(marker)
-        if pos != -1:
-            head = head[:pos]
-            break
-    match = _FINISHED_AT_RE.search(head)
-    if match is None:
-        return None
-    try:
-        value = float(match.group(1))
-    except ValueError:
-        return None
-    return value if math.isfinite(value) else None
 
 
 def _validate_phase_summary(row):
@@ -89,7 +58,7 @@ class WorkerLedger:
         self._runs = []
         self._read_at = None
         self._pruned_day = None
-        self._read_filter = None
+        self._audit_cache = None
 
     def _prune_locked(self, current_day):
         if self.retain_days is None or current_day == self._pruned_day:
@@ -135,23 +104,17 @@ class WorkerLedger:
             for path in sorted(self.directory.glob('????-??-??.jsonl')):
                 if first_day is not None and path.stem < first_day:
                     continue
-                for _, row in self._read_lines(path, 0, path.stat().st_size, skip_phases=True):
+                for _, row in self._read_lines(path, 0, path.stat().st_size):
                     if row is None or row.get('kind') == 'phases':
                         continue
                     if since is None or row['finished_at'] >= since:
                         records.append(row)
             return records
-        # Read legacy in-file phase records (pre-split cutover) and dedicated phase logs.
-        day_files = []
-        for path in sorted(self.directory.glob('????-??-??.jsonl')):
-            if first_day is None or path.stem >= first_day:
-                day_files.append((path.stem, 0, path))
         for path in sorted(self.directory.glob(f'{PHASE_PREFIX}????-??-??.jsonl')):
             day = path.stem[len(PHASE_PREFIX):]
-            if first_day is None or day >= first_day:
-                day_files.append((day, 1, path))
-        for _, _, path in sorted(day_files):
-            for _, row in self._read_lines(path, 0, path.stat().st_size, only_phases=True, phases_since=since):
+            if first_day is not None and day < first_day:
+                continue
+            for _, row in self._read_lines(path, 0, path.stat().st_size):
                 if row is None or row.get('kind') != 'phases':
                     continue
                 if since is None or row['finished_at'] >= since:
@@ -178,11 +141,19 @@ class WorkerLedger:
         """Read appended bytes once; retain only the audit's windows and latest runs."""
         with self._read_lock:
             now = now_fn()
+            with self._lock:
+                self._prune_locked(datetime.fromtimestamp(now, timezone.utc).date())
             phase_cutoff = now - 3600
             phase_first_day = datetime.fromtimestamp(phase_cutoff, timezone.utc).date().isoformat()
             files = self._audit_files(phase_first_day)
             current = {path.name: ((stat.st_dev, stat.st_ino), stat.st_size) for path, stat in files}
             clock_moved_back = self._read_at is not None and now < self._read_at
+            cached = self._audit_cache
+            if (not clock_moved_back and cached is not None and cached[0] == current
+                    and (not self._runs or min(row['finished_at'] for row in self._runs) >= now - 86400)
+                    and (not self._phases or min(row['finished_at'] for row in self._phases.values()) >= phase_cutoff)):
+                self._read_at = now
+                return cached[1], cached[2]
             if not clock_moved_back:
                 for name in list(self._offsets):
                     if name.startswith(PHASE_PREFIX) and name[len(PHASE_PREFIX):-6] < phase_first_day:
@@ -201,37 +172,32 @@ class WorkerLedger:
                 _, offset = self._offsets.get(path.name, (identity, 0))
                 if offset < stat.st_size:
                     is_phase_file = path.name.startswith(PHASE_PREFIX)
-                    skip_phases = not is_phase_file and path.stem < phase_first_day
-                    self._read_filter = (skip_phases, phase_cutoff)
-                    try:
-                        for offset, row in self._read(path, offset, stat.st_size):
-                            if row is None:
-                                continue
-                            if row.get('kind') == 'phases':
-                                if row['finished_at'] >= phase_cutoff:
-                                    self._phases[row['id']] = row
-                            else:
-                                previous = self._latest.get(row['job'])
-                                if previous is None or row['finished_at'] >= previous['finished_at']:
-                                    self._latest[row['job']] = row
-                                if row['finished_at'] >= now - 86400:
-                                    self._runs.append(row)
-                    finally:
-                        self._read_filter = None
+                    for offset, row in self._read(path, offset, stat.st_size):
+                        if row is None:
+                            continue
+                        if row.get('kind') == 'phases':
+                            if is_phase_file and row['finished_at'] >= phase_cutoff:
+                                self._phases[row['id']] = row
+                        elif not is_phase_file:
+                            previous = self._latest.get(row['job'])
+                            if previous is None or row['finished_at'] >= previous['finished_at']:
+                                self._latest[row['job']] = row
+                            if row['finished_at'] >= now - 86400:
+                                self._runs.append(row)
                 self._offsets[path.name] = identity, offset
             self._read_at = now
             older = [row for row in self._latest.values() if row['finished_at'] < now - 86400]
-            return (*self._runs, *older), tuple(self._phases.values())
+            result = (*self._runs, *older), tuple(self._phases.values())
+            self._audit_cache = (current, result[0], result[1])
+            return result
 
     def _read(self, path, offset, limit):
-        skip_phases, phases_since = self._read_filter or (False, None)
-        return self._read_lines(path, offset, limit, skip_phases=skip_phases, phases_since=phases_since)
+        return self._read_lines(path, offset, limit)
 
     @staticmethod
-    def _read_lines(path, offset, limit, *, skip_phases=False, only_phases=False, phases_since=None):
+    def _read_lines(path, offset, limit):
         # Appends never alter a completed line. A bounded prefix can be read
         # without the append lock; an unfinished last line is retried next time.
-        dirty_offset = False
         with path.open('rb') as stream:
             stream.seek(offset)
             while offset < limit:
@@ -239,17 +205,6 @@ class WorkerLedger:
                 if not line.endswith(b'\n'):
                     break
                 offset += len(line)
-                if skip_phases and _is_phase_line(line):
-                    dirty_offset = True
-                    continue
-                if only_phases and b'"phases"' not in line:
-                    dirty_offset = True
-                    continue
-                if phases_since is not None and _is_phase_line(line):
-                    finished_at = _phase_finished_at(line)
-                    if finished_at is not None and finished_at < phases_since:
-                        dirty_offset = True
-                        continue
                 try:
                     row = json.loads(line)
                     if not isinstance(row, dict):
@@ -258,28 +213,15 @@ class WorkerLedger:
                     if not all(_is_finite_number(row.get(key)) for key in fields):
                         raise ValueError('Invalid worker interval')
                     if row.get('kind') == 'phases':
-                        if not isinstance(row.get('id'), str) or row['finished_at'] < row['started_at']:
+                        if (not isinstance(row.get('id'), str)
+                                or row['finished_at'] < row['started_at']
+                                or 'jobs' not in row):
                             raise ValueError('Invalid worker phases')
-                        if 'jobs' in row:
-                            _validate_phase_summary(row)
-                        elif isinstance(row.get('phases'), list):
-                            for phase in row['phases']:
-                                if (not isinstance(phase, dict) or not isinstance(phase.get('job'), str)
-                                        or phase.get('phase') not in {'read', 'finalize'}
-                                        or not all(_is_finite_number(phase.get(key))
-                                                   for key in (*fields, 'call_duration'))
-                                        or not row['started_at'] <= phase['started_at'] <= phase['finished_at'] <= row['finished_at']
-                                        or phase['call_duration'] < 0):
-                                    raise ValueError('Invalid worker phase interval')
-                        else:
-                            raise ValueError('Invalid worker phases')
+                        _validate_phase_summary(row)
                     elif (not isinstance(row.get('job'), str) or not isinstance(row.get('status'), str)
                             or not _is_finite_number(row.get('duration')) or row['duration'] < 0):
                         raise ValueError('Invalid worker execution')
                 except (ValueError, UnicodeError):
                     log.warning('Ignoring an incomplete worker ledger record in %s', path.name)
                     row = None
-                dirty_offset = False
                 yield offset, row
-        if dirty_offset:
-            yield offset, None

@@ -36,7 +36,7 @@ def _saved_native(store, *, ordinary=False, missing_local=False):
     source_ids = [store.conn.execute('SELECT id FROM track_sources WHERE video_id=?', (video,)).fetchone()[0]
                   for video in videos]
     if ordinary:
-        entries = [(source, track['recording_id'], f'saved:{index}', 'youtube', source)
+        entries = [(source, track['recording_id'], f'saved:{index}')
                    for index, (source, track) in enumerate(zip(source_ids, tracks))]
         local_id = store.playlists.create_device_playlist('Saved Radio', entries, generated=True)
     else:
@@ -44,9 +44,9 @@ def _saved_native(store, *, ordinary=False, missing_local=False):
         store.playlists.set_playlist_tracks(local_id, source_ids)
         with store.conn:
             for index, source in enumerate(source_ids):
-                store.conn.execute('UPDATE playlist_items SET recording_id=?,recording_reference=?,playback_source_policy=?,source_pin_id=? '
+                store.conn.execute('UPDATE playlist_items SET recording_id=?,recording_reference=? '
                                    'WHERE playlist_id=? AND position=?',
-                                   (tracks[index]['recording_id'], f'saved:{index}', 'youtube', source, local_id, index))
+                                   (tracks[index]['recording_id'], f'saved:{index}', local_id, index))
     state = {'version': 2, 'phase': 'playing', 'episode_id': 'old-native-episode',
         'identity': account, 'playlist': 'PL_UPGRADE', 'local_id': None if missing_local else local_id,
         'title': 'Saved Radio', 'tracks': tracks, 'heard': deepcopy(tracks[:2]),

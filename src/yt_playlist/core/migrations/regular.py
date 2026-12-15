@@ -107,6 +107,9 @@ from . import optimize_eligible_listening_evidence
 from . import retire_settings_json_and_runtime_state
 from . import optimize_charts_panel_indexes
 from . import retire_orphan_settings_keys
+from . import retire_enrichment_conflict_candidates_placeholder
+from . import retire_playlist_item_source_choices
+from . import pack_small_files_and_prune_history
 from . import individual_rankings
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
@@ -394,6 +397,15 @@ POST_RELEASE_CHANGES = (
     Change(384, retire_orphan_settings_keys.NAME,
            retire_orphan_settings_keys.install,
            retire_orphan_settings_keys.validate),
+    Change(385, retire_enrichment_conflict_candidates_placeholder.NAME,
+           retire_enrichment_conflict_candidates_placeholder.install,
+           retire_enrichment_conflict_candidates_placeholder.validate),
+    Change(386, retire_playlist_item_source_choices.NAME,
+           retire_playlist_item_source_choices.install,
+           retire_playlist_item_source_choices.validate),
+    Change(387, pack_small_files_and_prune_history.NAME,
+           pack_small_files_and_prune_history.install,
+           pack_small_files_and_prune_history.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES

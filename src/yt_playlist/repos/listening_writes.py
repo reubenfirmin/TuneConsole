@@ -195,9 +195,45 @@ def delete_source(conn,source,account_id=None, *, notify=True):
     conn.execute('DELETE FROM play_event_sources WHERE source=? AND event_id IN '
                  '(SELECT id FROM play_events WHERE 1=1' + scope + ')', args)
     recording_library.refresh_listening(conn, subjects)
+    if source == 'spotify_export':
+        _cleanup_orphan_unresolved_spotify(conn, subjects)
     if subjects and notify:
         recommendation_invalidation.queue_refresh(conn)
     return bool(subjects)
+
+
+def _cleanup_orphan_unresolved_spotify(conn, subjects):
+    import sqlite3
+    from yt_playlist.repos import track_sources
+    for rid, _ in subjects:
+        if rid is None:
+            continue
+        sources = conn.execute(
+            'SELECT id, source_type, source_ref FROM track_sources WHERE recording_id=?', (rid,)
+        ).fetchall()
+        if (len(sources) != 1 or sources[0][1] != 'unresolved'
+                or not (sources[0][2] or '').startswith('spotify:track:')):
+            continue
+        if conn.execute('SELECT 1 FROM recordings WHERE id=? AND discovery_entry_id IS NOT NULL', (rid,)).fetchone():
+            continue
+        if any(conn.execute(sql, (rid,)).fetchone() for sql in (
+            'SELECT 1 FROM play_events WHERE recording_id=? LIMIT 1',
+            'SELECT 1 FROM listening_observations WHERE recording_id=? LIMIT 1',
+            'SELECT 1 FROM discovery_sources WHERE recording_id=? LIMIT 1',
+        )):
+            continue
+        eid = sources[0][0]
+        if any(conn.execute(sql, (eid,)).fetchone() for sql in (
+            'SELECT 1 FROM playlist_items WHERE track_source_id=? LIMIT 1',
+            'SELECT 1 FROM album_occurrence_sources WHERE entry_id=? LIMIT 1',
+            'SELECT 1 FROM album_item_observations WHERE entry_id=? LIMIT 1',
+        )):
+            continue
+        try:
+            track_sources.delete(conn, eid)
+            catalog.delete_recording(conn, rid)
+        except sqlite3.IntegrityError:
+            pass
 
 
 def remove_source(conn,source,account_id=None):

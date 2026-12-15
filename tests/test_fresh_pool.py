@@ -21,7 +21,7 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core.activity import Activity
 from yt_playlist.rec import embedding_vectors as embed, fresh_pool, road_trip_candidates, surfaces
-from yt_playlist.composition import pool_composition, mode_composition
+from yt_playlist.composition import pool_composition
 
 
 def stub_acquisition(monkeypatch, populate):
@@ -74,7 +74,7 @@ def test_fresh_card_waits_for_metadata_then_renders_discoveries(metadata_store):
     # Catalog ingestion is below the metadata gate. Preserve all twelve raw,
     # unenriched discoveries without repeating delivery and artist inference.
     seed_publication_subjects(store, tracks, discoveries=keys, now=100)
-    mode_composition.scheduled(store, 200)
+    pool_composition.scheduled(store, 200)
 
     with _client(store) as client:
         waiting = client.get("/home/cards")
@@ -283,13 +283,13 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
         release.wait()
     stub_acquisition(monkeypatch, populate)
     tracks, rankings = [], []
-    rank = mode_composition.recording_ranking.run_batch
+    rank = pool_composition.recording_ranking.run_batch
 
     def observed(*args, **kwargs):
         rankings.append(True)
         return rank(*args, **kwargs)
 
-    monkeypatch.setattr(mode_composition.recording_ranking, 'run_batch', observed)
+    monkeypatch.setattr(pool_composition.recording_ranking, 'run_batch', observed)
     preview = client.post("/home/mix-genres", data={"genres": ["jazz", "techno"]})
     assert 'class="fresh-pool-art"' in preview.text
     assert not calls  # merely rendering the slot does not start discovery
@@ -306,7 +306,8 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
         assert not job.done
         assert calls[0]["include_genres"] == ["jazz", "techno"]
         assert 'aria-busy="true"' in response.text
-        assert 'hx-trigger="every 2s"' in response.text
+        assert 'hx-trigger="every 2s [' in response.text
+        assert "document.visibilityState === 'visible'" in response.text
         assert 'hx-post="/home/generate"' not in response.text
         assert not rankings  # polling and refreshing a running job must stay cheap
         # The clicked job prepares the new cold pool without waiting for a periodic mode rebuild.
@@ -326,7 +327,7 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         ready = client.get(f"/home/fresh-pool/{job_id}")
-        if 'hx-trigger="every 2s"' not in ready.text:
+        if 'hx-trigger="every 2s' not in ready.text:
             break
         time.sleep(.01)
     assert '"title": "New ' in ready.text
@@ -362,7 +363,7 @@ def test_fresh_workflow_job_starts_once_and_rejoins_until_publication(monkeypatc
 
     stub_acquisition(monkeypatch, populate)
     prepare = Mock(return_value=False)
-    monkeypatch.setattr(mode_composition, 'scheduled', prepare)
+    monkeypatch.setattr(pool_composition, 'scheduled', prepare)
     job = start_fresh_pool(ctx, parameters)
     try:
         assert started.wait(1) and not job.done

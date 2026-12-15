@@ -6,15 +6,9 @@ from yt_playlist.providers.enrichment_attempts import TrackSink
 from yt_playlist.util import artist_credits
 
 
-@pytest.fixture(params=['native', 'runtime'])
-def credit_store(request):
-    store = request.getfixturevalue('file_backed_store')
-    if request.param == 'runtime':
-        from yt_playlist.repos import metadata_runtime
-        with store.conn:
-            store.conn.execute('BEGIN IMMEDIATE')
-            metadata_runtime.activate(store.conn)
-    return store
+@pytest.fixture
+def credit_store(file_backed_store):
+    return file_backed_store
 
 
 def test_musicbrainz_credit_requires_consistent_explicit_entities():

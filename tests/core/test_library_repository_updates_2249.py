@@ -176,7 +176,7 @@ def test_resolving_generated_evidence_releases_its_previous_unresolved_subject(s
     elif resolver == 'catalog_admission':
         store.tracks.repository.reconcile_admission(target_recording, 'target', 2)
     elif resolver == 'new_catalog_source':
-        from yt_playlist.repos import catalog_writes
+        from tests import catalog_write_support as catalog_writes
         with store.conn.atomic():
             target = catalog_writes.upsert(store.conn, 'future', 'Future', 'Artist')
     else:

@@ -10,12 +10,17 @@ from yt_playlist.controllers.identity_checks import IdentityChecks
 from urllib.parse import quote
 from html import escape
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.library.takeout import TakeoutFormatError, _ZIP_MEMBER_CAP as TAKEOUT_UPLOAD_CAP
-from yt_playlist.library.spotify_data import SpotifyDataFormatError, _TOTAL_CAP as SPOTIFY_DATA_UPLOAD_CAP
+from yt_playlist.library.spotify_data import (
+    SpotifyDataFormatError,
+    _TOTAL_CAP as SPOTIFY_DATA_UPLOAD_CAP,
+    resolve_import_identity as resolve_spotify_identity,
+    validate_export as validate_spotify_export,
+)
 from yt_playlist.library.spotify_library import SpotifyLibraryFormatError
 from yt_playlist.controllers.spotify_library_parse import _TOTAL_CAP as SPOTIFY_LIBRARY_UPLOAD_CAP
 from yt_playlist.composition.spotify_transfer_composition import commands as transfer_commands
@@ -56,9 +61,13 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
     router.post("/settings/deepseek")(settings.deepseek_settings)
     router.post("/setup")(settings.setup_submit)
     router.post("/import/spotify")(imports.import_spotify_route)
+    router.get("/import/spotify/status")(imports.spotify_history_status)
+    router.get("/import/spotify/notice")(imports.spotify_history_notice)
+    router.post("/import/spotify/dismiss")(imports.dismiss_spotify_history_notice)
     router.get("/import/history/status")(imports.history_import_status)
     router.post("/import/spotify-library")(imports.import_spotify_library_route)
     router.post("/import/spotify-library/start")(imports.spotify_library_start)
+    router.post("/import/spotify-library/retry")(imports.spotify_library_retry)
     router.get("/import/spotify-library/status")(imports.spotify_library_status)
     router.get("/import/spotify-library/notice")(imports.spotify_library_notice)
     router.get("/import/spotify-library/report")(imports.spotify_library_report)
@@ -97,9 +106,10 @@ class SetupHandlers:
         self.enrichment_config, self.description_config = enrichment_config, description_config
         self.transfer, self.history_imports = transfer, history_imports
 
-    def _saved_identities(self):
+    def _saved_identities(self, accounts=None):
+        accounts = self.ctx.store.accounts.get_accounts() if accounts is None else accounts
         return [{"id": i.id, "label": i.label, "brand": i.brand_account_id or "",
-                 "is_master": i.is_master} for i in self.ctx.store.accounts.get_accounts()]
+                 "is_master": i.is_master} for i in accounts]
 
     def _provider_settings(self):
         return {"enrichment": self.enrichment_config.query(), "lastfm_configured": lastfm.api_key(self.ctx.store) is not None,
@@ -118,7 +128,7 @@ class SetupHandlers:
                 dates[source] = None
         return dates
 
-    def _setup_context(self, request, *, rows, master_idx, error=None, status_code=200):
+    def _setup_context(self, request, *, rows, master_idx, error=None, status_code=200, accounts=None):
         from yt_playlist.rec import home_preferences
         home_format = self.ctx.store.settings.get_setting('home_format')
         if home_format not in {*home_preferences.PANELS, 'both'}:
@@ -127,17 +137,20 @@ class SetupHandlers:
         selection = (self.transfer.selection(import_job['source']) if import_job
                      and import_job.get('status') not in {*ACTIVE_STATUSES, 'done'}
                      and import_job.get('source') else None)
+        import_lazy = request.query_params.get('tab') != 'import'
         return self.ctx.templates.TemplateResponse(request, "setup.html", {
             "rows": rows, "master_idx": master_idx, "error": error,
-            "saved_identities": self._saved_identities(),
+            "saved_identities": self._saved_identities(accounts),
             "configured": (self.ctx.setup.configured if self.ctx.setup else True),
             "home_format": home_format,
             "flash": request.query_params.get("flash"),
             **self._provider_settings(),
             "spotify_library_job": import_job,
             'spotify_library_selection': selection,
-            "spotify_history": self.ctx.store.history.spotify_history_stats(),
-            "takeout_history": self.ctx.store.history.takeout_history_stats(),
+            "import_lazy": import_lazy,
+            "spotify_history": None if import_lazy else self.ctx.store.history.spotify_history_stats(),
+            "spotify_history_job": self.history_imports.current_state('spotify'),
+            "takeout_history": None if import_lazy else self.ctx.store.history.takeout_history_stats(),
             "import_dates": self._import_dates(),
             "history_import_statuses": {source: self.history_imports.status(source) for source in ('spotify', 'takeout')},
             **request.app.state.local_music.setup_status(),
@@ -159,7 +172,7 @@ class SetupHandlers:
         else:
             # Pre-fill a sensible default for a single-account user. They can rename it or add more.
             rows, master_idx = [{"id": None, "label": "main", "brand": ""}], 0
-        return self._setup_context(request, rows=rows, master_idx=master_idx)
+        return self._setup_context(request, rows=rows, master_idx=master_idx, accounts=idents)
 
     def setup_remove_identity(self, account_id: int):
         if self.ctx.setup is None:
@@ -294,12 +307,19 @@ class ImportHandlers:
             up = form.get("file")
             if up is None or not hasattr(up, "read"):
                 return HTMLResponse('<p class="section-note">No file selected.</p>', status_code=400)
+            existing = await run_in_threadpool(self.history_imports.current_state, 'spotify')
+            if existing and existing.get("status") in ACTIVE_STATUSES:
+                return self.ctx.templates.TemplateResponse(
+                    request, "_partials/spotify_history_status.html", {"job": existing},
+                    headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML"})
             raw = await _read_upload(up, SPOTIFY_DATA_UPLOAD_CAP)
             if raw is None:
                 return HTMLResponse('<p class="section-note">The selected file is too large.</p>', status_code=413)
+        if await run_in_threadpool(resolve_spotify_identity, self.ctx.store) is None:
+            return HTMLResponse('<p class="section-note">No identity configured. Add an identity first.</p>')
         try:
-            result = await self.history_imports.run('spotify', raw)
-            report, seeded = result['report'], result['seeded']
+            await run_in_threadpool(validate_spotify_export, raw)
+            job = await run_in_threadpool(self.history_imports.start, 'spotify', raw)
         except SpotifyDataFormatError:
             return HTMLResponse(
                 '<p class="section-note">Could not find Spotify Extended Streaming History. '
@@ -307,14 +327,46 @@ class ImportHandlers:
         except Exception:
             logger.exception("Spotify history import failed")
             return HTMLResponse('<p class="section-note" role="alert">History import failed. Try again.</p>')
-        if "error" in report:
-            return HTMLResponse(f'<p class="section-note">{escape(report["error"])}</p>')
-        spotify_history = await run_in_threadpool(self.ctx.store.history.spotify_history_stats)
+        if job and job.get("status") == "error":
+            return HTMLResponse(f'<p class="section-note">{escape(job["error"])}</p>')
+        if job and job.get("status") == "done":
+            spotify_history = await run_in_threadpool(self.ctx.store.history.spotify_history_stats)
+            return self.ctx.templates.TemplateResponse(
+                request, "_partials/spotify_result.html",
+                {"report": job.get("report", job), "seeded": job.get("seeded", 0),
+                 "spotify_history": spotify_history},
+                headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML",
+                         "HX-Trigger-After-Swap": "history-import-updated"})
         return self.ctx.templates.TemplateResponse(
-            request, "_partials/spotify_result.html", {"report": report, "seeded": seeded,
-                "spotify_history": spotify_history},
-            headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML",
-                     "HX-Trigger-After-Swap": "history-import-updated"})
+            request, "_partials/spotify_history_status.html", {"job": job},
+            headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML"})
+
+    def spotify_history_status(self, request: Request):
+        job = self.history_imports.current_state('spotify')
+        if not job:
+            return Response(status_code=204)
+        if job.get('status') in ACTIVE_STATUSES or job.get('status') == 'error':
+            return self.ctx.templates.TemplateResponse(
+                request, "_partials/spotify_history_status.html", {"job": job})
+        if job.get('status') == 'done':
+            spotify_history = self.ctx.store.history.spotify_history_stats()
+            return self.ctx.templates.TemplateResponse(
+                request, "_partials/spotify_result.html",
+                {"report": job.get("report", job), "seeded": job.get("seeded", 0),
+                 "spotify_history": spotify_history},
+                headers={"HX-Trigger-After-Swap": "history-import-updated"})
+        return Response(status_code=204)
+
+    def spotify_history_notice(self, request: Request):
+        job = self.history_imports.notice_state('spotify')
+        if not job:
+            return Response(status_code=204)
+        return self.ctx.templates.TemplateResponse(
+            request, "_partials/spotify_history_job_notice.html", {"job": job})
+
+    async def dismiss_spotify_history_notice(self):
+        await activity_for(self.ctx).to_thread(self.history_imports.dismiss, 'spotify')
+        return Response(status_code=200)
 
     async def history_import_status(self, request: Request, source: str):
         if source not in ('takeout', 'spotify'):
@@ -368,6 +420,14 @@ class ImportHandlers:
             request, "_partials/spotify_library_status.html", {"job": job},
             headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML"})
 
+    async def spotify_library_retry(self, request: Request):
+        job = await activity_for(self.ctx).to_thread(transfer_command, self.transfer.retry_unfinished)
+        if request.headers.get("HX-Request"):
+            return self.ctx.templates.TemplateResponse(
+                request, "_partials/spotify_library_status.html", {"job": job},
+                headers={"HX-Redirect": "/setup?tab=import&source=spotify-library"})
+        return RedirectResponse("/setup?tab=import&source=spotify-library", status_code=303)
+
     def spotify_library_status(self, request: Request):
         job = self.transfer.reports.current()
         if not job:
@@ -384,14 +444,41 @@ class ImportHandlers:
         return self.ctx.templates.TemplateResponse(
             request, "_partials/spotify_library_notice.html", {"job": job})
 
-    def spotify_library_report(self, request: Request):
+    def spotify_library_report(self, request: Request, page: int = Query(1, ge=1)):
         job = self.transfer.reports.current()
         if not job or job.get("status") != "done" or not isinstance(job.get("report"), dict):
             return RedirectResponse("/setup?tab=import&source=spotify-library", status_code=303)
-        from yt_playlist.library.spotify_transfer_policy import result_rows, failure_rows
+        from yt_playlist.library.spotify_transfer_policy import failure_rows, report_view, result_rows
+        playlist_links = {
+            row['title']: f"/playlist/{row['id']}"
+            for row in self.ctx.store.playlists.repository.list_device_playlists()
+        }
+        view = report_view(job['report'], playlist_links=playlist_links)
+        per_page = 100
+        sections = (
+            ('retryable', list(view.get('retryable') or ())),
+            ('unmatched_playlists', list(view.get('unmatched_playlists') or ())),
+            ('unmatched_albums', list(view.get('unmatched_albums') or ())),
+        )
+        total = sum(len(items) for _, items in sections)
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, pages)
+        offset = (page - 1) * per_page
+        remaining = per_page
+        for key, items in sections:
+            count = len(items)
+            if offset >= count or remaining <= 0:
+                view[key] = []
+                offset = max(0, offset - count)
+                continue
+            chunk = items[offset:offset + remaining]
+            view[key] = chunk
+            offset = 0
+            remaining -= len(chunk)
         return self.ctx.templates.TemplateResponse(request, "spotify_library_report.html", {
-            "job": job, "report": job["report"], 'rows': result_rows(job['report']),
-            'failures': failure_rows(job['report']),
+            "job": job, "report": job["report"], "rows": result_rows(job['report']),
+            "failures": failure_rows(job['report']),
+            "view": view, "page": page, "pages": pages, "total": total,
         })
 
     def spotify_library_unimported(self):

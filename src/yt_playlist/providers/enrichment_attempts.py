@@ -5,6 +5,7 @@ from hashlib import sha256
 
 from yt_playlist.core import provider_queries
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
+from yt_playlist.core.metadata_contract import SUSTAINED_OUTAGE_FAILURES
 from yt_playlist.core.metadata_observations import SubjectChanged
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.providers import acousticbrainz, base, enrichment_genres, wikidata
@@ -14,8 +15,6 @@ from yt_playlist.util.matching import identity_key
 # Plumbing a provider hands to another step rather than a finding about the track. Never logged (it
 # would pollute the field comparison UI). Retained in the full provider attempt evidence.
 _INTERNAL = ("mb_release_ids", "artist_credits")
-
-SUSTAINED_OUTAGE_FAILURES = 3
 
 
 def _provider_credential_digest(mod, store):
@@ -144,6 +143,7 @@ class TrackAttempts:
         self.successful = set()
         self.attempted = 0
         self.fresh_completed = 0
+        self.reused_current_cycle = 0
         self.degraded_skipped = set()
         self.key = t.get("identity_key") or identity_key(t["title"], t.get("artist", ""))
         self.coverage = t.get("provider_jobs")
@@ -213,6 +213,7 @@ class TrackAttempts:
             self.results.append(res)
             self.successful.add(m.name)
             self.attempted += 1
+            self.reused_current_cycle += 1
             return
         if not self._skip_probe(m, prior):
             self._probe(m, prior)

@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from yt_playlist.controllers.worker_executions import WorkerExecutions
 from yt_playlist.controllers.worker_timing import hourly_phases
 from yt_playlist.core.activity import Activity, WorkClosing, WorkBudgetExceeded
-from yt_playlist.core.worker_coordinator import EVIDENCE, URGENT, dispatch_finalizer, finalize
+from yt_playlist.core.worker_coordinator import EVIDENCE, URGENT, WorkerPublication, dispatch_finalizer, finalize
 from yt_playlist.core.worker_ledger import WorkerLedger
 
 
@@ -60,16 +60,17 @@ def test_live_nested_finalizers_and_persisted_restart_use_individual_calls(tmp_p
 
 
 def test_hour_clipping_union_idle_and_unknown_older_history():
-    def phase(job, kind, start, end, duration=None):
-        return dict(job=job, phase=kind, started_at=start, finished_at=end,
-                    call_duration=end - start if duration is None else duration)
-    observed = dict(kind='phases', id='measured', started_at=390, finished_at=4000, phases=[
-        phase('enrichment', 'read', 390, 420),
-        phase('home', 'read', 410, 430),
-        phase('enrichment', 'finalize', 425, 435),
-        phase('enrichment', 'finalize', 1200, 1202),
-        phase('home', 'finalize', 3999, 4000, duration=3605),
-    ])
+    observed = dict(
+        kind='phases', id='measured', started_at=390, finished_at=4000,
+        read=25.0, finalize=13.0,
+        read_span=[400, 1200], finalize_span=[425, 4000],
+        jobs={
+            'enrichment': dict(read=20.0, finalize=12.0, max_finalize=10.0,
+                               read_span=[400, 1200], finalize_span=[425, 1202]),
+            'home': dict(read=10.0, finalize=1.0, max_finalize=3605.0,
+                         read_span=[410, 430], finalize_span=[3999, 4000]),
+        },
+    )
     # Same observation duplicated after an uncertain append is counted once.
     bars, jobs = hourly_phases([observed, observed], now=4000)
     assert {bar['key']: bar['seconds'] for bar in bars} == dict(idle=3562, read=25, finalize=13)
@@ -163,7 +164,7 @@ def test_real_writer_queue_wait_is_excluded_and_publication_keeps_its_job(tmp_pa
         publish_allowed.set()
         with activity.coordinator._condition:
             assert activity.coordinator._condition.wait_for(
-                lambda: any(turn.publication for turn in activity.coordinator._turns.values()), timeout=5)
+                lambda: any(isinstance(turn, WorkerPublication) for turn in activity.coordinator._turns.values()), timeout=5)
         clock.advance(30)
         assert totals(executions)[0] == dict(idle=30, read=10, finalize=0)
         release.set()
@@ -376,19 +377,22 @@ def test_high_frequency_phase_switches_serialize_to_one_compact_summary(tmp_path
     assert jobs['retention']['max_finalize'] == pytest.approx(0.015)
 
 
-def test_hourly_phases_combines_legacy_raw_and_compact_summary_across_cutover():
-    legacy = dict(kind='phases', id='before', started_at=3000, finished_at=3500, phases=[
-        dict(job='enrichment', phase='read', started_at=3000, finished_at=3100, call_duration=100),
-        dict(job='enrichment', phase='finalize', started_at=3100, finished_at=3110, call_duration=10),
-    ])
-    compact = dict(
+def test_hourly_phases_combines_multiple_compact_summary_observations():
+    earlier = dict(
+        kind='phases', id='before', started_at=3000, finished_at=3500,
+        read=100.0, finalize=10.0,
+        read_span=[3000, 3100], finalize_span=[3100, 3110],
+        jobs=dict(enrichment=dict(read=100.0, finalize=10.0, max_finalize=10.0,
+                                  read_span=[3000, 3100], finalize_span=[3100, 3110])),
+    )
+    later = dict(
         kind='phases', id='after', started_at=3500, finished_at=4000,
         read=200.0, finalize=20.0,
         read_span=[3500, 3700], finalize_span=[3700, 3720],
         jobs=dict(enrichment=dict(read=200.0, finalize=20.0, max_finalize=15.0,
                                   read_span=[3500, 3700], finalize_span=[3700, 3720])),
     )
-    bars, jobs = hourly_phases([legacy, compact], now=4000)
+    bars, jobs = hourly_phases([earlier, later], now=4000)
     by_key = {bar['key']: bar['seconds'] for bar in bars}
     assert by_key == dict(idle=670.0, read=300.0, finalize=30.0)
     assert jobs['enrichment']['read'] == pytest.approx(300.0)

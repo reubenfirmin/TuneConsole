@@ -397,7 +397,7 @@ def test_capture_preserves_plain_installed_playback_queue(capture_paths):
 def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
     from tests.library_image.capture import capture
     from yt_playlist.core import playback_inbox_file, wiki_cache
-    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
+    from yt_playlist.composition.application_lifecycle import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)
@@ -757,7 +757,7 @@ def test_capture_reads_closed_wal_database_from_readonly_directory(capture_paths
 def test_playback_inbox_snapshot_reads_the_last_published_generation(capture_paths, monkeypatch):
     from tests.library_image.capture import capture
     from yt_playlist.core import fao
-    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
+    from yt_playlist.composition.application_lifecycle import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)

@@ -169,7 +169,7 @@ def test_article_fetch_plan_keeps_songless_companions_in_a_playable_group(store,
 
 def test_story_artist_songs_follow_recent_identity_when_the_display_name_is_ambiguous(store, monkeypatch):
     from yt_playlist.rec import transient
-    from yt_playlist.repos import catalog_writes
+    from tests import catalog_write_support as catalog_writes
 
     store.tracks.upsert_track('heard-act', 'The act I heard', 'Band & Guest', '', 180,
         credits=[{'name': 'Band', 'id': 'UC_heard'}, {'name': 'Guest', 'id': 'UC_guest'}])
@@ -789,7 +789,7 @@ def test_worker_drains_small_story_batches_without_rebuilding_home_or_models(sto
 
     monkeypatch.setattr(home_prepared, "prepare_discovery", forbidden)
     monkeypatch.setattr(home_prepared, "prepare_revisit", forbidden)
-    monkeypatch.setattr(worker, "_do_rebuild", forbidden)
+    monkeypatch.setattr(worker, "_rebuild", forbidden)
     assert worker.tasks.stories_due()
     for _ in range(10):
         worker._schedule(full=False, stories=True)

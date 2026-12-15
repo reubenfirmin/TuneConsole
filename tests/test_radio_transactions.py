@@ -181,7 +181,7 @@ def test_playlist_seed_preserves_order_repeats_and_a_local_source(poc, tmp_path)
     local = _local(store, tmp_path)
     video = _video(store, 'v2')
     original = store.playlists.create_device_playlist('Seed queue', [
-        video, (*local, None, local[0]), _video(store, 'v1'), video],
+        video, local, _video(store, 'v1'), video],
         account_id=store.accounts.get_master_account().id)
     source = store.playlists.device_playlist(original)
     result = controller.start(playlist_id=original)
@@ -191,7 +191,6 @@ def test_playlist_seed_preserves_order_repeats_and_a_local_source(poc, tmp_path)
     assert result['local_id'] != original
     assert [row['recording_id'] for row in saved['entries']] == [row['recording_id'] for row in source['entries']]
     assert [row['identity_key'] for row in saved['entries']] == [row['identity_key'] for row in source['entries']]
-    assert saved['entries'][1]['source_pin_id'] == local[0]
     assert [entry['source'] for entry in result['entries']] == ['youtube', 'local', 'youtube', 'youtube']
     assert result['entries'][1]['localId'] == 'local-only'
     assert result['entries'][0]['occurrenceId'] != result['entries'][3]['occurrenceId']

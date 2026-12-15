@@ -7,7 +7,9 @@
     var query = '?page=' + encodeURIComponent(page);
     var active = true;
     function beat() {
-      if (active) fetch('/heartbeat' + query, { method: 'POST', keepalive: true }).catch(function () {});
+      if (!active) return;
+      if (window.playbackStatus?.sendHeartbeat?.(page)) return;
+      fetch('/heartbeat' + query, { method: 'POST', keepalive: true }).catch(function () {});
     }
     beat();
     setInterval(beat, 3000);

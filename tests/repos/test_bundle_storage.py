@@ -137,7 +137,6 @@ def test_individual_move_keeps_readers_history_and_unrelated_slots(recommendatio
     assert writes == [(identity, 1)]
     assert rec.pool(*slot)['id'] == identity
     assert [(t['key'], t['rank']) for t in rec.page(*slot)] == [('one', 0), ('two', 1)]
-    assert rec.repository.ranking_entries(*slot, [1, 2])[2]['evaluated_at'] == 20
     rec.explain_candidates(('home', 'all', 'wheelhouse'), before)
     assert before[0]['reason'] == 'tie'
 

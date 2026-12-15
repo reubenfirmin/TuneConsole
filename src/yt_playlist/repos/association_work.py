@@ -8,16 +8,34 @@ STEP_BITS = {step: 1 << idx for idx, step in enumerate(STEPS)}
 MARKER = 'ix_recording_association_unfinished'
 
 
+def _compact_evidence(value):
+    if isinstance(value, dict):
+        compacted = {}
+        for key, item in value.items():
+            if key == 'candidates' and isinstance(item, (dict, list)):
+                if item:
+                    compacted['candidate_count'] = len(item)
+                continue
+            cleaned = _compact_evidence(item)
+            if cleaned is not None and cleaned != [] and cleaned != {}:
+                compacted[key] = cleaned
+        return compacted
+    if isinstance(value, list):
+        return [cleaned for item in value
+                if (cleaned := _compact_evidence(item)) is not None and cleaned != [] and cleaned != {}]
+    return value
+
+
 def _parse_evidence(evidence):
     if evidence is None:
         return {}
     if isinstance(evidence, dict):
-        return dict(evidence)
+        return _compact_evidence(evidence)
     if isinstance(evidence, str):
         parsed = json.loads(evidence) if evidence else {}
         if not isinstance(parsed, dict):
             raise ValueError('Association evidence must be an object')
-        return parsed
+        return _compact_evidence(parsed)
     raise ValueError('Association evidence must be an object')
 
 
@@ -49,7 +67,7 @@ def append(conn, video, recording, previous, source, evidence, at):
         ') VALUES (?,?,?,?,?,?)',
         (entry_id, recording, previous, source, review_id, at),
     ).lastrowid
-    if parsed:
+    if parsed and not (review_id is not None and parsed == {'review_id': review_id}):
         doc = dict(REDIRECTS.read(conn, f'association-events:{entry_id}') or {})
         doc[str(identity)] = parsed
         REDIRECTS.write(conn, f'association-events:{entry_id}', doc)

@@ -83,12 +83,15 @@ class RecommendationPublications:
         return self.repository.page(surface, mode_key, purpose, **options)
 
     def complete_ranks(self, slots, *, group_key=None, after=-1,
-                       include_metadata=False, fresh_start=None, vibe=None, scored_only=False):
+                       include_metadata=False, fresh_start=None, vibe=None, scored_only=False,
+                       per_pool_limit=None):
         options = dict(after=after, include_metadata=include_metadata)
         if group_key is not None:
             options['group_key'] = group_key
         if fresh_start is not None:
             options['fresh_start'] = fresh_start
+        if per_pool_limit is not None:
+            options['per_pool_limit'] = per_pool_limit
         if vibe:
             options['vibe'] = (vibe,)
             options['scored_only'] = scored_only
@@ -320,6 +323,10 @@ class MixCandidates:
         self.rows_by_slot = rows_by_slot
         self.facts = facts
         self.details = {}
+
+    def rebind(self, repository):
+        """Return a view of the immutable ranked snapshot bound to the active request's repository."""
+        return MixCandidates(repository, self.rows_by_slot, self.facts)
 
     def candidates(self, slots, *, facts_only=False, recording_ids=None):
         tracks = defaultdict(list)

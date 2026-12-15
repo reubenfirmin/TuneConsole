@@ -44,6 +44,8 @@ _CURRENT_GROUP_MEMBERS = f'''
 '''
 _STARTER_SOURCES = f'''
     SELECT q.recording_id,COALESCE(MIN(s.id) FILTER (WHERE s.playback_preferred=1),
+        MIN(s.id) FILTER (WHERE s.source_type='youtube' AND s.library_origin IS NOT NULL),
+        MIN(s.id) FILTER (WHERE s.source_type='youtube'),
         MIN(s.id) FILTER (WHERE s.library_origin IS NOT NULL),MIN(s.id)) AS entry_id
     FROM subjects q CROSS JOIN track_sources s ON s.recording_id=q.recording_id
     WHERE {playable_source_sql('s')}
@@ -200,7 +202,11 @@ class RadioCatalogRepo(Repo):
             playable += ' AND (s.effective_duration_s IS NULL OR s.effective_duration_s<=:maximum_duration)'
         owned_sources = '' if fresh else f'''
             UNION ALL
-            SELECT q.id,COALESCE(MIN(s.id) FILTER (WHERE s.library_origin IS NOT NULL),MIN(s.id))
+            SELECT q.id,COALESCE(
+                MIN(s.id) FILTER (WHERE s.source_type='youtube' AND s.library_origin IS NOT NULL),
+                MIN(s.id) FILTER (WHERE s.source_type='youtube'),
+                MIN(s.id) FILTER (WHERE s.library_origin IS NOT NULL),
+                MIN(s.id))
             FROM subjects q CROSS JOIN track_sources s ON s.recording_id=q.id
             WHERE q.owned AND {playable} GROUP BY q.id
         '''
@@ -211,7 +217,8 @@ class RadioCatalogRepo(Repo):
             params['pinned_genre'] = pinned_genre
             catalog_ranks = f'''
                 UNION ALL
-                SELECT '', 'catalog', NULL, r.id, MIN(s.id), NULL
+                SELECT '', 'catalog', NULL, r.id,
+                       COALESCE(MIN(s.id) FILTER (WHERE s.source_type='youtube'),MIN(s.id)), NULL
                 FROM recordings r
                 LEFT JOIN genre_catalog gd ON gd.key=r.effective_genre_key
                 CROSS JOIN track_sources s ON s.recording_id=r.id
@@ -295,7 +302,20 @@ class RadioCatalogRepo(Repo):
             {fit_cte} {heard_cte} {offered_cte}
             SELECT k.mode_key,k.purpose,k.pool_id,k.rank,k.score,q.id AS recording_id,
                    q.identity_key AS key,s.video_id,s.local_id,r.effective_title AS title,r.effective_artist AS artist,
-                   s.effective_album AS album,s.effective_thumbnail AS thumbnail,s.effective_mb_year AS year,
+                   s.effective_album AS album,
+                   CASE WHEN s.effective_thumbnail IS NOT NULL AND s.effective_thumbnail<>''
+                             AND s.effective_thumbnail NOT LIKE '%cover_track_default%'
+                             AND s.effective_thumbnail NOT LIKE '%cover_album_default%'
+                        THEN s.effective_thumbnail
+                        ELSE COALESCE((SELECT s2.effective_thumbnail FROM track_sources s2
+                                       WHERE s2.recording_id=q.id
+                                         AND s2.effective_thumbnail IS NOT NULL
+                                         AND s2.effective_thumbnail<>''
+                                         AND s2.effective_thumbnail NOT LIKE '%cover_track_default%'
+                                         AND s2.effective_thumbnail NOT LIKE '%cover_album_default%'
+                                       ORDER BY (s2.source_type<>'youtube'), s2.id LIMIT 1),
+                                      s.effective_thumbnail) END AS thumbnail,
+                   s.effective_mb_year AS year,
                    s.effective_duration_s AS duration,COALESCE(g.name,r.effective_unresolved_genre) AS genre,
                    {fit_score} AS intensity_evidence,
                    {fit_confidence} AS intensity_confidence,
@@ -332,14 +352,6 @@ class RadioCatalogRepo(Repo):
                 seen.add(recording)
                 queue.append(dict(row))
         return queue
-
-    @lookup_read
-    def launch_seed(self, video):
-        seed = self.conn.execute('SELECT ' + _METADATA + ' FROM catalog_tracks t ' + _AUDIO_JOIN + 'WHERE t.video_id=?',
-                                 (video,)).fetchone()
-        if seed is None:
-            return None
-        return self._store.tracks.preferred_playback_sources([video]).get(video) or dict(seed)
 
     @lookup_read
     def starter_group_tracks(self, count, maximum):
@@ -388,64 +400,6 @@ class RadioCatalogRepo(Repo):
             WHERE m.recording_id=? AND g.name IS NOT NULL
         ''', (recording_id,)).fetchone()
         return row[0] if row else None
-
-    @lookup_read
-    def launch_pools(self, key):
-        """Resolve the selected leaf and the shared familiar reserve."""
-        # The launch seed follows its current Library membership. A recording
-        # outside the Library can still use the Home reserve.
-        rows = self.conn.execute(f'''
-                WITH leaf AS (
-                    SELECT g.external_key FROM ({LIBRARY_RECORDINGS_SQL}) l
-                    JOIN group_members gm ON gm.recording_id=l.recording_id
-                    JOIN taste_groups g ON g.id=gm.group_id
-                    WHERE l.identity_key=? AND g.name IS NOT NULL
-                ), lanes(surface,purpose,group_key) AS (
-                    SELECT 'radio','membership',external_key FROM leaf
-                    UNION ALL SELECT 'home','wheelhouse',NULL
-                )
-                SELECT p.surface,l.group_key AS mode_key,p.id,
-                       CASE WHEN l.group_key IS NULL THEN p.eligible_count ELSE (
-                           SELECT count(*) FROM recommendation_candidates c
-                           JOIN group_members gm ON gm.recording_id=c.recording_id
-                           JOIN ({LIBRARY_RECORDINGS_SQL}) library ON library.recording_id=gm.recording_id
-                           JOIN taste_groups g ON g.id=gm.group_id
-                           WHERE c.pool_id=p.id AND g.external_key=l.group_key
-                       ) END AS eligible_count
-                FROM lanes l JOIN recommendation_pools p ON p.surface=l.surface
-                  AND p.mode_key='all' AND p.pool_key=l.purpose''', (key,))
-        return {row['surface']: dict(row) for row in rows if row['eligible_count']}
-
-    @lookup_read
-    def starting_group_tracks(self, pool, after, limit, wrap, *, group_key=None):
-        """Read one circular window of prepared ranks and resolve playable YouTube sources."""
-        representatives = playable_tracks_sql(
-            'SELECT c.* FROM ranked r JOIN catalog_tracks c ON c.recording_id=r.recording_id',
-            prefer_playback=True)
-        if group_key is not None:
-            # Rotate by position within this group; global pool ranks are
-            # sparse after intersecting with current membership.
-            ranks = f'''SELECT recording_id,rank,score,position<:after AS wrapped FROM (
-                SELECT c.recording_id,c.rank,c.score,
-                       row_number() OVER (ORDER BY c.rank)-1 AS position
-                FROM taste_groups g
-                JOIN group_members m ON m.group_id=g.id
-                JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=m.recording_id
-                JOIN resolved_recommendation_candidates c ON c.recording_id=m.recording_id AND c.pool_id=:pool
-                WHERE g.external_key=:group_key AND g.name IS NOT NULL
-            ) ORDER BY wrapped,position LIMIT :limit'''
-        else:
-            ranks = '''SELECT *,0 AS wrapped FROM (SELECT recording_id,rank,score FROM resolved_recommendation_candidates
-                WHERE pool_id=:pool AND rank>=:after ORDER BY rank LIMIT :limit)
-                UNION ALL SELECT *,1 AS wrapped FROM (SELECT recording_id,rank,score FROM resolved_recommendation_candidates
-                WHERE pool_id=:pool AND rank<:after ORDER BY rank LIMIT :wrap)'''
-        return [dict(row) for row in self.conn.execute(
-            f'WITH ranked AS MATERIALIZED ({ranks}), '
-            f'representatives AS MATERIALIZED ({representatives}) '
-            'SELECT ' + _METADATA + ',r.rank AS pool_rank,r.score FROM ranked r '
-            'JOIN representatives t ON t.recording_id=r.recording_id ' + _AUDIO_JOIN + 'ORDER BY r.wrapped,r.rank',
-            {'pool': pool, 'after': after, 'limit': limit, 'wrap': wrap,
-             'group_key': group_key})]
 
     @lookup_read
     def rotation_facts(self, keys):

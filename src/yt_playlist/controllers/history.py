@@ -1,5 +1,6 @@
 """Interpret listening captures before handing dated evidence to persistence."""
 import datetime
+import json
 import logging
 import time
 from collections import Counter, OrderedDict
@@ -267,10 +268,13 @@ class History:
         with self.guard():
             calendar = self._calendar(account_id)
             artists, prepared = {}, []
-            for uri, at, artist, key in rows:
-                if not key and artist not in artists:
-                    artists[artist] = self.artists.state_id(artist)
-                prepared.append((uri, at, artists[artist] if not key else None, key))
+            for row in rows:
+                uri, at, artist, key = row[:4]
+                in_catalog = row[4] if len(row) > 4 else bool(key)
+                needs_artist = not key or not in_catalog
+                if needs_artist and artist not in artists:
+                    artists[artist] = self.artists.state_id(artist, allow_alias=True)
+                prepared.append((uri, at, artists[artist] if needs_artist else None, key))
             before, added, listens_added, affected = self.repository.day_count(account_id), 0, 0, set()
             with self.repository.transaction():
                 for uri, at, artist, key in prepared:
@@ -293,6 +297,11 @@ class History:
         from yt_playlist.repos.spotify_records import REFERENCE
         return self.source_files.read(tuple(document[field] for field in REFERENCE),
                                       kind='spotify-import', owner=document['id'])
+
+    def retained_spotify_sources(self, account):
+        with self.source_files.retained():
+            document = next((row for row in self.repository.spotify_source_documents() if row['id'] == account), None)
+            return self._spotify_sources(document) if document else {}
 
     def retain_spotify_sources(self, account, rows):
         """Keep song identity only. Original dates already belong to the receipts.
@@ -337,12 +346,51 @@ class History:
                         if outcome.get('status') == 'lookup_failed':
                             lookup_failed = True
                         result = outcome['match']
-                        matches[uri] = result['identity_key'] if result else None
-                    if matches[uri]:
-                        listens.append((uri, row['ended_at'], source['artist'], matches[uri]))
+                        matches[uri] = (result['identity_key'], result.get('source_type') != 'unresolved') if result else (None, False)
+                    key, in_catalog = matches[uri]
+                    if key:
+                        listens.append((uri, row['ended_at'], source['artist'], key, in_catalog))
                 if listens:
                     _, events, _ = self.import_spotify_listens(document['id'], listens)
                     added += events
+        from yt_playlist.core import recording_matching
+        after_id = 0
+        page_size = 200
+        while True:
+            pending = self.repository.unresolved_spotify_subjects(limit=page_size, after_id=after_id)
+            if not pending:
+                break
+            if matcher is None:
+                matcher = matcher_factory()
+            by_title = getattr(matcher, 'by_title', None)
+            for subject in pending:
+                checkpoint()
+                if isinstance(by_title, dict):
+                    candidates = [
+                        cand for key in recording_matching.index_keys(subject)
+                        for cand in by_title.get(key, ())
+                        if cand.get('source_type') != 'unresolved' and cand.get('recording_id') != subject['recording_id']
+                    ]
+                    if not candidates:
+                        continue
+                    outcome = matcher.select(subject, candidates, enrich=False)
+                else:
+                    outcome = matcher.catalog(subject)
+                if outcome.get('status') == 'lookup_failed':
+                    lookup_failed = True
+                if outcome.get('match') and outcome['match'].get('recording_id') and outcome['match']['recording_id'] != subject['recording_id']:
+                    target_id = outcome['match']['recording_id']
+                    evidence = {'spotify_uri': subject['source_ref'], 'target_recording_id': target_id}
+                    if finalize(
+                        self.repository.merge_unresolved_recording,
+                        subject['recording_id'], target_id,
+                        source='spotify_catalog_reconcile',
+                        evidence_json=json.dumps(evidence, sort_keys=True),
+                    ):
+                        added += 1
+            if len(pending) < page_size:
+                break
+            after_id = pending[-1]['id']
         if lookup_failed:
             self._last_spotify_reconcile_inputs = None
         elif isinstance(signature, tuple):

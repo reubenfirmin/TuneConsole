@@ -13,11 +13,6 @@ def build(ctx, views):
     router = APIRouter(dependencies=[Depends(mix_guard(ctx))])
     now_fn, templates = ctx.now_fn, ctx.templates
 
-    @router.get("/home/feed")
-    def home_feed(request: Request):
-        return templates.TemplateResponse(request, "_partials/home_feed.html",
-                                          views.feed_context(request, now_fn()))
-
     @router.post("/home/refresh-card/{card}")
     def home_refresh_card(request: Request, card: str):
         if card in ("onboard_library", "onboard_radio"):

@@ -3,7 +3,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.home_fixture_support import returning_listener
-from yt_playlist.composition import vibes_access_composition
 from yt_playlist.rec import account_growth, home_cards
 from yt_playlist.library import onboarding_evidence
 from yt_playlist.web.app import create_app
@@ -50,4 +49,4 @@ def test_access_reads_only_the_saved_progression(store, monkeypatch, ready):
     if ready:
         store.onboarding_progress.record(1000, used=('tv',), usable=('vibes',))
     monkeypatch.setattr(store, 'read_view', lambda *args, **kwargs: pytest.fail('Access opened a library reader'))
-    assert vibes_access_composition.allowed(store, 1000) is ready
+    assert account_growth.vibes_allowed(store, 1000) is ready

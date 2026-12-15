@@ -27,7 +27,6 @@ const landmarks = new Map([
   ['artist_credits', [-1250, -1650]],
   ['album_track_occurrences', [-1300, 1100]],
   ['radio_sessions', [4350, 2250]],
-  ['choice_learning_publications', [1250, 3300]],
   ['taste_axes', [-1550, -2450]],
 ]);
 function nameAffinity(left, right) {

@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.composition import mode_composition, model_composition
+from yt_playlist.composition import model_composition, pool_composition
 from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.composition.store import Store
 from yt_playlist.controllers.model_preparation import ModelPreparation
@@ -101,7 +101,7 @@ def refresh_costs(monkeypatch, record_property):
     for owner, name in (
         (ModelPreparation, 'rebuild'), (model_calculations, 'calculate'),
         (embed, 'build_vectors_from_baskets'),
-        (mode_composition, 'scheduled'), (recording_ranking, '_placements'),
+        (pool_composition, 'scheduled'), (recording_ranking, '_placements'),
     ):
         original = getattr(owner, name)
 
@@ -246,7 +246,7 @@ def test_enrichment_stamps_allow_full_model_and_pool_publication(store, monkeypa
     assert model_composition.preparation(store).rebuild(2000) is not None
     calculate.assert_called_once()
     assert not store.rec_refresh.has_pending_changes()
-    assert mode_composition.scheduled(store, 2000) is not None
+    assert pool_composition.scheduled(store, 2000) is not None
     assert store.recommendations.available('home')
 
 

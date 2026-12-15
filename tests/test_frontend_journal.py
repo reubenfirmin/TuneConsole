@@ -88,14 +88,14 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
         store.playback_feedback.capture('live', account, {'videoId': 'older-song',
             'title': 'Earlier playback', 'artist': 'Artist'}, 100.)
     else:
-        original = store.rec_proposals.get_proposals
+        original = store.album_notes.repository.outputs_for
 
-        def notes(surface):
-            if surface == 'album_notes':
+        def notes(browses):
+            if 'album-a' in browses:
                 hold()
-            return original(surface)
+            return original(browses)
 
-        monkeypatch.setattr(store.rec_proposals, 'get_proposals', notes)
+        monkeypatch.setattr(store.album_notes.repository, 'outputs_for', notes)
         store.playback_feedback.capture('album_notes', None, {'data': {
             'albums': [{'browse_id': 'album-a', 'title': 'Album', 'artist': 'Artist'}],
             'visible': True}}, 100.)
@@ -122,7 +122,7 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
             key = store.tracks.identity_key_for_video('older-song')
             assert store.history.last_plays_for([key])[key] == 100.
             start, = store.player_events.player_events_since(0, 'listen_start')
-            assert json.loads(start['payload'])['rating'] is None
+            assert json.loads(start['payload']).get('rating') is None
         elif job == 'evidence':
             assert store.rec_ledger.evidence().get('opportunity', opportunity)['options'] == [{'id': 'album-a'}]
         elif job == 'progress':
@@ -428,7 +428,8 @@ def test_observation_turn_reads_the_queue_folder_once(file_backed_store, monkeyp
 
 
 def test_choice_inbox_queries_skip_non_choice_payloads(file_backed_store, monkeypatch):
-    from yt_playlist.controllers.recommendation_jobs import PendingCommands
+    from types import SimpleNamespace
+    from yt_playlist.rec.worker_tasks import ServingTasks
     from yt_playlist.core import fao
 
     store = file_backed_store
@@ -446,9 +447,7 @@ def test_choice_inbox_queries_skip_non_choice_payloads(file_backed_store, monkey
         return original_read(path, *args, **kwargs)
 
     monkeypatch.setattr(fao, 'read', observed_read)
-    commands = PendingCommands(store, lambda: 100., None, None,
-        retention=None, prepare=None, full_due=None, rebuild=None,
-        bundles=None, projection=None, poll_tv=None, groups=None)
+    commands = ServingTasks(SimpleNamespace(store=store), None)
 
     assert store.choice_capture.opportunities() == set()
     assert not store.choice_capture.has_choice_captures()
@@ -573,3 +572,32 @@ def test_search_rating_attribution_proceeds_during_provider_failure_cooldown(fil
         eventually(lambda: remote.rated == [('searched-song', 'LIKE')], timeout=2.5)
         # The failing item remained in its 5s cooldown instead of spamming retries every 0.5s.
         assert [video for video, _, _ in attempts if video == 'flaky-song'] == ['flaky-song']
+
+
+def test_capture_hook_wakes_journals_without_wake_attribute_and_skips_empty_observation_run(
+        file_backed_store, monkeypatch):
+    from yt_playlist.composition import playback_feedback
+
+    store = file_backed_store
+    app = create_app(store, lambda: {}, now_fn=lambda: 100., background_work=False)
+    woken = []
+    monkeypatch.setattr(app.state.ctx.work.coordinator, 'wake', lambda key: woken.append(key) or True)
+
+    assert not hasattr(store.choice_capture, 'wake')
+    store.choice_capture.capture_record('recording_rating', 1, {'data': {'status': 'LIKE'}}, 100.0)
+    assert woken == []
+
+    store.choice_capture.capture_record('rating', 1, {'video_id': 'v1', 'status': 'LIKE'}, 101.0)
+    assert woken == ['frontend journal', 'observation journal']
+
+    store.choice_capture.capture_record('player', 1, {'videoId': 'v1', 'kind': 'ended'}, 102.0)
+    assert woken[-1] == 'observation journal'
+
+    # Empty observation queue returns None without invoking playback_feedback drain.
+    store.choice_capture.file.records.mkdir(parents=True, exist_ok=True)
+    for path in store.choice_capture.file.records.glob('*.json'):
+        path.unlink()
+    drain_calls = []
+    monkeypatch.setattr(playback_feedback, 'drain', lambda *a, **kw: drain_calls.append(True))
+    assert app.state.ctx._apply_observations() is None
+    assert drain_calls == []

@@ -580,7 +580,7 @@ def test_expired_pool_remains_playable_during_unsuccessful_refresh(store):
 
 @pytest.mark.parametrize('refresh', ['empty-seeds', 'empty-results', 'failed-search'])
 def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_sources(store, monkeypatch, refresh):
-    from yt_playlist.repos import tv_output_retention
+    from yt_playlist.repos import tv_recommendation_state
 
     client = Videos([row(i, title=f'Prepared {i} Visualizer') for i in range(16)])
     previous = prepare_pool(store, client, now=1000)
@@ -591,7 +591,7 @@ def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_s
     store.playlist_recipes.set_recipe('older-tv', {
         'lane': 'tv', 'media': 'video', 'videos': previous['items']}, 999)
     with store.conn.atomic():
-        tv_output_retention.clear_disposable(store.conn)
+        tv_recommendation_state.clear_disposable(store.conn)
     assert tv.cached(store) is None
     if refresh == 'empty-seeds':
         monkeypatch.setattr(tv, 'seed_tracks', lambda *_: [])
@@ -616,7 +616,7 @@ def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_s
     for item in previous['items']:
         seed_dislike(store, item['source_key'], until=None, now=1002)
     with store.conn.atomic():
-        tv_output_retention.clear_disposable(store.conn)
+        tv_recommendation_state.clear_disposable(store.conn)
     if refresh == 'failed-search':
         with pytest.raises(ConnectionError, match='offline search'):
             tv.prepare(store, client, 1002)
@@ -628,7 +628,7 @@ def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_s
 
 @pytest.mark.parametrize('change', ['feedback', 'source_unavailable'])
 def test_failed_search_cannot_publish_saved_tv_after_inputs_change(store, monkeypatch, change):
-    from yt_playlist.repos import tv_output_retention
+    from yt_playlist.repos import tv_recommendation_state
 
     client = Videos([row(i, title=f'Prepared {i} Visualizer') for i in range(4)])
     seeds = publish_personal_mix(store, now=1000)
@@ -636,7 +636,7 @@ def test_failed_search_cannot_publish_saved_tv_after_inputs_change(store, monkey
     store.playlist_recipes.set_recipe('saved-tv', {
         'lane': 'tv', 'media': 'video', 'videos': previous['items']}, 1000)
     with store.conn.atomic():
-        tv_output_retention.clear_disposable(store.conn)
+        tv_recommendation_state.clear_disposable(store.conn)
     assert tv.seed_tracks(store, 1001)
     def offline(*args, **kwargs):
         if change == 'feedback':
@@ -1019,3 +1019,106 @@ def test_cache_expiry_parameters_and_bad_payloads_are_safe(store):
         else:
             store.rec_proposals.put_proposals(tv.SURFACE, payload, 1000)
         assert tv.cached(store) is None
+
+
+def test_status_returns_bounded_deduplicated_seed_thumbnails(store):
+    from tests.test_tv_stream import video
+
+    items = [
+        {**video(0), 'duration': 2400, 'thumbnail': 'https://i.ytimg.com/vi/too-long/hqdefault.jpg'},
+        {**video(1), 'thumbnail': 'https://music.youtube.com/cover_track_default.png'},
+        {**video(2), 'thumbnail': 'https://i.ytimg.com/vi/dup/hqdefault.jpg'},
+        {**video(3), 'thumbnail': 'https://i.ytimg.com/vi/dup/hqdefault.jpg'},
+        *[{**video(4 + i), 'thumbnail': f'https://i.ytimg.com/vi/seed-{i}/hqdefault.jpg'} for i in range(10)],
+    ]
+    store.rec_proposals.put_proposals(tv.SURFACE, {
+        'schema': tv.SCHEMA, 'key': 'thumb-status', 'at': 1, 'attempted': [], 'items': items}, 1)
+
+    status = tv.status(store, 1)
+    assert status['ready'] is True
+    assert status['thumbnails'][0] == 'https://i.ytimg.com/vi/dup/hqdefault.jpg'
+    assert len(status['thumbnails']) == 9
+    assert len(set(status['thumbnails'])) == 9
+    assert 'https://i.ytimg.com/vi/too-long/hqdefault.jpg' not in status['thumbnails']
+    assert not any('cover_track_default' in url for url in status['thumbnails'])
+
+    store.rec_proposals.put_proposals(tv.SURFACE, {
+        'schema': tv.SCHEMA, 'key': 'no-thumb-status', 'at': 2, 'attempted': [],
+        'items': [video(i) for i in range(3)]}, 2)
+    empty_status = tv.status(store, 2)
+    assert empty_status == {'ready': True, 'max_minutes': 15}
+
+
+def test_tv_controls_and_genre_steering(tmp_path, monkeypatch):
+    from tests.test_tv_stream import video
+
+    now = [1000]
+    with bounded_consumer_schema((('house', 'House'), ('jazz', 'Jazz')), snapshot_guards=False) as schema:
+        with _file_consumer_store(tmp_path, schema, snapshot_guards=False) as db:
+            with mock_snapshot_coordinator(db, monkeypatch):
+                iid = db.accounts.upsert_account('main', None, True)
+                seed_catalog_track(db, 'house song|house artist', 'House Song', 'House Artist',
+                                   video_id='house-vid', genre='House')
+                seed_catalog_track(db, 'jazz song|jazz artist', 'Jazz Song', 'Jazz Artist',
+                                   video_id='jazz-vid', genre='Jazz')
+                seed_like(db, 'house song|house artist', 1)
+                seed_like(db, 'jazz song|jazz artist', 1)
+
+                items = [
+                    {**video(0), 'video_id': 'housevid001', 'title': 'House Visual', 'artist': 'House Artist',
+                     'source_artist': 'House Artist', 'source_key': 'house song|house artist'},
+                    {**video(1), 'video_id': 'jazzvid0001', 'title': 'Jazz Visual', 'artist': 'Jazz Artist',
+                     'source_artist': 'Jazz Artist', 'source_key': 'jazz song|jazz artist'},
+                ]
+                db.rec_proposals.put_proposals(tv.SURFACE, {
+                    'schema': tv.SCHEMA, 'key': 'steer-pool', 'at': 1, 'attempted': [], 'items': items}, 1)
+
+                app = create_app(db, lambda: {iid: FakeClient()}, now_fn=lambda: now[0], background_work=False)
+                with TestClient(app, base_url='http://127.0.0.1') as web:
+                    controls = web.get('/home/tv/controls').json()
+                    assert controls['max_minutes'] == 15
+                    assert controls['genres'] == []
+                    assert 'vibe' not in controls and 'vibes_available' not in controls
+                    assert {o['family'] for o in controls['genre_options']} == {'house', 'jazz'}
+                    assert all('tint' in o for o in controls['genre_options'])
+
+                    # Invalid genre inputs fail cleanly.
+                    assert web.post('/home/tv', data={'genres': 'not-json'}).status_code == 400
+                    assert web.post('/home/tv', data={'genres': json.dumps(['unknown-genre'])}).status_code == 400
+
+                    # Genre steering filters queue and seed tracks without changing max_minutes.
+                    res = web.post('/home/tv', data={'genres': json.dumps(['house'])})
+                    assert res.status_code == 200
+                    body = res.json()
+                    assert body['max_minutes'] == 15
+                    assert body['genres'] == ['house']
+                    assert body['tuning_remaining'] == tv.TUNING_DURATION_S
+                    assert [item['video_id'] for item in tv.queue(db, now[0])] == ['housevid001']
+                    assert [seed['key'] for seed in tv.seed_tracks(db, now[0])] == ['house song|house artist']
+
+                    # Update length separately while preserving active genre steering.
+                    assert web.post('/home/tv', data={'max_minutes': 'unlimited'}).json()['max_minutes'] is None
+                    assert web.get('/home/tv').json()['genres'] == ['house']
+
+                    # Reset tuning clears genres while retaining max_minutes.
+                    reset = web.post('/home/tv', data={'reset_tuning': '1'}).json()
+                    assert reset['max_minutes'] is None
+                    assert 'genres' not in reset and 'tuning_remaining' not in reset
+
+                    # Temporary steering also expires after TUNING_DURATION_S.
+                    assert web.post('/home/tv', data={'genres': json.dumps(['jazz'])}).json()['genres'] == ['jazz']
+                    assert [item['video_id'] for item in tv.queue(db, now[0])] == ['jazzvid0001']
+                    now[0] += tv.TUNING_DURATION_S
+                    expired = web.get('/home/tv').json()
+                    assert 'genres' not in expired
+                    assert len(tv.queue(db, now[0])) == 2
+
+
+def test_tv_pool_state_ready_validates_and_rejects_unknown_states():
+    from yt_playlist.repos import tv_recommendation_state
+
+    payload = {'schema': tv.SCHEMA, 'key': 'ready-pool', 'at': 10, 'items': [], 'attempted': [], 'state': 'ready', 'retry_at': 20}
+    assert tv_recommendation_state.validate('tv_pool', payload)['state'] == 'ready'
+    assert tv_recommendation_state.decode('tv_pool', json.dumps(payload))['state'] == 'ready'
+    with pytest.raises(ValueError, match='Invalid TV preparation state'):
+        tv_recommendation_state.validate('tv_pool', {**payload, 'state': 'unexpected'})

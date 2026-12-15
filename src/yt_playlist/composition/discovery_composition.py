@@ -16,6 +16,14 @@ def catalog(ctx):
     if (command := getattr(ctx, 'discovery_catalog', None)) is not None:
         return command
     store = ctx.store
+
+    def _schedule_aliases(name, albums):
+        def _run():
+            if (client := account_access(catalog_client(ctx.client_provider()))) is not None:
+                ctx.discovery_catalog.aliases(client, name, albums)
+
+        activity_for(ctx).start_worker(_run, name='artist album aliases', parallel=True)
+
     ctx.discovery_catalog = DiscoveryCatalog(catalog=lambda: account_access(catalog_client(ctx.client_provider())),
         radio_client=lambda: account_access(main_client(store, ctx.client_provider())),
         collection=store.collection,
@@ -24,6 +32,7 @@ def catalog(ctx):
         remember_album=lambda browse, data, fallback: album_catalog.remember_album(store, browse, data, fallback),
         observe_album=lambda browse, data: activity_for(ctx).command(
             store.collection.observe_album_representation, browse, data),
+        schedule_aliases=_schedule_aliases,
         now=getattr(ctx, 'now_fn', time.time), logger=ctx.logger)
     return ctx.discovery_catalog
 

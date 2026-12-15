@@ -16,7 +16,7 @@ from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import metadata_native
 from yt_playlist.rec import (audio_vibe_arc, audio_vibe_runtime, audio_vibe_specialists, home_vibe,
                              musical_profiles, vibe_recording_rules)
-from yt_playlist.repos import research_vibe_evidence as queries
+from ..support import research_vibe_evidence as queries
 
 from ..evaluation import mapped_vibe_metrics
 from ..support.external_experiment import ROOT, digest, save, stamp

@@ -205,14 +205,16 @@ class EnrichmentState:
                 document['history'] = history
             empty_retry = (retry and not result['fields'] and not retained_tags
                            and not history and current.get('file') is None)
-            if empty_retry:
-                retry_result = {**result, 'error': error or ''}
+            empty_miss = (not retry and result['status'] == 'no_match' and not result['fields']
+                          and not retained_tags and not history and not error)
+            if empty_retry or empty_miss:
+                stored_result = {**result, 'error': error or ''} if retry else result
                 with self.repository.state_transaction():
                     checked = self.repository.attempt_context(identity_key, provider, video_id,
                         entry_id=subject['entry_id'])
                     if checked != current:
                         raise SubjectChanged('Provider attempt changed during state update')
-                    self.repository.store_attempt(current, provider, fields, retry_result, file_record=None)
+                    self.repository.store_attempt(current, provider, fields, stored_result, file_record=None)
             else:
                 record = describe('alternatives', (subject['recording_id'], provider_id), at, document)
                 record['file_id'] = self.repository.reserve_file(record)
@@ -251,24 +253,31 @@ class EnrichmentState:
         for row in inputs['rows']:
             state = row['state']
             document = None
-            if policy.alternative_available(row, now):
+            has_file_ref = state['status'] != 'no_match' or 'file' not in row or row['file'] is not None
+            if policy.alternative_available(row, now) and has_file_ref:
                 document = self.files.read('alternatives', (state['recording_id'], row['provider_id']),
                     float(state['at']), missing=True, **({'reference': row['file']} if row.get('file') else {}))
             data = document or {}
-            if video_id is not None and data.get('input_video_id') != video_id:
+            if video_id is not None and document is not None and data.get('input_video_id') != video_id:
                 continue
             fields = selections.scoped_fields(inputs['subject'], data) if inputs['subject'] else data.get('fields', {})
             state = {**state, 'error': data.get('error', state.get('error', '')), 'run_id': data.get('run_id'),
                      **({'genre_tags': tuple(data['genre_tags'])} if 'genre_tags' in data else {})}
             result[state['provider']] = {**state, 'fields': fields,
-                'evidence_available': document is not None,
+                'evidence_available': document is not None or (
+                    state['status'] == 'no_match' and 'file' in row and row['file'] is None),
                 'unavailable_fields': tuple(field for field in data.get('fields', {}) if field not in fields)}
         return result
 
-    @finalizer
     def expire_provider_alternatives(self, now=None):
         now = clock(now)
         self.pending_expiry = False
+        if self.repository.expiry_state() is None:
+            return 0
+        return self._expire_provider_alternatives(now)
+
+    @finalizer
+    def _expire_provider_alternatives(self, now):
         if self.repository.expiry_state() is None:
             return 0
         # Provider publication can pin these files while owning the writer.
@@ -344,10 +353,13 @@ class EnrichmentState:
         return self.repository.artwork_retry_status()
 
     def reconcile_provider_configuration(self, configuration):
-        self._configure_providers(configuration)
+        if policy.configuration_changes(configuration, self.repository.configuration_inputs(configuration)):
+            self._configure_providers(configuration)
         available = {provider: current for provider, current in configuration.items()
                      if current['status'] == 'available'}
         for provider, current in available.items():
+            if not self.repository.provider_refresh_pending(provider):
+                continue
             while self._advance_provider_refresh(provider, current):
                 pass
         pages = self.repository.missing_provider_coverages(available, limit=RECONCILE_BATCH) if available else {}

@@ -257,21 +257,6 @@
           signal.throwIfAborted();
           if (!resolved && entry.occurrenceId) {
             if (entry.radio) throw new UnplayableOccurrence('Radio occurrence has no playable source');
-            if (entry.sourceChoiceRequired) {
-              const choice = entry;
-              this.#current = null;
-              this.#publish();
-              const dispatched = typeof CustomEvent === 'function'
-                ? window.dispatchEvent(new CustomEvent('playlist-source-choice-needed', {
-                    cancelable: true,
-                    detail: {playlistId: choice.playlistId, occurrence: choice.occurrenceId, title: choice.title},
-                  }))
-                : true;
-              if (dispatched) {
-                window.location.assign(`/playlist/${choice.playlistId}?source=${choice.occurrenceId}`);
-              }
-              return;
-            }
             // A missing source does not authorize consuming saved songs. Keep
             // this occurrence for Retry or one explicit Next. Radio alone owns
             // automatic recovery through its continuation endpoint above.
@@ -743,8 +728,14 @@
         if (contextEntry) {
           current.nativePlaylist = playing.playlist_ytm_id;
           const localAfter = contextEntry.localAfter === true;
+          if (current.entry.radio && !localAfter && this.#entries[current.index + 1]?.source === 'local') {
+            this.#entries = this.#entries.slice(0, current.index + 1);
+            this.#checkpoint();
+            this.#followYouTubeBoundary(current);
+          }
           if (localAfter !== (current.entry.localAfter === true)) {
             current.entry = {...current.entry, localAfter};
+            this.#checkpoint();
             this.#followYouTubeBoundary(current);
           }
         }
@@ -947,10 +938,35 @@
       const resumable = native?.connected && !actual &&
         native.resumable_player?.ended !== true && native.resumable_player;
       const nativePlaying = actual || resumable;
+      const contextEntry = this.#current ? this.#nativeContextEntry(this.#current, actual) : null;
       const localNext = action === 'next' && this.#current?.entry.source === 'youtube' &&
-        !this.#current.contextPaused && this.#hasLocalSuccessor(this.#current) &&
+        !this.#current.contextPaused &&
+        (this.#hasLocalSuccessor(this.#current) || contextEntry?.localAfter === true) &&
         (!expectedVideo || this.#current.entry.videoId === expectedVideo) &&
         (!actual?.video_id || matchesYouTubePlayback(actual, this.#current.entry.videoId, this.#current.playbackId));
+      const observedLocalNext = !localNext && action === 'next' && actual?.video_id &&
+        actual.queue_entry?.source === 'youtube' && actual.queue_entry.localAfter === true &&
+        (!expectedVideo || actual.video_id === expectedVideo) &&
+        (!this.#current || this.#current.entry.source !== 'youtube' ||
+          !matchesYouTubePlayback(actual, this.#current.entry.videoId, this.#current.playbackId));
+      if (observedLocalNext) {
+        return this.#ownership.whileOwned(() => {
+          const adopted = {
+            entry: {...actual.queue_entry, localAfter: true},
+            index: 0,
+            paused: false,
+            position: Number.isFinite(actual.position) ? actual.position : 0,
+            continuation: true,
+          };
+          this.#entries = [adopted.entry];
+          this.#current = adopted;
+          this.#adoptYouTube(adopted, actual.playback_id, performance.now());
+          this.#starting?.abort();
+          this.#pauseRequested = false;
+          adopted.ratingAdvance = ratingAdvance;
+          return this.#advance(adopted);
+        });
+      }
       if (!localNext && action === 'next' && actual?.video_id &&
           (!expectedVideo || actual.video_id === expectedVideo)) {
         // A YouTube Skip is an extension command, even while an app queue is

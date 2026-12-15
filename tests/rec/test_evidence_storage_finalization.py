@@ -158,7 +158,8 @@ def test_maintenance_ignores_non_choice_inbox_backlog_and_bounds_yield_checks(
         file_backed_store, monkeypatch):
     import os
     from pathlib import Path
-    from yt_playlist.controllers.recommendation_jobs import PendingCommands
+    from types import SimpleNamespace
+    from yt_playlist.rec.worker_tasks import ServingTasks
     from yt_playlist.core import fao
 
     store = file_backed_store
@@ -171,9 +172,7 @@ def test_maintenance_ignores_non_choice_inbox_backlog_and_bounds_yield_checks(
         kind = ('player', 'duration', 'live', 'action', 'served')[index % 5]
         queue.capture(kind, account, {'videoId': 'saved-song'}, float(index))
 
-    commands = PendingCommands(store, lambda: 10**9, None, None,
-        retention=None, prepare=None, full_due=None, rebuild=None,
-        bundles=None, projection=None, poll_tv=None, groups=None)
+    commands = ServingTasks(SimpleNamespace(store=store), None)
 
     inbox_reads, inbox_listings = [], []
     original_read, original_listdir = fao.read, os.listdir

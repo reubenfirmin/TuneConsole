@@ -3,14 +3,14 @@
 from tests.derived_rating_support import seed_dislike
 from tests.home_fixture_support import service
 from yt_playlist.rec import surfaces
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.rec.home_cards import CardsRequest
 
 
 def test_initial_library_uses_ranked_fallback_and_current_feedback(store, monkeypatch):
     for index in range(24):
         store.tracks.upsert_track(f'import-{index}', f'Song {index}', f'Artist {index}')
-    mode_composition.scheduled(store, 1000)
+    pool_composition.scheduled(store, 1000)
     assert store.recommendations.page('home', 'all', 'explore') and not store.taste_groups.head()
 
     def forbidden(*args, **kwargs):

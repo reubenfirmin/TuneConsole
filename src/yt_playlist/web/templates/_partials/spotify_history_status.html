@@ -1,0 +1,14 @@
+{% if job.status in ('queued', 'running') %}
+<div class="notice ok"
+     hx-get="/import/spotify/status"
+     hx-trigger="every 2s [setupHistoryImportVisible()]"
+     hx-target="this" hx-swap="outerHTML">
+  <strong><span class="spinner" aria-hidden="true"></span> Spotify history import is running in the background.</strong>
+  {% if job.message %}<span>{{ job.message }}</span>{% endif %}
+</div>
+{% elif job.status == 'error' %}
+<div class="notice warning">
+  <strong>Spotify history import stopped.</strong>
+  <span>{{ job.error }}</span>
+</div>
+{% endif %}

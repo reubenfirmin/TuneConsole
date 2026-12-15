@@ -3,22 +3,102 @@
 {% block page_class %}page-import-report{% endblock %}
 {% block body %}
 <h1>Spotify import results</h1>
-{% if failures %}<p>{{ failures|length }} track{{ '' if failures|length == 1 else 's' }} or album{{ '' if failures|length == 1 else 's' }} not imported.</p>{% endif %}
-<p class="btn-row">
-  <a class="btn btn-sm" href="/cleanup">Open playlist organizer</a>
-  <a class="btn btn-sm" href="/import/spotify-library/unimported.csv" download>Download unimported tracks and albums</a>
-</p>
-{% if rows %}<div class="table-scroll">
-  <table>
-    <thead><tr><th>Type</th><th>Name</th><th>Result</th><th>Not imported</th></tr></thead>
-    <tbody>{% for row in rows %}
-      <tr><td>{{ row.kind }}</td><td>{{ row.name }}{% if row.artist %}<br><span class="muted">{{ row.artist }}</span>{% endif %}</td>
-        <td>{{ row.result }}</td><td>{{ row.missing }}</td></tr>
-    {% endfor %}</tbody>
-  </table>
-</div>{% endif %}
-<p><a href="/setup?tab=import&amp;source=spotify-library">Import another file</a></p>
-<form action="/import/spotify-library/delete-report" method="post">
-  <button class="btn btn-sm" type="submit">Delete this report</button>
-</form>
+
+<section class="card import-report-summary" aria-labelledby="import-summary-heading">
+  <h2 id="import-summary-heading" class="section section-flush">Summary</h2>
+  <dl class="import-summary-stats">
+    <div><dt>Playlists</dt><dd>{{ view.summary.playlists_imported }} imported{% if view.summary.playlists_partial %}, {{ view.summary.playlists_partial }} partial{% endif %}{% if view.summary.playlists_failed %}, {{ view.summary.playlists_failed }} failed{% endif %}{% if view.summary.playlists_skipped %}, {{ view.summary.playlists_skipped }} skipped{% endif %}</dd></div>
+    <div><dt>Tracks</dt><dd>{{ view.summary.tracks_imported }} imported{% if view.summary.tracks_unmatched %}, {{ view.summary.tracks_unmatched }} unmatched{% endif %}</dd></div>
+    <div><dt>Albums</dt><dd>{{ view.summary.albums_imported }} imported{% if view.summary.albums_unmatched %}, {{ view.summary.albums_unmatched }} unmatched{% endif %}</dd></div>
+  </dl>
+  <div class="btn-row import-report-actions">
+    {% if view.summary.has_retryable %}
+    <form action="/import/spotify-library/retry" method="post">
+      <button class="btn btn-primary btn-sm" type="submit">Retry unfinished items</button>
+    </form>
+    {% endif %}
+    {% if failures %}
+    <a class="btn btn-sm" href="/import/spotify-library/unimported.csv" download>Download unimported tracks and albums</a>
+    {% endif %}
+    <a class="btn btn-sm" href="/cleanup">Open playlist organizer</a>
+    <a class="btn btn-sm" href="/setup?tab=import&amp;source=spotify-library">Import another file</a>
+    <form action="/import/spotify-library/delete-report" method="post">
+      <button class="btn btn-sm" type="submit">Delete this report</button>
+    </form>
+  </div>
+</section>
+
+{% if view.retryable %}
+<section class="card" aria-labelledby="import-retryable-heading">
+  <h2 id="import-retryable-heading" class="section section-flush">Needs retry</h2>
+  <div class="table-scroll">
+    <table>
+      <thead><tr><th>Type</th><th>Name</th><th>Result</th><th>Missing</th></tr></thead>
+      <tbody>{% for item in view.retryable %}
+        <tr>
+          <td>{{ item.kind }}</td>
+          <td>{% if item.href %}<a href="{{ item.href }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}{% if item.artist %}<br><span class="muted">{{ item.artist }}</span>{% endif %}</td>
+          <td>{{ item.result }}</td>
+          <td>
+            {% if item.tracks %}
+            <details class="import-track-list">
+              <summary>{{ item.missing_label }}</summary>
+              <ul>{% for track in item.tracks %}
+                <li>{{ track.title }} — {{ track.artist }} <span class="muted">({{ track.reason_label }})</span></li>
+              {% endfor %}</ul>
+            </details>
+            {% else %}{{ item.missing_label }}{% endif %}
+          </td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if view.unmatched_playlists or view.unmatched_albums %}
+<section class="card" aria-labelledby="import-unmatched-heading">
+  <h2 id="import-unmatched-heading" class="section section-flush">Not matched on YouTube</h2>
+  {% if view.unmatched_playlists %}
+  <div class="table-scroll">
+    <table>
+      <thead><tr><th>Playlist</th><th>Result</th><th>Unmatched tracks</th></tr></thead>
+      <tbody>{% for item in view.unmatched_playlists %}
+        <tr>
+          <td>{% if item.href %}<a href="{{ item.href }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}</td>
+          <td>{{ item.result }}</td>
+          <td>
+            {% if item.tracks %}
+            <details class="import-track-list">
+              <summary>{{ item.missing_label }}</summary>
+              <ul>{% for track in item.tracks %}
+                <li>{{ track.title }} — {{ track.artist }} <span class="muted">({{ track.reason_label }})</span></li>
+              {% endfor %}</ul>
+            </details>
+            {% else %}{{ item.missing_label }}{% endif %}
+          </td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if view.unmatched_albums %}
+  <div class="table-scroll">
+    <table>
+      <thead><tr><th>Album</th><th>Artist</th><th>Result</th></tr></thead>
+      <tbody>{% for item in view.unmatched_albums %}
+        <tr><td>{{ item.name }}</td><td>{{ item.artist }}</td><td>{{ item.result }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+{% if pages|default(1) > 1 %}
+<nav class="local-track-pages" aria-label="Spotify import report pages">
+  {% if page > 1 %}<a class="btn btn-ghost" href="/import/spotify-library/report?page={{ page - 1 }}">Previous</a>{% endif %}
+  <span>Page {{ page }} of {{ pages }}</span>
+  {% if page < pages %}<a class="btn btn-ghost" href="/import/spotify-library/report?page={{ page + 1 }}">Next</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

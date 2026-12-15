@@ -9,7 +9,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao
 from yt_playlist.repos import profile_files
-from yt_playlist.core.profile_paths import record_path
+from yt_playlist.core.file_paths import profile_record_path as record_path
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

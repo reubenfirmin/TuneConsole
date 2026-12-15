@@ -11,10 +11,32 @@ from yt_playlist.repos import (
 from yt_playlist.repos import album_tuning_state
 from yt_playlist.repos import taste_control_state
 from yt_playlist.repos import model_selection_heads
-from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos import worker_documents
 from yt_playlist.repos import local_document_state
 from yt_playlist.repos.worker_settings import require_plain_setting_key
+
+
+def _sync_put(conn, values):
+    for key, value in values.items():
+        sync_state.set_stamp(conn, key, value)
+
+
+_DOCUMENT_OWNERS = (
+    (worker_documents.KEYS, worker_documents.get, worker_documents.read_document, worker_documents.put),
+    (album_tuning_state.KEYS, album_tuning_state.get, album_tuning_state.read_document, album_tuning_state.put),
+    (model_selection_heads.KEYS, model_selection_heads.get, model_selection_heads.get, model_selection_heads.put),
+    (experiment_decision_state.KEYS, experiment_decision_state.get, experiment_decision_state.read_document, experiment_decision_state.put),
+    (local_document_state.KEYS, local_document_state.get, local_document_state.read_document, local_document_state.put),
+    (content_preparation_state.KEYS, content_preparation_state.get, content_preparation_state.read_checkpoint, content_preparation_state.put),
+    (sync_state.STAMPS.keys(), sync_state.stamp, sync_state.stamp, _sync_put),
+)
+
+
+def _owner_for(key):
+    for keys, getter, doc_getter, putter in _DOCUMENT_OWNERS:
+        if key in keys:
+            return getter, doc_getter, putter
+    return None, None, None
 
 
 class SettingsRepo(Repo):
@@ -99,23 +121,11 @@ class SettingsRepo(Repo):
             for key, (value, reference) in controls.items():
                 taste_control_state.register(self.conn, key, value, reference)
             values = {key: value for key, value in values.items() if key not in selected}
-        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
-            selected = {key:value for key,value in values.items() if key in owner.KEYS}
+        for keys, _getter, _doc_getter, putter in _DOCUMENT_OWNERS:
+            selected = {key: value for key, value in values.items() if key in keys}
             if selected:
-                owner.put(self.conn,selected)
-                values = {key:value for key,value in values.items() if key not in selected}
-        checkpoints = {key:value for key,value in values.items() if key in content_preparation_state.KEYS}
-        if checkpoints:
-            content_preparation_state.put(self.conn,checkpoints)
-            values = {key:value for key,value in values.items() if key not in checkpoints}
-        stamps = values.keys() & sync_state.STAMPS.keys()
-        for key in stamps:
-            sync_state.set_stamp(self.conn, key, values[key])
-        if stamps:
-            values = {key: value for key, value in values.items() if key not in stamps}
-        documents = {key: value for key, value in values.items() if key in worker_documents.KEYS}
-        worker_documents.put(self.conn, documents)
-        values = {key: value for key, value in values.items() if key not in documents}
+                putter(self.conn, selected)
+                values = {key: value for key, value in values.items() if key not in selected}
         return values
 
     @lookup_read
@@ -163,19 +173,11 @@ class SettingsRepo(Repo):
             result = {}
             plain = []
             for key in names:
-                for owner in (album_tuning_state, model_selection_heads, experiment_decision_state, local_document_state):
-                    if key in owner.KEYS:
-                        result[key] = owner.get(self.conn, key, None)
-                        break
+                getter, _doc_getter, _putter = _owner_for(key)
+                if getter is not None:
+                    result[key] = getter(self.conn, key, None)
                 else:
-                    if key in content_preparation_state.KEYS:
-                        result[key] = content_preparation_state.get(self.conn, key, None)
-                    elif key in sync_state.STAMPS:
-                        result[key] = sync_state.stamp(self.conn, key, None)
-                    elif key in worker_documents.KEYS:
-                        result[key] = worker_documents.get(self.conn, key)
-                    else:
-                        plain.append(key)
+                    plain.append(key)
             if plain:
                 marks = ','.join('?' for _ in plain)
                 rows = dict(self.conn.execute(
@@ -185,40 +187,35 @@ class SettingsRepo(Repo):
             return result
 
     def _get_setting(self, key, default):
-        if key in worker_documents.KEYS:
-            return worker_documents.get(self.conn, key, default)
-        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
-            if key in owner.KEYS:
-                return owner.get(self.conn,key,default)
-        if key in content_preparation_state.KEYS:
-            return content_preparation_state.get(self.conn,key,default)
-        if key in sync_state.STAMPS:
-            return sync_state.stamp(self.conn,key,default)
+        getter, _doc_getter, _putter = _owner_for(key)
+        if getter is not None:
+            return getter(self.conn, key, default)
         row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return row["value"] if row is not None else default
 
+    @lookup_read
+    def get_document(self, key, default=None):
+        with setting_reads(self._store, (key,)):
+            _getter, doc_getter, _putter = _owner_for(key)
+            if doc_getter is not None:
+                return doc_getter(self.conn, key, default)
+            return default
+
+    @synchronized
+    def set_document(self, key, value) -> None:
+        _, _, putter = _owner_for(key)
+        if putter is not None:
+            with self.conn.atomic(join=True):
+                putter(self.conn, {key: value})
+            return
+        raise ValueError(f'Unknown document setting {key!r}')
+
     @synchronized
     def set_setting(self, key, value) -> None:
-        if key in worker_documents.KEYS:
+        _, _, putter = _owner_for(key)
+        if putter is not None:
             with self.conn.atomic(join=True):
-                worker_documents.put(self.conn, {key: value})
-            return
-        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
-            if key in owner.KEYS:
-                with self.conn:
-                    if not self.conn.in_transaction:
-                        self.conn.execute('BEGIN IMMEDIATE')
-                    owner.put(self.conn,{key:value})
-                return
-        if key in content_preparation_state.KEYS:
-            with self.conn:
-                if not self.conn.in_transaction:
-                    self.conn.execute('BEGIN IMMEDIATE')
-                content_preparation_state.put(self.conn,{key:value})
-            return
-        if key in sync_state.STAMPS:
-            with self.conn.atomic(join=True):
-                sync_state.set_stamp(self.conn,key,value)
+                putter(self.conn, {key: value})
             return
         require_plain_setting_key(key)
         self.conn.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) "
@@ -228,26 +225,12 @@ class SettingsRepo(Repo):
 
     @synchronized
     def delete_setting(self, key) -> None:
-        if key in worker_documents.KEYS:
+        _, _, putter = _owner_for(key)
+        if putter is not None:
             with self.conn.atomic(join=True):
-                worker_documents.put(self.conn, {key: None})
+                putter(self.conn, {key: None})
             return
-        for owner in (album_tuning_state,model_selection_heads,experiment_decision_state,local_document_state):
-            if key in owner.KEYS:
-                with self.conn:
-                    if not self.conn.in_transaction:
-                        self.conn.execute('BEGIN IMMEDIATE')
-                    owner.put(self.conn,{key:None})
-                return
-        if key in content_preparation_state.KEYS:
-            with self.conn:
-                content_preparation_state.put(self.conn,{key:None})
-            return
-        if key in sync_state.STAMPS:
-            with self.conn.atomic(join=True):
-                sync_state.set_stamp(self.conn,key,None)
-            return
-        with collection_recovery_epoch.changing(self.conn, 'settings', 'key=?', (key,)):
+        with self.conn.atomic(join=True):
             self.conn.execute("DELETE FROM settings WHERE key=?", (key,))
 
     @synchronized

@@ -28,8 +28,14 @@ def test_listening_pages_do_not_scan_legacy_charts(store, monkeypatch,path):
     with TestClient(create_app(store, lambda: {})) as client:
         response = client.get(path)
         assert response.status_code == 200
-        assert 'listeningAnalytics(\'charts\',' in response.text
         assert 'listening-analytics.js' in response.text
+        if path.startswith('/charts?view=analytics'):
+            assert 'listeningAnalytics(\'charts\',' in response.text
+        else:
+            assert 'listeningAnalytics(\'charts\',' not in response.text
+            panel = client.get('/charts/panel?view=analytics')
+            assert panel.status_code == 200
+            assert 'listeningAnalytics(\'charts\',' in panel.text
 
 
 def test_editorial_exposure_is_queued_only_for_current_edition_stories(store, monkeypatch):

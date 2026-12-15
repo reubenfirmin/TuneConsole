@@ -4,7 +4,7 @@
      @bridge-status.window="syncRecordPlayback($event.detail)"
      @playback-state.window="syncPlayback($event.detail)"
      @radio-live-update.window="receiveState($event.detail)"
-     @resize.window.debounce.100ms="fitSpace()" @scroll.window.throttle.100ms="measureQueues()">
+     @resize.window.debounce.100ms="fitSpace()" @scroll.window.throttle.100ms="scheduleMeasureQueues()">
   {% include "_partials/radio_field.html" %}
   <div class="gen-stage radio-launch" x-ref="launch" x-show="launching" x-cloak role="status" aria-live="polite" aria-label="Starting radio">
     <template x-if="launching">
@@ -69,7 +69,7 @@
       </g>
       </svg>
     </div>
-    <div class="radio-directions" x-ref="directions" aria-label="Possible radio directions" @scroll.passive="measureQueues()"
+    <div class="radio-directions" x-ref="directions" aria-label="Possible radio directions" @scroll.passive="scheduleMeasureQueues()"
          @mouseleave="hoveredSlot = null" @focusout="if (!$el.contains($event.relatedTarget)) focusedSlot = null">
       <template x-for="branch in displayDirections" :key="branch.slot">
         <section class="radio-direction" :class="[branch.active ? 'is-active' : '', branch.preparing ? 'is-filling' : '',
@@ -90,7 +90,7 @@
             <span class="radio-queue-art" aria-hidden="true" x-show="!isPendingBranch(branch)">
               <template x-for="(song, index) in branch.tracks.slice(0, 3)" :key="song.recording_id || song.key">
                 <span :style="'--cover: ' + index"><svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="23"/><circle cx="32" cy="32" r="7"/></svg>
-                  <template x-if="song.thumbnail"><img :src="song.thumbnail" alt="" referrerpolicy="no-referrer" @error="$el.remove()"></template>
+                  <template x-if="song.thumbnail"><img :src="song.thumbnail" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$el.remove()"></template>
                 </span>
               </template>
             </span>

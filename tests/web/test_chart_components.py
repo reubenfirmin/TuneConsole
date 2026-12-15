@@ -2,8 +2,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from yt_playlist.rec.chart_series import comparison_paths, frequency_polygon
-from yt_playlist.rec.ticker import candle_geometry
+from yt_playlist.web.chart_series import candle_geometry, comparison_paths, frequency_polygon
 
 
 def test_chart_formats_and_missing_evidence():

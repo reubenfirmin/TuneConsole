@@ -333,7 +333,7 @@ def test_sql_deadline_interrupts_owner_scan_and_preserves_its_batch(
 
 
 def test_worker_continues_local_batches_without_clients(file_backed_store, monkeypatch):
-    from yt_playlist.composition.worker_composition import collection_commands
+    from yt_playlist.controllers.recommendation_jobs import CollectionCommands
     from yt_playlist.library import generated_acquisition as playlist_generated
     from yt_playlist.rec import discover, rec_worker
 
@@ -374,7 +374,7 @@ def test_worker_continues_local_batches_without_clients(file_backed_store, monke
         now_fn=lambda: clock[0], logger=logging.getLogger(__name__))
     worker.work = Activity()
     worker._stop = threading.Event()
-    commands = collection_commands(worker)
+    commands = CollectionCommands.for_context(worker.ctx, worker.work)
     commands.generated(True)
     commands.discoveries()
     for _ in range(20):

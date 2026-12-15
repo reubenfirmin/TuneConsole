@@ -143,12 +143,17 @@ def validate(conn):
             if OWNER_GUARD not in sql:
                 raise MigrationError('Mirrored playlist occurrences lack an owner')
     cutover = conn.execute("SELECT 1 FROM schema_changes WHERE name='playback_state_cutover'").fetchone() is not None
+    retired_source_choices = conn.execute(
+        "SELECT 1 FROM schema_changes WHERE name='retire_playlist_item_source_choices'"
+    ).fetchone() is not None
     playlist_columns = (
         ('mirror_baseline_revision', 'mirror_attempt_active', 'local_revision')
         if cutover else tuple(column.split()[0] for column in PLAYLIST_COLUMNS)
     )
-    for table, expected in (('playlist_items', {column.split()[0] for column in ITEM_COLUMNS}),
-                            ('playlists', set(playlist_columns))):
+    checks = [('playlists', set(playlist_columns))]
+    if not retired_source_choices:
+        checks.insert(0, ('playlist_items', {column.split()[0] for column in ITEM_COLUMNS}))
+    for table, expected in checks:
         installed = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
         if expected - installed:
             raise MigrationError(f'Playlist mirror storage is missing: {table}')

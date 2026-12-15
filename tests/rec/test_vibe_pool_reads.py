@@ -13,7 +13,7 @@ from tests.recommendation_support import publish_bundles, seed_bundle_subjects, 
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from yt_playlist.rec import home_vibe, musical_character, musical_profiles, vibe_pools
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 
 
 @pytest.fixture(scope='module')

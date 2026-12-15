@@ -308,9 +308,26 @@ class EgressGuard:
     # -- read-back for the /network page ---------------------------------------
     def recent(self, limit=200) -> list[str]:
         """Return up to `limit` most-recent log lines (newest last), or [] if none yet."""
+        if limit <= 0:
+            return []
         try:
-            with open(self.log_path, encoding="utf-8") as fh:
-                return [ln.rstrip("\n") for ln in fh.readlines()[-limit:]]
+            with open(self.log_path, "rb") as fh:
+                fh.seek(0, 2)
+                pos = fh.tell()
+                if pos == 0:
+                    return []
+                chunks = []
+                newlines = 0
+                block = 8192
+                while pos > 0 and newlines <= limit:
+                    step = min(block, pos)
+                    pos -= step
+                    fh.seek(pos)
+                    data = fh.read(step)
+                    newlines += data.count(b"\n")
+                    chunks.append(data)
+                text = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+                return text.splitlines()[-limit:]
         except FileNotFoundError:
             return []
 

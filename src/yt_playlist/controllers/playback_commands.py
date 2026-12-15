@@ -1,5 +1,6 @@
 """Complete playback actions over player, library and retained-feedback capabilities."""
 import asyncio
+import inspect
 import math
 import time
 from yt_playlist.controllers.youtube.controls import YouTubeControls
@@ -20,6 +21,10 @@ class PlaybackCommands:
         self.playlists, self.recipes, self.collection = playlists, recipes, collection
         self.radio, self.work, self.now, self.ops = radio, work, now, ops
         self.rating, self.identity, self.duration, self.record_next = rating, identity, duration, record_next
+        try:
+            self._rating_accepts_brand = 'brand_id' in inspect.signature(rating).parameters
+        except (TypeError, ValueError):
+            self._rating_accepts_brand = False
         self.paused, self.measure, self.logger = paused, measure, logger
         self.monotonic = monotonic
         self.clients = clients
@@ -123,7 +128,9 @@ class PlaybackCommands:
                 playing['queue_entry'] = native_entry
             album = playing.get('album_browse_id')
             album_entries = self.collection.playback_context_entries(album) if self.collection and album else []
-            album_match = matching_album(self.collection, playing, self.tracks) if self.collection else None
+            album_match = (matching_album(self.collection, playing, self.tracks,
+                                          browse_entries=album_entries, browse_key=album)
+                           if self.collection else None)
             if album_match is not None:
                 playing['album_entry'] = self._album_entry(album_match, playing)
                 album = album_match.get('album_browse_id') or album
@@ -132,7 +139,10 @@ class PlaybackCommands:
                 duration = self.tracks.duration_for_video(playing.get('video_id'), observed=playing['duration'])
                 if type(duration) in (int, float) and math.isfinite(duration) and duration > 0:
                     playing['duration'] = duration
-                rating = self.rating(playing.get('video_id'))
+                brand_id = playing.get('brand_id') if playing.get('brand_known') is True else None
+                rating = (self.rating(playing.get('video_id'), brand_id=brand_id)
+                          if self._rating_accepts_brand and brand_id is not None
+                          else self.rating(playing.get('video_id')))
                 if rating:
                     playing['likeStatus'] = rating['status']
                 if not playing.get('thumbnail') and playing.get('video_id'):

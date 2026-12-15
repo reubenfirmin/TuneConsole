@@ -82,13 +82,13 @@ def test_top_songs_copy_and_thumbnail_play(song_app, page, tmp_path, request, lo
                        'local_file': {'revision': [1, 2, 3, 4], 'details': {}}, 'local_present': 1})
             track_sources.save_to_library(store.conn, [source], 1)
             store.conn.execute('UPDATE track_sources SET available=1,thumbnail=? WHERE id=?',
-                               ('/static/road-trip-hero.png', source))
+                               ('/static/road-trip-hero.webp', source))
             from yt_playlist.repos import source_metadata
             source_metadata.refresh_entries(store.conn, (source,))
         key = '@local-recording:chart'
     else:
         source = store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', 'Album', 180,
-                                          thumbnail='/static/road-trip-hero.png')
+                                          thumbnail='/static/road-trip-hero.webp')
         track = store.tracks.catalog_subject(source)
         recording, key = track['recording_id'], track['identity_key']
     store.history.record_history_plays(song_app['main_id'], 100, [key], source_timezone='UTC')
@@ -237,14 +237,14 @@ def test_album_chart_thumbnail_play_and_simplified_columns(song_app, page, reque
     store = song_app['store']
     source = store.tracks.upsert_track(
         'album-song', 'Album song', 'Album artist', 'Chart Album', 180,
-        thumbnail='/static/road-trip-hero.png', album_browse_id='MPREb_chart_album')
+        thumbnail='/static/road-trip-hero.webp', album_browse_id='MPREb_chart_album')
     key = store.tracks.identity_key_for_video('album-song')
     album_id = store.conn.execute(
         "SELECT album_id FROM album_provider_ids WHERE provider='youtube' AND provider_id=?",
         ('MPREb_chart_album',)).fetchone()['album_id']
     song_app['main']._albums['MPREb_chart_album'] = {
         'title': 'Chart Album', 'artists': [{'name': 'Album artist'}],
-        'thumbnails': [{'url': '/static/road-trip-hero.png'}],
+        'thumbnails': [{'url': '/static/road-trip-hero.webp'}],
         'tracks': [{'videoId': 'album-song', 'title': 'Album song', 'duration': '3:00',
                     'artists': [{'name': 'Album artist'}]}]}
     bridge = song_app['app'].state.ctx.bridge
@@ -255,7 +255,7 @@ def test_album_chart_thumbnail_play_and_simplified_columns(song_app, page, reque
     status = _player(page, player_app)
     status['now_playing'].update(video_id='album-song', title='Album song', artist='Album artist',
         album_browse_id='MPREb_chart_album', playlist_ytm_id=None, paused=True, duration=180, position=0.5,
-        thumbnail='/static/road-trip-hero.png',
+        thumbnail='/static/road-trip-hero.webp',
         source={'kind': 'album', 'url': '/album?browse=MPREb_chart_album', 'title': 'Chart Album'})
     store.history.record_history_plays(song_app['main_id'], -86400, [key], source_timezone='UTC')
     page.set_viewport_size({'width': 1440, 'height': 1000})

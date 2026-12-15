@@ -26,12 +26,12 @@ def waiting_for_publication():
     """Neither queue waiting nor diagnostic file I/O holds a worker phase."""
     with worker_phase(None):
         running = _RUNNING.get()
-        if running:
+        if running and not running[-1][2].provisional:
             running[-1][0].observe()
         try:
             yield
         finally:
-            if running:
+            if running and not running[-1][2].provisional:
                 running[-1][0].observe()
 
 
@@ -53,11 +53,26 @@ def worker_publication(target):
     return publish
 
 
+def skip_current_record():
+    """Mark the innermost active worker execution so no ledger row is persisted."""
+    stack = _RUNNING.get()
+    if stack:
+        stack[-1][2].record = False
+
+
+def set_current_status(status):
+    """Update the innermost active worker execution status."""
+    stack = _RUNNING.get()
+    if stack:
+        stack[-1][2].status = status
+
+
 @dataclass
 class Execution:
     status: str = 'completed'
     result: str = ''
     record: bool = True
+    provisional: bool = False
 
     def completed(self, value):
         """Retain a small outcome, never the worker's song/model payload."""

@@ -921,10 +921,7 @@ def test_home_has_no_journal_and_hidden_charts_stories_do_not_count(prepared_cha
     page.clock.fast_forward(1700)
     assert not any('/charts/listening-' in url for url in requests)
     page.goto(live_app+'/charts?view=songs')
-    page.wait_for_function("""() => {
-        const edition = document.querySelector('[data-listening-edition]');
-        return edition && Alpine.$data(edition).observer;
-    }""")
+    expect(page.locator('[data-listening-edition]')).to_have_count(0)
     page.clock.run_for(50)
     page.clock.fast_forward(1700)
     assert not any('/charts/listening-' in url for url in requests)
@@ -978,9 +975,9 @@ def test_story_impression_across_tab_changes(prepared_charts_app, page, first_re
     page.set_viewport_size({'width': 1440, 'height': 720})
     page.clock.install()
     page.goto(prepared_charts_app + '/charts?view=songs')
-    page.wait_for_function("() => Alpine.$data(document.querySelector('[data-listening-edition]')).observer")
+    expect(page.locator('[data-listening-edition]')).to_have_count(0)
     lead = page.locator('.le-lead')
-    story = lead.get_attribute('data-story-id')
+    story = None
     tabs = page.locator('.chart-views')
 
     # Delay delivery to the page only after the real server has accepted the report.
@@ -1000,10 +997,15 @@ def test_story_impression_across_tab_changes(prepared_charts_app, page, first_re
     }""", first_result)
 
     def read_lead():
+        nonlocal story
         tabs.get_by_role('button', name='Home', exact=True).click()
         expect(lead).to_be_visible()
-        page.wait_for_function("""id => Alpine.$data(
-            document.querySelector('[data-listening-edition]')).visible.has(id)""", arg=story)
+        if story is None:
+            story = lead.get_attribute('data-story-id')
+        page.wait_for_function("""id => {
+            const edition = document.querySelector('[data-listening-edition]');
+            return edition && Alpine.$data(edition).observer && Alpine.$data(edition).visible.has(id);
+        }""", arg=story)
         page.clock.fast_forward(1800)
 
     def return_to_lead():

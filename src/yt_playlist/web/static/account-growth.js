@@ -195,15 +195,10 @@ function accountGrowth(initial, initialPanel = '') {
         }
       };
       document.addEventListener('visibilitychange', this._onVisibility);
-      // The second frame starts after the browser can paint the selected tab.
       if (this.growth.complete === true) return;
-      this.paint = requestAnimationFrame(() => {
-        this.paint = requestAnimationFrame(() => {
-          if (this.$el.querySelector('.home-dashboard')) this.refresh(this.growthPanel === 'unlocks');
-        });
-      });
       this.timer = setInterval(() => {
-        if (this.$el.querySelector('.home-dashboard, .festival-intro')) this.refresh(this.growthPanel === 'unlocks');
+        if (!document.hidden && !document.getElementById('onboarding-feed') &&
+            this.$el.querySelector('.home-dashboard, .festival-intro')) this.refresh(this.growthPanel === 'unlocks');
       }, 15000);
     },
     stopGrowthPolling() {

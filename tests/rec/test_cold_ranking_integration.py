@@ -6,7 +6,7 @@ import pytest
 
 from tests.enrichment_support import seed_discovered_enrichment
 from tests.retained_rating_support import apply_model_ratings
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.rec import artist_model, discover, embedding_vectors as embed, rec_params, score_weights, score_traces, taste_context, surfaces, transient
 from yt_playlist.util.matching import identity_key
 
@@ -53,7 +53,7 @@ def cold_library(store, monkeypatch):
 
 
 def ranking_scores(store, now):
-    mode_composition.scheduled(store, now)
+    pool_composition.scheduled(store, now)
     return {lane: store.recommendations.page('home', 'all', lane) for lane in ('explore', 'fresh')}
 
 

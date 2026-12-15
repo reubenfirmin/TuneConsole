@@ -8,9 +8,18 @@ import json
 from itertools import groupby
 
 from yt_playlist.repos import metadata_runtime_files
+from yt_playlist.core.metadata_contract import ACTIVE
 from yt_playlist.core.metadata_file_contract import describe, revision_key
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos import metadata_file_writes, metadata_runtime
+from yt_playlist.repos.worker_settings import read
+
+
+def runtime_active(conn):
+    """Report whether this connection reads post-cutover runtime metadata."""
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='metadata_deliveries'").fetchone() is None:
+        return True
+    return read(conn, ACTIVE) == '1'
 
 
 NAME = 'metadata_runtime_cutover'
@@ -358,7 +367,15 @@ def predecessor_runtime_views():
             f'FROM ({proj}) s JOIN enrichment_provider_config p '
             f'ON p.metadata_provider_id=s.runtime_provider_id WHERE s.{subject} IS NOT NULL'
         )
-    views['enrichment_conflict'] = metadata_runtime.views(entry_owner='track_sources')['enrichment_conflict']
+    views['enrichment_conflict'] = (
+        'CREATE VIEW enrichment_conflict AS SELECT c.runtime_id AS id,e.id AS track_id,'
+        "CASE c.field WHEN 'mb_year' THEN 'year' ELSE c.field END AS field,'[]' AS candidates,"
+        "CASE c.status WHEN 'user_resolved' THEN 1 WHEN 'provider_converged' THEN 2 ELSE 0 END AS resolved,"
+        'NULL AS resolved_value,c.updated_at,e.recording_id,e.video_id AS input_video_id,'
+        "CASE WHEN c.recording_id IS NOT NULL THEN 'recording' ELSE 'item' END AS field_scope "
+        'FROM metadata_conflicts c JOIN track_sources e ON e.id=c.entry_id OR e.recording_id=c.recording_id '
+        'WHERE c.runtime_id IS NOT NULL'
+    )
     return views
 
 
@@ -460,9 +477,8 @@ def _choices(conn, port):
 
 def convert(conn):
     """Publish all selected old facts before switching readers to runtime files."""
-    if metadata_runtime.active(conn):
+    if runtime_active(conn):
         return
-    from yt_playlist.core.metadata_contract import ACTIVE
     from yt_playlist.repos import source_metadata
     port = metadata_runtime_files.RuntimeMetadataFiles(metadata_runtime_files.directory(conn))
     _provider_states(conn, port)
@@ -483,5 +499,5 @@ def install(conn, _context):
 
 
 def validate(conn):
-    if not metadata_runtime.active(conn):
+    if not runtime_active(conn):
         raise MigrationError('Metadata runtime cutover did not finish')

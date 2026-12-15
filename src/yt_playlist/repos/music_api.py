@@ -43,14 +43,14 @@ def _members(kind, *, occurrence=False, playlist_count=1):
             WHERE a.id=? AND t.status='complete'), members AS (
             SELECT o.recording_id,MIN(s.entry_id) source_id,o.id occurrence_id,o.position,
                 0 generated,NULL recording_reference,NULL playlist_id,
-                NULL playback_source_policy,NULL source_pin_id,NULL playlist_title,0 on_air
+                NULL playlist_title,0 on_air
             FROM published o LEFT JOIN album_occurrence_sources s ON s.occurrence_id=o.id
             WHERE o.order_status='known' AND o.expected_count=o.actual_count
             GROUP BY o.id)'''
     return (f'''members AS (
         SELECT {resolved_recording_id_sql()} recording_id,i.track_source_id source_id,
             i.id occurrence_id,i.position,p.device_generated generated,i.recording_reference,p.id playlist_id,
-            i.playback_source_policy,i.source_pin_id,p.title playlist_title,
+            p.title playlist_title,
             EXISTS(SELECT 1 FROM radio_sessions radio WHERE radio.playlist_scope_id=p.playlist_scope_id) on_air
         FROM playlists p JOIN playlist_items i ON i.playlist_id=p.id
         JOIN track_sources s ON s.id=i.track_source_id
@@ -294,7 +294,7 @@ class MusicAPIRepo(Repo):
                 LEFT JOIN genre_catalog d ON d.key=r.effective_genre_key
                 LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key,r.effective_genre_key))
             SELECT m.recording_id member_recording_id,m.source_id member_source_id,
-                m.occurrence_id,m.generated,m.playback_source_policy,m.source_pin_id,m.playlist_title,m.on_air,t.*,
+                m.occurrence_id,m.generated,m.playlist_title,m.on_air,t.*,
                 r.title member_title,r.artist member_artist,r.effective_album member_album,
                 t.thumbnail member_thumbnail
             FROM member_rows m LEFT JOIN recordings r ON r.id=m.recording_id
@@ -305,8 +305,6 @@ class MusicAPIRepo(Repo):
             row = dict(row)
             member = members.setdefault(row['occurrence_id'], {'recording_id': row['member_recording_id'],
                 'source_id': row['member_source_id'], 'occurrence_id': row['occurrence_id'],
-                'playback_source_policy': row['playback_source_policy'],
-                'source_pin_id': row['source_pin_id'],
                 'playlist_title': row['playlist_title'],
                 'on_air': bool(row['on_air']),
                 'generated': bool(row['generated']), 'sources': [],

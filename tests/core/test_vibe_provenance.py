@@ -9,7 +9,7 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import fao, vibe_history
+from yt_playlist.core import fao
 from yt_playlist.composition import vibe_provenance as owner
 from yt_playlist.composition import vibe_models as vibe_model_files
 from yt_playlist.core.db_writes import atomic_write
@@ -349,14 +349,14 @@ def test_current_protection_expiry_snapshot_and_independent_restore(store, tmp_p
         identity = store.vibe_models.repository.file_reference(inputs['generation'])
         model_path = vibe_model_files.directory(store.conn) / vibe_model_files.relative(identity)
         assert owner.read(store.conn, pid) == expected
-    assert vibe_history.maintain(store, 200 * DAY) == 0
+    assert store.vibe_predictions.maintain_history(200 * DAY, 128) == 0
     with atomic_write(store):
         store.conn.execute('DELETE FROM recording_vibes WHERE recording_id=?', (rid,))
     with store.read_view(pinned=True) as reader:
         assert owner.read(reader.conn, pid)['inputs'] == mids
         assert store.retention.maintain_prediction_provenance(40 * DAY) == 1
         assert owner.read(reader.conn, pid)['inputs'] == mids
-        assert vibe_history.maintain(store, 200 * DAY) == 0
+        assert store.vibe_predictions.maintain_history(200 * DAY, 128) == 0
         assert store.conn.execute('SELECT 1 FROM predictions WHERE id=?', (pid,)).fetchone()
         if shared_model:
             assert vibe_model_files.collect(store.conn, collection_at) == 0
@@ -369,7 +369,7 @@ def test_current_protection_expiry_snapshot_and_independent_restore(store, tmp_p
         if not pack.exists():
             break
     assert not pack.exists()
-    assert vibe_history.maintain(store, 200 * DAY) == 1
+    assert store.vibe_predictions.maintain_history(200 * DAY, 128) == 1
     assert owner.read(store.conn, pid) is None
     assert store.conn.execute('SELECT count(*) FROM measurements').fetchone()[0] == len(mids)
 
@@ -464,10 +464,10 @@ def test_original_subject_validation_and_ids_survive_retirement(store):
             store.conn.execute('INSERT INTO predictions(recording_id,vibe,score,support,kind,predicted_at) '
                 "VALUES (?,'relax',.5,1,'artist',?)", (rid, at))
     highwater = owner.next_id(store.conn)
-    assert vibe_history.maintain(store, 200 * DAY, limit=1) == 1
+    assert store.vibe_predictions.maintain_history(200 * DAY, limit=1) == 1
     # A new invocation resumes the persisted page and keeps unknown/recent ages.
     for _ in range(3):
-        assert vibe_history.maintain(store, 200 * DAY, limit=1) == 0
+        assert store.vibe_predictions.maintain_history(200 * DAY, limit=1) == 0
     assert store.conn.execute('SELECT count(*) FROM predictions').fetchone()[0] == 2
     assert store.conn.execute('SELECT count(*) FROM measurements').fetchone()[0] == len(mids)
     assert owner.read(store.conn, pid) is None

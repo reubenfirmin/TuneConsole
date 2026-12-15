@@ -7,13 +7,15 @@ const version = new URL(import.meta.url).search;
 const root = document.querySelector('[data-audio-vibe-collection]');
 const ratingRoot = document.querySelector('[data-audio-vibe-banner]');
 const RUN = 'tuneconsole.audio-vibes.run.1', VIEW = 'tuneconsole.audio-vibes.view.1';
+const CARD_KEY = 'tuneconsole.audio-vibes.cards.1';
 const RECENT = 'tuneconsole.audio-vibes.recent.1';
 const OUTBOX = 'tuneconsole.audio-vibes.outbox.1';
 const TAXONOMY = root?.dataset.taxonomyVersion;
 const diagnosticPage = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 const diagnostics = new Map();
 let run = read(RUN), view = read(VIEW), closed = false, port = null, retryAt = 0;
-let receivedAt = Date.now(), signature = null, lastReceipt = null;
+let connectAttempts = 0, runtimeUnavailable = false;
+let receivedAt = Date.now(), signature = null, lastReceipt = null, timer = null;
 let recentSignature = JSON.stringify(read(RECENT, []));
 let status = {phase: 'connecting', message: 'Connecting to the TuneConsole extension…'};
 const connecting = new Map(), requests = new Set(), loading = new Set(), reloads = new Set(), restored = new Set();
@@ -30,8 +32,6 @@ function diagnose(event, detail = {}, signature = JSON.stringify(detail), slot =
         path: location.pathname.slice(0, 256), event, ...detail})}).catch(() => {});
   } catch (error) {}
 }
-diagnose('started', {runtime_available: !!globalThis.chrome?.runtime?.connect,
-  locks_available: !!navigator.locks, secure_context: window.isSecureContext});
 
 function read(key, fallback = null) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
@@ -67,8 +67,32 @@ async function request(url, body) {
 function compatible(value) {
   return value?.taxonomy_version === TAXONOMY && Array.isArray(value.samples);
 }
-function observe(playback) {
-  return cards?.accept({run_id: playback.id,
+function hasStoredCards() {
+  return read(CARD_KEY, []).some(row => !row.dismissed || row.dirty);
+}
+function hasActiveDiagnostics() {
+  return Boolean(run || hasStoredCards() || window.playbackStatus?.snapshot?.connected);
+}
+let cards = null, cardsPromise = null;
+async function ensureCards() {
+  if (cards) return cards;
+  if (!ratingRoot || closed) return null;
+  if (!cardsPromise) {
+    cardsPromise = import('./audio-vibe-banner.js' + version)
+      .then(({createCards}) => createCards({
+        root: ratingRoot, request, read, write, taxonomy: TAXONOMY, diagnose, onChange: () => syncPolling()}))
+      .then(instance => { cards = instance; return cards; })
+      .catch(error => {
+        cardsPromise = null;
+        diagnose('cards_failed', {detail: String(error.message).slice(0, 256)});
+        return null;
+      });
+  }
+  return cardsPromise;
+}
+async function observe(playback) {
+  const target = cards || await ensureCards();
+  return target?.accept({run_id: playback.id,
     playback: {video_id: playback.video_id, title: playback.title, artist: playback.artist},
     samples: [], prediction: null, collection_status: status,
     choices: JSON.parse(ratingRoot.dataset.choices), taxonomy_version: TAXONOMY}, {placeholder: true});
@@ -76,7 +100,8 @@ function observe(playback) {
 function merge(value) {
   if (closed || !compatible(value)) return;
   if (value.run_id === run?.id) value.collection_status = status;
-  cards?.accept(value);
+  if (cards) cards.accept(value);
+  else ensureCards().then(target => target?.accept(value));
   if (value.run_id !== run?.id) return;
   const previous = view?.run_id === value.run_id ? view : null;
   if (previous && previous.samples.length > value.samples.length)
@@ -110,19 +135,8 @@ function changed(value) {
   write(RUN, run);
   if (next !== signature) { signature = next; loadRun(run.id); }
   observe(run);
+  syncPolling();
 }
-const cards = await (async () => {
-  if (!ratingRoot) return null;
-  try {
-    const cards = await (await import('./audio-vibe-banner.js' + version)).createCards({
-      root: ratingRoot, request, read, write, taxonomy: TAXONOMY, diagnose});
-    diagnose('cards_ready');
-    return cards;
-  } catch (error) {
-    diagnose('cards_failed', {detail: String(error.message).slice(0, 256)});
-    return null;
-  }
-})();
 
 function restore() {
   try { port?.postMessage({type: 'restore', run: read(RUN), samples: read(OUTBOX, [])}); }
@@ -144,11 +158,15 @@ function receive(data) {
     for (const id of restored) if (!recent.has(id)) restored.delete(id);
     if (data.run) changed(data.run);
     for (const previous of previousRuns) if (!restored.has(previous.id)) loadRun(previous.id, previous);
-    if (refresh) cards?.render();
+    if (refresh) {
+      if (cards) cards.render();
+      else if (read(RECENT, []).length) ensureCards().then(target => target?.render());
+    }
     if (data.receipt && data.receipt.id !== lastReceipt) {
       lastReceipt = data.receipt.id;
       loadRun(data.receipt.run_id);
     }
+    syncPolling();
   }
 }
 function disconnect(candidate) {
@@ -162,20 +180,23 @@ function unavailable() {
   if (closed || port || connecting.size) return;
   if (!status?.update) status = {phase: 'unavailable',
     message: 'Reload the TuneConsole extension, then reload this page to resume audio checks.'};
-  diagnose('extension_unavailable', {reason: status.update ? 'update_required' : 'disconnected'});
+  if (hasActiveDiagnostics()) {
+    diagnose('extension_unavailable', {reason: status.update ? 'update_required' : 'disconnected'});
+    playbackHint();
+  }
   if (run) changed(run);
-  playbackHint();
 }
 function connect() {
-  if (closed || !root || port || connecting.size || Date.now() < retryAt) return;
-  retryAt = Date.now() + 2000;
+  if (closed || !root || port || connecting.size || runtimeUnavailable || Date.now() < retryAt) return;
   if (!globalThis.chrome?.runtime?.connect) {
+    runtimeUnavailable = true;
     status = {phase: 'unavailable', message: 'Reload the TuneConsole extension, then reload this page in Chrome or Chromium.'};
-    diagnose('extension_unavailable', {reason: 'runtime_unavailable'});
+    if (hasActiveDiagnostics()) diagnose('extension_unavailable', {reason: 'runtime_unavailable'});
     if (run) changed(run);
+    syncPolling();
     return;
   }
-  diagnose('extension_connecting');
+  retryAt = Date.now() + Math.min(60000, 2000 * 2 ** Math.min(connectAttempts++, 5));
   for (const id of root.dataset.extensionIds.split(',').filter(Boolean)) {
     try {
       const candidate = chrome.runtime.connect(id, {name: 'tc-audio-collection'});
@@ -185,15 +206,16 @@ function connect() {
         if (data?.type === 'ready' && data.protocol === 1 && !port) {
           clearTimeout(connecting.get(candidate));
           port = candidate;
+          connectAttempts = 0;
+          retryAt = 0;
           connecting.delete(candidate);
           for (const other of connecting.keys()) disconnect(other);
           status = null;
           root.dataset.extensionVersion = data.extension_version || 'unknown';
           root.dataset.collectionProtocol = String(data.protocol);
-          diagnose('extension_ready', {extension_id: id,
-            extension_version: root.dataset.extensionVersion, protocol: root.dataset.collectionProtocol});
           if (run) changed(run);
           restore();
+          syncPolling();
         } else if (data?.type === 'ready' && data.protocol !== 1) {
           status = {phase: 'unavailable', update: true,
             message: 'Update to TuneConsole extension 0.1.24 or later, then reload this page to resume audio checks.'};
@@ -205,6 +227,7 @@ function connect() {
           if (run) changed(run);
           playbackHint();
           unavailable();
+          syncPolling();
         }
         else if (candidate === port) receive(data);
       });
@@ -214,6 +237,7 @@ function connect() {
         connecting.delete(candidate);
         if (port === candidate) port = null;
         unavailable();
+        syncPolling();
       });
     } catch (error) {}
   }
@@ -226,10 +250,13 @@ function playbackHint() {
     : window.tvPlaybackControls?.active() ? 'tv_playback' : !data ? 'no_status'
     : !data.connected ? 'disconnected' : !playing?.video_id ? 'no_track'
     : playing.paused !== false ? 'paused' : (playing.snapshot_age || 0) > 6 ? 'stale' : 'observed';
+  const sig = reason === 'extension_owned'
+    ? JSON.stringify([reason])
+    : JSON.stringify([reason, playing?.video_id]);
   diagnose('playback', {reason, ...(playing ? {
     video_id: playing.video_id, paused: playing.paused,
     snapshot_age: Math.min(86400, Math.max(0, playing.snapshot_age || 0))} : {}),
-    ...(data ? {connected: data.connected} : {})}, JSON.stringify([reason, playing?.video_id]));
+    ...(data ? {connected: data.connected} : {})}, sig);
   if (reason !== 'observed') return;
   // Labels may be entered before the extension reconnects. Its restore handshake
   // adopts this occurrence only when it does not already own one.
@@ -250,18 +277,46 @@ function tick() {
   if (!document.hidden) cards?.tick();
   if (port && read(OUTBOX, []).length) restore();
   if (run && !restored.has(run.id)) loadRun(run.id);
+  syncPolling();
 }
-window.addEventListener('bridge-status', () => { receivedAt = Date.now(); playbackHint(); });
+window.addEventListener('bridge-status', () => { receivedAt = Date.now(); playbackHint(); syncPolling(); });
 window.addEventListener('app-before-auto-reload', event => { if (cards?.interacting()) event.preventDefault(); });
 window.addEventListener('storage', event => {
   if (event.key === RUN && !port) { const value = read(RUN); if (value) changed(value); }
   if (event.key === VIEW) { const value = read(VIEW); if (value) merge(value); }
-  if (event.key === RECENT) cards?.render();
+  if (event.key === RECENT) {
+    if (cards) cards.render();
+    else if (read(RECENT, []).length) ensureCards().then(target => target?.render());
+  }
+  syncPolling();
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !closed) tick(); });
-let timer = setInterval(tick, 2000);
+function hasActiveVibeWork() {
+  return (root && !port && !runtimeUnavailable && (
+      Boolean(window.playbackStatus?.snapshot?.connected) ||
+      Boolean(run) ||
+      Boolean(cards?.hasPendingWork?.()) ||
+      read(OUTBOX, []).length > 0)) ||
+    Boolean(run && !restored.has(run.id)) ||
+    Boolean(port && read(OUTBOX, []).length > 0) ||
+    Boolean(cards?.hasPendingWork?.());
+}
+function syncPolling() {
+  if (!closed && !document.hidden && hasActiveVibeWork()) {
+    if (timer === null) timer = setInterval(tick, 2000);
+  } else if (timer !== null) {
+    clearInterval(timer); timer = null;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !port && !runtimeUnavailable) {
+    retryAt = 0; connectAttempts = 0;
+  }
+  syncPolling();
+  if (!document.hidden && !closed && hasActiveVibeWork()) tick();
+});
+document.addEventListener('htmx:afterSwap', () => { syncPolling(); });
 window.addEventListener('pagehide', () => {
-  closed = true; clearInterval(timer);
+  closed = true; if (timer !== null) { clearInterval(timer); timer = null; }
   if (cards) cards.stopped = true;
   for (const controller of requests) controller.abort();
   port?.disconnect(); port = null;
@@ -271,9 +326,12 @@ window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
   closed = false;
   if (cards) cards.stopped = false;
-  timer = setInterval(tick, 2000);
-  tick();
+  syncPolling();
+  if (hasActiveVibeWork()) tick();
 });
 if (view?.run_id !== run?.id || !compatible(view)) view = null;
-if (run) { changed(run); loadRun(run.id); }
-tick();
+if (ratingRoot && (run || hasStoredCards() || read(RECENT, []).length > 0)) ensureCards();
+if (run) changed(run);
+if (root && globalThis.chrome?.runtime?.connect) connect();
+syncPolling();
+if (hasActiveVibeWork()) tick();

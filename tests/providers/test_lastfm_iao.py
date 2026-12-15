@@ -571,7 +571,7 @@ def test_complete_query_miss_and_transient_failure_keep_their_distinct_outcomes(
 
 def test_queue_rechecks_metadata_changed_after_snapshot_selection(file_backed_store, monkeypatch):
     from contextlib import contextmanager
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
 
     store = file_backed_store
     entry = store.tracks.upsert_track('changing-query', 'Song', 'Artist', None, 200)

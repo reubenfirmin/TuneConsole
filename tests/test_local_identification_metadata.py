@@ -80,10 +80,6 @@ def test_identification_retains_release_choices_and_publishes_supported_facts(
     assert source['available']
     fields = ['title', 'artist', *(['album'] if album else []), *(['mb_year'] if year else [])]
     assert set(metadata_writes.selected_sources(store.conn, source['id'], fields).values()) == {'musicbrainz'}
-    history = list(store.conn.execute("SELECT field,value FROM recording_metadata_history "
-                                     "WHERE entry_id=? AND source='musicbrainz'", (source['id'],)))
-    assert {(event['field'], str(event['value'])) for event in history} >= {
-        ('title', 'Identified Song'), ('artist', 'Artist'), *({('mb_year', year)} if year else set())}
     assert store.tracks.load_local_music(101)['files']['local-file']['identification'] == saved
     assert music.catalog['tracks']['local-file']['available']
     assert str(music.catalog['tracks']['local-file']['year'] or '') == (year or '')

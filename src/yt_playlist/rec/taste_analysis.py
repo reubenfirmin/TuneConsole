@@ -12,6 +12,22 @@ def library_summary(store):
     }
 
 
+def prepared_breadth(store) -> dict:
+    """Use the precomputed Job.LIBRARY_TASTE breadth summary when present, else compute live."""
+    summary = store.rec_proposals.library_taste_summary()
+    if summary and isinstance(summary.get('breadth'), dict):
+        return summary['breadth']
+    return taste_breadth(store)
+
+
+def prepared_eras(store) -> list:
+    """Use the precomputed Job.LIBRARY_TASTE era distribution when present, else compute live."""
+    summary = store.rec_proposals.library_taste_summary()
+    if summary and 'eras' in summary:
+        return summary['eras']
+    return era_distribution(store)
+
+
 def prepare_library_summary(store, now):
     from yt_playlist.rec import home_themes
 

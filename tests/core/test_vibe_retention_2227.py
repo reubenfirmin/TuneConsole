@@ -6,7 +6,8 @@ import pytest
 
 from tests.core.test_vibe_provenance import evidence, shared_receipt
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
-from yt_playlist.core import fao, vibe_history, vibe_model_files
+from yt_playlist.core import fao, vibe_model_files
+from yt_playlist.repos import vibe_predictions
 from yt_playlist.composition import vibe_provenance
 from yt_playlist.composition import vibe_models
 from yt_playlist.core.db_writes import atomic_write
@@ -136,7 +137,7 @@ def test_2227_vibe_models_drain_more_than_16_files_by_mtime(store):
 
 
 def test_2227_superseded_predictions_retire_after_7_days_keeping_current_and_originals(store):
-    assert vibe_history.RETAIN_SECONDS == 7 * 86400
+    assert vibe_predictions.RETAIN_SECONDS == 7 * 86400
     now = 30 * 86400.0
     pid, mids, artist, rid = evidence(store)
     with atomic_write(store):

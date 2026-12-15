@@ -21,57 +21,62 @@ def start_playlist_enrichment(ctx, playlist_id):
         playlist_id=playlist_id)
 
 
-def start_fresh_pool(ctx, parameters):
-    """Build a requested cold pool off the request thread; repeated clicks rejoin the same job."""
-    job, created = ctx.jobs.create_or_rejoin("fresh_pool", parameters)
+def _start_pool_job(ctx, kind, parameters, build_call, starter, *, failure_message, log_label, exclude_keys=None):
+    job, created = ctx.jobs.create_or_rejoin(kind, parameters)
     if not created:
         return job
+    if exclude_keys is not None:
+        job.exclude_keys = exclude_keys
 
     def run():
         from yt_playlist.composition.pool_composition import builds
         try:
-            result = builds(ctx).fresh(parameters, lambda text: job.events.append({'text': text}))
+            result = build_call(builds(ctx), lambda text: job.events.append({'text': text}))
             job.result, job.outcome = result.result, result.outcome
             job.error, job.validation_code = result.error, result.validation_code
         except Exception:  # noqa: BLE001
-            ctx.logger.warning('Fresh pool dispatch failed', exc_info=True)
-            job.error = "Couldn't prepare fresh songs just now. Try again."
+            ctx.logger.warning('%s failed', log_label, exc_info=True)
+            job.error = failure_message
             job.outcome = 'failed'
         finally:
             job.done = True
 
     try:
-        activity_for(ctx).start_worker(run, worker='fresh_pool', outcome=lambda: job)
+        starter(run, job)
     except BaseException:
-        ctx.logger.warning('Fresh pool worker failed to start', exc_info=True)
-        job.error = "Couldn't prepare fresh songs just now. Try again."
+        ctx.logger.warning('%s worker failed to start', log_label, exc_info=True)
+        job.error = failure_message
         job.outcome = 'failed'
         job.done = True
         raise
     return job
 
 
+def start_fresh_pool(ctx, parameters):
+    """Build a requested cold pool off the request thread; repeated clicks rejoin the same job."""
+    return _start_pool_job(
+        ctx,
+        "fresh_pool",
+        parameters,
+        lambda store_builds, on_progress: store_builds.fresh(parameters, on_progress),
+        lambda run, job: activity_for(ctx).start_worker(run, worker='fresh_pool', outcome=lambda: job),
+        failure_message="Couldn't prepare fresh songs just now. Try again.",
+        log_label='Fresh pool',
+    )
+
+
 def start_library_pool(ctx, parameters, exclude_keys):
     """Prepare an unfilled library lane without doing ranking on the page request."""
-    job, created = ctx.jobs.create_or_rejoin("library_pool", parameters)
-    if not created:
-        return job
-    job.exclude_keys = exclude_keys
-
-    def run():
-        from yt_playlist.composition.pool_composition import builds
-        try:
-            result = builds(ctx).library(parameters, lambda text: job.events.append({'text': text}))
-            job.result, job.outcome = result.result, result.outcome
-            job.error, job.validation_code = result.error, result.validation_code
-        except Exception:  # noqa: BLE001
-            ctx.logger.warning("Library pool build failed", exc_info=True)
-            job.error = "Couldn't prepare this mix just now. Try again."
-        finally:
-            job.done = True
-
-    activity_for(ctx).start_worker(run, worker='library_pool', outcome=lambda: job)
-    return job
+    return _start_pool_job(
+        ctx,
+        "library_pool",
+        parameters,
+        lambda store_builds, on_progress: store_builds.library(parameters, on_progress),
+        lambda run, job: activity_for(ctx).start_worker(run, worker='library_pool', outcome=lambda: job),
+        failure_message="Couldn't prepare this mix just now. Try again.",
+        log_label='Library pool',
+        exclude_keys=exclude_keys,
+    )
 
 
 class EventLog:
@@ -193,11 +198,17 @@ class SyncJobs:
             return next((job for job in reversed(self._jobs.values())
                          if job.kind == kind and job.parameters == parameters), None)
 
+    def _find_active(self, predicate):
+        for job in reversed(self._active.values()):
+            if not job.done and predicate(job):
+                return job
+        return None
+
     def create_or_rejoin(self, kind, parameters):
         with self._lock:
-            for job in reversed(self._active.values()):
-                if job.kind == kind and job.parameters == parameters and not job.done:
-                    return job, False
+            existing = self._find_active(lambda job: job.kind == kind and job.parameters == parameters)
+            if existing is not None:
+                return existing, False
             job = self._create(kind)
             job.parameters = parameters
             return job, True
@@ -205,9 +216,9 @@ class SyncJobs:
     def create_or_rejoin_playlist(self, playlist_id):
         """Reserve a fully initialized waterfall before another request can join it."""
         with self._lock:
-            for job in reversed(self._active.values()):
-                if job.playlist_id == playlist_id and not job.done:
-                    return job, False
+            existing = self._find_active(lambda job: job.playlist_id == playlist_id)
+            if existing is not None:
+                return existing, False
             job = self._create(None)
             job.playlist_id = playlist_id
             job.source = "waterfall"
@@ -216,9 +227,9 @@ class SyncJobs:
     def create_or_rejoin_album(self, browse_id):
         """An interrupted start receipt must not admit another album waterfall."""
         with self._lock:
-            for job in reversed(self._active.values()):
-                if job.album_browse == browse_id and not job.done:
-                    return job, False
+            existing = self._find_active(lambda job: job.album_browse == browse_id)
+            if existing is not None:
+                return existing, False
             job = self._create(None)
             job.album_browse = browse_id
             job.source = "waterfall"
@@ -232,22 +243,13 @@ class SyncJobs:
         """The most recent still-running library sync, so the dashboard's live console can attach to
         whatever sync is in flight (the automatic background sync as well as a manual one)."""
         with self._lock:
-            for job in reversed(self._active.values()):
-                if job.kind == "library" and not job.done:
-                    return job
-        return None
+            return self._find_active(lambda job: job.kind == "library")
 
     def find_active(self, playlist_id) -> "SyncJob | None":
         """The most recent still-running enrichment job for a playlist (for page-refresh rejoin)."""
         with self._lock:
-            for job in reversed(self._active.values()):
-                if job.playlist_id == playlist_id and not job.done:
-                    return job
-        return None
+            return self._find_active(lambda job: job.playlist_id == playlist_id)
 
     def find_active_album(self, browse_id) -> "SyncJob | None":
         with self._lock:
-            for job in reversed(self._active.values()):
-                if job.album_browse == browse_id and not job.done:
-                    return job
-        return None
+            return self._find_active(lambda job: job.album_browse == browse_id)

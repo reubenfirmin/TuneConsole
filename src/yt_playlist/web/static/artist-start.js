@@ -115,6 +115,10 @@ function artistStart(initial) {
         this.clearPlaybackRetry();
         return;
       }
+      if (document.hidden) {
+        clearTimeout(this.playbackRetry); this.playbackRetry = null;
+        return;
+      }
       if (this.checkingPlayback) {
         if (urgent) this.playbackRecheck = true;
         return;
@@ -151,12 +155,14 @@ function artistStart(initial) {
           const current = window.playbackController?.state();
           if (this.pendingPlaylist && current?.entry?.playlistId === this.pendingPlaylist
               && current.paused === false && !current.starting && !current.failed) {
-            const delay = recheck ? 0 : this.playbackRetryDelay;
-            this.playbackRetryDelay = recheck ? 250 : Math.min(2000, delay * 2);
-            this.playbackRetry = setTimeout(() => {
-              this.playbackRetry = null;
-              if (!this.destroyed) this.playback();
-            }, delay);
+            if (!document.hidden) {
+              const delay = recheck ? 0 : this.playbackRetryDelay;
+              this.playbackRetryDelay = recheck ? 250 : Math.min(2000, delay * 2);
+              this.playbackRetry = setTimeout(() => {
+                this.playbackRetry = null;
+                if (!this.destroyed) this.playback();
+              }, delay);
+            }
           } else {
             this.clearPlaybackRetry();
           }
@@ -184,7 +190,12 @@ function artistStart(initial) {
         this.playback(undefined, {urgent: true});
       };
       this.onSetupProgress = () => { if (!this.destroyed) this.playback(undefined, {urgent: true}); };
+      this.onVisibility = () => {
+        if (document.hidden) { clearTimeout(this.playbackRetry); this.playbackRetry = null; }
+        else if (!this.destroyed) this.playback();
+      };
       document.addEventListener('htmx:beforeSwap', this.beforeSwap);
+      document.addEventListener('visibilitychange', this.onVisibility);
       window.addEventListener('setup-progress', this.onSetupProgress);
     },
     destroy() {
@@ -192,6 +203,7 @@ function artistStart(initial) {
       this.clearPlaybackRetry();
       this.relatedVersion++;
       document.removeEventListener('htmx:beforeSwap', this.beforeSwap);
+      if (this.onVisibility) document.removeEventListener('visibilitychange', this.onVisibility);
       if (this.onSetupProgress) window.removeEventListener('setup-progress', this.onSetupProgress);
     },
   };

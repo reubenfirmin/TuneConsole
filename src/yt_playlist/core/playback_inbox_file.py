@@ -147,6 +147,14 @@ class InboxFile:
             return False
         return any(name.endswith('.json') and name[21:].split('-', 1)[0] in kinds for name in found)
 
+    def has_observations(self):
+        """Check whether any queued non-rating-delivery observation exists."""
+        try:
+            found = os.listdir(self.records)
+        except FileNotFoundError:
+            return False
+        return any(name.endswith('.json') and name[21:].split('-', 1)[0] != 'recording_rating' for name in found)
+
     def acknowledge(self, capture):
         removed = []
         with self.admission():

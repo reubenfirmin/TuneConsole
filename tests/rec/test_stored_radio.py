@@ -465,7 +465,6 @@ def test_home_and_new_radio_sessions_project_regrouped_recordings_over_the_same_
                                            allowed=lambda _: True, sample_membership=False)
             assert old['key'] == new['key'] == key
             assert old['serving_context'] == new['serving_context']
-        assert store.radio_catalog.launch_pools(key)['radio']['mode_key'] == new_group
 
 
 def test_radio_reads_only_needed_connections_once_per_plan_and_observes_later_changes(radio, monkeypatch):

@@ -44,10 +44,23 @@ function radioArtwork() {
       secondary: random() * Math.PI * 2,
     }));
   };
+  const sameGeometry = (a, b, eps = 0.25) => {
+    if (!a || !b) return false;
+    const keysA = Object.keys(a), keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      const va = a[k], vb = b[k];
+      if (typeof va === 'number' && typeof vb === 'number') {
+        if (Math.abs(va - vb) > eps) return false;
+      } else if (va !== vb) return false;
+    }
+    return true;
+  };
   return {
     artworkPhase: 0, artworkSeed: 0, artworkRhythms: rhythms(0), artworkPlaylistId: null,
     artworkLandscape: landscape(0),
-    artworkFrame: null, artworkRunning: false,
+    artworkFrame: null, artworkRunning: false, _measureFrame: null,
     queueCenters: {},
     junctionX: null, junctionForkX: null, junctionTarget: null, junctionFrame: null,
     junctionVelocity: 0, junctionForkVelocity: 0,
@@ -65,6 +78,8 @@ function radioArtwork() {
     },
     destroyArtwork() {
       this.pauseArtworkMotion();
+      cancelAnimationFrame(this._measureFrame);
+      this._measureFrame = null;
       cancelAnimationFrame(this.junctionFrame);
       document.removeEventListener('visibilitychange', this._artworkChanged);
       window.removeEventListener('pagehide', this._artworkLeaving);
@@ -95,7 +110,9 @@ function radioArtwork() {
       this.artworkLandscape = landscape(this.artworkSeed);
     },
     pauseArtworkMotion() {
-      cancelAnimationFrame(this.artworkFrame);
+      if (this.artworkFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.artworkFrame);
+      }
       this.artworkFrame = null;
       this.artworkRunning = false;
       if (!this.artworkPlaylistId) return;
@@ -125,8 +142,16 @@ function radioArtwork() {
           this.artworkPhase += Math.min(200, elapsed) * Math.PI * 2 / 720000;
           previous = now;
         }
-        this.artworkFrame = requestAnimationFrame(frame);
+        if (typeof requestAnimationFrame !== 'function') {
+        this.artworkRunning = false;
+        return;
+      }
+      this.artworkFrame = requestAnimationFrame(frame);
       };
+      if (typeof requestAnimationFrame !== 'function') {
+        this.artworkRunning = false;
+        return;
+      }
       this.artworkFrame = requestAnimationFrame(frame);
     },
     landscapeStyle(index) {
@@ -217,15 +242,23 @@ function radioArtwork() {
       const ink = .68 + .32 * freedom * ((1 + wave(4) * Math.cos(index * .26)) / 2) ** 6;
       return `d: path("${path}"); opacity: ${ink}`;
     },
+    scheduleMeasureQueues() {
+      if (this._measureFrame !== null) return;
+      this._measureFrame = requestAnimationFrame(() => {
+        this._measureFrame = null;
+        this.measureQueues();
+      });
+    },
     measureQueues() {
       const content = this.$refs.fieldContent?.getBoundingClientRect();
       if (content?.width && content.height) {
         // A broad radial fade leaves a faint trace of dots at the viewport edges.
         const cx = content.left + content.width / 2, cy = content.top + content.height / 2;
         const feather = Math.max(640, Math.min(900, content.width * .6));
-        this.fieldArea = {cx, cy,
+        const nextField = {cx, cy,
           rx: Math.max(content.width / 2 + feather, Math.max(cx, window.innerWidth - cx) * 1.08),
           ry: content.height / 2 + feather};
+        if (!sameGeometry(this.fieldArea, nextField)) this.fieldArea = nextField;
       }
       const bounds = this.$refs.junction?.getBoundingClientRect();
       if (!bounds?.width) return;
@@ -234,26 +267,32 @@ function radioArtwork() {
         const rect = queue.getBoundingClientRect();
         centers[queue.dataset.slot] = (rect.left + rect.width / 2 - bounds.left) / bounds.width * 1000;
       });
-      this.queueCenters = centers;
-      this.moveJunction();
+      const centersChanged = !sameGeometry(this.queueCenters, centers);
+      if (centersChanged) this.queueCenters = centers;
+      if (centersChanged || this.junctionX === null) this.moveJunction();
       const playlist = this.$refs.playlist;
       const headerHeight = playlist?.querySelector('thead')?.getBoundingClientRect().height || 0;
-      if (playlist) this.drawingSpace = {
-        width: bounds.width,
-        historyHeight: Math.max(1, playlist.getBoundingClientRect().height - headerHeight),
-        gapHeight: bounds.height,
-      };
+      if (playlist) {
+        const nextSpace = {
+          width: bounds.width,
+          historyHeight: Math.max(1, playlist.getBoundingClientRect().height - headerHeight),
+          gapHeight: bounds.height,
+        };
+        if (!sameGeometry(this.drawingSpace, nextSpace)) this.drawingSpace = nextSpace;
+      }
       const button = this.$refs.tuningControl?.getBoundingClientRect();
       if (button?.width && bounds.height) {
-        this.fieldHub = {x: button.left + button.width / 2,
+        const nextHub = {x: button.left + button.width / 2,
           y: button.top + button.height / 2, r: button.width / 2 + 4};
-        this.junctionHub = {
+        if (!sameGeometry(this.fieldHub, nextHub)) this.fieldHub = nextHub;
+        const nextJunctionHub = {
           x: (button.left + button.width / 2 - bounds.left) / bounds.width * 1000,
           y: (button.top + button.height / 2 - bounds.top) / bounds.height * 112,
           rx: (button.width / 2 + 8) / bounds.width * 1000,
           ry: (button.height / 2 + 8) / bounds.height * 112,
           insetX: 4 / bounds.width * 1000, insetY: 4 / bounds.height * 112,
         };
+        if (!sameGeometry(this.junctionHub, nextJunctionHub)) this.junctionHub = nextJunctionHub;
       }
     },
     get engravingTransform() {

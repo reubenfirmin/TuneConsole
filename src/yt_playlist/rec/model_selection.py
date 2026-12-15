@@ -6,7 +6,6 @@ their display, restoration, and prospective forecast measurements.
 from datetime import datetime, timezone
 
 from yt_playlist.rec import embedding_training as training
-from yt_playlist.rec.chart_series import comparison_paths
 from yt_playlist.rec.model_setup import current_setup
 from yt_playlist.rec.model_forecasts import forecast, forecast_vectors, followup_intervals, followup_facts, Followup
 
@@ -42,14 +41,17 @@ def maintain(store, now, *, now_fn=None):
     return daily_model_selection.maintain(store, now)
 
 
-def view(store, now, *, limit=6):
+def view(store, now, *, limit=6, offset=0):
     state = readiness(store, now)
-    runs = store.model_selection.selection_runs(limit=limit)
+    try:
+        runs = store.model_selection.selection_runs(limit=limit, offset=offset)
+    except TypeError:
+        runs = store.model_selection.selection_runs(limit=limit)
     latest = runs[0] if runs else None
-    tracked = _tracked_run(store, latest)
+    tracked = _tracked_run(store, latest) if offset == 0 else None
     display_id = str(tracked["id"]) if tracked else None
     displayed = next((r for r in runs if str(r["id"]) == display_id), None)
-    if display_id and not displayed:
+    if display_id and not displayed and offset == 0:
         displayed = store.model_selection.selection_run(display_id)
         if displayed:
             runs.append(displayed)
@@ -71,8 +73,6 @@ def view(store, now, *, limit=6):
         points = followup.get("points", [])
         for point in points:
             point["date"] = date(point["at"])
-        start = run["ran_at"]
-        followup.update(comparison_paths(points, start, followup.get("updated_at", start)))
         run["followup"] = followup
     if state.get("next_at"):
         state["next_date"] = date(state["next_at"])

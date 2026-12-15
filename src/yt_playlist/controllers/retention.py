@@ -1,5 +1,5 @@
 """Coordinate bounded storage maintenance and file-protection lifetimes."""
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 
 
 class Retention:
@@ -46,9 +46,21 @@ class Retention:
     def embeddings_pending(self):
         return bool(getattr(self.embeddings, 'pending_collection', False))
 
-    @finalizer
     def maintain_runtime_history(self, now):
-        return self.managed.repository.maintain_history(now)
+        repo = self.managed.repository
+        if hasattr(repo, 'has_prunable_history') and not repo.has_prunable_history(now):
+            return {
+                'credits': False,
+                'raw_telemetry': 0,
+                'playback_events': 0,
+                'feedback_receipts': 0,
+                'measurements': 0,
+                'measurement_samples': 0,
+                'metadata_selects': 0,
+                'pools_removed': 0,
+                'pool_candidates_trimmed': 0,
+            }
+        return finalize(repo.maintain_history, now)
 
     def maintain_undo_history(self, now):
         if self.undo is None:

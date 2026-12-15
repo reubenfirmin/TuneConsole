@@ -46,6 +46,7 @@ def test_sync_loads_assets_before_opening_new_default_mix_tab(live_app, store, p
     store.settings.set_setting('last_sync_at', '2')
     with page.expect_response(lambda response: response.request.headers.get('x-home-refresh') == 'sync'):
         active_job.append(91)
+        page.evaluate("window.dispatchEvent(new CustomEvent('sync-status', {detail: {job_id: 91}}))")
 
     expect(page.get_by_role('tab', name='Mix tapes')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('region', name='Made for your library')).to_be_visible()

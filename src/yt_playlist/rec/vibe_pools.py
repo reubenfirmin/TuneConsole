@@ -8,7 +8,7 @@ from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.util.version_policy import VersionSelection
 from yt_playlist.rec import home_vibe, musical_character, rec_params
 from yt_playlist.rec.eligibility import home_exclusions
-from yt_playlist.rec.vibe_pool_contract import POOL_LIMIT
+from yt_playlist.rec.vibe_readiness_index import POOL_LIMIT
 from yt_playlist.util.matching import normalize
 
 _LABELS = {'wheelhouse': 'More in your wheelhouse', 'explore': 'From your catalog',

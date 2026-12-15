@@ -107,6 +107,19 @@ def number(conn, key):
     return int(read(conn, key))
 
 
+def read_document(conn, key, default=None):
+    if key in worker_documents.KEYS:
+        return worker_documents.read_document(conn, key, default)
+    return read(conn, key, default)
+
+
+def save_document(conn, key, value):
+    if key in worker_documents.KEYS:
+        worker_documents.write_document(conn, key, value)
+        return
+    save(conn, key, value)
+
+
 def read(conn, key, default=None):
     if key in worker_documents.KEYS:
         return worker_documents.get(conn, key, default)

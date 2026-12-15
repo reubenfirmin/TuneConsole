@@ -7,7 +7,7 @@ import pytest
 from tests.radio_candidate_support import intensity_inputs
 from tests.radio_session_support import radio_controller, play, wait_for_preparation
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.rec import embedding_vectors, musical_character, radio_intensity, radio_tuning
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, GENRE_POOL_LIMIT, RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections

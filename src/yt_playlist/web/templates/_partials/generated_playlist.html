@@ -19,7 +19,7 @@
     {% for f in p.tracks[:4] %}
     <span class="gen-poster-cell{% if not f.video_id and not f.thumbnail %} no-art{% endif %}">
       {% if f.video_id or f.thumbnail %}<img
-      src="{{ f.thumbnail or ('https://i.ytimg.com/vi/' ~ (f.video_id|urlencode) ~ '/hqdefault.jpg') }}" alt="" decoding="async" referrerpolicy="no-referrer"
+      src="{{ f.thumbnail or ('https://i.ytimg.com/vi/' ~ (f.video_id|urlencode) ~ '/hqdefault.jpg') }}" alt="" decoding="async" loading="lazy" referrerpolicy="no-referrer"
       {% if f.video_id %}onerror="if(!this.dataset.fallback){this.dataset.fallback='1';this.src='https://i.ytimg.com/vi/{{ f.video_id|urlencode }}/mqdefault.jpg'}else{this.closest('.gen-poster-cell').classList.add('no-art');this.remove()}"
       {% else %}onerror="this.closest('.gen-poster-cell').classList.add('no-art');this.remove()"{% endif %}>{% endif %}
     </span>

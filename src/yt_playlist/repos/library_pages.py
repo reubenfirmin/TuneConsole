@@ -184,17 +184,82 @@ def artist_rows(conn, *, album_tracks, entry_artists, playable_only=False):
     return sorted((dict(row) for row in rows), key=lambda row: (-row['plays'], row['artist'].casefold()))
 
 
+def _playlist_observation_bounds(conn, marks, parameters):
+    return conn.execute(f"""
+        WITH selected_playlists AS MATERIALIZED (
+            SELECT id, provider_playlist_id, playlist_scope_id FROM active_playlists WHERE id IN ({marks})
+        ), contexts AS MATERIALIZED (
+            SELECT CAST(provider_playlist_id AS TEXT) context FROM selected_playlists WHERE provider_playlist_id IS NOT NULL
+            UNION
+            SELECT CAST(playlist_scope_id AS TEXT) context FROM selected_playlists WHERE playlist_scope_id IS NOT NULL
+        ), matched_at AS (
+            SELECT pe.played_at at FROM play_events pe
+            WHERE (pe.playlist_ytm_id IS NOT NULL AND CASE
+                WHEN pe.playlist_ytm_id LIKE 'RDAMPL%' THEN substr(pe.playlist_ytm_id, 7)
+                WHEN pe.playlist_ytm_id LIKE 'VL%' THEN substr(pe.playlist_ytm_id, 3)
+                ELSE pe.playlist_ytm_id END IN (SELECT context FROM contexts))
+               OR (pe.membership_ref_id IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM playlists saved
+                   JOIN selected_playlists sp ON sp.playlist_scope_id=saved.playlist_scope_id
+                   WHERE saved.id=pe.membership_ref_id))
+            UNION ALL
+            SELECT ev.at at FROM player_events ev INDEXED BY ix_player_event_audible_playback
+            WHERE ev.video_id IS NOT NULL
+              AND COALESCE(ev.muted,0)=0 AND COALESCE(ev.tab_muted,0)=0 AND COALESCE(ev.paused,0)=0 AND COALESCE(ev.volume,1)>0
+              AND ((ev.kind='tick' AND ev.position>0) OR (ev.kind='state' AND ev.playback_state='playing'))
+              AND ev.playlist_ytm_id IS NOT NULL
+              AND CASE
+                WHEN ev.playlist_ytm_id LIKE 'RDAMPL%' THEN substr(ev.playlist_ytm_id, 7)
+                WHEN ev.playlist_ytm_id LIKE 'VL%' THEN substr(ev.playlist_ytm_id, 3)
+                ELSE ev.playlist_ytm_id END IN (SELECT context FROM contexts)
+        )
+        SELECT MIN(at), MAX(at) FROM matched_at
+    """, parameters).fetchone()
+
+
 def playlist_rows(conn, *, gap_seconds, playlist_ids=None):
     from yt_playlist.repos.charts import _playlist_session_ctes
 
     parameters = {'gap_seconds': gap_seconds}
     selected = ''
+    playlist_filter = ''
+    has_playback = True
+    obs_since = False
+    obs_until = False
     if playlist_ids is not None:
         identities = tuple(dict.fromkeys(playlist_ids))
+        if not identities:
+            groups = [row[0] for row in conn.execute(
+                "SELECT group_name FROM playlist_scopes "
+                "WHERE NULLIF(group_name,'') IS NOT NULL GROUP BY group_name"
+            )]
+            groups.sort(key=str.lower)
+            return {'rows': [], 'group_names': groups}
         parameters.update({f'pid_{i}': identity for i, identity in enumerate(identities)})
-        selected = 'AND p.id IN (' + ','.join(f':pid_{i}' for i in range(len(identities))) + ')'
+        marks = ','.join(f':pid_{i}' for i in range(len(identities)))
+        selected = f'AND p.id IN ({marks})'
+        playlist_filter = f'WHERE id IN ({marks})'
+        min_at, max_at = _playlist_observation_bounds(conn, marks, parameters)
+        if min_at is None:
+            has_playback = False
+        else:
+            parameters['obs_since'] = min_at
+            parameters['obs_until'] = float(max_at) + 1.0
+            obs_since = True
+            obs_until = True
+    session_ctes = (
+        f'{_playlist_session_ctes(playlist_filter=playlist_filter, obs_since=obs_since, obs_until=obs_until)},'
+        if has_playback else ''
+    )
+    with_prefix = '' if session_ctes else 'WITH '
+    playback_cte = (
+        ', playback AS (SELECT pid,MAX(at) last,SUM(session_start) listens FROM marked WHERE pid IS NOT NULL GROUP BY pid)'
+        if has_playback else ''
+    )
+    playback_cols = 'playback.last,COALESCE(playback.listens,0) listens' if has_playback else 'NULL last,0 listens'
+    playback_join = 'LEFT JOIN playback ON playback.pid=p.id' if has_playback else ''
     rows = conn.execute(f'''
-        {_playlist_session_ctes()},
+        {with_prefix}{session_ctes}
         page_playlists AS MATERIALIZED (
             SELECT p.*,a.label identity,s.group_name,s.recipe_media,s.recipe_created_at,s.recipe_revision,
                    q.playlist_scope_id IS NOT NULL is_generated
@@ -202,26 +267,29 @@ def playlist_rows(conn, *, gap_seconds, playlist_ids=None):
             LEFT JOIN accounts a ON a.id=p.account_id
             LEFT JOIN quarantined_playlists q ON q.playlist_scope_id=p.playlist_scope_id
             WHERE s.hidden=0 {selected}
-        ), members AS MATERIALIZED ({source_memberships('playlist')}),
-        songs AS MATERIALIZED (
-            SELECT m.owner_id,t.video_type,t.thumbnail,pt.position,m.entry_id FROM page_playlists p
-            JOIN members m ON m.owner_id=p.id JOIN catalog_tracks t ON t.id=m.entry_id
-            JOIN playlist_tracks pt ON pt.playlist_id=p.id AND pt.track_id=m.entry_id
+        ), songs AS MATERIALIZED (
+            SELECT DISTINCT p.id owner_id,t.video_type,t.thumbnail,pt.position,pt.track_id entry_id
+            FROM page_playlists p
+            JOIN playlist_tracks pt ON pt.playlist_id=p.id
+            JOIN catalog_tracks t ON t.id=pt.track_id
         ), media AS (
             SELECT owner_id,COUNT(*) n,MAX(video_type='MUSIC_VIDEO_TYPE_ATV') audio,
                    MAX(video_type<>'MUSIC_VIDEO_TYPE_ATV') video FROM songs GROUP BY owner_id
-        ), playback AS (
-            SELECT pid,MAX(at) last,SUM(session_start) listens FROM marked WHERE pid IS NOT NULL GROUP BY pid
-        ), page_rows AS (
+        ), fallback_thumbs AS (
+            SELECT owner_id, thumbnail FROM (
+                SELECT owner_id, thumbnail,
+                       ROW_NUMBER() OVER (PARTITION BY owner_id ORDER BY position, entry_id) rn
+                FROM songs WHERE NULLIF(thumbnail,'') IS NOT NULL
+            ) WHERE rn=1
+        ){playback_cte}, page_rows AS (
             SELECT p.id,p.provider_playlist_id ytm,p.title,COALESCE(p.identity,'') identity,
-                COALESCE(NULLIF(p.thumbnail,''),(SELECT thumbnail FROM songs WHERE owner_id=p.id
-                    AND NULLIF(thumbnail,'') IS NOT NULL ORDER BY position,entry_id LIMIT 1)) thumbnail,
+                COALESCE(NULLIF(p.thumbnail,''), ft.thumbnail) thumbnail,
                 p.track_count count,CASE WHEN m.audio AND m.video THEN 'mixed' WHEN m.audio THEN 'audio'
                     WHEN m.video THEN 'video' WHEN m.n>0 THEN 'mix' ELSE '' END kind,
                 COALESCE(p.recipe_revision IS NOT NULL AND p.recipe_media='video',0) is_video,
-                COALESCE(p.group_name,'') "group",p.is_generated,playback.last,COALESCE(playback.listens,0) listens,
+                COALESCE(p.group_name,'') "group",p.is_generated,{playback_cols},
                 p.created_at created,p.recipe_created_at generated_created
-            FROM page_playlists p LEFT JOIN media m ON m.owner_id=p.id LEFT JOIN playback ON playback.pid=p.id
+            FROM page_playlists p LEFT JOIN media m ON m.owner_id=p.id LEFT JOIN fallback_thumbs ft ON ft.owner_id=p.id {playback_join}
         )
         SELECT *,NULL available_group FROM page_rows
         UNION ALL

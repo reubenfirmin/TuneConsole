@@ -1,9 +1,13 @@
 """Current likeness-group facts and bounded membership writes."""
+from collections import OrderedDict
 import hashlib
 import math
+import os
+import threading
 import uuid
 import weakref
 
+from yt_playlist.core.file_paths import document_record_path as record_path
 from yt_playlist.repos.recording_library import RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
 from yt_playlist.repos.state_document_files import PREPARATION
 from yt_playlist.core.sql import chunked, in_placeholders
@@ -11,6 +15,9 @@ from yt_playlist.core.sql import chunked, in_placeholders
 GROUP_DESCRIPTIONS = 'group_descriptions'
 EXTRA_FIELDS = ('base', 'subtitle', 'naming_policy', 'traits', 'medians', 'genres', 'families', 'rep_keys')
 _MEMORY_EXTRAS: dict[int, dict[str, dict]] = {}
+_EXTRAS_CACHE_LOCK = threading.Lock()
+_EXTRAS_CACHE: OrderedDict[tuple, dict[str, dict]] = OrderedDict()
+_EXTRAS_CACHE_MAX = 8
 
 
 def _extra_fields(description):
@@ -19,7 +26,31 @@ def _extra_fields(description):
 
 def _read_extras(conn):
     if PREPARATION.available(conn):
-        return dict(PREPARATION.read(conn, GROUP_DESCRIPTIONS) or {})
+        ref = PREPARATION.reference(conn, GROUP_DESCRIPTIONS)
+        if ref is None:
+            return {}
+        directory = PREPARATION.directory(conn)
+        path = record_path(directory, ref[0])
+        cache_key = None
+        try:
+            st = os.stat(path)
+            cache_key = (str(directory), tuple(ref), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            with _EXTRAS_CACHE_LOCK:
+                cached = _EXTRAS_CACHE.get(cache_key)
+                if cached is not None:
+                    _EXTRAS_CACHE.move_to_end(cache_key)
+                    return {str(key): dict(val) for key, val in cached.items()}
+        except OSError:
+            cache_key = None
+        loaded = dict(PREPARATION.read_reference(conn, GROUP_DESCRIPTIONS, ref) or {})
+        if cache_key is not None:
+            stored = {str(key): dict(val) for key, val in loaded.items()}
+            with _EXTRAS_CACHE_LOCK:
+                _EXTRAS_CACHE[cache_key] = stored
+                _EXTRAS_CACHE.move_to_end(cache_key)
+                while len(_EXTRAS_CACHE) > _EXTRAS_CACHE_MAX:
+                    _EXTRAS_CACHE.popitem(last=False)
+        return loaded
     return dict(_MEMORY_EXTRAS.get(id(conn), {}))
 
 

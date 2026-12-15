@@ -14,10 +14,10 @@ from yt_playlist.core.migrations import (
     migrate,
     regular,
 )
+from tests import catalog_write_support as catalog_writes
 from yt_playlist.repos import (
     artist_credit_storage,
     association_work,
-    catalog_writes,
     metadata_history,
     recording_relationships,
 )

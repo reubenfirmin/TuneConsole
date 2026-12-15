@@ -159,14 +159,8 @@ class PlaylistOps:
         return self.add_tracks(playlist_id, [track], **options)
 
     # --- alternate versions -------------------------------------------------
-    def find_alternates(self, playlist_id, video_id) -> list:
-        """Search YouTube for alternate versions of a track already in the playlist."""
-        track = next((t for t in self.store.charts.playlist_tracks_detail(playlist_id)
-                      if t["video_id"] == video_id), None)
-        if track is None:
-            raise ActionInputError('playlist_song_missing')
-        client = self._require_client(playlist_id)
-        results = search_versions(client, track["title"], track["artist"], exclude=video_id)
+    def _alternates_for_track(self, client, title, artist, *, exclude=None) -> list:
+        results = search_versions(client, title, artist, exclude=exclude)
         durations = self.store.tracks.durations_for_videos(
             [result['videoId'] for result in results if result['duration'] is None])
         for result in results:
@@ -174,9 +168,57 @@ class PlaylistOps:
                 result['duration'] = durations[result['videoId']]
         return results
 
+    def find_alternates(self, playlist_id, video_id) -> list:
+        """Search YouTube for alternate versions of a track already in the playlist."""
+        track = next((t for t in self.store.charts.playlist_tracks_detail(playlist_id)
+                      if t["video_id"] == video_id), None)
+        if track is None:
+            raise ActionInputError('playlist_song_missing')
+        client = self._require_client(playlist_id)
+        return self._alternates_for_track(client, track["title"], track["artist"], exclude=video_id)
+
+    def find_track_alternates(self, *, video_id=None, recording_id=None, title='', artist='') -> tuple[dict, list]:
+        """Search YouTube for alternate versions of a track outside a playlist (e.g. On Air)."""
+        resolved_title, resolved_artist, exclude = (title or '').strip(), (artist or '').strip(), video_id
+        detail = None
+        if recording_id is not None:
+            detail = self.store.tracks.recording_detail(recording_id)
+        elif video_id:
+            rec_id = self.store.tracks.recording_for_source(video_id)
+            if rec_id is not None:
+                detail = self.store.tracks.recording_detail(rec_id)
+        if detail is not None:
+            resolved_title = detail.get('title') or resolved_title
+            resolved_artist = detail.get('artist') or resolved_artist
+            exclude = exclude or detail.get('video_id')
+        if not resolved_title:
+            raise ActionInputError('song_required')
+        _, client = client_for(self.store, self._clients())
+        results = self._alternates_for_track(client, resolved_title, resolved_artist, exclude=exclude)
+        for result in results:
+            membership = self.store.tracks.song_library_membership(result['videoId'])
+            owned = bool(membership['owned'])
+            retained = bool(membership['retained'])
+            query = ' '.join(part for part in (result.get('title'), result.get('artist')) if part).strip()[:80]
+            if len(query) < 2:
+                query = result['videoId']
+            result.update(owned=owned, retained=retained, can_add=True,
+                          can_remove=owned and not retained, query=query,
+                          add_token=result.get('add_token') or '',
+                          remove_token=result.get('remove_token') or '')
+        return {'title': resolved_title, 'artist': resolved_artist, 'video_id': exclude or ''}, results
+
     def alternate_duration(self, playlist_id, video_id):
         """Fill a missing result time without repeating the search or saving a track."""
         client = self._require_client(playlist_id)
+        return self._fill_duration(client, video_id)
+
+    def track_alternate_duration(self, video_id):
+        """Fill a missing alternate result duration without requiring a playlist."""
+        _, client = client_for(self.store, self._clients())
+        return self._fill_duration(client, video_id)
+
+    def _fill_duration(self, client, video_id):
         duration = self.store.tracks.durations_for_videos([video_id]).get(video_id)
         return duration if duration and duration > 0 else fetch_song_duration(client, video_id)
 

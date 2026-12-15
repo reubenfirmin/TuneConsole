@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import action_backup_files, collection_recovery, fao
+from yt_playlist.core import collection_recovery, fao, file_paths
 from yt_playlist.repos import playlist_scopes
 from yt_playlist.repos import workflow_settings
 from yt_playlist.composition.store import Store
@@ -109,14 +109,14 @@ def test_reviewed_draft_is_frozen_before_merge_and_stale_review_cannot_write(sto
 def test_retained_backup_bytes_survive_original_file_removal(store,tmp_path,monkeypatch):
     from pathlib import Path
     from tests.test_undo_recovery import RecoveryClient, _deleted
-    from yt_playlist.core import action_backup_files, fao
+    from yt_playlist.core import fao, file_paths
     from yt_playlist.library.playlist_undo import undo_action
     monkeypatch.setenv('YT_PLAYLIST_HOME',str(tmp_path/'home'))
     client = RecoveryClient({'SOURCE':['one','one','two']})
     account,action = _deleted(store,client)
     reference, = store.actions.repository.backups(action)
     original, retained = reference['filename'], reference['retained_filename']
-    assert action_backup_files.record_id(retained) is not None
+    assert file_paths.action_backup_record_id(retained) is not None
     assert fao.read(original).bytes == fao.read(retained).bytes
     Path(original).unlink()
     assert store.actions.repository.backups(action)[0]['retained_filename'] == retained

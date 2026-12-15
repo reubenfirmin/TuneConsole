@@ -55,7 +55,7 @@ def tv_ui(store, live_app, page, monkeypatch):
         searches.append((query, filter))
         return [{'videoId': f'visual{i:05}', 'title': f'Prepared {i} (Visualizer)',
                  'artists': [{'name': 'Artist'}], 'duration_seconds': 200,
-                 'thumbnails': [{'url': live_app + '/static/favicon.svg', 'width': 100}]} for i in range(4)]
+                 'thumbnails': [{'url': live_app + f'/static/favicon.svg?tv={i}', 'width': 100}]} for i in range(4)]
     monkeypatch.setattr(FakeClient, 'search', search)
     while tv.prepare(store, FakeClient(), 1):
         pass
@@ -208,7 +208,9 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     page.get_by_role('button', name='Play TV', exact=True).click()
     expect(page.locator('.tv-loading')).to_be_visible()
     expect(page.locator('.tv-loading [data-loader-status]')).to_have_text('Generating TV session')
-    expect(page.locator('.tv-loading .gen-node img')).to_have_count(0)
+    expect(page.locator('.tv-loading .gen-node img')).to_have_count(3)
+    page.wait_for_function('''() => [...document.querySelectorAll('.tv-loading .gen-node img')]
+      .every(image => image.naturalWidth > 0)''')
     expect(page.locator('.tv-filmstrip')).to_be_hidden()
     expect(page.get_by_text('Saving your video playlist…', exact=True)).to_have_count(0)
     assert pending
@@ -349,3 +351,73 @@ def test_tv_waits_for_audio_pause_confirmation_and_rejects_failed_takeover(page,
     page.evaluate('void window.tvPlaybackControls.command("toggle")')
     next_takeover().fulfill(json={'ok': True})
     page.wait_for_function('window.tvPlaybackControls.active() && window.tvCalls.at(-1)[0] === "play"')
+
+
+def test_tv_modal_shows_saved_time_and_supports_genre_steering(page, live_app, store):
+    returning_listener(store, 'vibes', now=1)
+    store.settings.set_setting('last_sync_at', '1')
+    store.settings.set_setting('onboard_dismissed', '1')
+    store.settings.set_setting('tv_max_minutes', '10')
+    house_tid = store.tracks.upsert_track('tv-house', 'House Song', 'House Artist', None, None)
+    jazz_tid = store.tracks.upsert_track('tv-jazz', 'Jazz Song', 'Jazz Artist', None, None)
+    store.tracks.set_track_genre(house_tid, 'House')
+    store.tracks.set_track_genre(jazz_tid, 'Jazz')
+
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    page.route('https://**', lambda route: route.abort())
+    page.goto(live_app + '/?panel=tv#tv')
+    expect(page.get_by_role('button', name='Adjust TV parameters')).to_be_visible()
+    expect(page.locator('.tv-home img')).to_have_count(0)
+
+    page.get_by_role('button', name='Adjust TV parameters').click()
+    dialog = page.get_by_role('dialog', name='TV parameters')
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_role('tab', name='Vibe', exact=True)).to_have_count(0)
+    expect(dialog.locator('.fp-vibe-card')).to_have_count(0)
+    expect(dialog.get_by_role('tab', name='Genre focus', exact=True)).to_be_visible()
+    length_tab = dialog.locator('#tv-length-tab')
+    expect(length_tab).to_be_visible()
+    expect(length_tab.locator('.tv-length-badge')).to_have_text('10 min')
+    expect(dialog.locator('.fp-footer')).to_contain_text('Max length: 10 min')
+
+    # Update max video length and confirm saved readout updates on reopen.
+    length_tab.click()
+    expect(dialog.locator('#tv-length-panel .fp-intro')).to_contain_text('Currently set to 10 min.')
+    slider = dialog.locator('#tv-max-minutes')
+    max_step = int(slider.get_attribute('max'))
+    slider.fill(str(max_step))
+    with page.expect_response('**/home/tv') as length_reply:
+        dialog.locator('#tv-length-panel').get_by_role('button', name='Apply', exact=True).click()
+    assert length_reply.value.status == 200
+    assert length_reply.value.json()['max_minutes'] is None
+    expect(dialog).to_be_hidden()
+
+    page.get_by_role('button', name='Adjust TV parameters').click()
+    expect(dialog).to_be_visible()
+    expect(dialog.locator('#tv-length-tab .tv-length-badge')).to_have_text('Unlimited')
+    expect(dialog.locator('.fp-footer')).to_contain_text('Max length: Unlimited')
+
+    # Steer genres in the Genre focus tab.
+    dialog.get_by_role('tab', name='Genre focus', exact=True).click()
+    dialog.get_by_role('searchbox', name='Find a genre for TV').fill('house')
+    house_pill = dialog.locator('#tv-genres-panel .fp-genre-choice', has_text='House')
+    expect(house_pill).to_be_visible()
+    house_pill.click()
+    with page.expect_response('**/home/tv') as genre_reply:
+        dialog.locator('#tv-genres-panel').get_by_role('button', name='Apply genres', exact=True).click()
+    assert genre_reply.value.status == 200
+    assert genre_reply.value.json()['genres'] == ['house']
+    expect(dialog).to_be_hidden()
+    expect(page.locator('.tv-home img')).to_have_count(0)
+
+    # Reopen and reset TV adjustments while retaining max length and Reset playlist button.
+    page.get_by_role('button', name='Adjust TV parameters').click()
+    expect(dialog).to_be_visible()
+    expect(dialog.locator('#tv-genres-tab .fp-tab-dot')).to_be_visible()
+    expect(dialog.get_by_role('button', name='Reset playlist', exact=True)).to_be_visible()
+    with page.expect_response('**/home/tv') as reset_reply:
+        dialog.get_by_role('button', name='Reset TV adjustments', exact=True).click()
+    assert reset_reply.value.status == 200
+    assert 'genres' not in reset_reply.value.json()
+    expect(dialog.locator('#tv-genres-tab .fp-tab-dot')).to_be_hidden()
+    expect(dialog.locator('#tv-length-tab .tv-length-badge')).to_have_text('Unlimited')

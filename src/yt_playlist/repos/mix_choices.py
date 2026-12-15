@@ -7,10 +7,6 @@ from yt_playlist.core.mix_choice_policy import PRECISION, GROUP_FIELDS, visible_
 CONTEXT_PREFIX = 'choice_context:'
 
 
-def available(conn):
-    return bool(conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='mix_choice_descriptors'").fetchone())
-
-
 def descriptor(conn, option):
     return insert_descriptor(conn, visible_option(option))
 

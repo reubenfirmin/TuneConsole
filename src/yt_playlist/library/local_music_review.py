@@ -94,10 +94,12 @@ def build_identity_review(music, identity, *, configured, verified=verified_iden
     source_match = confirmed(row)
     # Catalog versions help the listener compare recordings. The
     # metadata query never changes its identity or authorizes source reuse.
+    catalog_pending = False
     if match:
         inputs, catalog_candidates = music._catalog_reviews.get(identity, (None, []))
         if inputs != catalog_review_input(row, verified=verified):
             catalog_candidates = []
+            catalog_pending = True
     else:
         catalog_candidates = [] if source_match else music.store.tracks.local_catalog_review_candidates(
             [(file['title'], file['artist']),
@@ -115,7 +117,7 @@ def build_identity_review(music, identity, *, configured, verified=verified_iden
     return {**display_metadata(row), 'id': identity, 'reason': reason, 'evidence': evidence, 'file': file,
             'review_candidates': review_candidates,
             'file_playback': music.catalog['tracks'].get(identity, {}).get('entry'),
-            'catalog_candidates': catalog_candidates,
+            'catalog_candidates': catalog_candidates, 'catalog_pending': catalog_pending,
             'match': match, 'source_match': source_match, 'rejected': row.get('rejected_recordings', ()),
             'can_undo': 'identity_review' in row, 'can_retry': bool(retry),
             'token': row.get('review_token', str(row['revision'][-1]))}

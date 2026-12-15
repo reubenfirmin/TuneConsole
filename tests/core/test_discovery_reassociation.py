@@ -2,7 +2,6 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.migrations import Migration, MigrationError, migrate
 from yt_playlist.core.migrations.registry import MIGRATIONS
 from yt_playlist.composition.store import Store

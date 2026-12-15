@@ -35,7 +35,7 @@ REGISTRY: dict[str, base.Provider] = {
 # per-provider like the other fields: providers run in the user's configured order (musicbrainz
 # first, deezer last, by default), so a fill-only write would let whoever ran first win. Art is
 # picked once per track, after every provider has answered, by THIS order instead.
-_ART_SOURCES = ("deezer",)
+_ART_SOURCES = ("deezer", "itunes")
 
 def _pick_art(results):
     """A cover from the highest-priority provider that found one."""
@@ -43,19 +43,21 @@ def _pick_art(results):
         for r in results:
             art = r.fields.get("art")
             if r.provider == name and art:
-                return art
-    return None
+                return name, art
+    return None, None
 
 
 def artwork_plan(track, results):
     """Detached artwork priority and archive-demand selection over acquired answers."""
     if not needs_art(track):
         return track.get('thumbnail'), [], 'retained'
-    return _pick_art(results), next((result.fields['mb_release_ids'] for result in results
-                                   if result.fields.get('mb_release_ids')), []), 'provider'
+    source, art = _pick_art(results)
+    release_ids = next((result.fields['mb_release_ids'] for result in results
+                        if result.fields.get('mb_release_ids')), [])
+    return art, release_ids, source or 'provider'
 
 
-def _resolve_art(sink, track, results, now_fn=time.time):
+def _resolve_art(sink, track, results, now_fn=time.time, *, allow_absent=True):
     """Give the track a cover if it has none. YouTube serves a generic grey disc rather than nothing
     when it has no art (always, for privately owned releases), so a thumbnail is not proof of a cover.
 
@@ -67,7 +69,8 @@ def _resolve_art(sink, track, results, now_fn=time.time):
         with coverart.access(getattr(sink, 'store', None)):
             return coverart.lookup(release_ids)
 
-    return resolve(sink, artwork_plan(track, results), lookup, coverart.CoverResult, now_fn)
+    return resolve(sink, artwork_plan(track, results), lookup, coverart.CoverResult, now_fn,
+                   allow_absent=allow_absent)
 
 
 def _changed_subject(store, track, on_progress, i, total):
@@ -174,12 +177,13 @@ def _select_providers(store, config, registry, on_progress):
     return chosen
 
 
-def _resolve_track_art(sink, t, results, on_progress, i, total, opts: WaterfallOptions):
+def _resolve_track_art(sink, t, results, on_progress, i, total, opts: WaterfallOptions, *, allow_absent=True):
     if opts.include_artwork and needs_art(t):
         on_progress({"type": "activity", "title": t["title"],
                      "artist": t.get("artist", ""), "i": i, "n": total,
                      "text": f"Checking cover art for {t['title']}."})
-    art_result = _resolve_art(sink, t, results, opts.now_fn) if opts.include_artwork else None
+    art_result = (_resolve_art(sink, t, results, opts.now_fn, allow_absent=allow_absent)
+                  if opts.include_artwork else None)
     if art_result and art_result.status == "retry":
         on_progress({"type": "info", "warning": True,
                      "text": f"Artwork for {t['title']} will retry separately: {art_result.error}"})
@@ -205,8 +209,11 @@ def _enrich_one_track(store, run, chosen, matcher, t, i, total, sink_for, opts: 
         _changed_subject(store, t, on_progress, i, total)
         return 0, False
     checkpoint()
+    art_providers = {m.name for m in chosen} & {'deezer', 'itunes', 'musicbrainz'}
+    allow_absent = not (art_providers - attempts.successful)
     try:
-        _resolve_track_art(sink, t, attempts.results, on_progress, i, total, opts)
+        _resolve_track_art(sink, t, attempts.results, on_progress, i, total, opts,
+                           allow_absent=allow_absent)
     except SubjectChanged:
         _changed_subject(store, t, on_progress, i, total)
         return 0, False
@@ -219,7 +226,11 @@ def _enrich_one_track(store, run, chosen, matcher, t, i, total, sink_for, opts: 
         and bool(attempts.degraded_skipped)
         and attempts.attempted > 0
         and attempts.attempted + len(attempts.degraded_skipped) == len(chosen)
-        and (attempts.fresh_completed > 0 or t.get('last_enriched_at') is None)
+        and (
+            attempts.fresh_completed > 0
+            or attempts.reused_current_cycle > 0
+            or t.get('last_enriched_at') is None
+        )
     )
     try:
         count, (eff_genre, eff_year) = publish_for_subject(store, t, lambda:

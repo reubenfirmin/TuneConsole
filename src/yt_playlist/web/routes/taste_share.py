@@ -136,8 +136,46 @@ def _playback_entries(rows):
 
 
 def _artwork(guest):
-    return {song['video_id']: song['thumbnail'] for song in guest.document['catalog']
-            if isinstance(song.get('thumbnail'), str) and song['thumbnail'].startswith('https://')}
+    cached = getattr(guest, '_artwork_cache', None)
+    if cached is not None:
+        return cached
+    artwork = {song['video_id']: song['thumbnail'] for song in guest.document['catalog']
+               if isinstance(song.get('thumbnail'), str) and song['thumbnail'].startswith('https://')}
+    if hasattr(guest, '_artwork_cache'):
+        guest._artwork_cache = artwork
+    return artwork
+
+
+def _collections(guest, artwork):
+    cached = getattr(guest, '_collections_cache', None)
+    if cached is not None:
+        return cached
+
+    def cover(tracks):
+        return next((artwork[song['video_id']] for song in tracks
+                     if song.get('video_id') in artwork), None)
+
+    collections = []
+    if guest.document['liked_songs']:
+        collections.append({'kind': 'liked', 'source': 'liked', 'title': 'Liked Songs',
+                            'artist': '', 'count': len(guest.document['liked_songs']),
+                            'thumbnail': cover(guest.document['liked_songs'])})
+    for index, playlist in enumerate(guest.document['playlists']):
+        collections.append({'kind': 'playlist', 'source': f'playlist:{index}',
+                            'title': playlist['title'], 'artist': '',
+                            'count': len(playlist['tracks']), 'thumbnail': cover(playlist['tracks'])})
+    for index, album in enumerate(guest.document['albums']):
+        collections.append({'kind': 'album', 'source': f'album:{index}',
+                            'title': album['title'], 'artist': album.get('artist') or '',
+                            'count': len(album['tracks']),
+                            'thumbnail': (album.get('thumbnail')
+                                          if isinstance(album.get('thumbnail'), str)
+                                          and album['thumbnail'].startswith('https://')
+                                          else cover(album['tracks'])),
+                            'browse': album.get('browse')})
+    if hasattr(guest, '_collections_cache'):
+        guest._collections_cache = collections
+    return collections
 
 
 class TasteShareHandlers:
@@ -152,49 +190,31 @@ class TasteShareHandlers:
         index = request.query_params.get('page', '1')
         number = max(1, min(1000, int(index) if index.isdecimal() else 1))
         catalog_rows = []
+        mix = []
         if guest:
+            has_taste = any(guest.document['taste'][name]['titles'] for name in ('cooccurrence', 'content'))
+            ranked_all = guest.ranked(limit=max(60, number * 60), offset=0) if (has_taste and not query and number == 1) else None
             if query:
                 needle = query.casefold()
                 matches = [song for song in guest.document['catalog'] if needle in (
                     (song.get('title') or '') + ' ' + (song.get('artist') or '')).casefold()]
                 catalog_rows = matches[(number - 1) * 60:number * 60]
+            elif ranked_all is not None:
+                catalog_rows = ranked_all[:60]
+            elif has_taste:
+                catalog_rows = guest.ranked(limit=60, offset=(number - 1) * 60)
             else:
-                catalog_rows = (guest.ranked(limit=60, offset=(number - 1) * 60)
-                    if any(guest.document['taste'][name]['titles'] for name in ('cooccurrence', 'content'))
-                    else guest.document['catalog'][(number - 1) * 60:number * 60])
-        collections = []
-        artwork = {}
-        if guest:
-            artwork = _artwork(guest)
-
-            def cover(tracks):
-                return next((artwork[song['video_id']] for song in tracks
-                             if song.get('video_id') in artwork), None)
-
-            if guest.document['liked_songs']:
-                collections.append({'kind': 'liked', 'source': 'liked', 'title': 'Liked Songs',
-                                    'artist': '', 'count': len(guest.document['liked_songs']),
-                                    'thumbnail': cover(guest.document['liked_songs'])})
-            for index, playlist in enumerate(guest.document['playlists']):
-                collections.append({'kind': 'playlist', 'source': f'playlist:{index}',
-                                    'title': playlist['title'], 'artist': '',
-                                    'count': len(playlist['tracks']), 'thumbnail': cover(playlist['tracks'])})
-            for index, album in enumerate(guest.document['albums']):
-                collections.append({'kind': 'album', 'source': f'album:{index}',
-                                    'title': album['title'], 'artist': album.get('artist') or '',
-                                    'count': len(album['tracks']),
-                                    'thumbnail': (album.get('thumbnail')
-                                                  if isinstance(album.get('thumbnail'), str)
-                                                  and album['thumbnail'].startswith('https://')
-                                                  else cover(album['tracks'])),
-                                    'browse': album.get('browse')})
+                catalog_rows = guest.document['catalog'][(number - 1) * 60:number * 60]
+            mix = ranked_all[:40] if ranked_all is not None else guest.ranked(limit=40)
+        artwork = _artwork(guest) if guest else {}
+        collections = _collections(guest, artwork) if guest else []
         quarantined = self.ctx.store.playlists.quarantined_playlist_scope_ids()
         destinations = [p for p in self.ctx.store.playlists.get_playlists()
                         if p.provider_playlist_id not in SYSTEM_PLAYLIST_IDS and
                         p.playlist_scope_id not in quarantined]
         return self.ctx.templates.TemplateResponse(request, 'taste_share.html', {
             'guest': guest, 'message': message, 'destinations': destinations,
-            'mix': guest.ranked(limit=40) if guest else [],
+            'mix': mix,
             'on_air': guest.radio_rows() if guest else [],
             'catalog_rows': catalog_rows, 'query': query, 'catalog_page': number,
             'collections': collections, 'artwork': artwork,

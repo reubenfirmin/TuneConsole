@@ -190,6 +190,7 @@ def compose(track, facts):
                   entity=native['entity_id'], source=source)
 
     selections = facts['selections']
+    selection_times = facts.get('selection_times') or {}
     corrections = {event[2]: event for event in facts['corrections'] if event[2] in CANONICAL_FIELDS}
     choices = {(choice['entry_id'], RUNTIME_FIELDS[choice['field'] - 1]): choice for choice in facts['choices']}
     rows = []
@@ -221,7 +222,15 @@ def compose(track, facts):
         elif correction is not None and correction[4] != 'reset':
             detail = evidence(correction[3], at=correction[7])
         else:
-            detail = evidence(provider, at=event[7] if event else None, source=source)
+            selected_at = (
+                selection_times.get((None if field in RECORDING_FIELDS else owner, field))
+                if provider is not None else None
+            )
+            detail = evidence(
+                provider,
+                at=selected_at if selected_at is not None else (event[7] if event else None),
+                source=source,
+            )
             # Tagged files are read directly into their source row, rather than
             # arriving as an enrichment delivery. Attribute only exact saved
             # tag values; a later identification is a separate source.

@@ -11,7 +11,7 @@
     {% set playback_share = vibe.matching_plays / vibe.play_total if vibe.play_total else 0 %}
     <article class="taste-vibe-card" aria-labelledby="taste-vibe-{{ vibe.key }}">
       <div class="taste-vibe-heading">
-        <img src="/static/vibes/{{ vibe.key }}.webp" alt="" width="64" height="64">
+        <img src="/static/vibes/{{ vibe.key }}.webp" alt="" width="64" height="64" loading="lazy">
         <h3 id="taste-vibe-{{ vibe.key }}">{{ vibe.label }}</h3>
       </div>
 

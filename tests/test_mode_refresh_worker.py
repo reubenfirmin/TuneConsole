@@ -13,7 +13,7 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls, without_query_timing,
 )
 from yt_playlist.repos import schema_inspection
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.composition.store import Store
 from yt_playlist.core.worker_coordinator import BACKGROUND
 
@@ -130,7 +130,7 @@ def test_content_update_refreshes_original_models_and_places_track(store, librar
 
 
 def finish_pass(store, now):
-    mode_composition.scheduled(store, now)
+    pool_composition.scheduled(store, now)
     while store.recommendations.repository.sweep_underway():
         recording_ranking.run_batch(store, now)
 
@@ -217,7 +217,7 @@ def scheduled(store, monkeypatch):
 def test_scheduled_pass_coalesces_duplicate_model_and_bundle_work(scheduled, monkeypatch):
     worker, targets = scheduled
     calls = []
-    monkeypatch.setattr(worker, "_do_rebuild", lambda: calls.append("full"))
+    monkeypatch.setattr(worker, "_rebuild", lambda: calls.append("full"))
     monkeypatch.setattr(worker, "_refresh_bundles", lambda **kw: calls.append("bundles"))
     worker._schedule(full=False, bundles=True)
     worker._schedule(full=False, bundles=True)
@@ -241,7 +241,7 @@ def test_metadata_update_waits_for_next_scheduled_groom(scheduled, monkeypatch, 
             assert worker.ctx.store.rec_refresh.revision() is not None
             worker.ctx.store.rec_refresh.acknowledge(worker.ctx.store.rec_refresh.revision())
 
-    monkeypatch.setattr(worker, "_do_rebuild", rebuild)
+    monkeypatch.setattr(worker, "_rebuild", rebuild)
     if synchronous:
         worker.rebuild()
     else:
@@ -264,7 +264,7 @@ def test_failed_full_rebuild_does_not_lose_pending_local_repair(scheduled, monke
     def fail():
         raise RuntimeError("SVD failed")
 
-    monkeypatch.setattr(worker, "_do_rebuild", fail)
+    monkeypatch.setattr(worker, "_rebuild", fail)
     monkeypatch.setattr(worker, "_refresh_bundles", lambda: calls.append("bundles"))
     worker.ctx.store.rec_refresh.enqueue()
     worker._schedule(full=True, bundles=True)
@@ -294,14 +294,14 @@ def test_stale_projection_retry_does_not_refit_models_or_repeat_other_stages(sch
     if projection == "trends":
         monkeypatch.setattr(trend_rollups, "build", build)
     else:
-        monkeypatch.setattr(mode_composition, 'scheduled', lambda owner, now, **kwargs: build(owner, now))
-    refresh = worker._refresh_trends if projection == "trends" else worker._refresh_bundles
-    monkeypatch.setattr(worker, "_do_rebuild", lambda: (calls.append("full"), refresh()))
+        monkeypatch.setattr(pool_composition, 'scheduled', lambda owner, now, **kwargs: build(owner, now))
+    refresh = (lambda: worker.projections.run('trends')) if projection == "trends" else worker._refresh_bundles
+    monkeypatch.setattr(worker, "_rebuild", lambda: (calls.append("full"), refresh()))
     worker._schedule(full=True)
     targets.pop()()
     assert calls == ['full', projection]
     if projection == 'trends':
-        monkeypatch.setattr(rec_worker.time, 'monotonic', lambda: worker.projections.retry_at['trends'] + 1)
+        monkeypatch.setattr(rec_worker.time, 'monotonic', lambda: worker.projections.retry['trends'].retry_at + 1)
         worker.projections.poll()
     else:
         assert worker.jobs.retry['bundles'].dirty
@@ -318,7 +318,7 @@ def test_stale_projection_retry_does_not_refit_models_or_repeat_other_stages(sch
 @pytest.mark.parametrize('failure', ['model-invalidated', 'unexpected'])
 def test_bundle_retry_repairs_a_model_invalidated_during_preparation(store, library, monkeypatch, caplog, failure):
     worker = _worker(store)
-    prepare = mode_composition.scheduled
+    prepare = pool_composition.scheduled
     attempts = []
     wall = [2000.0]
     worker.ctx.now_fn = lambda: wall[0]
@@ -329,7 +329,7 @@ def test_bundle_retry_repairs_a_model_invalidated_during_preparation(store, libr
             if failure == 'unexpected':
                 raise RuntimeError('Unexpected ranking failure')
             # A new, ambiguous video rekeys catalog subjects and invalidates derived models.
-            from yt_playlist.repos.catalog_writes import invalidate_derived
+            from tests.catalog_write_support import invalidate_derived
             with store.conn:
                 invalidate_derived(store.conn)
             return None
@@ -338,7 +338,7 @@ def test_bundle_retry_repairs_a_model_invalidated_during_preparation(store, libr
     def forbidden(*args, **kwargs):
         pytest.fail("Recovering prepared pools must not fit the collaborative model")
 
-    monkeypatch.setattr(mode_composition, 'scheduled', lambda owner, now, **kw: invalidate_once(owner, now))
+    monkeypatch.setattr(pool_composition, 'scheduled', lambda owner, now, **kw: invalidate_once(owner, now))
     monkeypatch.setattr(worker, "_start_loop", lambda: None)
     _settle(store)
     with monkeypatch.context() as request_guard:

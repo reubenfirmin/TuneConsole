@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 LOCAL_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
 NOW_PLAYING_EXPIRY_S = 8.0
+PAUSED_NOW_PLAYING_EXPIRY_S = 30.0
 _SIGNIFICANT_PLAYBACK_KEYS = (
     'video_id', 'paused', 'ended', 'output_ready', 'muted', 'tab_muted',
     'playlist_ytm_id', 'playlist_context', 'queue_item',
@@ -62,6 +63,8 @@ class _LiveClient:
     loop: asyncio.AbstractEventLoop
     wake: asyncio.Event
     radio: bool = False
+    maintenance: bool = False
+    sync: bool = False
     pending: set[str] = field(default_factory=lambda: {'playback'})
     closed: bool = False
 
@@ -70,10 +73,18 @@ class LiveEvents:
     """Keep one pending snapshot per topic while the socket is sending."""
 
     def __init__(self, *, bridge=None, monotonic=time.monotonic,
-                 expiry_s: float = NOW_PLAYING_EXPIRY_S):
+                 expiry_s: float = NOW_PLAYING_EXPIRY_S,
+                 paused_expiry_s: float | None = None):
         self._bridge = bridge
         self._monotonic = monotonic
         self._expiry_s = expiry_s
+        if paused_expiry_s is None:
+            self._paused_expiry_s = (
+                max(expiry_s, PAUSED_NOW_PLAYING_EXPIRY_S)
+                if expiry_s == NOW_PLAYING_EXPIRY_S else expiry_s
+            )
+        else:
+            self._paused_expiry_s = paused_expiry_s
         self._lock = threading.Lock()
         self._clients: set[_LiveClient] = set()
         self._closed = False
@@ -108,8 +119,30 @@ class LiveEvents:
             client.pending.add('radio')
         self._wake_client(client.loop, client.wake)
 
+    def set_maintenance(self, client: _LiveClient, enabled: bool) -> None:
+        with self._lock:
+            if self._closed or client.closed or client.maintenance == enabled:
+                return
+            client.maintenance = enabled
+            if not enabled:
+                client.pending.discard('maintenance')
+                return
+            client.pending.add('maintenance')
+        self._wake_client(client.loop, client.wake)
+
+    def set_sync(self, client: _LiveClient, enabled: bool) -> None:
+        with self._lock:
+            if self._closed or client.closed or client.sync == enabled:
+                return
+            client.sync = enabled
+            if not enabled:
+                client.pending.discard('sync')
+                return
+            client.pending.add('sync')
+        self._wake_client(client.loop, client.wake)
+
     def notify(self, topic: str) -> None:
-        if topic not in ('playback', 'radio'):
+        if topic not in ('playback', 'radio', 'maintenance', 'sync'):
             return
         targets = []
         with self._lock:
@@ -119,6 +152,10 @@ class LiveEvents:
                 if client.closed or topic in client.pending:
                     continue
                 if topic == 'radio' and not client.radio:
+                    continue
+                if topic == 'maintenance' and not client.maintenance:
+                    continue
+                if topic == 'sync' and not client.sync:
                     continue
                 client.pending.add(topic)
                 targets.append((client.loop, client.wake))
@@ -153,7 +190,13 @@ class LiveEvents:
             seen = getattr(bridge, 'now_playing_seen_at', None)
         if playing is None or seen is None:
             return False, None
-        remaining = (seen + self._expiry_s) - self._monotonic()
+        is_paused = (
+            bool(getattr(bridge, 'connected', False))
+            and isinstance(playing, dict)
+            and playing.get('paused') is not False
+        )
+        expiry = self._paused_expiry_s if is_paused else self._expiry_s
+        remaining = (seen + expiry) - self._monotonic()
         if remaining <= 0:
             expired = (bridge.expire_now_playing(seen)
                        if hasattr(bridge, 'expire_now_playing') else False)
@@ -218,8 +261,20 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
         sender_done = asyncio.Event()
 
         def snapshot(topic):
-            state = (playback_snapshot(ctx, monotonic=live._monotonic)
-                     if topic == 'playback' else radio_snapshot(ctx))
+            if topic == 'playback':
+                state = playback_snapshot(ctx, monotonic=live._monotonic)
+            elif topic == 'maintenance':
+                status_fn = getattr(ctx, 'maintenance_status', None)
+                state = status_fn() if callable(status_fn) else {
+                    'active': False, 'phase': 'idle', 'message': '', 'warning': False,
+                    'banner_message': '', 'auth_labels': [],
+                }
+            elif topic == 'sync':
+                from yt_playlist.composition.sync_composition import commands as sync_commands
+                job = sync_commands(ctx).current()
+                state = {'job_id': job.id if job else None}
+            else:
+                state = radio_snapshot(ctx)
             return {'type': topic, 'state': jsonable_encoder(state)}
 
         async def sender():
@@ -232,9 +287,13 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                     ready = live.pop_ready(client)
                     if ready:
                         for topic in ready:
-                            frame = await run_in_threadpool(snapshot, topic)
                             if topic == 'radio' and not client.radio:
                                 continue
+                            if topic == 'maintenance' and not client.maintenance:
+                                continue
+                            if topic == 'sync' and not client.sync:
+                                continue
+                            frame = await run_in_threadpool(snapshot, topic)
                             await socket.send_json(frame)
                         continue
                     try:
@@ -275,8 +334,17 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                 if not isinstance(message, dict):
                     continue
                 kind = message.get('type')
-                if kind == 'subscribe' and 'radio' in message:
-                    live.set_radio(client, bool(message.get('radio')))
+                if kind == 'subscribe':
+                    if 'radio' in message:
+                        live.set_radio(client, bool(message.get('radio')))
+                    if 'maintenance' in message:
+                        live.set_maintenance(client, bool(message.get('maintenance')))
+                    if 'sync' in message:
+                        live.set_sync(client, bool(message.get('sync')))
+                elif kind == 'heartbeat':
+                    handler = getattr(ctx, 'on_ws_heartbeat', None)
+                    if callable(handler):
+                        await run_in_threadpool(handler, str(message.get('page') or ''))
         except (WebSocketDisconnect, ValueError, RuntimeError):
             pass
         finally:

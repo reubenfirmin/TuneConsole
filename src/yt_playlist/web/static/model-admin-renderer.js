@@ -314,7 +314,7 @@ window.createModelMapRenderer = function(container, data, events) {
   graph.d3Force('depth', d3.forceX(node => node.branchX).strength(node => node.area === 'feature' ? 0 : .055));
   graph.d3Force('branch', d3.forceY(node => node.branchY).strength(node => node.branchStrength ?? (node.area === 'feature' ? 1.1 : .055)));
   graph.d3Force('link').distance(350)
-    .strength(link => link.feedback ? 0 : link.target.area === 'feature' ? .002 : outgoing.get(link.source.id).length === 1 ? .2 : .06);
+    .strength(link => link.feedback ? 0 : link.target.area === 'feature' ? .002 : outgoing.get(link.source.id).length === 1 ? .2 : link.target.precursor ? .002 : .06);
   // Resolve card spacing after the branch and link forces have moved nodes.
   graph.d3Force('collision', collision());
 

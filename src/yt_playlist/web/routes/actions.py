@@ -3,7 +3,7 @@ import json
 from datetime import datetime
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from yt_playlist.core import action_policy
@@ -126,10 +126,12 @@ class ActionHandlers:
             return f"move “{src_name}” into “{tgt_name}”, delete source"
         return f"merge “{src_name}” into “{tgt_name}”"
 
-    def actions(self, request: Request):
+    def actions(self, request: Request, page: int = Query(1, ge=1)):
         rows = []
-        captured, playlists = self.ctx.action_queries().listing()
-        originals = {action.id: action for action in captured}
+        per_page = 50
+        captured, total, playlists, originals = self.ctx.action_queries().listing_page(page=page, per_page=per_page)
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, pages)
         now = self.ctx.now_fn()
         for a in captured:
             try:
@@ -180,8 +182,11 @@ class ActionHandlers:
                          "unattempted": sum(len(e.get("unattempted", [])) for e in additions),
                          "recovery_progress": f"{sum(s.get('phase') == 'complete' for s in steps)}/{len(steps)}",
                          "recovered": [s["created_id"] for s in steps if s.get("created_id")]})
+        first = (page - 1) * per_page + 1 if rows else 0
+        last = first + len(rows) - 1 if rows else 0
         return self.ctx.templates.TemplateResponse(request, "actions.html", {
-            "rows": rows, "flash": request.query_params.get("flash")})
+            "rows": rows, "flash": request.query_params.get("flash"),
+            "page": page, "pages": pages, "total": total, "first": first, "last": last})
 
     def deletion_snapshot_report(self, action_id: int, entry_index: int):
         """Inspect saved intent even when sync has removed its local playlist row."""

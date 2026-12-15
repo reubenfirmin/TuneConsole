@@ -47,8 +47,7 @@ def established_vibe_access(monkeypatch):
     # exercised without readiness overrides in test_growth_readiness and
     # test_growth_journey.
     from yt_playlist.rec import account_growth
-    from yt_playlist.composition import vibes_access_composition
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *_args, **_kwargs: True)
 
     monkeypatch.setattr(account_growth, 'view', lambda *_args, **_kwargs: {
         'vibes_ready': True, 'ready_areas': {'directions': True},

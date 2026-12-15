@@ -155,6 +155,7 @@ function radioHome(initial = {}) {
     syncRecordPlayback(data) {
       if (data !== undefined) this.bridgeStatus = data;
       this.markPlayingRow(this.state);
+      this.syncArtworkMotion();
     },
     isPendingBranch(branch) {
       return this.pendingSong?.slot === branch.slot && !this.pendingSong.failed;
@@ -255,12 +256,25 @@ function radioHome(initial = {}) {
     get previewSlot() { return this.hoveredSlot ?? this.focusedSlot; },
     get connectedSlot() { return this.previewSlot ?? this.selectedSlot ?? this.activeSlot; },
     queueColor(slot) { return `var(--radio-queue-${slot % 4})`; },
+    get playbackPaused() {
+      if (this.playback?.entry?.source === 'local') {
+        return this.playback.paused === true;
+      }
+      const status = this.bridgeStatus || globalThis.window?.playbackStatus?.snapshot;
+      if (!status) return false;
+      if (status.connected === false) return true;
+      const np = status.now_playing;
+      if (np && (np.paused === true || (np.source?.kind && np.source.kind !== 'radio'))) {
+        return true;
+      }
+      return false;
+    },
     /** @returns {RadioArtworkView} */
     get artworkView() {
       return {
         playlistId: this.state.active ? this.state.playlist_id : null,
         visible: this.visible,
-        moving: this.visible && this.state.active && !this.sessionStarting && !this.destroyed,
+        moving: this.visible && this.state.active && !this.sessionStarting && !this.destroyed && !this.playbackPaused,
         connectedSlot: this.connectedSlot,
         directionCount: this.state.directions?.length || 4,
       };

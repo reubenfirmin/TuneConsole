@@ -54,46 +54,49 @@
   </template>
 
   {# Recent playlists are shortcuts to the same rows, with shared selection and actions. #}
-  <section class="card gen-grp playlist-pinned playlist-new" x-show="newRows().length && !collapsed.New" x-cloak
-           aria-label="New playlists">
-    <button type="button" class="gen-grp-head" @click="toggleSection('New')"
-            :aria-expanded="!collapsed.New" aria-controls="new-playlists"
-            title="Playlists created in the past 7 days">
-      <span class="gen-grp-caret" aria-hidden="true" :class="{ 'is-closed': collapsed.New }">{{ arrow_icon('disclosure') }}</span>
-      <span class="section-label">New playlists</span>
-      <span class="gen-grp-count" x-text="newRows().length"></span>
-      <span class="gen-grp-toggle" x-text="collapsed.New ? 'Expand' : 'Collapse'"></span>
-    </button>
-    <table id="new-playlists" class="playlist-index" x-show="!collapsed.New">
-      {{ pl_head() }}
-      <tbody>
-        <template x-for="r in newRows()" :key="r.id">{{ pl_row(show_created=True) }}</template>
-      </tbody>
-    </table>
-  </section>
+  <template x-if="newRows().length && !collapsed.New">
+    <section class="card gen-grp playlist-pinned playlist-new" aria-label="New playlists">
+      <button type="button" class="gen-grp-head" @click="toggleSection('New')"
+              :aria-expanded="!collapsed.New" aria-controls="new-playlists"
+              title="Playlists created in the past 7 days">
+        <span class="gen-grp-caret" aria-hidden="true">{{ arrow_icon('disclosure') }}</span>
+        <span class="section-label">New playlists</span>
+        <span class="gen-grp-count" x-text="newRows().length"></span>
+        <span class="gen-grp-toggle">Collapse</span>
+      </button>
+      <table id="new-playlists" class="playlist-index">
+        {{ pl_head() }}
+        <tbody>
+          <template x-for="r in newRows()" :key="r.id">{{ pl_row(show_created=True) }}</template>
+        </tbody>
+      </table>
+    </section>
+  </template>
 
   {# "Generated" lives in its own card above the table, always a separate block, collapsible #}
-  <div class="card gen-grp playlist-pinned playlist-generated" x-show="genRows().length && !collapsed.Generated" x-cloak>
-    <button type="button" class="gen-grp-head" @click="toggleSection('Generated')"
-            :aria-expanded="!collapsed.Generated" aria-controls="generated-playlists"
-            :title="collapsed.Generated ? 'Expand generated playlists' : 'Collapse generated playlists'">
-      <span class="gen-grp-caret" aria-hidden="true" :class="{ 'is-closed': collapsed.Generated }">{{ arrow_icon('disclosure') }}</span>
-      <span class="section-label">Generated playlists</span>
-      <span class="gen-grp-count" x-text="genRows().length"></span>
-      <span class="gen-grp-toggle" x-text="collapsed.Generated ? 'Expand' : 'Collapse'"></span>
-    </button>
-    <table id="generated-playlists" class="playlist-index" x-show="!collapsed.Generated" x-cloak>
-      {{ pl_head() }}
-      <tbody>
-        <template x-for="r in genRows()" :key="r.id">{{ pl_row() }}</template>
-      </tbody>
-    </table>
-    <p class="section-note gen-gc-note" x-show="!collapsed.Generated" x-cloak>
-      Cleanup removes generated playlists here and on YouTube if you haven’t played them in the
-      last {{ gc_days }} day{{ 's' if gc_days != 1 }}.
-      Select generated playlists and use <strong>Promote to library</strong> to keep them.
-    </p>
-  </div>
+  <template x-if="genRows().length && !collapsed.Generated">
+    <div class="card gen-grp playlist-pinned playlist-generated">
+      <button type="button" class="gen-grp-head" @click="toggleSection('Generated')"
+              :aria-expanded="!collapsed.Generated" aria-controls="generated-playlists"
+              title="Collapse generated playlists">
+        <span class="gen-grp-caret" aria-hidden="true">{{ arrow_icon('disclosure') }}</span>
+        <span class="section-label">Generated playlists</span>
+        <span class="gen-grp-count" x-text="genRows().length"></span>
+        <span class="gen-grp-toggle">Collapse</span>
+      </button>
+      <table id="generated-playlists" class="playlist-index">
+        {{ pl_head() }}
+        <tbody>
+          <template x-for="r in genRows()" :key="r.id">{{ pl_row() }}</template>
+        </tbody>
+      </table>
+      <p class="section-note gen-gc-note">
+        Cleanup removes generated playlists here and on YouTube if you haven’t played them in the
+        last {{ gc_days }} day{{ 's' if gc_days != 1 }}.
+        Select generated playlists and use <strong>Promote to library</strong> to keep them.
+      </p>
+    </div>
+  </template>
 
   <div class="card playlist-table-card">
     <table class="playlist-index">

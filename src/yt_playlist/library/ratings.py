@@ -126,14 +126,19 @@ def set_rating(store, account_id, video_id, status, client, now, *, after_confir
         return {**native, 'player_error': ' '.join(errors)} if errors else native or None
 
 
-def main_rating(store, video_id):
+def main_rating(store, video_id, *, brand_id=None):
     recording = store.tracks.recording_for_source(video_id)
     if recording is not None:
         return {'status': store.tracks.recording_rating_status(recording)}
-    try:
-        identity = store.accounts.get_master_account()
-    except ValueError:
-        identity = None
+    identity = None
+    if brand_id is not None:
+        identity = next((account for account in store.accounts.get_accounts()
+                         if (account.brand_account_id or '') == brand_id), None)
+    if identity is None:
+        try:
+            identity = store.accounts.get_master_account()
+        except ValueError:
+            identity = None
     if identity is not None:
         return store.tracks.item_rating(identity.id, video_id)
     return None

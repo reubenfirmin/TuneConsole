@@ -9,7 +9,7 @@ import threading
 from yt_playlist.core import clicked_pool_policy, json_cache
 from yt_playlist.repos import home_outputs, listening_outputs, recommendation_reports as reports
 from yt_playlist.repos import album_note_outputs
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.repos.recommendation_work import finite
 

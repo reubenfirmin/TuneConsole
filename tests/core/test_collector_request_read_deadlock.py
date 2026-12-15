@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from yt_playlist.core import db_context, fao, file_collection, profile_paths
+from yt_playlist.core import db_context, fao, file_collection, file_paths
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.worker_coordinator import BACKGROUND, WorkerCoordinator
 
@@ -55,7 +55,7 @@ def test_background_collectors_do_not_deadlock_or_starve_under_coordinator_reque
     emb_orphan = store.embeddings.files.root / 'recording' / 'aa' / ('a' * 64 + '.bin')
     _plant_old_file(emb_orphan, b'orphan-embedding', mtime=old_mtime)
 
-    prof_orphan = store.musical_profiles.files.root / profile_paths.record_path('recording', 1)
+    prof_orphan = store.musical_profiles.files.root / file_paths.profile_record_path('recording', 1)
     _plant_old_file(prof_orphan, b'{}', mtime=old_mtime)
 
     prov_orphan = store.vibe_predictions.provenance.root / 'by-id' / '01' / '1.json'

@@ -46,6 +46,9 @@ class Settings:
                     return default
         return self.repository.get_setting(key, default)
 
+    def get_document(self, key, default=None):
+        return self.repository.get_document(key, default)
+
     def get_settings(self, keys):
         names = tuple(keys)
         if any(workflow_settings.owns(key) or key in FILE_SETTINGS for key in names):
@@ -116,6 +119,11 @@ class Settings:
         if key in FILE_SETTINGS or workflow_settings.owns(key):
             return self.set_values({key: value})
         result = finalize(self.repository.set_setting, key, value)
+        self._onboarding({key: value})
+        return result
+
+    def set_document(self, key, value):
+        result = finalize(self.repository.set_document, key, value)
         self._onboarding({key: value})
         return result
 

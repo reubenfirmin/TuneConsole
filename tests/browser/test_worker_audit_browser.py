@@ -138,7 +138,7 @@ def test_hourly_phase_values_and_numeric_sorting(live_app, page, request, width)
     executions.run('enrichment', work, 150, 50, 5)
     executions.run('catalog_work_evidence', work, 300, .125)
     advance(3600 - clock.tick)
-    executions.observe()
+    executions.observe(force=True)
 
     page.set_viewport_size({'width': width, 'height': 1080 if width == 1920 else 900})
     page.goto(live_app + '/playlists')

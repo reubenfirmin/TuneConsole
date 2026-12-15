@@ -190,10 +190,10 @@ def test_single_line_notice_with_sidebar_and_without_polling(
         with store.playback_feedback.queue.replaying:
             capture = playback_feedback.capture(store, 'player', account, {'kind': 'state', 'state': 'paused'}, 2)
             assert playback_feedback.drain(store) == 0
-            assert poll()['pending_feedback'] == 1
+            assert page.request.get(url + '/storage-maintenance/status').json()['pending_feedback'] == 1
             assert not store.playback_feedback.repository.has_receipt(capture)
             expect(banner).to_be_hidden()
             assert page.request.post(url + '/settings/lastfm-key', form={'key': 'feedback-pending'}).status == 204
         drain_captured_feedback(store, capture)
-        assert poll()['pending_feedback'] == 0
+        assert page.request.get(url + '/storage-maintenance/status').json()['pending_feedback'] == 0
         expect(banner).to_be_hidden()

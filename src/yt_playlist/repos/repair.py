@@ -10,7 +10,9 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 
+from yt_playlist.core import paths
 from yt_playlist.repos import listening_repair
 from yt_playlist.core.connection import reserve_writer
 
@@ -91,3 +93,10 @@ def purge_phantom_history(conn, backup_path=None) -> int:
 def run_once(store) -> None:
     """Repair once per verified import, leaving ordinary, incomplete imports non-destructive."""
     store.history.repair_verified_imports()
+
+
+class HistoryRepairFiles:
+    def publish(self, rows, watermark):
+        path = paths.backups_dir() / f'phantom_history_purge_{watermark}_{time.time_ns()}.jsonl'
+        _publish_backup(path, rows)
+        return path

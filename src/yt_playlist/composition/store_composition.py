@@ -4,7 +4,9 @@ The session is the composition root's target. Controllers receive only their nam
 repositories, file owners and callbacks; rebinding reconstructs all of these together.
 """
 from yt_playlist.core import file_paths
+from collections import OrderedDict
 from functools import partial
+import os
 import threading
 import time
 
@@ -118,6 +120,43 @@ from yt_playlist.repos.trends import TrendsRepo
 from yt_playlist.repos.tv_preparation import TVPreparationRepo
 from yt_playlist.repos.wiki import WikiRepo
 
+_PERMANENT_WEIGHTS_LOCK = threading.Lock()
+_PERMANENT_WEIGHTS_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_PERMANENT_WEIGHTS_MAX = 16
+
+
+def _cached_permanent_weights(store, surface):
+    if getattr(store, '_db_path', None) is not None:
+        from yt_playlist.core.file_paths import document_record_path as record_path
+        from yt_playlist.repos.state_document_files import LISTENER
+
+        if LISTENER.available(store.conn):
+            ref = LISTENER.reference(store.conn, 'permanent')
+            if ref is not None:
+                try:
+                    st = os.stat(record_path(LISTENER.directory(store.conn), ref[0]))
+                    key = (str(store._db_path), tuple(ref), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                except OSError:
+                    key = None
+                if key is not None:
+                    with _PERMANENT_WEIGHTS_LOCK:
+                        cached = _PERMANENT_WEIGHTS_CACHE.get(key)
+                        if cached is not None:
+                            _PERMANENT_WEIGHTS_CACHE.move_to_end(key)
+                            return {'weights': dict(cached)}
+                loaded = store.rec_proposals.proposal_fields(surface, ('weights',))
+                weights = (loaded or {}).get('weights')
+                if key is not None and isinstance(weights, dict):
+                    with _PERMANENT_WEIGHTS_LOCK:
+                        _PERMANENT_WEIGHTS_CACHE[key] = dict(weights)
+                        _PERMANENT_WEIGHTS_CACHE.move_to_end(key)
+                        while len(_PERMANENT_WEIGHTS_CACHE) > _PERMANENT_WEIGHTS_MAX:
+                            _PERMANENT_WEIGHTS_CACHE.popitem(last=False)
+                    return {'weights': dict(weights)}
+                return loaded
+    return store.rec_proposals.proposal_fields(surface, ('weights',))
+
+
 def bind(self):
         """Construct the application owners against one supplied database session."""
         from yt_playlist.core.onboarding_progress import OnboardingProgress
@@ -133,12 +172,18 @@ def bind(self):
         # Application admission completes bounded migrations before binding.
         self.overlaps = OverlapRepo(self)
         from yt_playlist.controllers.settings import Settings
+        from yt_playlist.repos import metadata_runtime_files, profile_files, sample_files
+        from yt_playlist.repos.audio_metadata_files import AudioMetadataFiles
         recommendation_files = RecommendationFiles(recommendation_outputs.root_for_database(self._db_path, self._evidence_key))
-        self.settings = Settings(SettingsRepo(self), recommendation_files, collection_recovery.RecoveryFiles(
-            collection_recovery.root_for_database(self._db_path, self._evidence_key)),
+        recovery_files = collection_recovery.RecoveryFiles(
+            collection_recovery.root_for_database(self._db_path, self._evidence_key))
+        runtime_metadata_files = RuntimeMetadataFiles(metadata_runtime_root(self._db_path, self._evidence_key))
+        audio_metadata_files = AudioMetadataFiles(
+            metadata_runtime_files.root_for_database(self._db_path, self._evidence_key))
+        samples = sample_files.SampleFiles(sample_files.root_for_database(self._db_path, self._evidence_key))
+        self.settings = Settings(SettingsRepo(self), recommendation_files, recovery_files,
             onboarding_configuration=lambda: onboarding_evidence.configuration(self, time.time()))
-        self.metadata_choices = MetadataChoices(MetadataChoiceRepo(self),
-            RuntimeMetadataFiles(metadata_runtime_root(self._db_path, self._evidence_key)))
+        self.metadata_choices = MetadataChoices(MetadataChoiceRepo(self), runtime_metadata_files)
         from yt_playlist.controllers.artist_state import ArtistState
         from yt_playlist.repos.artist_state import ArtistStateRepo
         self.artist_state = ArtistState(ArtistStateRepo(self))
@@ -173,11 +218,8 @@ def bind(self):
         from yt_playlist.controllers.albums import Albums
         from yt_playlist.repos.albums import AlbumRepo
         self.albums = Albums(AlbumRepo(self), self.artists, self.genres)
-        self.playlist_recipes = PlaylistRecipes(PlaylistRecipesRepo(self), collection_recovery.RecoveryFiles(
-            collection_recovery.root_for_database(self._db_path, self._evidence_key)), lambda: self._lock)
-        self.road_trip = RoadTrips(RoadTripRepo(self),
-            collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
-            self.artists)
+        self.playlist_recipes = PlaylistRecipes(PlaylistRecipesRepo(self), recovery_files, lambda: self._lock)
+        self.road_trip = RoadTrips(RoadTripRepo(self), recovery_files, self.artists)
         from yt_playlist.controllers.recording_keys import RecordingKeys
         from yt_playlist.repos.recording_keys import RecordingKeysRepo
         from yt_playlist.controllers.listening_calendar import ListeningCalendar
@@ -193,16 +235,16 @@ def bind(self):
             library_changed=lambda now: onboarding_evidence.library_changed(self, now),
             first_sounds=lambda now: onboarding_evidence.first_sounds(self, now))
         self.discovery = Discovery(DiscoveryRepo(self), self.artists, self.rec_eligibility,
-            collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
+            recovery_files,
             tracks=self.tracks, albums=self.albums, genres=self.genres,
             metadata=self.metadata_choices, keys=self.recording_keys, proposals=self.rec_proposals,
             progress=self.onboarding_progress)
         self.recap = Recap(RecapRepo(self), self.genres)
         self.radio_checkpoints = RadioCheckpoints(RadioCheckpointRepo(self), self.tracks,
-            collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
+            recovery_files,
             lambda: self._lock, evidence=lambda: self.rec_ledger.evidence())
         self.sync = LibrarySync(SyncRepo(self),
-            collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
+            recovery_files,
             changed=lambda now: onboarding_evidence.library_changed(self, now))
         self.radio_catalog = RadioCatalogRepo(self)
         self.summary_inputs = SummaryInputs(SummaryInputsRepo(self), self.settings)
@@ -211,7 +253,7 @@ def bind(self):
         from yt_playlist.controllers.actions import Actions
         from yt_playlist.core.action_backup_files import ActionBackupFiles
         action_root = collection_recovery.root_for_database(self._db_path, self._evidence_key)
-        self.actions = Actions(ActionRepo(self), collection_recovery.RecoveryFiles(action_root), ActionBackupFiles(action_root),
+        self.actions = Actions(ActionRepo(self), recovery_files, ActionBackupFiles(action_root),
             str(self._db_path) if self._db_path else f'memory-{id(self.conn)}', lambda: self._lock)
         self.accounts = Accounts(AccountRepo(self), paused=lambda: self.activity_paused)
         from yt_playlist.controllers.album_aliases import AlbumAliases
@@ -228,12 +270,11 @@ def bind(self):
         from yt_playlist.library.listening_window import active_session, first_steering_session
         from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
         self.rec_model = RecommendationModel(RecModelRepo(self), self.settings, self.player_events,
-            self.genres, self.embeddings, collection_recovery.RecoveryFiles(
-                collection_recovery.root_for_database(self._db_path, self._evidence_key)), lambda: self._lock,
+            self.genres, self.embeddings, recovery_files, lambda: self._lock,
             active_session=lambda now: active_session(self, now),
             first_session=lambda at, until: first_steering_session(self, at, until),
             permanent=lambda: self.memoized_read('listener-permanent-weights',
-                lambda: self.rec_proposals.proposal_fields(PERMANENT_SURFACE, ('weights',))))
+                lambda: _cached_permanent_weights(self, PERMANENT_SURFACE)))
         from yt_playlist.controllers.recording_associations import RecordingAssociations
         self.recording_associations = RecordingAssociations(RecordingAssociationsRepo(self), self.metadata_choices,
             self.recording_keys, self.discovery, self.listening_calendar, self.rec_model, ratings=tracks)
@@ -270,22 +311,19 @@ def bind(self):
         from yt_playlist.controllers.musical_profiles import MusicalProfiles
         from yt_playlist.core import vibe_model_files
         from yt_playlist.composition import vibe_provenance
-        from yt_playlist.repos import profile_files, metadata_runtime_files, sample_files
-        from yt_playlist.repos.audio_metadata_files import AudioMetadataFiles
-        metadata_files = AudioMetadataFiles(metadata_runtime_files.root_for_database(self._db_path, self._evidence_key))
         provenance_files = vibe_provenance.ProvenanceFiles(
             file_paths.root_for_database(self._db_path, self._evidence_key, 'vibe-provenance'))
         self.vibe_models = VibeModels(VibeModelsRepo(self), vibe_model_files.VibeModelFiles(
             file_paths.root_for_database(self._db_path, self._evidence_key, 'vibe-models')),
             file_repository=VibeModelsRepo(getattr(self, '_evidence_source', self)))
         self.vibe_predictions = VibePredictions(VibePredictionsRepo(self), provenance_files,
-            sample_files.SampleFiles(sample_files.root_for_database(self._db_path, self._evidence_key)),
-            metadata_files, self.vibe_models,
+            samples,
+            audio_metadata_files, self.vibe_models,
             self.rec_refresh, self.genres,
             file_repository=VibePredictionsRepo(getattr(self, '_evidence_source', self)))
         self.musical_profiles = MusicalProfiles(MusicalProfilesRepo(self),
             profile_files.ProfileFiles(file_paths.root_for_database(self._db_path, self._evidence_key, 'profiles')),
-            metadata_files, self.vibe_predictions, self.rec_refresh,
+            audio_metadata_files, self.vibe_predictions, self.rec_refresh,
             file_repository=MusicalProfilesRepo(getattr(self, '_evidence_source', self)))
         self.charts = Charts(ChartsRepo(self), presentation=self.tracks.recording_presentation)
         hooks = self.command_hooks
@@ -301,13 +339,12 @@ def bind(self):
         from yt_playlist.core.playlist_backup_files import PlaylistBackupFiles
         self.playlist_backups = PlaylistBackups(PlaylistBackupsRepo(self), PlaylistBackupFiles())
         self.audio_vibes = AudioVibes(AudioVibesRepo(self),
-            sample_files.SampleFiles(sample_files.root_for_database(self._db_path, self._evidence_key)),
-            self.prepared_content, AudioMetadataFiles(
-                metadata_runtime_files.root_for_database(self._db_path, self._evidence_key)))
+            samples,
+            self.prepared_content, audio_metadata_files)
         self.search = Search(SearchRepo(self))
         from yt_playlist.controllers.enrichment import Enrichment
         self.enrichment = Enrichment(EnrichmentRepo(self), self.metadata_choices,
-            RuntimeMetadataFiles(metadata_runtime_root(self._db_path, self._evidence_key)), self.artists,
+            runtime_metadata_files, self.artists,
             enriched=partial(hooks.emit, 'enriched'))
         self.enrichment_reports = EnrichmentReports(EnrichmentReportsRepo(self),
             partial(metadata_runtime_files.read_at,
@@ -315,7 +352,7 @@ def bind(self):
         from yt_playlist.controllers.enrichment_state import EnrichmentState
         from yt_playlist.providers.enrichment import load_config
         self.enrichment_state = EnrichmentState(EnrichmentStateRepo(self), self.metadata_choices,
-            RuntimeMetadataFiles(metadata_runtime_root(self._db_path, self._evidence_key)),
+            runtime_metadata_files,
             self.enrichment, lambda: [provider['name'] for provider in load_config(self) if provider['enabled']])
         from yt_playlist.core.maintenance_context import MaintenanceDatabase
         maintenance = MaintenanceDatabase(self.conn, self._lock, self._db_path, lambda: self.activity_paused)
@@ -330,7 +367,7 @@ def bind(self):
             managed_retention(maintenance, getattr(self, '_evidence_source', self)._playback_feedback,
                               self._evidence_key, store=self),
             CollectionRetention(maintenance, CollectionRetentionRepo(maintenance),
-                collection_recovery.root_for_database(self._db_path, self._evidence_key)),
+                recovery_files.root),
             undo=UndoRetention(UndoRetentionRepo(self), backups_dir=runtime_paths.backups_dir,
                 locks_dir=lambda: runtime_paths.data_dir() / 'undo-locks',
                 database_identity=self.actions.database_identity))
@@ -345,12 +382,11 @@ def bind(self):
         self.trends = Trends(TrendsRepo(self), self.rec_proposals)
         from yt_playlist.controllers.history import History
         from yt_playlist.controllers.history_maintenance import HistoryMaintenance
-        from yt_playlist.repos.history_files import HistoryRepairFiles
+        from yt_playlist.repos.repair import HistoryRepairFiles
         history = HistoryRepo(self)
         self.history = History(history, self.artists, HistoryMaintenance(
             history, HistoryRepairFiles(), lambda: self._lock),
             lambda: self.transient_radio_playlists, lambda: self._lock, self.listening_calendar, self.discovery,
-            source_files=collection_recovery.RecoveryFiles(
-                collection_recovery.root_for_database(self._db_path, self._evidence_key)),
+            source_files=recovery_files,
             progress=self.onboarding_progress, listened=lambda now: onboarding_evidence.listened(self, now))
 

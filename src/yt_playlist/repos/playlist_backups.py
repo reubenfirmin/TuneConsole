@@ -1,7 +1,7 @@
 """SQL ownership and completion of pre-deletion playlist captures."""
 from uuid import uuid4
 
-from yt_playlist.core.playlist_backup_paths import record_id
+from yt_playlist.core.file_paths import playlist_backup_record_id as record_id
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.collection_file_writes import validate_receipt
 

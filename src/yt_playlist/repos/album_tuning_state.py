@@ -11,7 +11,7 @@ TUNING = 'album_menu_tuning'
 REFRESH = 'album_menu_refresh'
 
 
-def get(conn, key, default=None):
+def read_document(conn, key, default=None):
     value = PREPARATION.read(conn, key)
     if value is None:
         return default
@@ -22,7 +22,12 @@ def get(conn, key, default=None):
     ))
     value['genres'] = [redirects.get(genre, genre) if genre is not None else label
                        for genre, label in genres]
-    return json.dumps(value)
+    return value
+
+
+def get(conn, key, default=None):
+    value = read_document(conn, key)
+    return json.dumps(value) if value is not None else default
 
 
 def put(conn,values):
@@ -30,7 +35,7 @@ def put(conn,values):
         if not raw:
             PREPARATION.clear(conn, TUNING)
             continue
-        value = json.loads(raw)
+        value = json.loads(raw) if isinstance(raw, str) else raw
         if not isinstance(value,dict) or set(value)!={'until','values','genres'}:
             raise ValueError('Unsupported temporary album controls')
         controls = value['values']

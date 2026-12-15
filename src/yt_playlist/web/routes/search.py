@@ -14,6 +14,7 @@ class SongSave(BaseModel):
     check: bool = False
     saved: bool = True
     action_id: UUID | None = None
+    record_choice: bool = True
 
 
 class SongPlay(BaseModel):
@@ -53,7 +54,8 @@ def build(ctx) -> APIRouter:
                                 onboarding=selection.onboarding, check=selection.check, saved=selection.saved,
                                 choice_id=str(selection.action_id or uuid4()))
             choice_id = result.pop('choice_id', None)
-            if result.get('library_saved') is True and result.get('state') == 'saved' and choice_id:
+            if (selection.record_choice and result.get('library_saved') is True
+                    and result.get('state') == 'saved' and choice_id):
                 recording = store.tracks.recording_for_source(selection.video_id)
                 if recording is not None:
                     search_choices.choose(store, recording, choice_id, ctx.now_fn())

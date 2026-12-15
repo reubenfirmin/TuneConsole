@@ -2,7 +2,7 @@
 {% block title %}Road Trip · TuneConsole{% endblock %}
 {% block page_class %}page-road-trip{% endblock %}{% block body %}
 <div class="page-head rt-hero">
-  <img class="rt-hero-art" src="/static/road-trip-hero.png" alt="An open road winding toward a vivid sunset" fetchpriority="high">
+  <img class="rt-hero-art" src="/static/road-trip-hero.webp" alt="An open road winding toward a vivid sunset" fetchpriority="high">
   <div class="rt-hero-copy">
     <h1>Road Trip</h1>
     <p>Bring everyone along. Blend your library with the artists and genres your passengers love,
@@ -11,7 +11,7 @@
 </div>
 
 {# Keep the selected accordion section outside the content replaced when the mix updates. #}
-<div class="rt-workspace" data-road-trip-screen x-data="roadTripScreen('{{ 'theirs' if draft else 'mix' }}')"
+<div class="rt-workspace" data-road-trip-screen x-data="roadTripScreen({{ 'null' if draft else "'mix'" }})"
      @app-page-leaving.window="saveRecovery($event)"
      @app-page-changed.window="restoreRecovery($event)"
      @road-trip-lookup="lookupChanged($event)"
@@ -30,7 +30,6 @@
     <div class="rt-loading-message" role="status" aria-live="polite">
       <span class="spinner" aria-hidden="true"></span>
       <strong x-text="loadingMessage"></strong>
-      <span>This can take a moment.</span>
     </div>
   </div>
 </div>

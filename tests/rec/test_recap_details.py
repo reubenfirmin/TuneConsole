@@ -322,3 +322,27 @@ def test_worker_bakes_all_three_screens_and_replaces_overlapping_old_beats(store
     assert {"new_this_month", "different", "same"} <= set(kinds)
     assert not {"new", "diversity", "revival"} & set(kinds)
     assert store.rec_proposals.get_proposals("trend_rollups")["story"] == payload["story"]
+
+
+def test_2636_sorts_mixed_artist_ids_and_string_keys_without_type_error(data):
+    from yt_playlist.rec.recap_details import comparison_screens
+
+    data["artist_labels"] = {42: "Alpha Band"}
+    add_plays(data, "2026-09", days=3, per_day=3, artist="Alpha Band", variants=3)
+    for key in [k for k in data["meta"] if k.startswith("Alpha Band:")]:
+        data["meta"][key]["artist_ids"] = (42,)
+    add_plays(data, "2026-09", days=3, per_day=3, artist="Zulu Band", variants=3)
+
+    beat = new_this_month(data, "2026-09")
+    assert beat is not None
+    artists = next(g for g in beat["groups"] if g["label"] == "Artists")["entries"]
+    assert [entry["title"] for entry in artists] == ["Alpha Band", "Zulu Band"]
+
+    # Also verify comparison_screens tolerates mixed int artist IDs and string keys.
+    for month in ("2026-04", "2026-05", "2026-06", "2026-09"):
+        add_plays(data, month, days=4, per_day=3, artist="Mixed Resolved", variants=3)
+        for key in [k for k in data["meta"] if k.startswith("Mixed Resolved:")]:
+            data["meta"][key]["artist_ids"] = (42,)
+        add_plays(data, month, days=4, per_day=3, artist="Mixed Unresolved", variants=3)
+    current, previous = baselines(data, "2026-09")
+    assert comparison_screens(current, previous, artist_labels={42: "Alpha Band"}) is not None

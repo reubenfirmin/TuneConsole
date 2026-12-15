@@ -1,7 +1,7 @@
 """Journeys consume saved intensity; they cannot derive a competing definition."""
 import pytest
 from tests.musical_support import publish_intensities
-from yt_playlist.rec import arc_energy, home_cards, journeys, musical_character, recipes
+from yt_playlist.rec import home_cards, journeys, musical_character, recipes
 
 
 def profile(value):
@@ -11,8 +11,8 @@ def profile(value):
 
 def test_unchanged_recording_keeps_its_intensity_in_different_pools():
     profiles = {'slow_heavy': profile(.9), 'fast_gentle': profile(.2)}
-    alone = arc_energy.arc_energies(['slow_heavy'], profiles)
-    together = arc_energy.arc_energies(['slow_heavy', 'fast_gentle', 'unknown'], profiles)
+    alone = musical_character.arc_energies(['slow_heavy'], profiles)
+    together = musical_character.arc_energies(['slow_heavy', 'fast_gentle', 'unknown'], profiles)
     assert alone['slow_heavy'] == together['slow_heavy'] == .9
     assert together['fast_gentle'] == .2
     assert together['unknown'] == .5
@@ -20,12 +20,12 @@ def test_unchanged_recording_keeps_its_intensity_in_different_pools():
 
 @pytest.mark.parametrize('value', [None, float('nan'), float('inf'), True, -.1, 1.1])
 def test_unknown_or_invalid_evidence_orders_neutrally(value):
-    assert arc_energy.arc_energies(['k'], {'k': profile(value)}) == {'k': .5}
+    assert musical_character.arc_energies(['k'], {'k': profile(value)}) == {'k': .5}
 
 
 def test_energy_arc_peaks_in_middle_using_the_shared_dimension():
     keys = [f'k{i}' for i in range(12)]
-    values = arc_energy.arc_energies(keys, {key: profile(i / 11) for i, key in enumerate(keys)})
+    values = musical_character.arc_energies(keys, {key: profile(i / 11) for i, key in enumerate(keys)})
     order = journeys.journey_order(keys, 'energy_arc', seed=1, feat=lambda key: {
         'artist': key, 'genre': 'Metal', 'energy': values[key], 'decade': None, 'plays': 0, 'recency': 0})
     assert sum(values[key] for key in order[4:8]) > sum(values[key] for key in order[:4])

@@ -1,5 +1,6 @@
 """SQL identities and selected immutable listening evidence records."""
 from yt_playlist.core.evidence_paths import record_key
+from yt_playlist.repos import collection_file_writes
 from yt_playlist.repos.collection_file_writes import validate_receipt
 
 
@@ -43,14 +44,12 @@ def complete(conn, records, previous):
         raise ValueError('Listening evidence changed during file publication')
     for (kind, key), (identity, digest, size) in records.items():
         subkind, oid = record_key(kind, key)
-        changed = conn.execute(
-            "UPDATE collection_file_writes SET file_status='ready' "
-            "WHERE kind='listening-evidence' AND file_address=? "
-            "AND receipt_subkind=? AND owner_id=? AND content_digest=? AND byte_size=? AND file_status='pending'",
+        collection_file_writes.complete_ready(
+            conn, 'listening-evidence',
+            'file_address=? AND receipt_subkind=? AND owner_id=? AND content_digest=? AND byte_size=?',
             (identity, subkind, oid, digest, size),
-        ).rowcount
-        if changed != 1:
-            raise ValueError('Listening evidence differs from its reservation')
+            error_message='Listening evidence differs from its reservation',
+        )
         conn.execute(
             "UPDATE collection_file_writes SET selected=0 WHERE kind='listening-evidence' "
             'AND receipt_subkind=? AND owner_id=? AND selected=1',

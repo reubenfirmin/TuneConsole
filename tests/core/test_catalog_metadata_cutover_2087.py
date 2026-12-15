@@ -16,10 +16,10 @@ from yt_playlist.core.migrations import (
     schema_bootstrap,
 )
 from yt_playlist.core.schema_contract import MigrationError
+from tests import catalog_write_support as catalog_writes
 from yt_playlist.repos import (
     artist_credit_storage,
     association_work,
-    catalog_writes,
     metadata_history,
     metadata_runtime,
     recording_relationships,

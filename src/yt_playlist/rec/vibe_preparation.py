@@ -6,7 +6,7 @@ from yt_playlist.rec.vibe_recording_rules import measured as measured_values, _m
 from yt_playlist.rec import acousticbrainz_vibe_preparation
 
 
-GROOM_INTERVAL = 15 * 60
+GROOM_INTERVAL = 6 * 3600
 
 
 def _groom_due(store, now=None):
@@ -29,7 +29,9 @@ def due(store):
 def step(store, batch=32):
     now = time.monotonic()
     if _groom_due(store, now):
-        store.vibe_predictions.queue(['*'])
+        pending = store.vibe_predictions.pending()
+        if not pending or pending['group_key'] != '*':
+            store.vibe_predictions.queue(['*'])
         store._next_vibe_groom_at = now + GROOM_INTERVAL
     dispatched = store.vibe_predictions.fanout(batch)
     if acousticbrainz_vibe_preparation.step(store) or acousticbrainz_vibe_preparation.rescore(store, batch):

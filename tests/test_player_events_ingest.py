@@ -27,8 +27,7 @@ def test_playback_kind_persists_fields_and_payload(configured_store):
     e = s.player_events.player_events_since(0)[0]
     assert e["kind"] == "track_exit" and e["video_id"] == "v1" and e["position"] == 19.5
     assert e["playlist_ytm_id"] == "PL9"
-    assert json.loads(e["payload"]) == {
-        "shuffle": "true", "repeat": "NONE", "capture_id": captured["capture_id"]}
+    assert json.loads(e["payload"]) == {"capture_id": captured["capture_id"]}
 
 
 def test_unknown_kind_rejected(configured_store):

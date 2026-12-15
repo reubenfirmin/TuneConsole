@@ -94,12 +94,6 @@ class AudioVibesRepo(Repo):
         return row[0] if row else None
 
     @synchronized
-    def annotation_heads(self, run_id):
-        rows = self.conn.execute('SELECT a.* FROM audio_annotations a WHERE a.run_key=? AND ' +
-            audio_annotations.HEAD + ' ORDER BY a.kind,a.created_at,a.taxonomy_version', (run_id,))
-        return [audio_annotations.decode(self.conn, rows, row) for row in rows]
-
-    @synchronized
     def annotation_counts(self, run_id):
         return dict(self.conn.execute('SELECT kind,COUNT(*) FROM audio_annotations '
                                      'WHERE run_key=? GROUP BY kind', (run_id,)))

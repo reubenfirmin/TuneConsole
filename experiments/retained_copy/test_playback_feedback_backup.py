@@ -16,7 +16,7 @@ from tests.playback_feedback_support import event
 from yt_playlist.core import fao, playback_inbox_file
 from yt_playlist.composition import playback_feedback
 from yt_playlist.composition.store import Store
-from yt_playlist.composition.playback_inbox_composition import inbox_for_database
+from yt_playlist.composition.application_lifecycle import inbox_for_database
 
 
 @pytest.fixture

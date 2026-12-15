@@ -217,8 +217,12 @@ class MusicSearch:
                     apply()
                     self.actions.update_action(action_id, 'executed', self.now())
 
-            rows = self._search(account, client, query, fresh=True)
-            raw = next((row for row in rows if row.get('videoId') == video), None)
+            rows, raw = [], None
+            for result_filter in ('songs', None, 'videos'):
+                rows = self._search(account, client, query, fresh=True, result_filter=result_filter)
+                raw = next((row for row in rows if row.get('videoId') == video), None)
+                if raw is not None:
+                    break
             # A stale or forged control cannot remove a song retained by another
             # collection. Pending writes still need their original reconciliation.
             if not saved and not prior and self.tracks.song_library_membership(video)['retained']:
@@ -266,3 +270,10 @@ class MusicSearch:
                     return {'video_id': video, 'state': 'retry'}
                 self.logger.warning('Song library save awaits confirmation: %s', video, exc_info=True)
             return {'video_id': video, 'state': 'pending'}
+
+
+def mirror_song_library_status(store, clients, token):
+    """Best-effort async YouTube library status mirror routed through the shared YouTube layer."""
+    from yt_playlist.controllers.youtube.accounts import client_for
+    _, client = client_for(store, clients)
+    return client.edit_song_library_status([token])

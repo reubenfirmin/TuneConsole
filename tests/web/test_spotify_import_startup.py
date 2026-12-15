@@ -8,7 +8,7 @@ from tests.test_spotify_album_import import AlbumClient, album_zip
 from tests.web.test_spotify_data_route import _import_library, _select_library, _wait_for_library_job
 from yt_playlist.web.app import create_app
 from yt_playlist.composition.spotify_transfer_composition import commands
-from yt_playlist.web.spotify_import import current_job
+from tests.spotify_import_support import current_job
 
 
 @pytest.mark.parametrize("phase", ["prepare_spotify_library", "import_spotify_library"])

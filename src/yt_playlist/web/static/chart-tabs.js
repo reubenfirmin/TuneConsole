@@ -24,7 +24,16 @@ window.chartTabs = ({view, range}) => ({
             if (signal.aborted || location.href !== from) return false;
             const panel = template.content.firstElementChild;
             if (panel?.dataset.chartPanel !== next) throw new Error('Unexpected chart response');
-            this.$root.append(panel);
+            if (window.Alpine?.mutateDom && window.Alpine?.initTree) {
+                window.Alpine.mutateDom(() => this.$root.append(panel));
+                window.Alpine.initTree(panel);
+            } else {
+                this.$root.append(panel);
+            }
+            window.htmx?.process(panel);
+            await Promise.resolve();
+            await this.$nextTick();
+            if (signal.aborted || location.href !== from) return false;
             return true;
         } catch (error) {
             if (!controller.signal.aborted) console.debug('[Charts] Tab unavailable', error);
@@ -46,9 +55,9 @@ window.chartTabs = ({view, range}) => ({
                 location.href = '/charts?' + params;
                 return;
             }
-            const cached = this.$root.querySelector('[data-chart-panel="' + CSS.escape(next) + '"]');
-            if (!cached && !await this.loadPanel(next)) return;
         }
+        const cached = this.$root.querySelector('[data-chart-panel="' + CSS.escape(next) + '"]');
+        if (!cached && !await this.loadPanel(next)) return;
         this.view = next;
         if (push) history.pushState(null, '', '/charts?' + params);
     },

@@ -48,14 +48,14 @@
   </div>
 </div>
 
-  {% if listening_edition.available %}
-  <section x-show="view === 'home'" x-cloak aria-label="Listening journal">
+  {% if chart_view == 'home' and listening_edition.available %}
+  <section data-chart-panel="home" x-show="view === 'home'" x-cloak aria-label="Listening journal">
     {% include "_partials/listening_editorial.html" %}
   </section>
   {% endif %}
 
-  {% if listening_charts_enabled %}
-  <section x-show="view === 'analytics'" x-cloak aria-label="Listening analytics">
+  {% if chart_view == 'analytics' and listening_charts_enabled %}
+  <section data-chart-panel="analytics" x-show="view === 'analytics'" x-cloak aria-label="Listening analytics">
     {% with analytics_mode='charts' %}{% include "_partials/listening_analytics.html" %}{% endwith %}
   </section>
   {% endif %}

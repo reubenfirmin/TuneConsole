@@ -161,16 +161,20 @@ class CpuDiagnostics:
         return counts
 
     def _run(self):
-        previous = (time.monotonic(), time.process_time(), self._native_cpu())
+        previous = (time.monotonic(), time.process_time(), None)
         last_report = float("-inf")
         while not self._stop.wait(self.interval):
             try:
-                now, cpu, native = time.monotonic(), time.process_time(), self._native_cpu()
+                now, cpu = time.monotonic(), time.process_time()
                 elapsed = now - previous[0]
                 percent = 100 * (cpu - previous[1]) / elapsed
-                if percent >= self.threshold and now - last_report >= self.cooldown:
+                report_due = percent >= self.threshold and now - last_report >= self.cooldown
+                native = (self._native_cpu()
+                          if report_due or percent >= min(self.threshold * 0.5, 25.0)
+                          else None)
+                if report_due:
                     last_report = now
-                    self._report(now, percent, elapsed, native, previous[2])
+                    self._report(now, percent, elapsed, native, previous[2] or {})
                 previous = (now, cpu, native)
             except Exception:
                 logger.warning("CPU diagnostics snapshot failed", exc_info=True)

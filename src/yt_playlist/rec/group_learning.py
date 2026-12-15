@@ -4,10 +4,20 @@ A new choice supports its displayed stable group, not every generated song.
 Older saved titles and rough genres can still be interpreted against today's
 groups without loading an earlier group tree or version.
 """
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
+import hashlib
+import json
+import os
 import re
+import threading
 
+from yt_playlist.core.file_paths import document_record_path as record_path
 from yt_playlist.rec import choice_bandit, musical_profiles
+from yt_playlist.repos.state_document_files import CHOICES
+
+_ESTIMATES_CACHE_LOCK = threading.Lock()
+_ESTIMATES_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
+_ESTIMATES_CACHE_MAX = 16
 
 POLICY = 'displayed-themes-across-groups-5'
 
@@ -181,21 +191,55 @@ def compile(observations, now, head, *, params, excluded, axes=None, estimates_o
 
 def current_state(store, preview, now, *, estimates_only=False):
     """Reuse estimates or remap saved themes, without replaying songs or old trees."""
-    stats = store.rec_proposals.get_proposals('group_choice_bandit') or {}
     parameters = choice_bandit.parameters(store)
+    descriptors = tuple(sorted((group['group_id'], tuple(tuple(genre) for genre in group.get('genres', ())))
+                               for group in preview['groups']))
+    cache_key = None
+    db_path = getattr(store, '_db_path', None)
+    if estimates_only and db_path is not None and CHOICES.available(store.conn):
+        ref = CHOICES.reference(store.conn, 'group_choice_bandit')
+        if ref is not None:
+            try:
+                st = os.stat(record_path(CHOICES.directory(store.conn), ref[0]))
+                descriptors_digest = hashlib.sha256(repr(descriptors).encode()).hexdigest()
+                params_key = json.dumps(parameters, sort_keys=True, separators=(',', ':'))
+                cache_key = (
+                    str(db_path), tuple(ref), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                    descriptors_digest, params_key,
+                )
+            except OSError:
+                cache_key = None
+            if cache_key is not None:
+                with _ESTIMATES_CACHE_LOCK:
+                    entry = _ESTIMATES_CACHE.get(cache_key)
+                    if entry is not None:
+                        _ESTIMATES_CACHE.move_to_end(cache_key)
+                        cached_at, min_expires_at, rows_tuple = entry
+                        if cached_at <= now and (min_expires_at is None or now < min_expires_at):
+                            return {'rows': [dict(row) for row in rows_tuple]}
+                        return {}
+
+    stats = store.rec_proposals.get_proposals('group_choice_bandit') or {}
     if stats.get('at', now) > now or stats.get('parameters') != parameters:
         return {}
     themes = [theme for theme in stats.get('themes', ()) if theme['expires_at'] > now]
     if not themes:
         return {}
     # Current descriptors can reinterpret saved choices after a group move.
-    descriptors = tuple(sorted((group['group_id'], tuple(tuple(genre) for genre in group.get('genres', ())))
-                               for group in preview['groups']))
-    return store.memoized_read(('group-choice-current', stats.get('state_version'), descriptors,
+    result = store.memoized_read(('group-choice-current', stats.get('state_version'), descriptors,
                                 len(themes), estimates_only),
         lambda: compile(themes, now, preview, params=parameters,
             excluded=dict.fromkeys(stats.get('excluded', {}), 0),
             axes=store.genres.feature_axes(genre_labels(themes, preview)), estimates_only=estimates_only))
+    if cache_key is not None:
+        min_expires_at = min(theme['expires_at'] for theme in themes)
+        rows_tuple = tuple(dict(row) for row in result.get('rows', ()))
+        with _ESTIMATES_CACHE_LOCK:
+            _ESTIMATES_CACHE[cache_key] = (stats.get('at', now), min_expires_at, rows_tuple)
+            _ESTIMATES_CACHE.move_to_end(cache_key)
+            while len(_ESTIMATES_CACHE) > _ESTIMATES_CACHE_MAX:
+                _ESTIMATES_CACHE.popitem(last=False)
+    return result
 
 
 def current_allocation(store, preview, now, *, prior=None, recent=None):

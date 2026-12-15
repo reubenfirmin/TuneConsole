@@ -26,23 +26,20 @@ _LOCAL_OWNER = ("is_current=1 AND EXISTS(SELECT 1 FROM playlist_scopes owned "
                 "WHERE owned.id=playlists.playlist_scope_id AND "
                 "(owned.kind='app' OR (owned.kind='shared' AND playlists.account_id IS NOT NULL "
                 "AND owned.provider_playlist_id NOT IN ('LM','SE'))))")
-_ITEM_COLUMNS = ('track_source_id,recording_id,recording_reference,'
-                 'playback_source_policy,source_pin_id')
+_ITEM_COLUMNS = 'track_source_id,recording_id,recording_reference'
 
 
 def _saved_item(item):
     if len(item) == 3:
-        return (*item, None, None)
-    if len(item) == 5:
         return tuple(item)
-    raise ValueError('Playlist occurrence needs a source, recording, reference, policy and pin')
+    raise ValueError('Playlist occurrence needs a source, recording and reference')
 
 
 def _local_entries(conn, playlist_id, occurrence=None):
     return [dict(row) for row in conn.execute(f'''
         SELECT i.id,i.position,i.track_source_id,saved.id AS recording_id,i.recording_reference,
                s.source_ref,s.source_type,s.local_id,s.video_id AS primary_video_id,
-               i.playback_source_policy,i.source_pin_id,
+               s.effective_available AS available,
                t.title,t.artist,t.album,t.duration_s,t.thumbnail,
                saved.identity_key,p.device_generated
           FROM playlists p JOIN playlist_items i ON i.playlist_id=p.id
@@ -115,7 +112,7 @@ def restore_saved_playlist(conn, title, entries, *, account_id, remote, remote_p
         for flag in {row[3] is not None for row in prepared_items}:
             require_active_item_owner(conn, playlist_id, has_recording=flag)
         conn.executemany(f'INSERT INTO playlist_items(playlist_id,position,{_ITEM_COLUMNS}) '
-                         'VALUES (?,?,?,?,?,?,?)',
+                         'VALUES (?,?,?,?,?)',
                          prepared_items)
         state = device_playlist(conn, playlist_id)
         baseline = {'title': title, 'local_revision': state['content_hash'], 'confirmed_at': now,
@@ -154,9 +151,23 @@ def create_device_playlist(conn, title, entries, *, generated=False, membership_
             if version_revision(conn) != membership_revision:
                 raise ActionInputError('version_preview_changed')
         now = time.time() if now is None else now
-        conn.execute('INSERT INTO playlist_scopes(id,kind,origin,adopted,group_name) '
-                     "VALUES (?,'app',?,?,?)", (scope, 'tuneconsole' if generated else None,
-                                               0 if generated else None, 'Generated' if generated else None))
+        existing_scope = conn.execute(
+            'SELECT kind FROM playlist_scopes WHERE id=?',
+            (scope,),
+        ).fetchone() if creation_key else None
+        if existing_scope is not None:
+            if existing_scope[0] != 'app':
+                raise ActionInputError('playlist_scope_conflict')
+            update_app_scope_provider(conn, scope, None)
+            conn.execute(
+                'UPDATE playlist_scopes SET origin=?,adopted=?,group_name=? WHERE id=?',
+                ('tuneconsole' if generated else None, 0 if generated else None,
+                 'Generated' if generated else None, scope),
+            )
+        else:
+            conn.execute('INSERT INTO playlist_scopes(id,kind,origin,adopted,group_name) '
+                         "VALUES (?,'app',?,?,?)", (scope, 'tuneconsole' if generated else None,
+                                                   0 if generated else None, 'Generated' if generated else None))
         require_scope_owner(conn, scope, account_id)
         revision = uuid4().hex
         playlist_id = conn.execute(
@@ -170,7 +181,7 @@ def create_device_playlist(conn, title, entries, *, generated=False, membership_
         prepared_items = [(playlist_id, pos, *_saved_item(item)) for pos, item in enumerate(entries)]
         for flag in {row[3] is not None for row in prepared_items}:
             require_active_item_owner(conn, playlist_id, has_recording=flag)
-        conn.executemany(f'INSERT INTO playlist_items(playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?)',
+        conn.executemany(f'INSERT INTO playlist_items(playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?)',
                          prepared_items)
         conn.execute('WITH cover AS (SELECT t.thumbnail FROM playlist_items i '
                      'JOIN catalog_tracks t ON t.id=i.track_source_id WHERE i.playlist_id=? '
@@ -210,7 +221,7 @@ def add_import_matches(conn, playlist_id, entries):
             for _, (source_id, recording_id, reference) in additions:
                 if reference not in known:
                     source_rows.append([identities[reference] if identities else None,
-                                        source_id, recording_id, reference, None, None])
+                                        source_id, recording_id, reference])
                     known.add(reference)
             source_rows.sort(key=lambda item: int(item[3][len(prefix):]))
             # Existing non-source occurrences keep their absolute slots.
@@ -229,7 +240,7 @@ def add_import_matches(conn, playlist_id, entries):
         previous = recording_library.affected(conn, playlists=(playlist_id,), include_sources=False)
         conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlist_id,))
         conn.executemany(
-            f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
+            f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?)',
             ((item[0], playlist_id, position, *item[1:]) for position, item in enumerate(current)))
         undo = playlist_undo.read(conn, playlist_id)
         if undo is not None:
@@ -332,8 +343,7 @@ def prepare_transfer_copy(conn, source_id, account_id, title, now, projection):
         if source is None:
             raise ActionInputError('playlist_missing')
         items = list(conn.execute('''
-            SELECT i.id,i.track_source_id,i.recording_id,i.recording_reference,
-                   i.playback_source_policy,i.source_pin_id
+            SELECT i.id,i.track_source_id,i.recording_id,i.recording_reference
             FROM playlist_items i
             WHERE i.playlist_id=? ORDER BY i.position
         ''', (source_id,)))
@@ -343,9 +353,8 @@ def prepare_transfer_copy(conn, source_id, account_id, title, now, projection):
                    'projection': [{'position': positions[item['local_id']],
                                    'video_id': item['video_id']} for item in projection],
                    'started_at': now}
-        entries = [(item['track_source_id'], item['recording_id'],
-                    item['recording_reference'], item['playback_source_policy'],
-                    item['source_pin_id']) for item in items]
+        entries = [(item['track_source_id'], item['recording_id'], item['recording_reference'])
+                   for item in items]
         playlist_id = create_device_playlist(
             conn, title, entries, account_id=account_id, now=now, mirror_attempt=attempt)
         copied = list(conn.execute('''
@@ -428,8 +437,7 @@ def publish_transfer_copy(conn, playlist_id, account_id, provider_playlist_id, m
 
 
 def edit_device_playlist(conn, playlist_id, revision, action, *, occurrence=None, title='',
-                         added=(), membership_revision=None, before=None,
-                         source_policy=None, source_pin_id=None, now=None):
+                         added=(), membership_revision=None, before=None, now=None):
     with conn.atomic():
         row = conn.execute(
             f'SELECT title,local_revision,last_changed,playlist_scope_id FROM playlists WHERE id=? AND {_LOCAL_OWNER}',
@@ -480,10 +488,6 @@ def edit_device_playlist(conn, playlist_id, revision, action, *, occurrence=None
                 items.pop(position)
             elif action == 'truncate_after':
                 items = items[:position + 1]
-            elif action == 'source':
-                # Only the source-choice fields change. The saved recording,
-                # occurrence ID and its mirror projection stay the same.
-                item[4], item[5] = source_policy, source_pin_id
             elif action in ('up', 'down'):
                 new_position = position + (-1 if action == 'up' else 1)
                 if 0 <= new_position < len(items):
@@ -500,29 +504,24 @@ def edit_device_playlist(conn, playlist_id, revision, action, *, occurrence=None
         if items == prior and name == row['title']:
             return True
         # Ordered occurrences retain IDs through reordering and undo.
-        # Avoid rewriting untouched prefix/other rows on common suffix or source edits.
+        # Avoid rewriting untouched prefix/other rows on common suffix edits.
         if items != prior:
             prior_sources = {item[1] for item in prior if item[1] is not None}
             new_sources = {item[1] for item in items if item[1] is not None}
             changed_sources = prior_sources ^ new_sources
             if action == 'append' and items[:len(prior)] == prior:
                 conn.executemany(
-                    f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
+                    f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?)',
                     ((item[0], playlist_id, position, *item[1:])
                      for position, item in enumerate(items[len(prior):], start=len(prior))))
             elif action == 'truncate_after' and prior[:len(items)] == items:
                 conn.execute(
                     'DELETE FROM playlist_items WHERE playlist_id=? AND position>=?',
                     (playlist_id, len(items)))
-            elif action == 'source' and len(items) == len(prior):
-                conn.execute(
-                    'UPDATE playlist_items SET playback_source_policy=?, source_pin_id=? '
-                    'WHERE id=? AND playlist_id=?',
-                    (source_policy, source_pin_id, occurrence, playlist_id))
             else:
                 conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlist_id,))
                 conn.executemany(
-                    f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
+                    f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?)',
                     ((item[0], playlist_id, position, *item[1:]) for position, item in enumerate(items)))
         else:
             changed_sources = set()
@@ -540,8 +539,7 @@ def edit_device_playlist(conn, playlist_id, revision, action, *, occurrence=None
                     recording_library.affected(conn, entries=changed_sources, include_sources=False),
                     saved=False, listened=False,
                 )
-            if action != 'source':
-                recommendation_invalidation.playlist_items_changed(conn, playlist_id)
+            recommendation_invalidation.playlist_items_changed(conn, playlist_id)
         return True
 
 
@@ -565,7 +563,7 @@ def replace_device_playlist(conn, playlist_id, entries, *, now=None):
                            ^ {item[1] for item in items if item[1] is not None})
         conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlist_id,))
         conn.executemany(
-            f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
+            f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?)',
             ((item[0], playlist_id, position, *item[1:]) for position, item in enumerate(items)))
         revision = uuid4().hex
         conn.execute(

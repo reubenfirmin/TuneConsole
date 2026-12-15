@@ -80,7 +80,7 @@ def select(rows):
 
 
 def freeze(conn, output):
-    from yt_playlist.repos import research_metadata
+    from ..support import research_metadata
 
     if (output / 'sample.json').exists():
         raise ValueError('Pinned sample already exists; use a new output directory')
@@ -217,7 +217,7 @@ def connect(path):
 
 
 def main():
-    from yt_playlist.repos import research_metadata
+    from ..support import research_metadata
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['inspect', 'freeze', 'fetch'])

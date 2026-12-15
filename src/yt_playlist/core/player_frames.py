@@ -22,7 +22,7 @@ _BODY_CAP = 4096
 # A successful request is authoritative, including an explicit unlike. Player-bar readouts
 # remain untrusted for clearing a rating (see live_plays._STATUSES).
 _RATE_STATUS = {"like": "LIKE", "dislike": "DISLIKE", "removelike": "INDIFFERENT"}
-_PAYLOAD_EXTRAS = ("state", "volume", "muted", "tabMuted", "paused", "shuffle", "repeat", "outputEnded")
+_PAYLOAD_EXTRAS = ("state", "volume", "muted", "tabMuted", "paused", "outputEnded")
 
 
 def _extract_action_from_url(url):
@@ -50,6 +50,10 @@ def _watch_playlist(href, video):
     return None
 
 
+def _bounded_id(value):
+    return value if isinstance(value, str) and 0 < len(value) <= 128 else None
+
+
 def _curation_fields(kind, msg):
     """Best-effort (video_id, playlist_ytm_id, action) from an observed request. Unknown shapes
     yield Nones; the raw url/body/href payload is kept regardless, so nothing is lost."""
@@ -64,15 +68,17 @@ def _curation_fields(kind, msg):
         target = data.get("target")
         if not isinstance(target, dict):
             target = {}
-        video = target.get("videoId")
-        playlist = target.get("playlistId") or _watch_playlist(msg.get("href"), video)
+        video = _bounded_id(target.get("videoId")) or _bounded_id(msg.get("videoId"))
+        playlist = (_bounded_id(target.get("playlistId"))
+                    or _bounded_id(msg.get("playlistId"))
+                    or _watch_playlist(msg.get("href"), video))
         action = _extract_action_from_url(url)
         return video, playlist, action
     if kind == "playlist_edit":
         vids = [a.get("addedVideoId") or a.get("removedVideoId")
                 for a in (data.get("actions") or []) if isinstance(a, dict)]
-        vids = [v for v in vids if v]
-        return (vids[0] if vids else None), data.get("playlistId"), None
+        vids = [v for v in vids if _bounded_id(v)]
+        return (vids[0] if vids else _bounded_id(msg.get("videoId"))), _bounded_id(data.get("playlistId")) or _bounded_id(msg.get("playlistId")), None
     if kind == "subscription":
         return None, None, _extract_action_from_url(url)
     return None, None, None

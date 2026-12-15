@@ -67,8 +67,12 @@ def build(snapshot, *, previous=None, catalog=None, shared=None):
     references = {source[field] for source in affected for field in ('recordingReference', 'originalReference')}
     artists = {key: group for key, group in (catalog or {}).get('artists', {}).items() if key not in artist_ids}
     copies = {key: identities for key, identities in (catalog or {}).get('copies', {}).items() if key not in references}
+    recording_counts = {}
     for source in tracks.values():
         entry, artist_id = source['entry'], source['_artist_id']
+        recording_id = source.get('recordingId')
+        if recording_id is not None:
+            recording_counts[recording_id] = recording_counts.get(recording_id, 0) + 1
         if artist_id in artist_ids:
             artists.setdefault(artist_id, {'id': artist_id, 'artist': source['artist'], 'entries': []})[
                 'entries'].append(entry)
@@ -78,4 +82,5 @@ def build(snapshot, *, previous=None, catalog=None, shared=None):
         group = artists[identity]
         group['entries'] = _recording_entries(group['entries'])
     return {'tracks': tracks, 'artists': artists, 'copies': copies, 'shared': shared,
+            'recording_counts': recording_counts,
             'entries': _recording_entries(track['entry'] for track in tracks.values() if track['available'])}

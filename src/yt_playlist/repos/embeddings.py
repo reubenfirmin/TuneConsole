@@ -83,7 +83,17 @@ class EmbeddingRepo(_Repo):
     @lookup_read
     def rows(self, name, keys=None):
         with column_group_reads(self._store, 'recordings', 'identity'):
-            return _references.row_facts(self.conn, name, keys=keys)
+            if keys is None:
+                return _references.row_facts(self.conn, name, keys=None)
+            unique = list(dict.fromkeys(keys))
+            if not unique:
+                return []
+            if len(unique) <= 500:
+                return _references.row_facts(self.conn, name, keys=unique)
+            rows = []
+            for batch in chunked(unique):
+                rows.extend(_references.row_facts(self.conn, name, keys=batch))
+            return rows
 
     @lookup_read
     def head(self, name):

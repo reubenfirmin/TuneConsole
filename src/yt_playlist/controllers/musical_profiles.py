@@ -25,7 +25,29 @@ class MusicalProfiles:
         return self.files.write_reserved([record | {'file_id': identity}
             for record, identity in zip(records, identities, strict=True)])
 
+    def coalesce_sparse_packs(self, *, min_rows=8, min_packs=8, max_rows=128):
+        """Fold fragmented small profile packs into multi-record packs."""
+        if not hasattr(self.repository, 'sparse_pack_heads'):
+            return 0
+        moved = 0
+        for kind in ('recording', 'source'):
+            rows, sparse_count = self.repository.sparse_pack_heads(kind, min_rows=min_rows, limit=max_rows)
+            if sparse_count < min_packs or len(rows) < 2:
+                continue
+            cache = {}
+            values = [
+                (key, owner, self.files._original(kind, (key, owner, pub, size, version, digest), cache),
+                 version, digest)
+                for key, _raw, version, digest, owner, pub, size in rows
+            ]
+            references = self._write(kind, values)
+            if references:
+                moved += finalize(self.repository.commit_coalesced_pack, kind, references)
+        return moved
+
     def collect(self, now, *, limit=None, slice_limit=256, max_seconds=1.0):
+        if limit is None:
+            self.coalesce_sparse_packs()
         cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
         removed = 0
         if limit is not None:

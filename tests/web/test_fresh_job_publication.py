@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.composition import mode_composition, pool_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.web import jobs
 
 
@@ -21,7 +21,7 @@ def test_fresh_job_finishes_one_batch_without_repeating_discovery(monkeypatch, r
         if isinstance(result, Exception):
             raise result
         return result
-    monkeypatch.setattr(mode_composition, 'scheduled', prepare)
+    monkeypatch.setattr(pool_composition, 'scheduled', prepare)
     monkeypatch.setattr(jobs, 'activity_for', lambda ctx: SimpleNamespace(
         start_worker=lambda run, **kwargs: run()))
     ctx = SimpleNamespace(store=object(), now_fn=lambda: 1, jobs=jobs.SyncJobs(), client_provider=lambda: {},

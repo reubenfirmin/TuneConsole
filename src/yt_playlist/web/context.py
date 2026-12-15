@@ -51,6 +51,19 @@ def refresh_playlist_view(ctx, provider_playlist_id):
         ctx.logger.debug("refresh-view control not sent for %s", provider_playlist_id, exc_info=True)
 
 
+def _run_journal_turn(ctx, operation, label):
+    from yt_playlist.core import fao
+    from yt_playlist.core.work_errors import WorkBudgetExceeded
+    from yt_playlist.core.worker_coordinator import Again
+    try:
+        return True, operation()
+    except (fao.FileChanged, WorkBudgetExceeded):
+        return False, Again(0.5)
+    except Exception:
+        ctx.logger.warning('%s retained for retry', label, exc_info=True)
+        return False, Again(5)
+
+
 @dataclass
 class Ctx:
     store: object
@@ -96,47 +109,58 @@ class Ctx:
         if (playlists := getattr(self.store, 'playlists', None)) is not None:
             playlists.wake = lambda playlist_id=None: self.background_jobs.wake(
                 'playlist mirror', playlist_id=playlist_id)
+        if (capture := getattr(self.store, 'choice_capture', None)) is not None:
+            capture._on_capture = self._wake_on_capture
+
+    def _wake_on_capture(self, kind):
+        if kind == 'recording_rating':
+            return
+        coordinator = self.work.coordinator
+        if kind in {'rating', 'local_rating'}:
+            coordinator.wake('frontend journal')
+            coordinator.wake('observation journal')
+            return
+        coordinator.wake('observation journal')
 
     def _apply_frontend(self):
         from yt_playlist.composition.playback_feedback import apply_frontend
-        from yt_playlist.core import fao
-        from yt_playlist.core.work_errors import WorkBudgetExceeded
         from yt_playlist.core.worker_coordinator import Again
-        try:
-            completed = apply_frontend(self.store)
-        except (fao.FileChanged, WorkBudgetExceeded):
-            return None
-        except Exception:
-            self.logger.warning('Frontend journal retained for retry', exc_info=True)
-            return Again(5)
-        if completed:
+        ok, result = _run_journal_turn(self, lambda: apply_frontend(self.store), 'Frontend journal')
+        if not ok:
+            return result
+        if result:
+            if self.store.choice_capture.file.has_kinds(('recording_rating',)):
+                self.work.coordinator.wake('rating delivery')
             return Again(0)
 
     def _apply_observations(self):
         from yt_playlist.composition.playback_feedback import drain
-        from yt_playlist.core import fao
-        from yt_playlist.core.work_errors import WorkBudgetExceeded
         from yt_playlist.core.worker_coordinator import Again
+
+        feedback = getattr(self.store, 'playback_feedback', None)
+        if feedback is not None and not feedback.has_pending_observations():
+            return None
+        if getattr(self.store, 'activity_paused', False):
+            return None
 
         def rating_confirmed():
             if getattr(self, 'live_events', None) is not None:
                 self.live_events.notify('playback')
 
-        try:
-            completed = self.work.run_worker('playback_feedback', drain, self.store, skip_empty=True,
-                                             rating_confirmed=rating_confirmed)
-        except (fao.FileChanged, WorkBudgetExceeded):
-            return None
-        except Exception:
-            self.logger.warning('Observation journal retained for retry', exc_info=True)
-            return Again(5)
-        if completed:
+        ok, result = _run_journal_turn(
+            self,
+            lambda: self.work.run_worker(
+                'playback_feedback', drain, self.store, skip_empty=True, rating_confirmed=rating_confirmed,
+            ),
+            'Observation journal',
+        )
+        if not ok:
+            return result
+        if result:
             return Again(0)
 
     def _deliver_ratings(self):
         import asyncio
-        from yt_playlist.core import fao
-        from yt_playlist.core.work_errors import WorkBudgetExceeded
         from yt_playlist.core.worker_coordinator import Again
         from yt_playlist.library.rating_actions import deliver
 
@@ -165,16 +189,27 @@ class Ctx:
             nonlocal more_ready
             more_ready = True
 
-        try:
-            completed = deliver(self.store, self.clients(), mirror=advance_skip,
-                                provider_cooldown=5.0, has_more=mark_more)
-        except (fao.FileChanged, WorkBudgetExceeded):
-            return None
-        except Exception:
-            self.logger.warning('Rating delivery retained for retry', exc_info=True)
-            return Again(5)
-        if (completed or more_ready) and self.store.choice_capture.file.has_kinds(('recording_rating',)):
-            return Again(0)
+        ok, result = _run_journal_turn(
+            self,
+            lambda: deliver(
+                self.store, self.clients(), mirror=advance_skip, provider_cooldown=5.0, has_more=mark_more,
+            ),
+            'Rating delivery',
+        )
+        if not ok:
+            return result
+        if self.store.choice_capture.file.has_kinds(('recording_rating',)):
+            if result or more_ready:
+                return Again(0)
+            deferred = getattr(self.store.choice_capture, '_deferred_ratings', None) or {}
+            retry_ats = [
+                entry['retry_at']
+                for entry in deferred.values()
+                if isinstance(entry, dict) and not entry.get('waiting_client')
+                and isinstance(entry.get('retry_at'), (int, float))
+            ]
+            if retry_ats:
+                return Again(max(0.5, min(retry_ats) - time.monotonic()))
 
     def wake_deletions(self):
         self.background_jobs.wake('playlist deletion')
@@ -442,7 +477,7 @@ class Ctx:
         return Cleanup(self.store.overlaps, self.store.accounts, capture=capture,
             publish=lambda payload, now: self.work.schedule('cleanup summary',
                 lambda: self.store.rec_proposals.put_proposals('cleanup', payload, now)),
-            paused=lambda: self.store.activity_paused, now=self.now_fn)
+            paused=lambda: self.store.activity_paused, now=self.now_fn, store=self.store)
 
     def radio_commands(self):
         from yt_playlist.controllers.radio_commands import RadioCommands
@@ -474,11 +509,11 @@ class Ctx:
 
     def tv_commands(self):
         from yt_playlist.controllers.tv_commands import TVCommands
-        from yt_playlist.controllers.tv_queries import playlist_items
+        from yt_playlist.controllers.tv_queries import event_item as tv_event_item, playlist_items
         from yt_playlist.controllers.youtube.accounts import AccountAccess
         from yt_playlist.core.activity import activity_for
         from yt_playlist.library import tv_launch, tv_stream
-        from yt_playlist.rec import tv, tv_artwork, tv_visual
+        from yt_playlist.rec import home_themes, taste_analysis, tv, tv_artwork, tv_visual
         cached = getattr(self, '_tv_commands', None)
         if cached is not None and cached.player is getattr(self, 'bridge', None):
             return cached
@@ -492,7 +527,12 @@ class Ctx:
         inspector = tv_visual.Inspector()
         def contents(pid, *, artwork=True):
             with self.store.read_view() as reader:
-                return playlist_items(reader, pid, artwork=artwork, images=tv_artwork.images)
+                return playlist_items(reader, pid, artwork=artwork, images=tv_artwork.images,
+                                      images_many=tv_artwork.images_many)
+
+        def event_item(pid, video_id):
+            with self.store.read_view() as reader:
+                return tv_event_item(reader, pid, video_id)
         refresh = lambda: self.rec_worker.trigger_tv_refresh() if self.rec_worker else None
         work = activity_for(self)
         commands = TVCommands(self.store.playlists, self.store.playlist_recipes, self.store.accounts,
@@ -509,7 +549,12 @@ class Ctx:
             refill=lambda *args: work.wrap('continue TV playlist', tv_stream.refill, self.store, *args)(), refresh=refresh,
             observe=lambda *args: work.wrap('TV playback event', Ctx.playback_observations(self).observe, *args)(),
             player=self.bridge, paused=lambda: self.store.activity_paused,
-            now=self.now_fn, logger=self.logger, refill_lock=refill_lock)
+            now=self.now_fn, logger=self.logger, refill_lock=refill_lock,
+            tv_preparation=self.store.tv_preparation, genres_repo=self.store.genres,
+            tuning_state=lambda: tv.tuning_state(self.store, self.now_fn()),
+            genre_options=lambda: taste_analysis.library_summary(self.store)['genre_options'] or home_themes.genre_options(self.store),
+            event_item=event_item,
+            max_minutes=lambda: tv.max_minutes(self.store))
         try:
             self._tv_commands = commands
         except Exception:
@@ -530,14 +575,17 @@ class Ctx:
         live = getattr(self, 'live_events', None)
         def save_rating(*args, **kwargs):
             result = rating_actions.save(store, *args, **kwargs)
-            if live is not None and isinstance(result, dict) and result.get('ok'):
-                live.notify('playback')
+            if isinstance(result, dict) and result.get('ok'):
+                if live is not None:
+                    live.notify('playback')
+                if (work := getattr(self, 'work', None)) is not None:
+                    work.coordinator.wake('rating delivery')
             return result
         return PlaybackCommands(self.bridge, getattr(store, 'accounts', None), getattr(store, 'tracks', None),
             getattr(store, 'playlists', None), getattr(store, 'playlist_recipes', None),
             getattr(store, 'collection', None), radio=getattr(self, 'radio', None), work=activity_for(self),
             now=getattr(self, 'now_fn', time.time), ops=lambda: self.ops(),
-            rating=lambda video: ratings.main_rating(store, video),
+            rating=lambda video, brand_id=None: ratings.main_rating(store, video, brand_id=brand_id),
             identity=lambda brand: live_plays.resolve_identity(store, brand), duration=duration,
             record_next=lambda *args, **kwargs: playback_feedback.record_next(store, *args, **kwargs),
             paused=lambda: bool(getattr(store, 'activity_paused', False)),
@@ -561,7 +609,7 @@ class Ctx:
             guard=store._lock if store is not None else nullcontext(),
             paused=lambda: bool(getattr(store, 'activity_paused', False)),
             clear_authentication=getattr(self, 'clear_all_auth_expired', lambda: None),
-            wake=(lambda: (jobs.wake('library sync'), jobs.wake('playlist mirror')))
+            wake=(lambda: (jobs.wake('library sync'), jobs.wake('playlist mirror'), jobs.wake('rating delivery')))
             if jobs is not None else (lambda: None))
 
     def bridge_observations(self, *, connected=None):
@@ -588,8 +636,14 @@ class Ctx:
             if kind != 'duration':
                 if kind == 'live':
                     result = live_plays.handle_play_event(self, body, at)
+                    if (result and (body.get('likeStatus') or '').strip() in {'LIKE', 'DISLIKE'}
+                            and getattr(self, 'background_jobs', None) is not None):
+                        self.background_jobs.wake('observation journal')
                 else:
                     result = observations(self.store, getattr(self, 'rec_worker', None)).observe('player', body, at)
+                    if (result and (body.get('kind') or '').strip() == 'rate'
+                            and getattr(self, 'background_jobs', None) is not None):
+                        self.background_jobs.wake('observation journal')
             duration = verified_duration(body) if kind in {'live', 'duration'} else None
             if duration is not None:
                 self.store.choice_capture.record('duration',

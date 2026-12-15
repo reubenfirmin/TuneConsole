@@ -14,17 +14,22 @@ def test_2230_metadata_provider_history_keeps_latest_per_entry_field_and_skips_n
     entry = store.tracks.upsert_track('vid1', 'Automata', 'Artist', 'Ex Machina', 216)
     recording = store.tracks.catalog_subject(entry)['recording_id']
 
+    # Routine select without repair evidence updates field_metadata_selections without logging select history.
     with store.conn:
         metadata.select(store.conn, entry, 'album', 'Ex Machina', 'youtube', now=100)
+    assert metadata_history.event_tuples(store.conn, recording, operation='select') == []
+
+    with store.conn:
+        metadata_history.append(store.conn, entry, recording, 'album', 'youtube', 'select', 'Ex Machina', 100)
     first_events = metadata_history.event_tuples(store.conn, recording, operation='select')
     album_events = [e for e in first_events if e[1] == entry and e[2] == 'album']
     assert len(album_events) == 1
     first_id = album_events[0][0]
 
-    # Repeated identical YouTube syncs must be a pure no-op (no duplicate events, no id bump).
+    # Repeated identical appends must be a pure no-op (no duplicate events, no id bump).
     for step in range(1, 20):
         with store.conn:
-            metadata.select(store.conn, entry, 'album', 'Ex Machina', 'youtube', now=100 + step)
+            metadata_history.append(store.conn, entry, recording, 'album', 'youtube', 'select', 'Ex Machina', 100 + step)
     after_repeats = metadata_history.event_tuples(store.conn, recording, operation='select')
     album_events = [e for e in after_repeats if e[1] == entry and e[2] == 'album']
     assert len(album_events) == 1
@@ -32,7 +37,7 @@ def test_2230_metadata_provider_history_keeps_latest_per_entry_field_and_skips_n
 
     # A changed value replaces the prior (entry, field) select event instead of growing unboundedly.
     with store.conn:
-        metadata.select(store.conn, entry, 'album', 'Ex Machina (Deluxe)', 'youtube', now=200)
+        metadata_history.append(store.conn, entry, recording, 'album', 'youtube', 'select', 'Ex Machina (Deluxe)', 200)
     after_change = metadata_history.event_tuples(store.conn, recording, operation='select')
     album_events = [e for e in after_change if e[1] == entry and e[2] == 'album']
     assert len(album_events) == 1
@@ -227,8 +232,9 @@ def test_2230_fresh_and_upgraded_dbs_enable_incremental_auto_vacuum_and_reclaim_
         assert conn.execute('SELECT MAX(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
         assert conn.execute('SELECT name FROM schema_changes WHERE version=289').fetchone()[0] == (
             compact_metadata_and_relationship_history.NAME)
+        # Routine unproven select rows from legacy migrations are now pruned by #2624/#2627.
         compacted = conn.execute(
             "SELECT id FROM recording_metadata_events WHERE recording_id=? AND operation='select'",
             (rec_id,)).fetchall()
-        assert len(compacted) == 1 and compacted[0][0] == 50
+        assert compacted == []
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()

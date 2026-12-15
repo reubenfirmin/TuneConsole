@@ -80,7 +80,7 @@ def test_populated_conversion_preserves_events_and_restart(event_database):
     conn, path = event_database
     events, seeds = populate(conn)
     history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
-    migrate(conn)
+    migrate(conn, clock=lambda: 2000.)
     assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))[:len(history)] == history
     for identity, (kind, expected) in events.items():
         row = conn.execute('SELECT * FROM player_events WHERE id=?', (identity,)).fetchone()

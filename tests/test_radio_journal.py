@@ -53,7 +53,7 @@ def test_archive_keeps_native_observations_and_collects_recovery(file_backed_sto
     account = store.accounts.upsert_account('Owner', None, True)
     source = store.tracks.upsert_track('song', 'Title', 'Artist')
     rid = store.tracks.recording_for_source('song')
-    playlist = store.playlists.create_device_playlist('On Air', [(source, rid, None, None, None)], generated=True)
+    playlist = store.playlists.create_device_playlist('On Air', [(source, rid, None)], generated=True)
     scope = store.playlists.get_playlist(playlist).playlist_scope_id
     track = store.radio_catalog.details(['song'])['song']
     events = []
@@ -167,7 +167,7 @@ def _device_playlist(store, title, tracks):
     members = []
     for track in tracks:
         detail = store.tracks.track_detail(track['video_id'])
-        members.append((detail['id'], detail['recording_id'], None, None, None))
+        members.append((detail['id'], detail['recording_id'], None))
     return store.playlists.create_device_playlist(title, members)
 
 
@@ -233,7 +233,7 @@ def test_archived_episode_replaces_threshold_play_duration_and_collects_supersed
     store = file_backed_store
     source = store.tracks.upsert_track('song-a', 'Title A', 'Artist A')
     rid = store.tracks.recording_for_source('song-a')
-    playlist = store.playlists.create_device_playlist('On Air', [(source, rid, None, None, None)], generated=True)
+    playlist = store.playlists.create_device_playlist('On Air', [(source, rid, None)], generated=True)
     track = store.radio_catalog.details(['song-a'])['song-a']
     events = []
     radio_journal.slot(events, track, 31, 100, group='electronic')

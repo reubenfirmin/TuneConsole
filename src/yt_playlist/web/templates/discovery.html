@@ -1,150 +1,23 @@
-{% extends "base.html" %}{% from "_macros.html" import sort_indicator %}{% from "_partials/artist_links.html" import artist_credit with context %}{% block title %}Discovery Pools · TuneConsole{% endblock %}{% block page_class %}page-discovery{% endblock %}{% block body %}
-{% from '_partials/thumbnails.html' import track_thumbnail, album_thumbnail, artist_thumbnail %}
-{% import "charts/bars.html" as bars %}
-{% from '_album_actions.html' import album_save_control %}
+{% extends "base.html" %}{% block title %}Discovery Pools · TuneConsole{% endblock %}{% block page_class %}page-discovery{% endblock %}{% block body %}
 <div class="page-head">
   <h1>Discovery Pools</h1>
 </div>
 
-{% macro gc_cell(row) -%}
-  {% if row.gc_at is none %}<span class="muted">~</span>
-  {% else %}{% set remaining = row.gc_at - now %}
-    {% if remaining <= 0 %}<span class="muted">due</span>{% elif remaining < 86400 %}&lt;1d{% else %}~{{ (remaining / 86400) | int }}d{% endif %}
-  {% endif %}
-{%- endmacro %}
-
-{% macro ingested(row) -%}
-  {% set hours = [0, ((now - row.found_at) / 3600) | int] | max %}
-  {{ (hours ~ 'h ago') if hours < 24 else ((hours // 24) ~ 'd ago') }}
-{%- endmacro %}
-
-{% macro distribution(rows) -%}
-  {% for row in rows %}
-    <div class="discovery-bar{% if row.unknown %} is-unknown{% endif %}" title="{{ row.label }}: {{ '{:,}'.format(row.count) }} tracks ({{ row.pct }}%)">
-      <span>{{ row.label }}</span><span class="discovery-bar-count">{{ '{:,}'.format(row.count) }}</span>
-      {{ bars.percent_bar(row.pct, 'discovery-bar-track') }}
-    </div>
-  {% endfor %}
-{%- endmacro %}
-
-<div class="card discovery-sheet" x-data="{ tab: 'tracks' }">
+<div class="card discovery-sheet" x-data="{ tab: {{ tab|tojson }} }">
   <div class="tabs">
-    <button type="button" class="tab-btn" :class="{ active: tab === 'tracks' }" @click="tab = 'tracks'">Tracks ({{ tracks|length }})</button>
-    <button type="button" class="tab-btn" :class="{ active: tab === 'albums' }" @click="tab = 'albums'">Albums ({{ albums|length }})</button>
-    <button type="button" class="tab-btn" :class="{ active: tab === 'artists' }" @click="tab = 'artists'">Artists ({{ artists|length }})</button>
+    <button type="button" class="tab-btn" :class="{ active: tab === 'tracks' }"
+            hx-get="/discovery/tab/tracks" hx-target="#discovery-tab-panel" hx-swap="innerHTML"
+            hx-push-url="/discovery?tab=tracks" @click="tab = 'tracks'">Tracks ({{ counts.tracks }})</button>
+    <button type="button" class="tab-btn" :class="{ active: tab === 'albums' }"
+            hx-get="/discovery/tab/albums" hx-target="#discovery-tab-panel" hx-swap="innerHTML"
+            hx-push-url="/discovery?tab=albums" @click="tab = 'albums'">Albums ({{ counts.albums }})</button>
+    <button type="button" class="tab-btn" :class="{ active: tab === 'artists' }"
+            hx-get="/discovery/tab/artists" hx-target="#discovery-tab-panel" hx-swap="innerHTML"
+            hx-push-url="/discovery?tab=artists" @click="tab = 'artists'">Artists ({{ counts.artists }})</button>
   </div>
 
-  <p class="section-note" x-show="tab !== 'tracks'" x-cloak>Album and artist views are counted on Home’s Discover tab.
-    Earlier background loads are listed separately; they do not count as views.</p>
-
-  {% if tracks and track_summary is defined %}
-  <div class="discovery-charts" x-show="tab === 'tracks'" aria-label="Track pool overview">
-    <figure class="discovery-chart">
-      <figcaption>By genre</figcaption>
-      {{ distribution(track_summary.genres) }}
-    </figure>
-    <figure class="discovery-chart">
-      <figcaption>By era</figcaption>
-      {{ distribution(track_summary.eras) }}
-    </figure>
-    <figure class="discovery-chart">
-      <figcaption>Unenriched</figcaption>
-      <p class="discovery-chart-total">{{ '{:,}'.format(track_summary.without_metadata) }}</p>
-      {{ distribution(track_summary.gaps) }}
-    </figure>
+  <div id="discovery-tab-panel">
+    {% include "_partials/discovery_tab.html" %}
   </div>
-  {% endif %}
-
-  <div class="card library-table-card table-scroll discovery-track-card" x-show="tab === 'tracks'">
-  <table class="track-table discovery-track-table" aria-label="Discovery tracks" x-data="rowSort(null)">
-    <thead><tr>
-      <th class="col-thumb" aria-label="Playback"></th>
-      {% for key, label, css in (('title', 'Song', ''), ('artist', 'Artist', ''), ('genre', 'Genre', 'discovery-col-genre'),
-          ('year', 'Year', 'num col-year'), ('found', 'Found', 'num discovery-col-date'),
-          ('firstshown', 'First shown', 'num discovery-col-first-shown'), ('plays', 'Plays', 'num col-count'),
-          ('shown', 'Times shown', 'num discovery-col-shown'), ('playlists', 'Playlists', 'num discovery-col-playlists'),
-          ('expiry', 'Removal', 'num discovery-col-date')) %}
-      <th class="sorth {{ css }}" tabindex="0" role="button" @click="sortBy('{{ key }}')"
-          @keydown.enter.prevent="sortBy('{{ key }}')" @keydown.space.prevent="sortBy('{{ key }}')">{{ label }}{{ sort_indicator(key) }}</th>
-      {% endfor %}
-    </tr></thead>
-    <tbody x-ref="body">
-      {% for r in tracks %}
-      <tr class="srow" data-vid="{{ r.video_id or '' }}" data-recording-id="{{ r.recording_id }}"
-          data-title="{{ r.title|lower }}" data-artist="{{ r.artist|lower }}" data-genre="{{ (r.genre or '')|lower }}"
-          data-year="{{ r.year or 0 }}" data-found="{{ r.found_at }}" data-firstshown="{{ r.first_shown if r.first_shown is not none else 0 }}" data-plays="{{ r.plays }}"
-          data-shown="{{ r.offered_count }}" data-playlists="{{ r.playlists }}" data-expiry="{{ r.gc_at or 0 }}">
-        <td><div class="track-cell">{{ track_thumbnail(r.thumbnail, r.title, recording_id=r.recording_id) }}</div></td>
-        <td class="t-wrap"><div class="track-cell track-cell--text"><a class="ptitle" href="{{ track_url(r) }}">{{ r.title }}</a></div></td>
-        <td class="t-wrap"><div class="track-cell track-cell--text">{{ artist_credit(r) }}</div></td>
-        <td><div class="track-cell">{% if r.genre %}<span class="gtag" title="{{ r.genre }}"><span class="gtag-label">{{ r.genre }}</span></span>{% else %}<span class="muted ghint">—</span>{% endif %}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.year or '—' }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ ingested(r) }}</div></td>
-        <td class="num mono"><div class="track-cell">{% if r.first_shown is not none %}<time
-            :datetime="new Date({{ r.first_shown }} * 1000).toISOString()"
-            x-text="new Date({{ r.first_shown }} * 1000).toLocaleDateString('en-CA')"></time>{% else %}<span class="muted">~</span>{% endif %}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.plays }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.offered_count }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.playlists }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ gc_cell(r) }}</div></td>
-      </tr>
-      {% else %}<tr><td colspan="11" class="empty">No tracks in the pool yet.</td></tr>{% endfor %}
-    </tbody>
-  </table>
-  </div>
-
-  <div class="card library-table-card table-scroll discovery-track-card" x-show="tab === 'albums'" x-cloak>
-  <table class="track-table discovery-track-table discovery-album-table" aria-label="Discovery albums" x-data="rowSort(null)">
-    <thead><tr>
-      <th class="col-thumb" aria-label="Playback"></th>
-      {% for key, label, css in (('title', 'Album', ''), ('artist', 'Artist', ''), ('genre', 'Genre', 'discovery-col-genre'),
-          ('year', 'Year', 'num col-year'), ('songs', 'Songs', 'num col-count'), ('found', 'Found', 'num discovery-col-date'),
-          ('firstshown', 'First shown', 'num discovery-col-first-shown'), ('plays', 'Plays', 'num col-count'),
-          ('shown', 'Times shown', 'num discovery-col-shown'), ('playlists', 'Playlists', 'num discovery-col-playlists'),
-          ('expiry', 'Removal', 'num discovery-col-date')) %}
-      <th class="sorth {{ css }}" tabindex="0" role="button" @click="sortBy('{{ key }}')"
-          @keydown.enter.prevent="sortBy('{{ key }}')" @keydown.space.prevent="sortBy('{{ key }}')">{{ label }}{{ sort_indicator(key) }}</th>
-      {% endfor %}
-      <th aria-label="Save"></th>
-    </tr></thead>
-    <tbody x-ref="body">
-      {% for r in albums %}
-      <tr class="srow" id="da-{{ loop.index }}" data-album-id="{{ r.album_id }}"
-          data-title="{{ r.title|lower }}" data-artist="{{ r.artist|lower }}" data-genre="{{ (r.genre or '')|lower }}"
-          data-year="{{ r.year or 0 }}" data-songs="{{ r.song_count if r.song_count is not none else -1 }}"
-          data-found="{{ r.found_at }}" data-firstshown="{{ r.first_shown if r.first_shown is not none else 0 }}"
-          data-plays="{{ r.plays }}" data-shown="{{ r.offered_count }}" data-playlists="{{ r.playlists }}" data-expiry="{{ r.gc_at or 0 }}">
-        <td><div class="track-cell">{{ album_thumbnail(r.thumbnail, r.title, album_id=r.album_id) }}</div></td>
-        <td class="t-wrap"><div class="track-cell track-cell--text"><a class="ptitle" href="{{ album_url(r.browse_id) }}">{{ r.title }}</a></div></td>
-        <td class="t-wrap"><div class="track-cell track-cell--text">{{ artist_credit(r, album=true) }}</div></td>
-        <td><div class="track-cell">{% if r.genre %}<span class="gtag" title="{{ r.genre }}"><span class="gtag-label">{{ r.genre }}</span></span>{% else %}<span class="muted ghint">—</span>{% endif %}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.year or '—' }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.song_count if r.song_count is not none else '~' }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ ingested(r) }}</div></td>
-        <td class="num mono"><div class="track-cell">{% if r.first_shown is not none %}<time
-            :datetime="new Date({{ r.first_shown }} * 1000).toISOString()"
-            x-text="new Date({{ r.first_shown }} * 1000).toLocaleDateString('en-CA')"></time>{% else %}<span class="muted">~</span>{% endif %}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.plays }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.offered_count }}{% if r.legacy_offered_count %}
-          <span class="muted">({{ r.legacy_offered_count }} earlier loads)</span>{% endif %}</div></td>
-        <td class="num mono"><div class="track-cell">{{ r.playlists }}</div></td>
-        <td class="num mono"><div class="track-cell">{{ gc_cell(r) }}</div></td>
-        <td>{{ album_save_control(r.browse_id, r.browse_id in saved_owners, saved_owners.get(r.browse_id, []), css='btn-sm') }}</td>
-      </tr>
-      {% else %}<tr><td colspan="13" class="empty">No albums in the pool yet.</td></tr>{% endfor %}
-    </tbody>
-  </table>
-  </div>
-
-  <table class="pool-table" aria-label="Discovery artists" x-show="tab === 'artists'" x-cloak>
-    <thead><tr><th>Artist</th><th>Genre</th><th>Found</th><th>Times shown</th><th>Removal</th></tr></thead>
-    <tbody>
-      {% for r in artists %}
-      <tr><td><div class="track-cell">{{ artist_thumbnail(r.thumbnail, r.artist) }}{{ r.artist }}</div></td><td>{{ r.genre or '' }}</td><td>{{ ingested(r) }}</td>
-        <td>{{ r.offered_count }}{% if r.legacy_offered_count %}
-          <span class="muted">({{ r.legacy_offered_count }} earlier loads)</span>{% endif %}</td><td>{{ gc_cell(r) }}</td></tr>
-      {% else %}<tr><td colspan="5" class="muted">No artists in the pool yet.</td></tr>{% endfor %}
-    </tbody>
-  </table>
 </div>
 {% endblock %}

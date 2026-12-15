@@ -4,7 +4,7 @@ from tests.metadata_provenance_support import metadata_provenance
 
 import pytest
 
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.providers.base import MetadataObservation
 
 

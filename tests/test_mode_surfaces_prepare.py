@@ -4,7 +4,7 @@ import pytest
 from tests.derived_rating_support import seed_dislike
 from tests.group_support import publish_current as publish, publish_keyed, recordings
 from yt_playlist.rec import home_vibe, surfaces
-from yt_playlist.composition import mode_composition as ms, pool_composition
+from yt_playlist.composition import pool_composition, pool_composition as ms
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_tuning import DEFAULTS
 from tests.recommendation_support import publish_bundles, seed_publication_subjects

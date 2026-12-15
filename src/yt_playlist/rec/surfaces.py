@@ -459,8 +459,8 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None,
     scope = str(playlist_id)
     suppressed = store.rec_model.suppressed_keys("suggest", now or 0, scope=scope)
     muted = store.rec_model.muted_artists()
-    artist_refs = store.artists.track_keys()
-    seed_artists = {a for key in members for a in artist_refs.get(key,())}
+    member_refs = store.artists.track_keys(keys=members)
+    seed_artists = {a for key in members for a in member_refs.get(key, ())}
     dao = store.rec_query
     member_genres = [g for g in dao.track_genres(members).values() if g]
     genre_axes = store.genres.feature_axes(member_genres)
@@ -473,11 +473,18 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None,
         youtube=(row for seed in sorted(seed_artists) for row in (youtube or {}).get(seed, ())))
     related = {neighbor.key: neighbor.score for neighbor in neighbors}
     sources = {neighbor.key: neighbor.sources for neighbor in neighbors}
+    cand_refs = (
+        store.artists.track_keys_for_artists(related.keys() | seed_artists)
+        if hasattr(store.artists, 'track_keys_for_artists') else None
+    )
     candidates = artist_model.artist_track_candidates(
         store, seed_artists, topn=limit * 8, include_out_of_corpus=True,
-        scores=related, artist_refs=artist_refs)
+        scores=related, artist_refs=cand_refs)
+    if cand_refs is None:
+        cand_refs = store.artists.track_keys(keys=[row['key'] for row in candidates])
+    artist_refs = {**member_refs, **cand_refs}
     for row in candidates:
-        row['artist_sources'] = {key: sources[key] for key in sorted(artist_refs.get(row['key'], ())) if key in sources}
+        row['artist_sources'] = {key: sources[key] for key in sorted(cand_refs.get(row['key'], ())) if key in sources}
     # Same-artist catalog tracks are relevant without asking the model to rediscover the seed itself.
     for c in dao.tracks_by_artists(seed_artists):
         c["artist_score"] = 1.0

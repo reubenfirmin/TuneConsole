@@ -3,7 +3,7 @@ from yt_playlist.repos import recording_versions
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.catalog_query import EXPLICIT_TRACKS_SQL, library_tracks_sql, playable_tracks_sql
 from yt_playlist.repos.recording_library import library_playback_sources_sql
-from yt_playlist.util.music_matching import match_score
+from yt_playlist.util.music_matching import match_score, words
 
 
 def _like(query):
@@ -16,23 +16,26 @@ class SearchRepo(Repo):
     def artist_matches(self, query, *, limit):
         pattern = _like(query)
         return [dict(row) for row in self.conn.execute(
-            "WITH library_artists AS ("
+            "WITH matching_artists AS ("
+            " SELECT a.id,a.name FROM artists a WHERE a.redirect_artist_id IS NULL "
+            " AND (a.name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM artist_aliases aa "
+            " WHERE aa.artist_id=a.id AND aa.alias LIKE ? ESCAPE '\\'))"
+            "), library_artists AS ("
             " SELECT ta.artist_id,t.identity_key,t.thumbnail,CASE WHEN COALESCE(t.available,1)<>0 "
             f"THEN NULLIF(t.video_id,'') END video_id,NULL album_browse FROM ({library_tracks_sql()}) t "
-            f" JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id UNION ALL "
+            f" JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id "
+            " WHERE ta.artist_id IN (SELECT id FROM matching_artists) UNION ALL "
             " SELECT aa.artist_id,NULL,a.thumbnail,NULL,(SELECT p.provider_id FROM album_provider_ids p "
             " WHERE p.album_id=a.id AND p.provider='youtube' AND p.is_primary=1) FROM albums a "
             " JOIN album_artists aa ON aa.album_id=a.id "
-            " WHERE EXISTS (SELECT 1 FROM saved_album_memberships m WHERE m.album_id=a.id)"
-            ") SELECT a.id artist_id,a.name artist,COUNT(DISTINCT l.identity_key) n,MIN(l.thumbnail) thumb,"
+            " WHERE aa.artist_id IN (SELECT id FROM matching_artists) "
+            " AND EXISTS (SELECT 1 FROM saved_album_memberships m WHERE m.album_id=a.id)"
+            ") SELECT ma.id artist_id,ma.name artist,COUNT(DISTINCT l.identity_key) n,MIN(l.thumbnail) thumb,"
             "MIN(l.video_id) video_id,MIN(l.album_browse) album_browse,"
-            "(SELECT p.provider_id FROM artist_provider_ids p WHERE p.artist_id=a.id AND p.provider='youtube' "
+            "(SELECT p.provider_id FROM artist_provider_ids p WHERE p.artist_id=ma.id AND p.provider='youtube' "
             "ORDER BY p.provider_id LIMIT 1) browse_id "
-            "FROM artists a JOIN library_artists l ON l.artist_id=a.id "
-            'WHERE a.redirect_artist_id IS NULL '
-            "AND (a.name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM artist_aliases aa "
-            "WHERE aa.artist_id=a.id AND aa.alias LIKE ? ESCAPE '\\')) "
-            "GROUP BY a.id ORDER BY n DESC,a.name,a.id LIMIT ?", (pattern, pattern, limit))]
+            "FROM matching_artists ma JOIN library_artists l ON l.artist_id=ma.id "
+            "GROUP BY ma.id ORDER BY n DESC,ma.name,ma.id LIMIT ?", (pattern, pattern, limit))]
 
     @synchronized
     def artist_tracks(self, artist_id, *, limit):
@@ -83,18 +86,31 @@ class SearchRepo(Repo):
 
     @synchronized
     def song_matches(self, query, *, limit, source='all'):
-        self.conn.create_function('music_search_score', 2,
-                                  lambda title, artist: match_score(query, title, artist), deterministic=True)
-        score = 'max(music_search_score(title,artist),music_search_score(orig_title,orig_artist))'
+        terms = tuple(dict.fromkeys(words(query)))
+        if not terms:
+            return []
+
+        def score_row(title, artist, orig_title, orig_artist):
+            primary = match_score(query, title, artist)
+            if (not orig_title and not orig_artist) or (orig_title == title and orig_artist == artist):
+                return primary
+            return max(primary, match_score(query, orig_title, orig_artist))
+
+        hay = ("COALESCE(title,'') || ' ' || COALESCE(artist,'') "
+               "|| ' ' || COALESCE(orig_title,'') || ' ' || COALESCE(orig_artist,'')")
+        needs_python = f"({hay} GLOB '*[^ -~]*' OR INSTR({hay}, '''') > 0)"
+        term_clauses = ' AND '.join(f"{hay} LIKE ? ESCAPE '\\'" for _ in terms)
+        self.conn.create_function('music_search_score', 4, score_row, deterministic=True)
         return [dict(row) for row in self.conn.execute(
-            'WITH named AS (SELECT title,artist, '
+            'WITH named AS MATERIALIZED (SELECT title,artist,'
             'id,recording_id,identity_key,video_id,thumbnail,local_id,album,duration_s,orig_title,orig_artist,library_origin '
-            f'FROM ({library_playback_sources_sql()})), '
-            f'matched AS (SELECT *,{score} AS score FROM named), '
+            f'FROM ({library_playback_sources_sql()}) WHERE ({needs_python} OR ({term_clauses}))), '
+            'matched AS (SELECT *,music_search_score(title,artist,orig_title,orig_artist) AS score FROM named), '
             'ranked AS (SELECT *,row_number() OVER (PARTITION BY recording_id '
             'ORDER BY library_origin IS NULL,id) preferred FROM matched WHERE score>0) '
             'SELECT title,artist,recording_id,identity_key key,video_id vid,thumbnail thumb,local_id,album,duration_s '
-            'FROM ranked WHERE preferred=1 ORDER BY score DESC,title,id LIMIT ?', (limit,))]
+            'FROM ranked WHERE preferred=1 ORDER BY score DESC,title,id LIMIT ?',
+            (*(_like(term) for term in terms), limit))]
 
     @synchronized
     def playlist_matches(self, query, *, excluded_group, limit):

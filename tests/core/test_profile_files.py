@@ -15,7 +15,7 @@ from yt_playlist.core import fao
 from yt_playlist.repos import profile_files as owner
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.composition.store import Store
-from yt_playlist.core.profile_paths import record_path
+from yt_playlist.core.file_paths import profile_record_path as record_path
 
 
 def payload(value):

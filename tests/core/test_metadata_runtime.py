@@ -10,7 +10,7 @@ from tests.metadata_provenance_support import metadata_provenance
 from yt_playlist.core import fao
 from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.repos import metadata_native
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.repos import metadata_runtime as runtime
 from yt_playlist.repos.metadata_observations import MetadataObservation
@@ -88,11 +88,7 @@ def test_native_file_interruption_preserves_head_and_recovers_after_restart(runt
 
 @pytest.fixture
 def runtime_store(file_backed_store):
-    store = file_backed_store
-    with store.conn:
-        store.conn.execute('BEGIN IMMEDIATE')
-        runtime.activate(store.conn)
-    return store
+    return file_backed_store
 
 
 def entry(store, video='video'):
@@ -199,7 +195,7 @@ def test_manual_null_blank_reset_and_rollback_orphan(runtime_store):
     assert decisions[-1]['withdrawn']
     assert [tuple(row) for row in store.conn.execute("SELECT operation,value FROM recording_metadata_history "
         "WHERE entry_id=? AND field='bpm' ORDER BY id", (track,))] == [
-        ('edit', None), ('select', 135), ('edit', ''), ('reset', 135)]
+        ('edit', None), ('edit', ''), ('reset', 135)]
 
 
 def test_old_provider_answer_and_model_inputs_survive_collection(runtime_store):
@@ -237,16 +233,21 @@ def test_provider_rechecks_keep_compact_value_provenance(runtime_store):
     assert answer['history'] == [['genre', 'Jazz', at, at, 1], ['genre', 'Rock', at+1, at+1, 1]]
 
 
-def test_repeated_same_provider_answer_keeps_first_last_and_count(runtime_store):
+def test_repeated_same_provider_answer_keeps_replaced_value_provenance(runtime_store):
     store = runtime_store
     _, recording = entry(store)
     at = time.time()
-    for offset, fields in enumerate(({'genre': 'Jazz'}, {'genre': 'Jazz'}, {})):
-        store.enrichment_state.record_enrichment_attempt('song|artist', 'a', fields,
-            now=at+offset, video_id='video')
+    store.enrichment_state.record_enrichment_attempt('song|artist', 'a', {'genre': 'Jazz'},
+        now=at, video_id='video')
+    store.enrichment_state.record_enrichment_attempt('song|artist', 'a', {'genre': 'Jazz'},
+        now=at + 1, video_id='video')
+    # Unchanged re-checks keep current fields without duplicating them into history.
+    assert runtime.alternatives(store.conn, recording, 'a').get('history', []) == []
+    store.enrichment_state.record_enrichment_attempt('song|artist', 'a', {},
+        now=at + 2, video_id='video')
     answer = runtime.alternatives(store.conn, recording, 'a')
     assert answer['fields'] == {}
-    assert answer['history'] == [['genre', 'Jazz', at, at+1, 2]]
+    assert answer['history'] == [['genre', 'Jazz', at + 1, at + 1, 1]]
 
 
 def test_missing_provider_value_does_not_erase_unresolved_conflict(runtime_store):
@@ -272,7 +273,8 @@ def test_conflict_candidates_are_read_from_files_and_chosen_resolution_stays_set
     store.enrichment.apply_provider_fields(track, 'a', {'genre': 'Jazz'}, providers=('a','b'))
     candidates = [{'provider':'a','value':'Jazz'},{'provider':'b','value':'Rock'}]
     store.enrichment.upsert_conflict(track, 'genre', candidates)
-    assert store.conn.execute('SELECT candidates FROM enrichment_conflict').fetchone()[0] == '[]'
+    columns = [row['name'] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)').fetchall()]
+    assert 'candidates' not in columns
     detail = store.enrichment_reports.enrichment_conflict_detail(track, 'genre')
     assert {option['value'] for option in detail['options']} == {'', 'Jazz', 'Rock'}
     assert store.enrichment.resolve_enrichment_candidate(track, 'genre', 'Rock')
@@ -484,7 +486,7 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
     _, choices, _ = store.musical_profiles.recording_inputs(['song|artist'])['song|artist']
     assert choices == {'bpm': 130, 'genre': 'Jazz'}
     with store.read_snapshot() as snapshot:
-        assert runtime.active(snapshot.store.conn)
+        assert snapshot.store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='metadata_deliveries'").fetchone() is None
         store.enrichment_state.repository.store_expiry_cursor(1, 10)
         assert snapshot.publish(lambda: None, validate_inputs=True)
     with store.read_snapshot() as snapshot:
@@ -496,3 +498,31 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
         with store.conn:
             catalog.choose_field(store.conn, track, 'bpm', 140)
         assert not snapshot.publish(lambda: pytest.fail('Published stale manual input'), validate_inputs=True)
+
+
+def test_c385_upgrade_retires_enrichment_conflict_candidates_placeholder(tmp_path, monkeypatch):
+    from yt_playlist.core.migrations import (
+        regular,
+        retire_enrichment_conflict_candidates_placeholder as c385,
+        schema_bootstrap,
+        schema_definition,
+    )
+
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path / 'home'))
+    path = tmp_path / 'pre-c385.db'
+    store = Store(path)
+    try:
+        with store.conn.atomic():
+            schema_bootstrap.install_release(store.conn, 1.)
+        idx = next(i for i, change in enumerate(regular.CHANGES) if change.name == c385.NAME)
+        with monkeypatch.context() as previous:
+            previous.setattr(regular, 'CHANGES', regular.CHANGES[:idx])
+            store.init_schema()
+        assert 'candidates' in [row[1] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)')]
+        schema_definition.validate(store.conn)
+        regular.migrate(store.conn, clock=lambda: 2.0)
+        regular.validate(store.conn)
+        schema_definition.validate(store.conn)
+        assert 'candidates' not in [row[1] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)')]
+    finally:
+        store.conn.close()

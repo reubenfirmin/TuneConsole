@@ -215,7 +215,7 @@ def test_projection_records_before_its_error_handler(executions, monkeypatch, ki
 @pytest.mark.parametrize('outcome', ['completed', 'failed', 'deferred', 'not_due'])
 def test_rank_pool_runs_report_handled_outcomes_without_changing_retries(
         executions, store, monkeypatch, outcome):
-    from yt_playlist.composition import mode_composition
+    from yt_playlist.composition import pool_composition
     from yt_playlist.rec.rec_worker import RecWorker
     from yt_playlist.web.context import Ctx
 
@@ -230,7 +230,7 @@ def test_rank_pool_runs_report_handled_outcomes_without_changing_retries(
         if outcome == 'failed':
             raise ValueError('Retain the last published pools')
         return result
-    monkeypatch.setattr(mode_composition, 'scheduled', prepare)
+    monkeypatch.setattr(pool_composition, 'scheduled', prepare)
 
     assert ctx.work.run_worker(Job.BUNDLES, worker._refresh_bundles) is result
     rows = executions.records()
@@ -260,3 +260,37 @@ def test_retention_records_failure_even_when_it_continues_other_cleanup(executio
     assert executions.run('retention', retention.run) == (None if fail else 7)
     row, = executions.records()
     assert row['status'] == ('failed' if fail else 'completed')
+
+
+def test_skipped_and_idle_windows_write_no_phase_records(tmp_path):
+    clock = SimpleNamespace(wall=100.0, elapsed=0.0)
+    appended = []
+    ledger = WorkerLedger(tmp_path / 'workers')
+    orig_append = ledger.append
+    ledger.append = lambda rec: (appended.append(rec), orig_append(rec))[1]
+    executions = WorkerExecutions(
+        ledger, now=lambda: clock.wall, monotonic=lambda: clock.elapsed, phase_flush_interval=1.0,
+    )
+
+    clock.elapsed = 10.0
+    executions.run('playback_feedback', lambda: 0, skip_empty=True)
+    assert appended == []
+
+    clock.elapsed = 20.0
+    executions.observe()
+    assert appended == []
+
+    clock.elapsed = 30.0
+    def work():
+        clock.elapsed = 30.5
+        return 2
+    executions.run('playback_feedback', work, skip_empty=True)
+    # Zero-duration completed run also avoids empty phase records.
+    clock.elapsed = 35.0
+    executions.run('playback_feedback', lambda: 1, skip_empty=True)
+    clock.elapsed = 37.0
+    executions.observe()
+    kinds = [rec.get('kind') or rec.get('job') for rec in appended]
+    assert 'playback_feedback' in kinds
+    phases = [rec for rec in appended if rec.get('kind') == 'phases']
+    assert phases and all(rec['jobs'] for rec in phases)

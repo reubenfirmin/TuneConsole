@@ -48,9 +48,11 @@ THIS IS NOT AN ENTERPRISE PRODUCT. DO NOT CREATE ENTERPRISE INFRASTRUCTURE. IT I
   Read relevant active tickets through the trusted reader.
   If a candidate conflicts with or overlaps work already **In progress**, do not
   pick it up; choose other eligible Ready work.
-- When related eligible **Ready** tickets make sense to work on at the same
-  time, claim them together and work on them in parallel. Each ticket retains
-  its own approval and stop-for-feedback requirements.
+- When picking work from **Ready**, match batch size to the kind of work:
+  if picking UI feature tickets, pick one ticket at a time; if picking tests,
+  bug fixes, or similar cleanups, claim as large a cohesive non-overlapping
+  batch as is reasonable and work on them together. Each ticket retains its own
+  approval and stop-for-feedback requirements.
 - Claim the chosen batch with `./scripts/agent-tickets.py claim NUMBER [NUMBER ...]`.
   This is the atomic allocation step: either the whole batch is reserved for
   your thread or none of its unclaimed tickets are taken. Only a successful
@@ -97,10 +99,11 @@ THIS IS NOT AN ENTERPRISE PRODUCT. DO NOT CREATE ENTERPRISE INFRASTRUCTURE. IT I
   confirmed. Retry the same release after an interruption. To relinquish
   unfinished work, use `release NUMBER --status Ready`; only the claiming thread
   may release it. Complete the handoff before reporting completion to the user.
-- After finishing a ticket, continue with the next eligible **Ready** ticket
-  without waiting for another user prompt. Stop for feedback only when the
-  ticket explicitly directs the agent to present findings and stop; keep that
-  ticket **In progress** until the user responds.
+- After finishing a ticket or batch, automatically inspect the queue and claim
+  the next eligible **Ready** ticket or batch without waiting for another user
+  prompt. Stop for feedback only when a ticket explicitly directs the agent to
+  present findings and stop (keep that ticket **In progress** until the user
+  responds), or when owner approval is required for UI or schema changes.
 - Keep the ticket **In review** while independent review or required checks are
   pending. The reviewer moves it to **Verified** once all required checks pass.
 - **Reviewed** is the owner's manual review of the review agent's work. Agents do

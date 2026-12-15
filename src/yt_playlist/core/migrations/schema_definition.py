@@ -299,7 +299,10 @@ def validate(conn, *, foreign_keys=True, data=True):
     from . import optimize_eligible_listening_evidence
     from . import retire_settings_json_and_runtime_state
     from . import optimize_charts_panel_indexes
+    from . import retire_enrichment_conflict_candidates_placeholder
     from . import retire_orphan_settings_keys
+    from . import retire_playlist_item_source_choices
+    from . import pack_small_files_and_prune_history
 
     applied = _applied_changes(conn)
     if len(applied) < destination_schema.RELEASE_CHANGE:
@@ -307,6 +310,12 @@ def validate(conn, *, foreign_keys=True, data=True):
     statements = (tuple(destination_schema.statements()) if 'retire_metadata_evidence' in applied
                   else _metadata_predecessor_statements())
     if 'retire_metadata_evidence' in applied:
+        if pack_small_files_and_prune_history.NAME not in applied:
+            statements = pack_small_files_and_prune_history.predecessor(statements)
+        if retire_playlist_item_source_choices.NAME not in applied:
+            statements = retire_playlist_item_source_choices.predecessor(statements)
+        if retire_enrichment_conflict_candidates_placeholder.NAME not in applied:
+            statements = retire_enrichment_conflict_candidates_placeholder.predecessor(statements)
         if optimize_charts_panel_indexes.NAME not in applied:
             statements = optimize_charts_panel_indexes.predecessor(statements)
         if retire_settings_json_and_runtime_state.NAME not in applied:
@@ -811,8 +820,9 @@ def _validate(
     retired_settings_done=True,
     retired_orphans_done=True,
 ):
-    from yt_playlist.repos import metadata_runtime, metadata_selections
+    from yt_playlist.repos import metadata_selections
     from yt_playlist.repos.schema_inspection import catalog_rows
+    from . import metadata_runtime_cutover
 
     objects = {name: (kind, sql) for name, kind, sql in catalog_rows(conn)}
     retired_track_sources = ('catalog_entries', 'catalog_metadata_state', 'youtube_items',
@@ -823,8 +833,7 @@ def _validate(
     if 'taste_modes' in objects:
         raise MigrationError('Retired taste mode storage remains')
     has_predecessor_evidence = 'metadata_deliveries' in objects
-    if metadata_runtime.active(conn) and has_predecessor_evidence:
-        from . import metadata_runtime_cutover
+    if metadata_runtime_cutover.runtime_active(conn) and has_predecessor_evidence:
         runtime_views = metadata_runtime_cutover.predecessor_runtime_views()
     else:
         runtime_views = {}

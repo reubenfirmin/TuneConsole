@@ -252,15 +252,6 @@ def read_many(conn, identities):
         yield pid, _read(conn, pid, load, model_load)
 
 
-def same_inputs(conn, pid, inputs):
-    row = provenance_records.ready_marker(conn, pid)
-    if row is None:
-        return False
-    if row[1] != 'ready':
-        raise fao.CorruptFile('Current calculation provenance expired while referenced')
-    return row[0] == fingerprint(inputs)
-
-
 def same_receipt(conn, pid, receipt):
     return vibe_models.same_receipt(conn, pid, receipt)
 

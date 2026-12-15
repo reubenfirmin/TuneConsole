@@ -53,7 +53,7 @@ def _listening(store, *, grouped):
     keys = [f'song {index}|artist {index}' for index in range(8)]
     for index, key in enumerate(keys):
         seed_catalog_track(store, key, f'Song {index}', f'Artist {index}', video_id=f'song-{index}',
-                           thumbnail='/static/nag/intro.png')
+                           thumbnail='/static/nag/intro.webp')
     if grouped:
         publish_keyed(store, [('House', keys[:4], .2), ('Jazz', keys[4:], .8)])
     vectors = [(key, np.array([1., index / 8], dtype=np.float32).tobytes())
@@ -128,7 +128,7 @@ def test_rendered_cards_show_music_comparisons_and_plain_reasons(store):
     assert html.count('<h5>Moving down</h5>') == 1
     assert 'Listening patterns raises this song' in html
     assert 'Listening details' in initial.text
-    assert '/static/nag/intro.png' in html
+    assert '/static/nag/intro.webp' in html
     assert 'Song ' in html
     assert 'eligible tracks' not in html and 'help choose music groups' not in html
 

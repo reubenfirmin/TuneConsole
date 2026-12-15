@@ -13,11 +13,11 @@ def source(*, scope='recording', provider='acousticbrainz', entity='recording-id
 
 
 def dimension(sources=(), name='intensity', **kwargs):
-    return profiles.resolve(sources, **kwargs)['dimensions'][name]
+    return profiles.resolve(sources, **kwargs)['dimensions'].get(name) or {'value': None, 'support': 0}
 
 
 def test_unknown_is_unknown_and_genres_never_invent_tempo_or_vocals():
-    assert all(value['value'] is None for value in profiles.resolve([])['dimensions'].values())
+    assert profiles.resolve([])['dimensions'] == {}
     assert dimension(genre='Doom Metal')['value'] > dimension(genre='Ambient')['value']
     for genre in ('Doom Metal', 'Techno', 'Jazz', 'Ambient'):
         for name in ('tempo', 'instrumental', 'acoustic', 'happiness', 'sadness'):
@@ -109,7 +109,7 @@ def test_explicit_genre_replaces_inherited_tags_without_overriding_recording_cla
 def test_retracted_native_values_leave_the_dimensions_unknown():
     raw = source(mood_aggressive=None, bpm=None)
     resolved = profiles.resolve([raw])['dimensions']
-    assert all(resolved[name]['value'] is None for name in ('intensity', 'aggression', 'tempo'))
+    assert all(resolved.get(name, {}).get('value') is None for name in ('intensity', 'aggression', 'tempo'))
 
 
 def test_native_recording_evidence_takes_precedence_over_genre_priors():

@@ -40,7 +40,7 @@ def exercise_rating_admission(store, now, monkeypatch, *, add_history=True):
     stages = []
     deferred_model_jobs = []
     monkeypatch.setattr(worker, '_prepare_content', lambda: deferred_model_jobs.append('prepare'))
-    monkeypatch.setattr(worker, '_do_rebuild', lambda: deferred_model_jobs.append('full'))
+    monkeypatch.setattr(worker, '_rebuild', lambda: deferred_model_jobs.append('full'))
 
     def stage(name, target, *args, **kwargs):
         stages.append(name)

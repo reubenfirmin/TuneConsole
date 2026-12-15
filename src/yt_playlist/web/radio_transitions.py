@@ -155,7 +155,7 @@ def prepared_recording_transition(radio, episode_id, occurrence_id, *, unplayed,
         radio.queue.prepare(s)
         radio.work.submit(radio._save_recording_progress, s).add_done_callback(
             radio._recording_progress_finished)
-        radio._notify_ui()
+        radio._notify_ui(playback=True)
     return {'ok': True, 'entries': entries}
 
 
@@ -237,7 +237,7 @@ def recording_transition(radio, episode_id, occurrence_id, *, advance, unplayed=
             radio.queue.prepare(s)
             radio.work.submit(radio._save_recording_progress, s).add_done_callback(
                 radio._recording_progress_finished)
-            radio._notify_ui()
+            radio._notify_ui(playback=True)
         return {'ok': True, 'entries': entries}
     return {'ok': False, 'entries': []}
 

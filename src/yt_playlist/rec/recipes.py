@@ -6,7 +6,7 @@ from collections import Counter
 from copy import deepcopy
 from yt_playlist.util.version_policy import VersionPolicy
 
-from yt_playlist.rec import arc_energy, journeys, musical_character, rec_params, score_weights, transient
+from yt_playlist.rec import journeys, musical_character, rec_params, score_weights, transient
 from yt_playlist.rec.ordering import _field
 from yt_playlist.rec.taste_analysis import era_distribution, taste_breadth
 
@@ -116,6 +116,14 @@ def sentence_values(model, items, counts):
         tail = _join([f"{d}s" for d, _ in sorted(eras, key=lambda e: e[0])])
         parts.append(f"{'mostly ' if era_share < 1 else ''}from the {tail}")
     return (", ".join(parts[:2]) + (" " + parts[2] if len(parts) > 2 else "")) + "."
+
+
+def theme_cue(note):
+    """Extract the genre and era clause from a theme sentence for playlist titles."""
+    detail = (note or "").partition(", ")[2].removesuffix(".")
+    if not detail:
+        return ""
+    return detail if detail.startswith(("with ", "from ", "mostly from ")) else "with " + detail
 
 
 def theme_heading(store, model, items):
@@ -292,7 +300,7 @@ def cluster_recipe(store, keep_keys, seed_labels=(), allow_families=(), journey=
     credits = dao.artist_memberships(keys)
     labels = dao.track_artists(key for key in keys if not credits.get(key))
     meta = {key: {'artist': labels.get(key, ''), 'artist_ids': credits.get(key)} for key in keys}
-    arc = arc_energy.arc_energies(keys, musical_character.load(store, keys))
+    arc = musical_character.arc_energies(keys, musical_character.load(store, keys))
     return cluster_values(keys, seed_labels, allow_families, journey, genres, decades, genre_axes,
                           lastp, plays, meta, arc)
 

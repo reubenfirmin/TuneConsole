@@ -31,5 +31,6 @@ def probe(track, store=None):
                             'returned_title': song.title, 'returned_artist': song.artist,
                             'collection': song.collection,
                             'returned_duration_s': song.duration})
-    return EnrichmentResult(name, observations=tuple(observations),
+    fields = {'art': song.art} if song.art else {}
+    return EnrichmentResult(name, fields, observations=tuple(observations),
                             genre_tags=(song.genre,) if song.genre else ())

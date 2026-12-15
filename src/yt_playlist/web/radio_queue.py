@@ -1,5 +1,6 @@
 """Prepare On Air streams and maintain the saved recording window."""
 from contextlib import nullcontext
+import inspect
 
 from yt_playlist.core.activity import WorkClosing, cancellable_work
 from yt_playlist.core.music_api_contract import TrackSelection
@@ -14,6 +15,10 @@ class RadioQueue:
         self.operation, self.lock = operation, listening.lock
         self.policy = listening.policy
         self.current, self.persist, self.notify, self.deliver = current, persist, notify, deliver
+        try:
+            self._notify_accepts_playback = 'playback' in inspect.signature(notify).parameters
+        except (TypeError, ValueError):
+            self._notify_accepts_playback = False
         self.directions = RadioDirectionJobs(work, listening, current, self._published, notify=notify)
         # Presence means a fill is admitted. True requests one more pass.
         self._fills = {}
@@ -103,7 +108,10 @@ class RadioQueue:
             with self.work.worker_run('radio_queue_refill'), cancellable_work(cancelled):
                 if self.fill_forward(s, max(0, s.position)) and not cancelled():
                     self.persist(s)
-                    self.notify()
+                    if self._notify_accepts_playback:
+                        self.notify(playback=True)
+                    else:
+                        self.notify()
         finally:
             with self.lock:
                 again = self._fills.pop(id(s), False)

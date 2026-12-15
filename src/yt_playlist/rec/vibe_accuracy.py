@@ -1,8 +1,11 @@
 """Compare the last two pre-audio predictions with the same first audio score."""
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
+import os
+import threading
 
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.rec.vibe_presets import PRESETS
@@ -112,8 +115,34 @@ def _offset(period, start, unit):
     return (period.year - start.year) * 12 + period.month - start.month
 
 
+_HISTORY_LOCK = threading.Lock()
+_HISTORY_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_HISTORY_CACHE_MAX = 24
+
+
+def _file_stamp(files, vibe):
+    path_fn = getattr(files, '_path', None)
+    if not callable(path_fn):
+        return None
+    try:
+        st = os.stat(path_fn(vibe))
+        return (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return ('missing',)
+    except OSError:
+        return None
+
+
 def history(files, vibe=None):
     vibe = vibe if vibe in PRESETS else next(iter(PRESETS))
+    stamp = _file_stamp(files, vibe)
+    cache_key = (id(files), vibe, stamp) if stamp is not None else None
+    if cache_key is not None:
+        with _HISTORY_LOCK:
+            cached = _HISTORY_CACHE.get(cache_key)
+            if cached is not None:
+                _HISTORY_CACHE.move_to_end(cache_key)
+                return copy.deepcopy(cached)
     try:
         report = files.read(vibe)
     except (OSError, ValueError):
@@ -128,9 +157,16 @@ def history(files, vibe=None):
     coverage_start = datetime.fromisoformat(periods[-1]['date']) if periods else None
     for period in periods:
         period['offset'] = _offset(datetime.fromisoformat(period['date']), coverage_start, unit)
-    return {'key': vibe, 'label': PRESETS[vibe]['label'], 'periods': periods, 'unit': unit,
-            'total': sum(row['count'] for row in periods), 'eligible_total': len(eligible),
-            'coverage_max': max((row['eligible'] for row in periods), default=1),
-            'coverage_span': periods[0]['offset'] + 1 if periods else 1,
-            'bands': ['0–5', '5–10', '10–20', '20–30', '30–50', '50+'],
-            }
+    result = {'key': vibe, 'label': PRESETS[vibe]['label'], 'periods': periods, 'unit': unit,
+              'total': sum(row['count'] for row in periods), 'eligible_total': len(eligible),
+              'coverage_max': max((row['eligible'] for row in periods), default=1),
+              'coverage_span': periods[0]['offset'] + 1 if periods else 1,
+              'bands': ['0–5', '5–10', '10–20', '20–30', '30–50', '50+'],
+              }
+    if cache_key is not None:
+        with _HISTORY_LOCK:
+            _HISTORY_CACHE[cache_key] = copy.deepcopy(result)
+            _HISTORY_CACHE.move_to_end(cache_key)
+            while len(_HISTORY_CACHE) > _HISTORY_CACHE_MAX:
+                _HISTORY_CACHE.popitem(last=False)
+    return result

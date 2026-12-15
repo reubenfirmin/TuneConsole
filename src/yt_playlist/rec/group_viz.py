@@ -1,5 +1,7 @@
 """Taste Model readings over the current likeness groups Home serves."""
+from functools import lru_cache
 from hashlib import sha256
+import math
 
 import numpy as np
 
@@ -62,9 +64,10 @@ def _shares(weights):
 def mode_layers(store, now, preview, *, observed=False):
     half = rec_params.get_param(store, 'session_halflife_h')
     minimum = int(rec_params.get_param(store, 'now_min_events'))
-    members = live_group_queries.member_keys(store.conn)
     eligible = layers.layer_plays(store, now)
     plays = layers.observed_layer_plays(store, now) if observed else eligible
+    needed = eligible.current.keys() | eligible.today.keys() | plays.current.keys() | plays.today.keys()
+    members = live_group_queries.member_keys(store.conn, needed) if needed else {}
     facts = layer_facts(now, preview, members, plays, half=half, minimum=minimum, observed=observed)
     if observed:
         current, today = leaf_readings(now, preview, members, eligible, minimum, half)
@@ -115,11 +118,15 @@ def listening_windows(store, now, head):
 
 
 def layer_facts(now, preview, members, plays, *, half, minimum, observed=False):
-    sizes = {}
-    visible = {group['group_id'] for group in preview['groups'] if group.get('display', True)}
+    visible_groups = [group for group in preview['groups'] if group.get('display', True)]
+    visible = {group['group_id'] for group in visible_groups}
     assignments = {key: group for key, group in members.items() if group in visible}
-    for gid in assignments.values():
-        sizes[gid] = sizes.get(gid, 0) + 1
+    if visible_groups and all('size' in group for group in visible_groups):
+        sizes = {group['group_id']: group['size'] for group in visible_groups if group['size']}
+    else:
+        sizes = {}
+        for gid in assignments.values():
+            sizes[gid] = sizes.get(gid, 0) + 1
     modes = [{'mode_id': g['group_id'], 'label': g['name'], 'size': sizes[g['group_id']]}
              for g in preview['groups'] if g['group_id'] in sizes]
     def segments(shares):
@@ -146,6 +153,66 @@ def layer_facts(now, preview, members, plays, *, half, minimum, observed=False):
             'evidence': {'now': now_evidence, 'session': today_evidence}}
 
 
+def _betacf(a, b, x):
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    if abs(d) < 1e-30:
+        d = 1e-30
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-11:
+            break
+    return h
+
+
+def _betainc(a, b, x):
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _beta_quantile(a, b, p):
+    lo, hi = 0.0, 1.0
+    for _ in range(44):
+        mid = 0.5 * (lo + hi)
+        if _betainc(a, b, mid) < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+@lru_cache(maxsize=2048)
+def _beta_band(alpha, beta):
+    return _beta_quantile(alpha, beta, 0.1), _beta_quantile(alpha, beta, 0.9)
+
+
 def choice_facts(now, preview, state, *, parameters, window):
     if (state.get('generation') != preview.get('generation')
             or state.get('parameters') != parameters
@@ -159,9 +226,7 @@ def choice_facts(now, preview, state, *, parameters, window):
         row = stats.get(gid, {})
         alpha, beta = row.get('alpha', 1), row.get('beta', 1)
         offered, picked = row.get('offered', 0), row.get('picked', 0)
-        seed = int.from_bytes(sha256(gid.encode()).digest()[:8], 'big')
-        low, high = (np.quantile(np.random.default_rng(seed).beta(alpha, beta, 4096), [.1, .9])
-                     if offered else (.1, .9))
+        low, high = _beta_band(round(float(alpha), 6), round(float(beta), 6)) if offered else (.1, .9)
         rows.append({'mode_id': gid, 'label': group['name'], 'color_idx': color,
                      'offered': offered, 'picked': picked, 'has_evidence': bool(offered),
                      'days': row.get('days', 0),

@@ -1,7 +1,9 @@
 """SDK adapter for provider reads that need custom parsing or pagination."""
 from ytmusicapi import YTMusic
-from ytmusicapi.exceptions import YTMusicError
+from ytmusicapi.exceptions import YTMusicError, YTMusicUserError
+from ytmusicapi.navigation import CREDITS_SECTIONS, SUBTITLE_RUNS, TITLE_TEXT, nav
 from yt_playlist.core.bridge import BridgeError
+from yt_playlist.integrations.youtube_music_errors import YouTubeMusicResponseError
 from yt_playlist.integrations.youtube_music_session import BridgeSession
 
 # ytmusicapi needs an auth blob to build its headers and pass _check_auth for writes. The real auth
@@ -87,6 +89,37 @@ class BridgeClient(YTMusic):
         if (response.get('videoDetails') or {}).get('videoId') != video_id:
             return {}
         return response.get('storyboards') or {}
+
+    def get_song_credits(self, browseId: str):
+        """Return parsed credits, or an empty sheet when YouTube reports none."""
+        if not browseId or not browseId.startswith("MPTC"):
+            raise YTMusicUserError("Invalid song credits browseId provided, must start with MPTC.")
+
+        response = self._send_request("browse", {"browseId": browseId})
+        if not isinstance(response, dict) or "error" in response:
+            raise YouTubeMusicResponseError("YouTube Music response could not be read")
+
+        sections = nav(response, CREDITS_SECTIONS, none_if_absent=True)
+        if sections is None:
+            if "responseContext" in response:
+                return {"other_sections": []}
+            raise YouTubeMusicResponseError("YouTube Music response could not be read")
+
+        credits = {"other_sections": []}
+        localized_section_map = self.parser.get_song_credit_section_map()
+        for section in sections:
+            section_content = section["dismissableDialogContentSectionRenderer"]
+            section_local_name: str = nav(section_content, TITLE_TEXT)
+            section_snake_case_name = localized_section_map.get(section_local_name)
+            section_data = {
+                "localized_title": section_local_name,
+                "data": [item["text"] for item in nav(section_content, SUBTITLE_RUNS)[::2]],
+            }
+            if section_snake_case_name is not None:
+                credits[section_snake_case_name] = section_data
+            else:
+                credits["other_sections"].append(section_data)
+        return credits
 
     def get_history(self):
         from yt_playlist.integrations.youtube_music_history import history_snapshot

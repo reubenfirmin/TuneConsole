@@ -12,8 +12,7 @@ from yt_playlist.repos import metadata_selections
 from yt_playlist.repos import content_work
 from yt_playlist.repos import runtime_metadata_choices as choices
 from yt_playlist.core.catalog_identity import RECORDING_FIELDS
-from yt_playlist.core.metadata_contract import ACTIVE, PROVIDER_FIELDS, Capture, clock
-from yt_playlist.repos.metadata_runtime_state import runtime_active as active
+from yt_playlist.core.metadata_contract import PROVIDER_FIELDS, Capture, clock
 
 from yt_playlist.core.metadata_values import RUNTIME_CODES as CODES, RUNTIME_FIELDS as FIELDS
 from yt_playlist.repos.recommendation_invalidation import queue_refresh
@@ -47,10 +46,6 @@ def field_name(field):
     return field
 
 
-def installed(conn):
-    return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='view' AND name='current_runtime_choices'").fetchone() is not None
-
-
 def provider_id(conn, name, *, create=True):
     row = conn.execute('SELECT metadata_provider_id FROM enrichment_provider_config WHERE provider=?', (name,)).fetchone()
     if row and row[0] is not None:
@@ -69,14 +64,9 @@ def field_expression(alias):
     return 'CASE '+alias+'.field '+ ' '.join(f"WHEN {index+1} THEN '{name}'" for index, name in enumerate(FIELDS))+' END'
 
 
-def value_expression(alias, *, historical=False):
-    if historical:
-        genre = ('SELECT g.name FROM metadata_runtime_genres m JOIN genre_catalog g ON g.key=COALESCE('
-                 '(SELECT genre_key FROM genre_redirects WHERE retired_key=m.genre_key),m.genre_key) '
-                 f'WHERE m.id={alias}.genre_id')
-    else:
-        genre = ('SELECT g.name FROM genre_catalog g WHERE g.key=COALESCE('
-                 f'(SELECT redirect_key FROM genre_catalog WHERE key={alias}.genre_key),{alias}.genre_key)')
+def value_expression(alias):
+    genre = ('SELECT g.name FROM genre_catalog g WHERE g.key=COALESCE('
+             f'(SELECT redirect_key FROM genre_catalog WHERE key={alias}.genre_key),{alias}.genre_key)')
     return (f'CASE {alias}.kind WHEN 4 THEN {alias}.number_value WHEN 5 THEN ({genre}) '
             f'ELSE {alias}.text_value END')
 
@@ -96,30 +86,13 @@ def views(*, entry_owner='track_sources', selection_relation='recording_metadata
     for scope, view in (('recording', 'recording_field_sources'), ('entry', 'item_field_sources')):
         result[view] = selection_view(scope, relation=selection_relation)
     result['enrichment_conflict'] = ('CREATE VIEW enrichment_conflict AS SELECT c.runtime_id AS id,e.id AS track_id,'
-        "CASE c.field WHEN 'mb_year' THEN 'year' ELSE c.field END AS field,'[]' AS candidates,"
+        "CASE c.field WHEN 'mb_year' THEN 'year' ELSE c.field END AS field,"
         "CASE c.status WHEN 'user_resolved' THEN 1 WHEN 'provider_converged' THEN 2 ELSE 0 END AS resolved,"
         'NULL AS resolved_value,c.updated_at,e.recording_id,e.video_id AS input_video_id,'
         "CASE WHEN c.recording_id IS NOT NULL THEN 'recording' ELSE 'item' END AS field_scope "
         f'FROM metadata_conflicts c JOIN {entry_owner} e ON e.id=c.entry_id OR e.recording_id=c.recording_id '
         'WHERE c.runtime_id IS NOT NULL')
     return result
-
-
-def replace_views(conn, **layout):
-    for name, sql in views(**layout).items():
-        conn.execute('DROP VIEW '+name)
-        conn.execute(sql)
-
-
-def activate(conn):
-    from yt_playlist.repos import source_metadata
-
-    changed = not active(conn)
-    replace_views(conn, entry_owner='track_sources', selection_relation=metadata_selections.VIEW)
-    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='metadata_deliveries'").fetchone() is not None:
-        conn.execute("UPDATE settings SET value='1' WHERE key=?", (ACTIVE,))
-    if changed:
-        source_metadata.refresh_range(conn)
 
 
 def copy_provider_answers(conn, previous_recording, target_recording):
@@ -204,13 +177,15 @@ def select(conn, entry, field, value, source, *, now=None, prepared=None, eviden
         scope, identity = 'entry', entry
         from yt_playlist.repos import track_sources
         track_sources.write_field(conn, entry, field, value, notify=notify)
-    metadata_selections.save_runtime(conn, scope, identity, field, provider_id(conn, source))
-    metadata_history.append(conn, entry, recording, field, source, 'select', value,
-                            time.time() if now is None else now, genre_key=prepared.genre_key, evidence=evidence)
+    selected_at = time.time() if now is None else now
+    metadata_selections.save_runtime(conn, scope, identity, field, provider_id(conn, source), at=selected_at)
+    if evidence is not None:
+        metadata_history.append(conn, entry, recording, field, source, 'select', value,
+                                selected_at, genre_key=prepared.genre_key, evidence=evidence)
 
 
 def choose(conn, entry, field, value=None, *, withdraw=False, source='user', now=None, expected_recording_id=None,
-           _prepared=None, _invalidate=True, _identity=None, _revision=None):
+           _prepared=None, _invalidate=True):
     from yt_playlist.core import metadata_values
     from yt_playlist.repos import recording_metadata
     reserve(conn)
@@ -229,11 +204,8 @@ def choose(conn, entry, field, value=None, *, withdraw=False, source='user', now
         if kind == 5:
             text = None
     previous = choices.head(conn, entry, code(field))
-    if (_identity is not None or _revision is not None) and active(conn):
-        raise ValueError('Explicit metadata revisions are only valid during preparation')
-    revision = _revision if _revision is not None else previous['revision'] + 1 if previous else 1
-    identity = (_identity if _identity is not None else previous['id'] if previous else
-                choices.next_identity(conn))
+    revision = previous['revision'] + 1 if previous else 1
+    identity = previous['id'] if previous else choices.next_identity(conn)
     files.publish(conn, 'choices', (identity,), revision, {'entry_id':entry, 'recording_id':recording,
         'input_video_id':video, 'field':field, 'value':value, 'withdrawn':withdraw, 'source':source, 'at':at})
     choices.save(conn, entry, code(field), identity, provider_id(conn, source), revision, kind, text, number, genre)

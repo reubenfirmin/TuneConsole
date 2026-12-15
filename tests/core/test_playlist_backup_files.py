@@ -6,7 +6,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao, playlist_backup_files as files
 from yt_playlist.core.migrations import plain_files
-from yt_playlist.core.playlist_backup_paths import record_id
+from yt_playlist.core.file_paths import playlist_backup_record_id as record_id
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

@@ -851,3 +851,44 @@ def test_liking_still_admits_a_song_through_liked_music(store):
         assert store.tracks.item_rating(account, 'exact-song')['status'] == 'LIKE'
         assert client.get('/search/catalog?q=favorite').json()['songs'][0]['owned'] is True
     assert not fake.writes
+
+
+def test_song_save_handles_video_fallback_and_skips_search_choice_when_requested(store):
+    account = store.accounts.upsert_account('main', None, True)
+    catalog = SongCatalog()
+
+    def video_search(query, filter='songs', limit=12, ignore_spelling=False):
+        if filter == 'songs':
+            return []
+        if filter in (None, 'videos'):
+            return [dict(videoId='altvid00001', title='Song A (Live)',
+                         artists=[{'name': 'Artist X', 'id': 'UCx'}],
+                         album={'name': 'Live Album', 'id': 'MPRElive'},
+                         duration='4:10', resultType='video',
+                         thumbnails=[{'url': 'https://example.com/alt.jpg'}],
+                         inLibrary='altvid00001' in catalog.saved,
+                         feedbackTokens={'add': 'private-add-token', 'remove': 'private-remove-token'})]
+        return []
+
+    catalog.search = video_search
+    catalog.edit_song_library_status = lambda tokens: (
+        catalog.saved.add('altvid00001') if tokens == ['private-add-token'] else catalog.saved.discard('altvid00001'),
+        {'feedbackResponses': [{'isProcessed': True}]},
+    )[1]
+
+    with TestClient(app_for(store, {account: catalog}), base_url='http://127.0.0.1') as client:
+        saved = client.post('/search/songs/save', json={
+            'video_id': 'altvid00001', 'query': 'Song A (Live) Artist X',
+            'saved': True, 'record_choice': False, 'action_id': str(uuid4()),
+        })
+        assert saved.status_code == 200 and saved.json()['state'] == 'saved'
+        assert store.tracks.song_library_membership('altvid00001')['owned'] is True
+        assert store.rec_ledger.evidence().records('response') == []
+        assert store.player_events.player_events_since(0, kind='alt_version') == []
+
+        removed = client.post('/search/songs/save', json={
+            'video_id': 'altvid00001', 'query': 'Song A (Live) Artist X',
+            'saved': False, 'record_choice': False,
+        })
+        assert removed.status_code == 200 and removed.json()['state'] == 'removed'
+        assert store.tracks.song_library_membership('altvid00001')['owned'] is False

@@ -78,7 +78,7 @@ def test_move_without_exact_tracks_reports_inline_and_creates_no_empty_playlist(
                                          occurrence=occurrence['id'])
     saved = store.playlists.device_playlist(source)
     store.playlists.edit_device_playlist(source, saved['content_hash'], 'append', added=[
-        (local['id'], local['recording_id'], None, 'local', None)])
+        (local['id'], local['recording_id'], None)])
     destination = FakeClient()
     with _client(store, lambda: {source_account: FakeClient(), target_account: destination}) as client:
         response = client.post('/move/bulk', data={'ids': str(source), 'source_identity': source_account, 'target_identity': target_account})

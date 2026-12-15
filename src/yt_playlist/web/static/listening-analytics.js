@@ -12,11 +12,26 @@
         discoveryActive: null, discoveryX: 0, discoveryDetail: '',
         returnMarkup: '', returnColumns: 0,
         detail: '', error: '', request: 0, worker: null, timer: null, controller: null, alive: true,
-        retryDelay: 1000,
+        retryDelay: 1000, lastLoadedAt: 0, needsDraw: false,
         init() {
             this.readURL();
             this.onPop = () => { this.readURL(); if(this.visible()) this.update(false); };
-            this.onVisibility = () => this.visible() ? this.load(true) : this.suspend();
+            this.onVisibility = () => {
+                if (!this.visible()) { this.pause(); return; }
+                if (this.worker && this.result) {
+                    if (this.needsDraw) {
+                        this.needsDraw = false;
+                        this.draw();
+                    }
+                    const age = Date.now() - this.lastLoadedAt;
+                    if (age >= 120000) this.load(true);
+                    else this.scheduleLoad(Math.max(1000, 120000 - age));
+                } else if (this.worker && this.busy) {
+                    return;
+                } else {
+                    this.load(Boolean(this.worker));
+                }
+            };
             this.onLeave = () => this.suspend();
             window.addEventListener('popstate',this.onPop);
             window.addEventListener('app-page-leaving',this.onLeave);
@@ -32,15 +47,20 @@
             document.removeEventListener('visibilitychange',this.onVisibility);
         },
         visible() { return this.alive && !document.hidden && this.view === 'analytics'; },
-        suspend() {
+        pause() {
             clearTimeout(this.timer);
             this.timer = null;
             this.controller?.abort();
             this.controller = null;
+        },
+        suspend() {
+            this.pause();
             this.worker?.terminate();
             this.worker = null;
             this.busy = false;
+            this.lastLoadedAt = 0;
             this.retryDelay = 1000;
+            this.needsDraw = false;
             ++this.request;
         },
         readURL() {
@@ -91,22 +111,28 @@
                 if (!this.worker) {
                     const worker = this.worker = new Worker(workerURL);
                     worker.onmessage = event => {
-                        if (!this.visible() || event.data.id !== this.request) return;
+                        if (!this.alive || this.view !== 'analytics' || event.data.id !== this.request) return;
                         this.busy = false;
-                        if (event.data.unavailable) { this.deferRead(); return; }
+                        if (event.data.unavailable) {
+                            if (this.visible()) this.deferRead();
+                            return;
+                        }
                         if (event.data.error) { this.status = 'error'; this.error = event.data.error; return; }
                         this.retryDelay = 1000;
-                        this.result = event.data.result; this.status = 'ready'; this.draw();
+                        this.result = event.data.result; this.status = 'ready';
+                        if (this.visible()) { this.needsDraw = false; this.draw(); }
+                        else { this.needsDraw = true; }
                     };
                     worker.onerror = error => {
-                        if (this.worker !== worker || !this.visible()) return;
+                        if (this.worker !== worker || !this.alive || this.view !== 'analytics') return;
                         console.debug('[Listening analytics] chart worker unavailable', error);
-                        worker.terminate(); this.worker = null; this.busy = false;
-                        this.deferRead();
+                        worker.terminate(); this.worker = null; this.busy = false; this.needsDraw = false;
+                        if (this.visible()) this.deferRead();
                     };
                 }
                 this.worker.postMessage({ id: ++this.request, encoded, filters: this.filters() });
                 this.busy = true;
+                this.lastLoadedAt = Date.now();
                 this.scheduleLoad(120000);
             } catch (error) {
                 if (!this.visible() || controller.signal.aborted || error.name === 'AbortError') return;

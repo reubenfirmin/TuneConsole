@@ -110,7 +110,7 @@ The learning dial reads the active row and fraction from `learningCard`.
 The fingerprint radar takes six percentages per evidence layer and leaves
 null axes open when switching between Combined, Likes and Listening.
 
-Pass only the displayed rows to `rec.rose.preference_geometry`. Set `petals=True`
+Pass only the displayed rows to `web.rose.preference_geometry`. Set `petals=True`
 for roses or `False` for signed bars. Each call computes one scale for all three
 multiplier layers, centered on 1 with a minimum span of 0.15 on each side.
 See [Taste profile](../templates/_partials/taste_viz.html) for both uses.
@@ -133,14 +133,14 @@ analytics or feedback scope. The page owns the worker, filters and cursor.
 | `tcSeries.stemTimeline(entries)` | Sorted pairs of local calendar day and listen times. Encode the calendar date as UTC midnight so daylight saving leaves day widths constant. |
 
 [Series macros](../templates/charts/series.html) scale learning trends to
-each source's peak over its horizon in days. `rec.chart_series.comparison_paths`
+each source's peak over its horizon in days. `web.chart_series.comparison_paths`
 uses elapsed time and a fixed 0–1 score scale for both models.
 [Enrichment](../templates/_partials/enrich_stats.html) passes logarithmic
 run coordinates from `web.enrichment_chart.history_chart`. The page restores
 the inspected run by ID after a refresh.
 
 [Distribution macros](../templates/charts/distributions.html) take ten counts
-via `rec.chart_series.frequency_polygon` and draw markers only on occupied
+via `web.chart_series.frequency_polygon` and draw markers only on occupied
 bands. [Vibe accuracy](../templates/_partials/taste_vibe_accuracy.html)
 divides each error band by the paired count. Coverage uses eligible counts
 against one peak and period offsets to preserve gaps. `choice_tiles` takes

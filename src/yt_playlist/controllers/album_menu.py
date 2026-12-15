@@ -80,16 +80,23 @@ class AlbumMenu:
         self.rotate(now, previous)
 
     def note(self, browse, now, opportunity='', attempt=0):
-        albums = (self.prepared(now) or {}).get('items', [])
+        album = None
         if opportunity and len(opportunity) <= 64:
             held = self.opportunity(opportunity)
             if held and held.get('format') == 'albums':
-                albums = held.get('options', []) + albums
-        album = next((row for row in albums if row.get('browse_id') == browse), None)
+                album = next((row for row in held.get('options', []) if row.get('browse_id') == browse), None)
+        if album is None:
+            albums = (self.prepared(now) or {}).get('items', [])
+            album = next((row for row in albums if row.get('browse_id') == browse), None)
         if album is None:
             return None
         requested = self.notes.capture_request(self.capture, [album], now, visible=True)
-        pending = browse in requested or browse in (self.proposals.get_proposals('album_note_requests') or {})
+        if browse in requested:
+            pending = True
+        elif hasattr(self.proposals, 'proposal_fields'):
+            pending = bool(self.proposals.proposal_fields('album_note_requests', (browse,)))
+        else:
+            pending = browse in (self.proposals.get_proposals('album_note_requests') or {})
         return {'a': album, 'notes': self.read_notes(album), 'opportunity_id': opportunity, 'notes_scene': True,
                 'notes_pending': pending and self.worker_available and attempt < 80,
                 'notes_attempt': max(0, attempt) + 1}

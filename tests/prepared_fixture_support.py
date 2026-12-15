@@ -15,7 +15,7 @@ from tests.audio_model_support import disable_models
 from yt_playlist.core import file_paths
 from yt_playlist.composition import file_owners
 from yt_playlist.repos import served_facts
-from yt_playlist.core.sqlite_lifecycle import coordinate_updates
+from yt_playlist.core.migrations.repair_compaction_file_paths import coordinate_updates
 from yt_playlist.repos import publication_files
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.composition.store import Store

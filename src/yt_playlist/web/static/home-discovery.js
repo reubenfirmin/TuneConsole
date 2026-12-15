@@ -28,6 +28,11 @@ function stopDiscoveryExposure(state) {
   state.mutations.disconnect();
   state.timers.forEach(clearTimeout);
   clearTimeout(state.storyFlushTimer);
+  state.storyFlushTimer = null;
+  state.storyFlushPending = false;
+  clearTimeout(state.discoveryFlushTimer);
+  state.discoveryFlushTimer = null;
+  state.discoveryFlushPending = false;
   state.requests.abort();
 }
 
@@ -57,6 +62,7 @@ function scheduleStoryImpressions(state) {
   state.storyFlushPending = true;
   // Let headings that completed the same dwell arrive together.
   state.storyFlushTimer = setTimeout(() => {
+    state.storyFlushTimer = null;
     const queued = Array.from(state.storyImpressions).slice(0, STORY_IMPRESSION_LIMIT);
     for (const [key] of queued) state.storyImpressions.delete(key);
     const batch = queued.filter(([key, {tile}]) => {
@@ -85,6 +91,49 @@ function scheduleStoryImpressions(state) {
   }, 16);
 }
 
+function scheduleDiscoveryTileImpressions(state) {
+  if (discoveryExposure !== state || state.discoveryFlushPending || !state.discoveryImpressions.size) return;
+  state.discoveryFlushPending = true;
+  state.discoveryFlushTimer = setTimeout(() => {
+    state.discoveryFlushTimer = null;
+    const entries = Array.from(state.discoveryImpressions.entries());
+    state.discoveryImpressions.clear();
+    const groups = new Map();
+    for (const [key, item] of entries) {
+      if (!exposureVisible(state, item.tile)) {
+        state.seen.delete(key);
+        for (const current of state.visible) {
+          if (exposureSubject(current).key === key) scheduleDiscoveryExposure(state, current);
+        }
+        continue;
+      }
+      const surface = item.surface || null;
+      const groupKey = JSON.stringify([item.kind, item.offer, surface]);
+      let group = groups.get(groupKey);
+      if (!group) {
+        group = {kind: item.kind, offer: item.offer, surface, ids: [], recordingIds: [], keys: []};
+        groups.set(groupKey, group);
+      }
+      if (item.recording) group.recordingIds.push(item.recording);
+      else group.ids.push(item.id);
+      group.keys.push(key);
+    }
+    const requests = Array.from(groups.values(), group =>
+      postDiscoveryImpressions(state, '/discovery/impressions', {
+        kind: group.kind, ids: group.ids, recording_ids: group.recordingIds, view_id: state.viewId,
+        offer_id: group.offer, surface: group.surface,
+      }).then(() => {
+        for (const key of group.keys) state.retries.delete(key);
+      }).catch(() => {
+        for (const key of group.keys) retryDiscoveryExposure(state, key);
+      }));
+    Promise.allSettled(requests).finally(() => {
+      state.discoveryFlushPending = false;
+      scheduleDiscoveryTileImpressions(state);
+    });
+  }, 50);
+}
+
 function scheduleDiscoveryExposure(state, tile) {
   const {story, kind, id, recording, offer, key} = exposureSubject(tile);
   if (!story && ((!id && !recording) || !offer)) return;
@@ -100,13 +149,8 @@ function scheduleDiscoveryExposure(state, tile) {
       scheduleStoryImpressions(state);
       return;
     }
-    postDiscoveryImpressions(state, '/discovery/impressions', {
-      kind, ids: recording ? [] : [id], recording_ids: recording ? [recording] : [], view_id: state.viewId,
-      offer_id: offer,
-      surface: tile.dataset.discoverySurface || null
-    })
-      .then(() => state.retries.delete(key))
-      .catch(() => retryDiscoveryExposure(state, key));
+    state.discoveryImpressions.set(key, {kind, id, recording, offer, surface: tile.dataset.discoverySurface || null, tile});
+    scheduleDiscoveryTileImpressions(state);
   }, delay));
 }
 
@@ -118,9 +162,38 @@ function syncDiscoveryExposure() {
   }
   if (!home || !window.IntersectionObserver) return;
   if (!discoveryExposure) {
+    const ancestorStyleCache = new WeakMap();
     const state = {home, viewId: crypto.randomUUID(), observed: new Set(), subjects: new Map(), seen: new Set(),
       visible: new Set(), timers: new Map(), retries: new Map(), requests: new AbortController(),
-      storyImpressions: new Map(), storyFlushPending: false, storyFlushTimer: null};
+      storyImpressions: new Map(), storyFlushPending: false, storyFlushTimer: null,
+      discoveryImpressions: new Map(), discoveryFlushPending: false, discoveryFlushTimer: null,
+      pendingSync: false};
+    const scheduleSync = () => {
+      if (state.pendingSync) return;
+      state.pendingSync = true;
+      queueMicrotask(() => {
+        state.pendingSync = false;
+        if (discoveryExposure === state) syncDiscoveryExposure();
+      });
+    };
+    const isAnimationSubtree = target => {
+      if (!target || target.nodeType !== 1) return false;
+      if (target.namespaceURI === 'http://www.w3.org/2000/svg') return true;
+      return Boolean(target.closest?.('.radio-history-art, .radio-space-field, .radio-junction, .gen-stage'));
+    };
+    const observedContains = target => {
+      if (!state.observed.size) return false;
+      for (const tile of state.observed) {
+        if (target.contains(tile)) return true;
+      }
+      return false;
+    };
+    const ancestorStyleVisibility = target => {
+      const next = JSON.stringify([target.style?.display || '', target.style?.visibility || '', target.style?.opacity || '']);
+      if (ancestorStyleCache.get(target) === next) return false;
+      ancestorStyleCache.set(target, next);
+      return true;
+    };
     state.observer = new IntersectionObserver(entries => {
       entries.forEach(entry => {
         const tile = entry.target;
@@ -139,22 +212,43 @@ function syncDiscoveryExposure() {
     // layout change. IntersectionObserver alone cannot see CSS visibility.
     state.mutations = new MutationObserver(records => {
       const subjects = '[data-discovery-id], [data-discovery-recording-id], [data-story-subject]';
-      if (records.some(record => (record.type === 'attributes' &&
-          (record.attributeName.startsWith('data-') ||
-            [...state.observed].some(tile => record.target.contains(tile)))) ||
-          [...record.addedNodes, ...record.removedNodes].some(node =>
-            node.nodeType === 1 && (node.matches(subjects) || node.querySelector(subjects)))))
-        syncDiscoveryExposure();
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (isAnimationSubtree(record.target)) continue;
+          if (record.attributeName.startsWith('data-')) {
+            scheduleSync();
+            return;
+          }
+          if (state.observed.size === 0) continue;
+          if (!home.contains(record.target) && record.attributeName === 'style' && !ancestorStyleVisibility(record.target)) {
+            continue;
+          }
+          if (observedContains(record.target)) {
+            scheduleSync();
+            return;
+          }
+          continue;
+        }
+        for (const list of [record.addedNodes, record.removedNodes]) {
+          for (const node of list) {
+            if (node.nodeType === 1 && !isAnimationSubtree(node) && (node.matches(subjects) || node.querySelector(subjects))) {
+              scheduleSync();
+              return;
+            }
+          }
+        }
+      }
     });
     state.mutations.observe(home, {childList: true, subtree: true, attributes: true,
       attributeFilter: ['data-discovery-id', 'data-discovery-recording-id', 'data-discovery-offer', 'class', 'style', 'hidden']});
     for (let ancestor = home.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      ancestorStyleVisibility(ancestor);
       state.mutations.observe(ancestor, {attributes: true, attributeFilter: ['class', 'style', 'hidden']});
     }
     // A fade can begin at opacity zero without another DOM mutation at its end.
     for (const eventName of ['transitionend', 'animationend']) {
       document.addEventListener(eventName, event => {
-        if ([...state.observed].some(tile => event.target.contains(tile))) syncDiscoveryExposure();
+        if (!isAnimationSubtree(event.target) && observedContains(event.target)) scheduleSync();
       }, {signal: state.requests.signal});
     }
   }
@@ -197,6 +291,18 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     for (const [key] of discoveryExposure.storyImpressions) discoveryExposure.seen.delete(key);
     discoveryExposure.storyImpressions.clear();
+    for (const [key] of discoveryExposure.discoveryImpressions) discoveryExposure.seen.delete(key);
+    discoveryExposure.discoveryImpressions.clear();
+    if (discoveryExposure.storyFlushTimer !== null) {
+      clearTimeout(discoveryExposure.storyFlushTimer);
+      discoveryExposure.storyFlushTimer = null;
+      discoveryExposure.storyFlushPending = false;
+    }
+    if (discoveryExposure.discoveryFlushTimer !== null) {
+      clearTimeout(discoveryExposure.discoveryFlushTimer);
+      discoveryExposure.discoveryFlushTimer = null;
+      discoveryExposure.discoveryFlushPending = false;
+    }
   }
   if (!document.hidden) discoveryExposure.observed.forEach(tile => {
     discoveryExposure.observer.unobserve(tile);

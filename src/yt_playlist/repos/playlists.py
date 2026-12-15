@@ -105,12 +105,10 @@ class PlaylistRepo(Repo):
 
     @synchronized
     def edit_device_playlist(self, playlist_id, revision, action, *, occurrence=None, title='',
-                             added=(), membership_revision=None, before=None,
-                             source_policy=None, source_pin_id=None, now=None):
+                             added=(), membership_revision=None, before=None, now=None):
         return device_playlists.edit_device_playlist(
             self.conn, playlist_id, revision, action, occurrence=occurrence, title=title,
-            added=added, membership_revision=membership_revision, before=before,
-            source_policy=source_policy, source_pin_id=source_pin_id, now=now,
+            added=added, membership_revision=membership_revision, before=before, now=now,
         )
 
     @synchronized
@@ -214,21 +212,6 @@ class PlaylistRepo(Repo):
         return self.conn.execute('SELECT COUNT(*) FROM active_playlists WHERE substr(title,1,length(?))=?',
                                  (prefix, prefix)).fetchone()[0]
 
-    def _insert_video_items(self, playlist_id, videos, start=0):
-        if videos:
-            require_active_item_owner(self.conn, playlist_id, has_recording=False)
-        self.conn.execute('''INSERT INTO playlist_items(playlist_id,track_source_id,position)
-            SELECT ?,(SELECT id FROM track_sources WHERE video_id=v.value),?+v.key
-            FROM json_each(?) v''', (playlist_id, start, json.dumps(videos)))
-        recording_library.refresh(self.conn, recording_library.affected(self.conn, playlists=(playlist_id,), include_sources=False), saved=False, listened=False)
-        if videos:
-            recommendation_invalidation.playlist_items_changed(self.conn, playlist_id)
-
-    def _playlist_videos(self, playlist_id):
-        return [row[0] for row in self.conn.execute(
-            'SELECT s.video_id FROM playlist_items p JOIN track_sources s ON s.id=p.track_source_id '
-            'WHERE p.playlist_id=? ORDER BY p.position', (playlist_id,))]
-
     @synchronized
     def set_playlist_tracks(self, playlist_id, track_ids) -> None:
         with self.conn:
@@ -272,8 +255,7 @@ class PlaylistRepo(Repo):
             (account, ref),
         ))
         items_rows = tuple(tuple(row) for row in self.conn.execute(
-            'SELECT i.playlist_id,i.id,i.position,i.track_source_id,i.recording_id,'
-            'i.recording_reference,i.playback_source_policy,i.source_pin_id '
+            'SELECT i.playlist_id,i.id,i.position,i.track_source_id,i.recording_id,i.recording_reference '
             'FROM playlist_items i JOIN main.playlists p ON p.id=i.playlist_id '
             'WHERE p.account_id=? AND p.playlist_scope_id=? '
             'ORDER BY i.playlist_id,i.position,i.id',
@@ -306,7 +288,7 @@ class PlaylistRepo(Repo):
         items_by_scope = defaultdict(list)
         for row in self.conn.execute(
             'SELECT p.playlist_scope_id,i.playlist_id,i.id,i.position,i.track_source_id,i.recording_id,'
-            'i.recording_reference,i.playback_source_policy,i.source_pin_id '
+            'i.recording_reference '
             'FROM playlist_items i JOIN main.playlists p ON p.id=i.playlist_id '
             'WHERE p.account_id=? AND p.playlist_scope_id IS NOT NULL '
             'ORDER BY p.playlist_scope_id,i.playlist_id,i.position,i.id',
@@ -392,15 +374,6 @@ class PlaylistRepo(Repo):
             "SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?",
             (account_id, provider_playlist_id)).fetchone()
         return lm['id'] if lm is not None else None
-
-    @synchronized
-    def liked_membership_target(self, account_id, provider_playlist_id, video_id):
-        lm_id = self.liked_membership_playlist(account_id, provider_playlist_id)
-        if lm_id is None:
-            return None
-        row = self.conn.execute(
-            "SELECT id FROM track_sources WHERE video_id=? AND library_origin IS NOT NULL", (video_id,)).fetchone()
-        return lm_id if row is not None else None
 
     @synchronized
     def set_liked_membership(self, lm_id, video_id, on):
@@ -527,10 +500,11 @@ class PlaylistRepo(Repo):
         join = ('JOIN quarantined_playlists q ON q.playlist_scope_id=p.playlist_scope_id '
                 if quarantined_only else '')
         rows = self.conn.execute(f"SELECT p.* FROM active_playlists p {join}").fetchall()
+        undo_ids = playlist_undo.present_ids(self.conn, [r['id'] for r in rows])
         return [Playlist(r["id"], r["account_id"], r["provider_playlist_id"], r["title"],
                          r["track_count"], r["content_hash"], r["first_seen"],
                          r["last_seen"], r["last_changed"], r["thumbnail"], r["created_at"],
-                         r["created_at_source"], r["playlist_scope_id"], playlist_undo.present(self.conn, r['id'])) for r in rows]
+                         r["created_at_source"], r["playlist_scope_id"], r['id'] in undo_ids) for r in rows]
 
     @snapshot_read
     def listing_rows(self, *, gap_seconds, playlist_ids=None):
@@ -548,6 +522,20 @@ class PlaylistRepo(Repo):
             self.conn.execute(
                 f"UPDATE main.playlists AS p SET thumbnail={_FIRST_TRACK_THUMBNAIL} "
                 "WHERE p.id=? AND p.is_current=1 AND NULLIF(p.thumbnail, '') IS NULL", (playlist_id,))
+
+    @lookup_read
+    def home_preview_ids(self, playlist_ids):
+        """Return active, non-empty, unquarantined playlist IDs from candidate IDs."""
+        ids = tuple(dict.fromkeys(playlist_ids))
+        if not ids:
+            return set()
+        rows = self.conn.execute(
+            f'SELECT p.id, p.playlist_scope_id FROM active_playlists p '
+            f'WHERE p.id IN ({in_placeholders(ids)}) AND p.track_count > 0 '
+            f'AND EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.playlist_id=p.id)',
+            ids,
+        ).fetchall()
+        return {row['id'] for row in rows if not self.is_quarantined_playlist(row['playlist_scope_id'])}
 
     @snapshot_read
     def home_preview(self, playlist_id):
@@ -708,6 +696,33 @@ class PlaylistRepo(Repo):
             "WHERE pt.playlist_id=? ORDER BY pt.position", (playlist_id,)).fetchall()
         return [(r["identity_key"], r["video_id"], r["title"], r["artist"], r["duration_s"], r["available"])
                 for r in rows]
+
+    @snapshot_read
+    def version_groups_for_keys(self, identity_keys) -> dict[str, set[str]]:
+        keys = [k for k in dict.fromkeys(identity_keys or ()) if k]
+        if not keys:
+            return {}
+        groups = {}
+        for page in chunked(keys):
+            marks = in_placeholders(page)
+            for key, group_id in self.conn.execute(
+                f"""
+                WITH target_recordings AS (
+                    SELECT id, COALESCE(redirect_recording_id, id) AS active_id, identity_key
+                    FROM recordings
+                    WHERE identity_key IN ({marks})
+                )
+                SELECT DISTINCT tr.identity_key, l.version_group_id
+                FROM target_recordings tr
+                JOIN recordings rel ON COALESCE(rel.redirect_recording_id, rel.id) = tr.active_id
+                JOIN recording_relationships l ON l.recording_id = rel.id
+                WHERE l.kind='version_group' AND l.status='accepted'
+                  AND NOT EXISTS (SELECT 1 FROM recording_relationships n WHERE n.previous_id=l.id)
+                """,
+                page,
+            ):
+                groups.setdefault(key, set()).add(group_id)
+        return groups
 
     @synchronized
     def set_playlist_group(self, ytm, name, *, account_id=None) -> None:

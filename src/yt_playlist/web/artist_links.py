@@ -24,14 +24,63 @@ def navigation(artists):
         if cache is not None and key in cache:
             return cache[key]
         albums = getattr(request.state, 'album_artist_credits', {}) if request is not None else {}
+        videos = getattr(request.state, 'video_artist_credits', {}) if request is not None else {}
+        identities = getattr(request.state, 'artist_identities', {}) if request is not None else {}
         stored = get('artist_credits')
+        if stored is None:
+            stored = albums.get(values['album']) if album else videos.get(values['video'])
         result = artist_credit_links(artists.navigation(**values,
-            stored=stored if stored is not None else albums.get(values['album'])))
+            stored=stored, artist_name=identities.get(values['identity'])))
         if cache is not None:
             cache[key] = result
         return result
 
     return links
+
+
+def _field(subject, *names):
+    getter = subject.get if isinstance(subject, Mapping) else lambda field: getattr(subject, field, None)
+    for name in names:
+        value = getter(name)
+        if value is not None:
+            return value
+    return None
+
+
+def preload(request, artists, *, tracks=(), albums=(), artist_ids=()):
+    """Batch-load track, album, and direct artist credits onto request.state before rendering."""
+    if request is None or artists is None:
+        return
+    videos_to_load = [
+        vid for track in tracks
+        if _field(track, 'artist_credits') is None and _field(track, 'artist_id') is None
+        and (vid := (_field(track, 'video_id', 'videoId')))
+    ]
+    albums_to_load = [
+        browse for album in albums
+        if _field(album, 'artist_credits') is None and _field(album, 'artist_id') is None
+        and (browse := _field(album, 'browse', 'browse_id', 'album_browse'))
+    ]
+    ids_to_load = [
+        *[aid for item in tracks if (aid := _field(item, 'artist_id')) is not None],
+        *[aid for item in albums if (aid := _field(item, 'artist_id')) is not None],
+        *[aid for aid in artist_ids if aid is not None],
+    ]
+    if videos_to_load and hasattr(artists, 'video_credits_many'):
+        existing = getattr(request.state, 'video_artist_credits', None)
+        target = existing if isinstance(existing, dict) else {}
+        target.update(artists.video_credits_many(videos_to_load))
+        request.state.video_artist_credits = target
+    if albums_to_load and hasattr(artists, 'album_navigation_credits'):
+        existing = getattr(request.state, 'album_artist_credits', None)
+        target = existing if isinstance(existing, dict) else {}
+        target.update(artists.album_navigation_credits(albums_to_load))
+        request.state.album_artist_credits = target
+    if ids_to_load and hasattr(artists, 'artist_names_many'):
+        existing = getattr(request.state, 'artist_identities', None)
+        target = existing if isinstance(existing, dict) else {}
+        target.update(artists.artist_names_many(ids_to_load))
+        request.state.artist_identities = target
 
 
 def radio_navigation(state, artists):

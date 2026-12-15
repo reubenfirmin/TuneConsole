@@ -17,8 +17,8 @@ function loadTvApi() {
 
 function tvHome(maximum = 15) {
   let player = null, launchTimer = null, artTimer = null, progressTimer = null, playerSerial = 0, selectionSerial = 0;
-  let readinessTimer = null, readinessRequest = null, readinessFailures = 0;
-  let reports = Promise.resolve(), reportedPlay = false, lastTick = 0;
+  let readinessTimer = null, readinessRequest = null, readinessFailures = 0, controlsRequest = null;
+  let reports = Promise.resolve(), reportedPlay = false, lastTick = 0, lastPos = null, lastPosAt = 0;
   let refillTimer = null, refillSerial = 0, refillRequest = null, entry = 0;
   let ownsPlayback = false, playbackSerial = 0, loadedVideoId = null, releasePending = false, lastPlayerState = null;
   let acquiredAt = null;
@@ -27,26 +27,59 @@ function tvHome(maximum = 15) {
   let playbackRetries = 0, retryPending = null;
   let visualRequest = null, visualTimer = null, visualSerial = 0, visualTarget = null;
   const visualChecked = new Set();
-  let viewObserver = null, syncView = null, updateView = null, layoutView = null;
+  let viewObserver = null, syncView = null, updateView = null, layoutView = null, visibilityHandler = null;
   let launchId = null, launchAttempts = 0;
   try { launchId = localStorage.getItem('tc-tv-launch'); } catch (_) {}
+  let initialTab = null;
+  try { initialTab = sessionStorage.getItem('tv_tuning_tab'); } catch (_) {}
   const lengths = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, null];
+  const lengthDraftFor = value => {
+    const exact = lengths.indexOf(value);
+    return exact >= 0 ? exact : lengths.findIndex(item => item === null || item >= value);
+  };
   return {
-    items: [], selected: -1, maxMinutes: maximum, lengths, draft: lengths.indexOf(maximum), visible: false,
+    items: [], selected: -1, maxMinutes: maximum, lengths, draft: lengthDraftFor(maximum), visible: false,
     ready: false, preparing: false, loading: false, starting: false, connecting: false, playing: false, playerMounted: false,
     playlistId: null, playlistTitle: '', error: '', playerError: '', finished: false,
+    paramsTab: ['genres', 'length'].includes(initialTab) ? initialTab : 'genres',
+    selectedGenres: [], draftGenres: [], genreOptions: [], genreQuery: '',
     savingParams: false, paramsError: '', resetting: false,
     launchPending: !!launchId,
     stream: '', streamPlaylistId: null, refilling: false, waiting: false, refillError: '', refillAttempts: 0,
     failedVideos: [],
     destroyed: false, failed: [], revealedCount: 0, sessionStarted: false, savedPlaylistOpened: null,
-    failedArt: [],
+    failedArt: [], seedThumbs: [],
     get generating() { return this.starting || this.connecting || (this.preparing && !this.ready && !this.playerMounted && !this.error && !this.playerError); },
+    get launchThumbs() {
+      const thumbs = [
+        ...this.items.map(item => item?.thumbnail),
+        ...this.seedThumbs,
+      ].filter(Boolean);
+      return [...new Set(thumbs)].slice(0, 9);
+    },
     get current() { return this.items[this.selected]; },
-    get lengthLabel() {
-      const minutes = this.lengths[this.draft];
+    formatLength(minutes) {
       return minutes === null ? 'Unlimited' : minutes < 60 ? minutes + ' min' :
         Math.floor(minutes / 60) + 'h' + (minutes % 60 ? ' ' + minutes % 60 + 'm' : '');
+    },
+    get savedLengthLabel() { return this.formatLength(this.maxMinutes); },
+    get lengthLabel() { return this.formatLength(this.lengths[this.draft]); },
+    get lengthDraftChanged() { return this.lengths[this.draft] !== this.maxMinutes; },
+    get visibleGenreOptions() {
+      const query = this.genreQuery.trim().toLowerCase();
+      const tokens = query.split(/[\s-]+/).filter(Boolean);
+      return this.genreOptions.filter((genre, index) => query
+        ? tokens.every(token => (genre.label || genre.family || '').toLowerCase().includes(token))
+        : index < 12 || this.draftGenres.includes(genre.family));
+    },
+    get genresDirty() {
+      const saved = [...this.selectedGenres].sort();
+      const draft = [...new Set(this.draftGenres)].sort();
+      return saved.length !== draft.length || saved.some((genre, index) => genre !== draft[index]);
+    },
+    get genreSelectionNote() {
+      const count = this.draftGenres.length;
+      return count ? count + (count === 1 ? ' genre in TV.' : ' genres in TV.') : 'All genres eligible.';
     },
     get revealed() { return this.items.slice(0, this.revealedCount); },
     get backdrop() {
@@ -60,16 +93,16 @@ function tvHome(maximum = 15) {
     async refreshArtwork() {
       clearTimeout(artTimer);
       const video = this.current;
-      if (!video || !this.visible || this.destroyed) return;
+      if (!video || !this.visible || document.hidden || this.destroyed) return;
       const intent = playbackSerial;
       try {
         const response = await fetch('/home/tv/artwork?' + new URLSearchParams({artist: video.source_artist || video.artist}));
         const data = await response.json();
-        if (intent !== playbackSerial || this.current !== video || !this.visible || this.destroyed) return;
+        if (intent !== playbackSerial || this.current !== video || !this.visible || document.hidden || this.destroyed) return;
         if (response.ok) { video.artist_art = data.images; video.artist_art_pending = data.pending; }
         if (data.pending) artTimer = setTimeout(() => this.refreshArtwork(), 5000);
       } catch (_) {
-        if (intent === playbackSerial && this.current === video && this.visible && !this.destroyed)
+        if (intent === playbackSerial && this.current === video && this.visible && !document.hidden && !this.destroyed)
           artTimer = setTimeout(() => this.refreshArtwork(), 10000);
       }
     },
@@ -111,9 +144,10 @@ function tvHome(maximum = 15) {
       const applyLayout = () => {
         const slot = document.querySelector('.tv-slot');
         if (!this.visible || !slot) return;
-        // Batch all DOM layout reads before mutating inline styles to avoid forced reflows.
+        // Read all layout metrics before mutating inline styles to avoid forced reflows.
         const box = slot.getBoundingClientRect();
         const sx = scrollX, sy = scrollY;
+        const measuredHeight = this.$el.offsetHeight;
         const left = box.left + sx + 'px';
         const top = box.top + sy + 'px';
         const width = box.width + 'px';
@@ -121,8 +155,12 @@ function tvHome(maximum = 15) {
         const widthChanged = elStyle.width !== width;
         if (elStyle.left !== left) elStyle.left = left;
         if (elStyle.top !== top) elStyle.top = top;
-        if (widthChanged) elStyle.width = width;
-        const height = this.$el.offsetHeight + 'px';
+        if (widthChanged) {
+          elStyle.width = width;
+          layoutView();
+          return;
+        }
+        const height = measuredHeight + 'px';
         if (slot.style.height !== height) slot.style.height = height;
       };
       layoutView = () => {
@@ -148,6 +186,19 @@ function tvHome(maximum = 15) {
       window.addEventListener('home-area-loaded', updateView);
       window.addEventListener('resize', layoutView);
       window.addEventListener('animationend', layoutView);
+      visibilityHandler = () => {
+        if (document.hidden) {
+          clearTimeout(readinessTimer);
+          clearTimeout(artTimer);
+          lastPos = null;
+          return;
+        }
+        if (this.visible && !this.destroyed) {
+          if (!this.ready && !this.playerMounted && !this.starting && !this.connecting) this.readiness();
+          if (this.current?.artist_art_pending) this.refreshArtwork();
+        }
+      };
+      document.addEventListener('visibilitychange', visibilityHandler);
       this.$nextTick(syncView);
     },
     setVisible(value) {
@@ -164,11 +215,26 @@ function tvHome(maximum = 15) {
         this.readiness();
         if (this.current?.artist_art_pending) this.refreshArtwork();
         this.revealCurrent();
+        this.$nextTick(() => requestAnimationFrame(() => this.restoreVideoSurface()));
       } else {
         this.cancelReadiness();
         clearTimeout(artTimer);
+        this.$el.style.left = '';
+        this.$el.style.top = '';
       }
       this.publish();
+    },
+    restoreVideoSurface() {
+      if (!this.visible || !this.playerMounted || !player || this.destroyed) return;
+      const box = this.$refs.player?.getBoundingClientRect();
+      if (box?.width > 0 && box.height > 0) {
+        try { player.setSize?.(Math.round(box.width), Math.round(box.height)); } catch (_) {}
+      }
+      const frame = player.getIframe?.();
+      if (frame) {
+        frame.style.transform = 'translateZ(0)';
+        requestAnimationFrame(() => { if (frame.isConnected) frame.style.transform = ''; });
+      }
     },
     publish() {
       document.body.classList.toggle('tv-is-playing', this.visible && this.playing);
@@ -209,7 +275,7 @@ function tvHome(maximum = 15) {
       readinessFailures = 0;
     },
     async readiness() {
-      if (!this.visible || this.destroyed || this.playerMounted || this.starting || this.connecting || this.loading) return;
+      if (!this.visible || document.hidden || this.destroyed || this.playerMounted || this.starting || this.connecting || this.loading) return;
       clearTimeout(readinessTimer);
       const request = readinessRequest = new AbortController();
       this.loading = true;
@@ -222,20 +288,24 @@ function tvHome(maximum = 15) {
         const data = await response.json();
         if (request !== readinessRequest) return;
         readinessFailures = 0;
-        this.ready = data.ready; this.preparing = !data.ready; this.maxMinutes = data.max_minutes;
+        this.applyStatus(data);
         if (!launchId && data.pending_launch) {
           launchId = data.pending_launch;
           try { localStorage.setItem('tc-tv-launch', launchId); } catch (_) {}
           this.launchPending = true;
         }
         this.error = this.launchPending ? 'This TV session is still unconfirmed.' : data.message || '';
-        if (!this.ready) readinessTimer = setTimeout(() => this.readiness(), 5000);
+        if (!this.ready && this.visible && !document.hidden && !this.destroyed) {
+          readinessTimer = setTimeout(() => this.readiness(), 5000);
+        }
       } catch (error) {
         if (request !== readinessRequest) return;
         console.debug('[TV] readiness unavailable', error);
         this.preparing = false;
         const delay = Math.min(30000, 2000 * 2 ** Math.min(readinessFailures++, 4));
-        readinessTimer = setTimeout(() => this.readiness(), delay);
+        if (this.visible && !document.hidden && !this.destroyed) {
+          readinessTimer = setTimeout(() => this.readiness(), delay);
+        }
       } finally {
         if (request === readinessRequest) {
           readinessRequest = null;
@@ -394,7 +464,7 @@ function tvHome(maximum = 15) {
       startedSelection = null;
       playbackRetries = 0; retryPending = null;
       this.starting = false; this.loading = false;
-      reportedPlay = false;
+      reportedPlay = false; lastPos = null; lastPosAt = 0;
       ownsPlayback = false; clearInterval(progressTimer); progressTimer = null;
       this.$refs.player.replaceChildren(); this.publish();
     },
@@ -434,6 +504,7 @@ function tvHome(maximum = 15) {
       const intent = playbackSerial;
       if (index !== this.selected) reportedPlay = false;
       this.selected = index; this.finished = false; this.error = ''; this.playerError = '';
+      lastPos = null; lastPosAt = 0;
       this.playlistId = this.current.playlist_id || this.playlistId;
       this.playlistTitle = this.current.playlist_title || this.playlistTitle;
       this.waiting = false;
@@ -473,9 +544,25 @@ function tvHome(maximum = 15) {
               if (intent === playbackSerial) this.resume();
               this.revealCurrent();
               progressTimer = setInterval(() => {
-                if (!ownsPlayback) return;
-                this.publish(); this.reportPlay();
-                if (this.playing && Date.now() - lastTick >= 15000) { lastTick = Date.now(); this.report('tick'); }
+                if (!ownsPlayback || !this.playing) {
+                  lastPos = null;
+                  return;
+                }
+                this.reportPlay();
+                if (Date.now() - lastTick >= 15000) { lastTick = Date.now(); this.report('tick'); }
+                if (document.hidden) { lastPos = null; return; }
+                const curPos = player?.getCurrentTime?.();
+                const now = clock();
+                if (Number.isFinite(curPos)) {
+                  if (lastPos !== null) {
+                    const expected = lastPos + Math.max(0, now - lastPosAt) / 1000;
+                    if (Math.abs(curPos - expected) > 2.5) {
+                      window.dispatchEvent(new Event('tv-playback-progress'));
+                    }
+                  }
+                  lastPos = curPos;
+                  lastPosAt = now;
+                }
               }, 1000);
             },
             onStateChange: event => {
@@ -618,19 +705,56 @@ function tvHome(maximum = 15) {
         if (attempt === refillSerial) this.refilling = false;
       }
     },
+    applyStatus(data) {
+      this.ready = data.ready;
+      this.preparing = !data.ready;
+      this.maxMinutes = data.max_minutes;
+      this.seedThumbs = Array.isArray(data.thumbnails) ? data.thumbnails : [];
+      this.selectedGenres = Array.isArray(data.genres) ? data.genres : [];
+    },
+    selectParamsTab(name, focus = false) {
+      this.paramsTab = name;
+      try { sessionStorage.setItem('tv_tuning_tab', name); } catch (_) {}
+      if (focus) this.$nextTick(() => this.$refs[name + 'Tab']?.focus());
+    },
+    moveParamsTab(direction) {
+      const tabs = ['genres', 'length'];
+      const current = tabs.includes(this.paramsTab) ? this.paramsTab : tabs[0];
+      this.selectParamsTab(tabs[(tabs.indexOf(current) + direction + tabs.length) % tabs.length], true);
+    },
+    async loadControls() {
+      controlsRequest?.abort();
+      const request = controlsRequest = new AbortController();
+      try {
+        const response = await fetch('/home/tv/controls', {signal: AbortSignal.any([request.signal, AbortSignal.timeout(8000)])});
+        if (!response.ok) return;
+        const data = await response.json();
+        if (request !== controlsRequest || this.destroyed) return;
+        const lengthPristine = !this.lengthDraftChanged;
+        const genresPristine = !this.genresDirty;
+        this.maxMinutes = data.max_minutes;
+        this.selectedGenres = Array.isArray(data.genres) ? data.genres : [];
+        this.genreOptions = Array.isArray(data.genre_options) ? data.genre_options : [];
+        if (lengthPristine) this.draft = lengthDraftFor(this.maxMinutes);
+        if (genresPristine) this.draftGenres = [...this.selectedGenres];
+      } catch (_) {}
+      finally { if (request === controlsRequest) controlsRequest = null; }
+    },
     openParams() {
       if (this.savingParams) return;
       this.paramsError = '';
-      const exact = this.lengths.indexOf(this.maxMinutes);
-      this.draft = exact >= 0 ? exact : this.lengths.findIndex(value => value === null || value >= this.maxMinutes);
+      this.draft = lengthDraftFor(this.maxMinutes);
+      this.draftGenres = [...this.selectedGenres];
+      this.genreQuery = '';
       this.$refs.params.showModal();
+      this.loadControls();
     },
-    async applyParams() {
+    async postParams(payload, {closeOnSuccess = true} = {}) {
       if (this.savingParams) return;
       this.savingParams = true; this.paramsError = '';
       try {
         const response = await fetch('/home/tv', {method: 'POST', signal: AbortSignal.timeout(20000),
-          body: new URLSearchParams({max_minutes: this.lengths[this.draft] ?? 'unlimited'})});
+          body: new URLSearchParams(payload)});
         if (!response.ok) {
           console.debug('[TV] parameters response unavailable', response.status, await response.text());
           throw new Error('TV parameters failed');
@@ -638,13 +762,28 @@ function tvHome(maximum = 15) {
         const data = await response.json();
         if (this.destroyed) return;
         this.cancelReadiness();
-        this.maxMinutes = data.max_minutes; this.ready = data.ready; this.preparing = !data.ready; this.$refs.params.close();
+        this.applyStatus(data);
+        this.draft = lengthDraftFor(this.maxMinutes);
+        this.draftGenres = [...this.selectedGenres];
+        if (closeOnSuccess) this.$refs.params.close();
         this.error = data.message || '';
         if (!this.ready && !this.playerMounted && !this.starting) this.readiness();
       } catch (error) {
         console.debug('[TV] parameter changes not confirmed', error);
-        if (!this.destroyed) this.paramsError = 'Changes not confirmed. Your choice is kept here.';
+        if (!this.destroyed) {
+          this.paramsError = 'Changes not confirmed. Your choice is kept here.';
+        }
       } finally { this.savingParams = false; }
+    },
+    applyLength() {
+      return this.postParams({max_minutes: this.lengths[this.draft] ?? 'unlimited'});
+    },
+    applyGenres() {
+      return this.postParams({genres: JSON.stringify(this.draftGenres)});
+    },
+    resetTuning() {
+      this.genreQuery = '';
+      return this.postParams({reset_tuning: '1'}, {closeOnSuccess: false});
     },
     externalPlayback() {
       // Revoke pending work without changing the mounted player's lifetime:
@@ -656,6 +795,7 @@ function tvHome(maximum = 15) {
       this.starting = false; this.connecting = false; this.loading = false;
       ownsPlayback = false;
       startedSelection = null;
+      playbackRetries = 0; lastPos = null; lastPosAt = 0;
       retryPending = null;
       releasePending = !!player && (player.getPlayerState?.() ?? lastPlayerState) !== 2;
       player?.pauseVideo(); this.playing = false; this.publish();
@@ -683,6 +823,7 @@ function tvHome(maximum = 15) {
       } finally { this.resetting = false; }
     },
     destroy() {
+      controlsRequest?.abort();
       this.destroyed = true; this.stopPlayer();
       viewObserver?.disconnect();
       window.removeEventListener('app-page-changed', updateView);
@@ -690,6 +831,7 @@ function tvHome(maximum = 15) {
       window.removeEventListener('home-area-loaded', updateView);
       window.removeEventListener('resize', layoutView);
       window.removeEventListener('animationend', layoutView);
+      if (visibilityHandler) document.removeEventListener('visibilitychange', visibilityHandler);
       if (window.tvPlaybackControls === this.controls) delete window.tvPlaybackControls;
     },
   };

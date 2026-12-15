@@ -7,7 +7,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao
 from yt_playlist.core.migrations.playback_action_formats import upgrade_inbox
-from yt_playlist.composition.playback_inbox_composition import inbox_for_database
+from yt_playlist.composition.application_lifecycle import inbox_for_database
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

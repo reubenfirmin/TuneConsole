@@ -70,7 +70,7 @@ def _wait_prepared(radio):
     return True
 
 
-@pytest.mark.parametrize('opener', ['dual-source', 'local-only', 'unavailable-youtube', 'explicit-local'])
+@pytest.mark.parametrize('opener', ['dual-source', 'local-only', 'unavailable-youtube'])
 def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_opener(
         store, tmp_path, monkeypatch, opener):
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist
@@ -100,13 +100,7 @@ def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_o
         successors = [by_video[f'preferred-{name}'] for name in ('two', 'three', 'four')]
         monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda view: next(
             (row for row in successors if row['key'] not in {track['key'] for track in view.selected}), None))
-        if opener == 'explicit-local':
-            original = api.create_playlist(CreateMusicPlaylist(name='Chosen file', tracks=[{
-                'track_id': local['recording_id'], 'source_pin_id': local['id'],
-            }]))['playlist_id']
-            started = ctx.radio.start(playlist_id=original)
-        else:
-            started = ctx.radio.start(recording_key=seed['key'])
+        started = ctx.radio.start(recording_key=seed['key'])
         assert started['ok'] and _wait_prepared(ctx.radio)
         first = started['entries'][0]
         expected_source = 'youtube' if opener == 'dual-source' else 'local'
@@ -121,9 +115,6 @@ def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_o
         saved = store.playlists.device_playlist(started['local_id'])
         assert [item['recording_id'] for item in saved['entries']] == [
             local['recording_id'], by_video['preferred-two']['recording_id'], by_video['preferred-three']['recording_id']]
-        if opener != 'explicit-local':
-            assert saved['entries'][0]['source_pin_id'] is None
-            assert saved['entries'][0]['playback_source_policy'] is None
         if opener == 'dual-source':
             # The old auto-saved local source and preferred flag are both
             # present; neither may override On Air's playback policy.

@@ -170,11 +170,11 @@ class Collection:
     def set_local_album_saved(self, browse_id, saved, *, now):
         return self.repository.set_local_album_saved(browse_id, saved, now=now)
 
-    def get_saved_albums(self, *, account_id=None):
-        return self.repository.get_saved_albums(account_id=account_id)
+    def get_saved_albums(self, *, account_id=None, browse_id=None):
+        return self.repository.get_saved_albums(account_id=account_id, browse_id=browse_id)
 
-    def saved_album_owners(self, browse_id=None):
-        return self.repository.saved_album_owners(browse_id)
+    def saved_album_owners(self, browse_id=None, *, browse_ids=None):
+        return self.repository.saved_album_owners(browse_id, browse_ids=browse_ids)
 
     def saved_albums_recency(self, *, include_generated=False, browse_ids=None):
         return self.repository.saved_albums_recency(include_generated=include_generated, browse_ids=browse_ids)

@@ -146,6 +146,13 @@ def test_page_renders_chip_list_zone(_repository_client):
     reports.memoized_history.side_effect = lambda _key, calculate: calculate(reports)
     reports.outstanding_conflicts.return_value = 0
     reports.recent_enrichment_count.return_value = 0
+    reports.stats_snapshot.return_value = {
+        'scopes': {'all': coverage, 'library': coverage, 'discovery': coverage},
+        'queue': {'total': 0, 'first_pass': 0, 'refresh': 0},
+        'run_coverage': None,
+        'recent_enriched': 0,
+        'conflicts': 0,
+    }
     state = Mock(spec_set=EnrichmentStateRepo)
     state.retry_status_inputs.return_value = None
     state.artwork_retry_status.return_value = {'count': 0, 'retry_at': None}
@@ -159,7 +166,12 @@ def test_page_renders_chip_list_zone(_repository_client):
     store.settings = Settings(settings, None, None)
     ctx = c.app.state.ctx
     ctx.now_fn, ctx.enrich_worker = lambda: 1.0, None
+    from yt_playlist.controllers.enrichment import EnrichmentCommands
+
     ctx.jobs, ctx.rec_worker, ctx.logger = None, None, Mock(spec_set=['warning', 'exception'])
+    ctx.enrichment_commands = lambda: EnrichmentCommands(
+        store.enrichment_reports, store.enrichment_queue, store.enrichment_state,
+        store.enrichment, store.tracks, store.settings, now=ctx.now_fn)
     # Global shell helpers are outside this genre-editor rendering contract.
     ctx.templates.env.globals.update(
         asset_v='test', arrow_icon=arrow_icon,

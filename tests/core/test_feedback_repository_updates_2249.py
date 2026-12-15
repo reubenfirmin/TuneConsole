@@ -10,7 +10,8 @@ from yt_playlist.composition.store import Store
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.core.migrations import remove_feedback_write_triggers as upgrade
 from yt_playlist.core.rating_feedback import Rating
-from yt_playlist.repos import artist_catalog, catalog_writes, rating_observations
+from tests import catalog_write_support as catalog_writes
+from yt_playlist.repos import artist_catalog, rating_observations
 
 
 def revision(store):
