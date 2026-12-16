@@ -84,7 +84,8 @@ def rotate_recording(radio, episode_id, occurrence_id, *, forward_only=False, ob
             radio_journal.finish(s.journal, at=radio.ctx.now_fn(), **ending)
         radio.recordings.rotate(s, occurrence_id, index=index)
         track = s.tracks[index]
-        radio_journal.slot(s.journal, track, occurrence_id, s.starts[track['key']], group=group)
+        if not radio_journal.has_visit(s.journal, occurrence_id):
+            radio_journal.slot(s.journal, track, occurrence_id, s.starts[track['key']], group=group)
         s.last_rotation_at = time.monotonic()
     # Scheduling is fast. Saved-playlist appends and stream calculations
     # run on coordinator readers with short writer finalizers. The active
@@ -114,7 +115,7 @@ def end_occurrence(radio, s, index, occurrence_id, unplayed, ending):
                               occurrence=occurrence_id, exit='failed'))
         return True
     if ending:
-        radio_journal.finish(s.journal, occurrence_id, now, **ending)
+        radio_journal.finish(s.journal, occurrence_id, now, **ending, track=track)
     return False
 
 

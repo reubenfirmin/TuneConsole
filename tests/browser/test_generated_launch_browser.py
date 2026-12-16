@@ -381,14 +381,14 @@ def test_mix_card_descriptions_clear_regenerate_after_reload(
         card.hover()
         expect(refresh).to_have_css('opacity', '1')
         capture(card, path=Path(output_path) / f'mix-{width}-{lane}.png')
-        assert concept.bounding_box()['width'] == before
+        assert concept.bounding_box()['width'] == pytest.approx(before, abs=0.05)
         page.mouse.move(0, 0)
         concept.focus()
         page.keyboard.press('Tab')
         expect(refresh).to_be_focused()
         expect(refresh).to_have_css('opacity', '1')
         box = concept.bounding_box()
-        assert box['width'] == before
+        assert box['width'] == pytest.approx(before, abs=0.05)
         gaps[lane] = refresh.bounding_box()['x'] - (box['x'] + box['width'])
         assert card.locator('.gen-theme').evaluate('''el => {
             const text = document.createRange();

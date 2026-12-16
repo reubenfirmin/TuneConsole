@@ -107,3 +107,53 @@ def test_diagnostic_connection_exit_runs_finish_once(monkeypatch):
                 conn.execute('INSERT INTO child VALUES (999)')
         assert finishes == ['COMMIT']
         conn.rollback()
+
+
+def test_iterdump_works_when_stdlib_helper_omits_filter_kwarg(monkeypatch):
+    original = pinned_sqlite._stdlib_iterdump
+    monkeypatch.setattr(pinned_sqlite, '_ITERDUMP_SUPPORTS_FILTER', False)
+    monkeypatch.setattr(pinned_sqlite, '_stdlib_iterdump', lambda conn: original(conn))
+
+    with closing(pinned_sqlite.connect(':memory:')) as conn:
+        conn.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)')
+        conn.execute("INSERT INTO items VALUES (1, 'alpha')")
+        dumped = '\n'.join(conn.iterdump())
+
+    assert 'CREATE TABLE items' in dumped
+    assert "'alpha'" in dumped
+
+    with pytest.raises(TypeError, match='Python 3.13'):
+        with closing(pinned_sqlite.connect(':memory:')) as conn:
+            list(conn.iterdump(filter='items'))
+
+
+def test_backup_on_closed_connection_raises_programming_error_without_segfault():
+    import subprocess
+    import sys
+
+    script = """
+import pytest
+from yt_playlist.core import sqlite as pinned_sqlite
+from yt_playlist.core.db_handles import connect as handle_connect
+
+for factory_connect, err_type in (
+    (pinned_sqlite.connect, pinned_sqlite.ProgrammingError),
+    (handle_connect, pinned_sqlite.ProgrammingError),
+):
+    src = factory_connect(':memory:')
+    dst = factory_connect(':memory:')
+    src.execute('CREATE TABLE t(x INTEGER)')
+    src.close()
+    with pytest.raises(err_type, match='closed'):
+        src.backup(dst)
+    dst.close()
+
+    src = factory_connect(':memory:')
+    dst = factory_connect(':memory:')
+    dst.close()
+    with pytest.raises(err_type, match='closed'):
+        src.backup(dst)
+    src.close()
+"""
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr

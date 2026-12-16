@@ -317,3 +317,40 @@ def test_unjoined_saved_episode_records_stop_ending_during_inflight_launch(queue
     plays = [event for event in saved['journal'] if event['kind'] == 'play']
     assert len(plays) == 1
     assert plays[0]['occurrence'] == occ and plays[0]['exit'] == 'interrupted' and plays[0]['audible_s'] == 2.5
+
+
+def test_out_of_order_skip_and_interruption_archive_audible_plays_without_prior_rotate(queue_radio):
+    h = queue_radio
+    _start(h)
+    s = h.radio.session
+    episode = s.episode_id
+    entries = h.store.playlists.device_playlist(s.local_id)['entries']
+    occ0, occ1 = entries[0]['id'], entries[1]['id']
+    t0 = s.started_at - 10.0
+
+    # /radio/continue (skip) arrives before any /radio/rotate for occ0.
+    cont = h.client.post('/radio/continue', json={
+        'episode_id': episode,
+        'occurrence_id': occ0,
+        'exit': {'reason': 'skip', 'capture': 'cap-0', 'started': t0, 'audible': 2.0},
+    }).json()
+    assert cont['ok']
+
+    # Late /radio/rotate for occ0 must not append a duplicate unfinished slot.
+    rot0 = h.client.post('/radio/rotate', json={'episode_id': episode, 'occurrence_id': occ0}).json()
+    assert rot0['ok']
+
+    # /radio/stop (interrupted) for occ1 arrives before /radio/rotate for occ1.
+    stopped = h.client.post('/radio/stop', json={
+        'episode_id': episode,
+        'occurrence_id': occ1,
+        'exit': {'reason': 'interrupted', 'capture': 'cap-1', 'started': t0 + 3.0, 'audible': 1.5},
+    }).json()
+    assert stopped['ok']
+    assert h.radio.work.wait(5)
+
+    saved = h.store.radio_checkpoints.journal(episode)
+    plays = [event for event in saved['journal'] if event['kind'] == 'play']
+    assert [play['occurrence'] for play in plays] == [occ0, occ1]
+    assert [play['exit'] for play in plays] == ['skip', 'interrupted']
+    assert [play['audible_s'] for play in plays] == [2.0, 1.5]

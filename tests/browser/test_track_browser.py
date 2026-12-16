@@ -1089,6 +1089,8 @@ def test_listening_history_chart_selects_nearest_day_across_sparse_years(song_ap
         expect(page.get_by_role('tooltip')).to_have_text(selected.get_attribute('aria-label'))
         expect(page.get_by_role('tooltip')).to_have_css('opacity', '1')
         assert selected.evaluate('(node) => node.matches(":hover")')
+    page.evaluate("window.dispatchEvent(new Event('scroll'))")
+    expect(page.get_by_role('tooltip')).to_have_css('opacity', '1')
     page.mouse.move(0, 0)
     expect(page.get_by_role('tooltip')).to_have_css('opacity', '0')
     days.first.focus()

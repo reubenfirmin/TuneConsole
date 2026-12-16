@@ -3,6 +3,7 @@
 All application SQLite access routes through this module so local dev, CI,
 container, Flatpak, and macOS builds execute the exact same SQLite release.
 """
+import inspect
 import sqlean as _sqlean
 
 PINNED_SQLITE_VERSION = '3.55.0'
@@ -20,6 +21,8 @@ def verify_sqlite_version() -> str:
 verify_sqlite_version()
 
 from sqlite3.dump import _iterdump as _stdlib_iterdump
+
+_ITERDUMP_SUPPORTS_FILTER = 'filter' in inspect.signature(_stdlib_iterdump).parameters
 
 for _name in dir(_sqlean):
     if not _name.startswith('__') and _name != 'extensions':
@@ -48,6 +51,7 @@ class Connection(_sqlean.Connection):
         )
         self._uncached = cached <= 0
         self._authorizer = None
+        self._closed = False
         super().__init__(*args, **kwargs)
 
     def cursor(self, factory=Cursor):
@@ -58,7 +62,23 @@ class Connection(_sqlean.Connection):
         return super().set_authorizer(callback)
 
     def iterdump(self, *, filter=None):
-        return _stdlib_iterdump(self, filter=filter)
+        if _ITERDUMP_SUPPORTS_FILTER:
+            return _stdlib_iterdump(self, filter=filter)
+        if filter is not None:
+            raise TypeError('iterdump(filter=...) requires Python 3.13+')
+        return _stdlib_iterdump(self)
+
+    def backup(self, target, *args, **kwargs):
+        # sqlean 3.55.0 segfaults in C when backing up a closed source handle.
+        if getattr(self, '_closed', False) or getattr(target, '_closed', False):
+            raise ProgrammingError('Cannot operate on a closed database.')
+        return super().backup(target, *args, **kwargs)
+
+    def close(self):
+        try:
+            return super().close()
+        finally:
+            self._closed = True
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         # Match CPython stdlib sqlite3.Connection.__exit__ instead of sqlean's

@@ -390,7 +390,7 @@ def skeleton_client(skeleton_menu, template_bytecode):
     with pytest.MonkeyPatch.context() as patch:
         install_home_routes(patch)
         install_genre_http_inputs(patch)
-        with genre_route_context(patch, template_bytecode), skeleton_menu.open(':memory:') as store:
+        with skeleton_menu.open(':memory:') as store, genre_route_context(patch, template_bytecode):
             yield _client(store, prepare=False)
 
 

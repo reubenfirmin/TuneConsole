@@ -21,11 +21,28 @@ def slot(events, track, occurrence, at, *, group=None):
                        duration=track.get('duration')))
 
 
-def finish(events, occurrence, at, reason, *, audible=None, started=None, capture=None):
+def has_visit(events, occurrence):
+    """Return True if occurrence already has a slot/play visit since the last replay."""
+    for event in reversed(events):
+        if event['kind'] == 'replay':
+            return False
+        if event['kind'] in ('slot', 'play') and event.get('occurrence') == occurrence:
+            return True
+    return False
+
+
+def finish(events, occurrence, at, reason, *, audible=None, started=None, capture=None,
+           track=None, group=None):
     """Continuation retries refer to the same visit. A replay has a new slot."""
     visit = next((event for event in reversed(events) if event['kind'] in ('slot', 'play')), None)
-    if (not visit or visit.get('occurrence') != occurrence
-            or 'ended_at' in visit or visit.get('exit') not in (None, 'unknown')):
+    if (not visit or visit.get('occurrence') != occurrence):
+        if not (track is not None and audible and started is not None and started <= at):
+            return False
+        if capture and any(e.get('occurrence') == occurrence and e.get('capture') == capture for e in reversed(events)):
+            return False
+        slot(events, track, occurrence, started, group=group)
+        visit = events[-1]
+    if 'ended_at' in visit or visit.get('exit') not in (None, 'unknown'):
         return False
     visit.update(exit=reason, ended_at=at)
     if audible and started is not None and started <= at:

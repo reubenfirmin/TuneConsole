@@ -8,10 +8,11 @@ from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient as _StarletteTestClient
 
-from tests.conftest import seed_catalog_track
-from tests.test_home_other_genres import (_client as _home_client, genre_bundles, genre_routes,
-                                         seed_genres, template_bytecode)
+from tests.conftest import FakeClient, seed_catalog_track
+from tests.test_home_other_genres import (_client as _home_client, _publish_menu, genre_bundles,
+                                         genre_routes, seed_genres, template_bytecode)
 from tests.home_fixture_support import home_routes_only, returning_listener
 from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import prepared_template
@@ -55,6 +56,19 @@ def genre_candidates_template(_pristine_current_schema):
 def _client(store, *, prepare=True):
     returning_listener(store, 'mixes')
     return _home_client(store, prepare=prepare)
+
+
+def _managed_client(store, *, prepare=True):
+    from yt_playlist.web.app import create_app
+
+    returning_listener(store, 'mixes')
+    account = store.accounts.upsert_account('main', None, True)
+    if prepare and not store.rec_proposals.library_taste_summary():
+        _publish_menu(store, 1000.0)
+    return _StarletteTestClient(
+        create_app(store, lambda: {account: FakeClient()}, now_fn=lambda: 1000.0, background_work=False),
+        base_url='http://127.0.0.1', backend_options={'use_uvloop': True},
+    )
 
 
 def two_ready_cards(store, monkeypatch, *, bundles=None):
@@ -113,8 +127,7 @@ def test_two_ready_mixes_keep_all_four_slots_without_starting_work(two_ready_poo
     from yt_playlist.composition import pool_composition
     monkeypatch.setattr(pool_composition, 'library', lambda database: SimpleNamespace(prepare=unexpected))
     monkeypatch.setattr(surfaces, "explore_for_you", unexpected)
-    with two_ready_pools.open(':memory:') as store:
-        client = _client(store, prepare=False)
+    with two_ready_pools.open(':memory:') as store, _managed_client(store, prepare=False) as client:
         response = (client.post('/home/mix-genres', data={'genres': ['jazz', 'techno', 'trance']})
                     if operation == 'select' else client.get('/home/cards'))
         assert response.status_code == 200
@@ -189,11 +202,11 @@ def clicked_catalog(tmp_path, clicked_schema, monkeypatch):
                   for lane, tracks in ready.items()]
         from yt_playlist.rec import stored_home
         monkeypatch.setattr(stored_home, 'unmodeled_cards', lambda *args, **kwargs: deepcopy(protos))
-        client = _client(store, prepare=False)
-        excluded = [candidates[0]['key']] + [item['key'] for item in siblings]
-        data = {**parameters, 'exclude_keys': json.dumps(excluded)}
-        yield SimpleNamespace(store=store, client=client, calls=calls,
-                              parameters=parameters, excluded=excluded, data=data)
+        with _managed_client(store, prepare=False) as client:
+            excluded = [candidates[0]['key']] + [item['key'] for item in siblings]
+            data = {**parameters, 'exclude_keys': json.dumps(excluded)}
+            yield SimpleNamespace(store=store, client=client, calls=calls,
+                                  parameters=parameters, excluded=excluded, data=data)
 
 
 def test_catalog_click_leaves_requests_available_while_ranking(clicked_catalog, monkeypatch):
@@ -272,7 +285,8 @@ def test_completed_catalog_job_renders_filtered_card_and_survives_app_recreation
     assert recipe["genre_request"] == {"kind": "chosen_genres", "include": ["jazz", "techno", "trance"]}
     # Recreate the HTTP app as in the original case. The same committed Store
     # supplies the saved menu; this does not claim database crash recovery.
-    recreated = _client(case.store).get("/home/cards").text
+    with _managed_client(case.store) as recreated_client:
+        recreated = recreated_client.get("/home/cards").text
     assert any(track['title'].startswith('Catalog song ') for payload in re.findall(
         r"data-tracks='([^']*)'", recreated)
         for track in json.loads(html.unescape(payload)))

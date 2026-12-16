@@ -28,18 +28,32 @@ def stop_radio(radio, *, launch_id=None, episode_id=None, ending=None):
         submit_replaced = False
         submit_stopped = False
         notify = False
+        ending_track = None
+        if ending and (occ_id := ending.get('occurrence')) is not None:
+            with radio.lock:
+                cur = radio.session
+                cur_local = cur.local_id if cur is not None and cur.episode_id == episode_id else None
+            if cur_local is not None:
+                pl = radio.ctx.store.playlists.device_playlist(cur_local)
+                row = next((r for r in (pl['entries'] if pl else ()) if r['id'] == occ_id), None)
+                if row is not None:
+                    ending_track = {'recording_id': row['recording_id']}
         with radio.lock:
             # Replacing this episode's audio must not cancel a newer Start.
             s = radio.session
             has_launches = bool(radio.launch_requests)
             if s is not None:
+                resolved_track = (
+                    next((t for t in s.tracks if ending_track and t.get('recording_id') == ending_track['recording_id']), None)
+                    or ending_track
+                )
                 if s.episode_id != episode_id:
                     submit_replaced = bool(ending)
                 elif s.phase == Phase.STOPPED:
-                    submit_stopped = bool(ending and radio_journal.finish(s.journal, at=at, **ending))
+                    submit_stopped = bool(ending and radio_journal.finish(s.journal, at=at, **ending, track=resolved_track))
                 else:
                     if ending:
-                        radio_journal.finish(s.journal, at=at, **ending)
+                        radio_journal.finish(s.journal, at=at, **ending, track=resolved_track)
                     s.request_stop(reason='playback_handoff')
                     radio.queue.cancel(s)
                     if not s.monitoring:
